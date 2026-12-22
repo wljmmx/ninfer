@@ -2827,7 +2827,11 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
             throw std::invalid_argument(
                 "expert pool cannot resize once a decode graph captured its offsets");
         }
-        program->release_decode_graphs_for_memory();
+        if (!program->release_decode_graphs_for_memory()) {
+            throw std::runtime_error(
+                "decode graph release failed; refusing expert pool resize (graphs may still "
+                "reference the old pool)");
+        }
         expert_pool_pinned = false;
     }
     const auto before = expert_cache->capacity_bytes();
@@ -2910,7 +2914,13 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
         return 0;
     }
     if (program) {
-        program->release_decode_graphs_for_memory();
+        if (!program->release_decode_graphs_for_memory()) {
+            std::fprintf(stderr,
+                         "[vision-reclaim] graph release failed; refusing expert-pool resize "
+                         "(graphs may still bind the old pool)\n");
+            std::fflush(stderr);
+            return 0;
+        }
         expert_pool_pinned = false;
     }
     const auto after = expert_cache->resize(target_bytes);

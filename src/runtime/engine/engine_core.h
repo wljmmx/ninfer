@@ -189,7 +189,9 @@ public:
                 throw std::runtime_error(
                     "[vision-reclaim] expert-pool reclaim refused/failed; refusing vision upload");
             }
-            vision_recapture_pending_.store(true, std::memory_order_release);
+            if (instance_.program && instance_.program->decode_graphs_released()) {
+                vision_recapture_pending_.store(true, std::memory_order_release);
+            }
             pool_mib = static_cast<double>(after) / 1048576.0;
             if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
                 throw std::runtime_error("[vision-reclaim] cudaMemGetInfo after shrink failed");
@@ -2752,11 +2754,18 @@ public:
             // A target equal to the current capacity performs no size change.
             (void)resize_expert_pool_checked(
                 instance_.expert_pool_capacity(), /*allow_graph_release=*/true,
-                /*drop_retained_context=*/false);
+                /*drop_retained_context=*/true);
             vision_recapture_pending_.store(false, std::memory_order_release);
-            std::fprintf(stderr,
-                         "[vision-reclaim] deferred graph recapture completed at idle window\n");
-            std::fflush(stderr);
+            if (instance_.program && instance_.program->decode_graphs_released()) {
+                std::fprintf(stderr,
+                             "[vision-reclaim] deferred graph recapture failed at idle window; "
+                             "decode stays eager until restart\n");
+                std::fflush(stderr);
+            } else {
+                std::fprintf(stderr,
+                             "[vision-reclaim] deferred graph recapture completed at idle window\n");
+                std::fflush(stderr);
+            }
         } catch (const std::exception& error) {
             // Busy window: keep the flag so the next idle scheduling point retries. Graphs stay
             // released/eager until then.
@@ -3584,21 +3593,60 @@ private:
                 }
                 auto binding_started = Clock::now();
                 worker_phase_        = "binding";
-                const auto bind      = [&](const auto& source) {
-                    return instance_.program->start_binding(
-                        *request->base_plan, LaneId{*lane}, source,
-                        restoring ? &*request->suspended : nullptr,
-                        request->resume_phase == EngineRequestState::Prefill ? UnitKind::Prefill
-                             : request->resume_phase == EngineRequestState::ControlReady
-                                 ? UnitKind::Control
-                                 : UnitKind::Decode,
-                        request->resume_phase == EngineRequestState::Prefill ? 0U
-                             : request->resume_phase == EngineRequestState::ControlReady
-                                 ? static_cast<std::uint32_t>(
-                                  request->output.pending_control_tokens().size())
-                                 : 1U);
+                std::exception_ptr binding_error;
+                using BindResult = decltype(instance_.program->start_binding(
+                    *request->base_plan, LaneId{*lane}, choice.source,
+                    restoring ? &*request->suspended : nullptr, UnitKind::Prefill,
+                    std::uint32_t{}));
+                const auto bind      = [&](const auto& source) -> BindResult {
+                    try {
+                        return instance_.program->start_binding(
+                            *request->base_plan, LaneId{*lane}, source,
+                            restoring ? &*request->suspended : nullptr,
+                            request->resume_phase == EngineRequestState::Prefill ? UnitKind::Prefill
+                                 : request->resume_phase == EngineRequestState::ControlReady
+                                     ? UnitKind::Control
+                                     : UnitKind::Decode,
+                            request->resume_phase == EngineRequestState::Prefill ? 0U
+                                 : request->resume_phase == EngineRequestState::ControlReady
+                                     ? static_cast<std::uint32_t>(
+                                      request->output.pending_control_tokens().size())
+                                     : 1U);
+                    } catch (...) {
+                        binding_error = std::current_exception();
+                        return BindResult{};
+                    }
+                };
+                const auto fail_binding = [&](std::exception_ptr error) -> bool {
+                    // A transaction means start_binding got past initialize_prefill; that is not
+                    // the request-level vision upload refusal this path handles, so preserve the
+                    // existing worker-failure semantics for it.
+                    if (instance_.program->has_context_transaction()) {
+                        std::rethrow_exception(error);
+                    }
+                    std::string message = "vision-weight upload could not reserve device memory";
+                    try {
+                        std::rethrow_exception(error);
+                    } catch (const std::exception& cause) {
+                        if (cause.what() != nullptr && *cause.what() != '\0') {
+                            message = cause.what();
+                        }
+                    } catch (...) {
+                    }
+                    {
+                        std::lock_guard lock(queue_mutex_);
+                        std::erase(pending_, request);
+                        std::erase(paused_, request);
+                    }
+                    complete_error(request, std::make_exception_ptr(
+                                                RequestError(RequestErrorKind::Unavailable, message)));
+                    admission_decision_.reset();
+                    admission_deferred_ = true;
+                    request_admission_check();
+                    return true;
                 };
                 auto reservation = bind(choice.source);
+                if (binding_error) { return fail_binding(binding_error); }
                 if (!reservation && !reservation.source_valid) {
                     if (!restoring) {
                         request->admission.fallback_reason =
@@ -3633,6 +3681,7 @@ private:
                              transferable.source.retired_points != choice.source.retired_points)) {
                             const auto transfer_started = Clock::now();
                             auto attempt                = bind(transferable.source);
+                            if (binding_error) { return fail_binding(binding_error); }
                             if (attempt.source_valid) {
                                 reservation.capacity_possible |= attempt.capacity_possible;
                             }

@@ -488,11 +488,11 @@ MemorySummary Program::memory_summary() const noexcept { return impl_->memory_su
 
 void Program::reset_memory_peaks() noexcept { impl_->reset_memory_peaks(); }
 
-void Program::release_decode_graphs_for_memory() noexcept {
-    if (!impl_ || !impl_->use_cuda_graph || impl_->decode_graphs_released) return;
+bool Program::release_decode_graphs_for_memory() noexcept {
+    if (!impl_ || !impl_->use_cuda_graph || impl_->decode_graphs_released) { return true; }
     // The caller (EngineCore's idle resize contract) already synchronized the Device and holds the
     // execution/queue locks; this guard is belt-and-braces for the noexcept contract.
-    if (cudaDeviceSynchronize() != cudaSuccess) return;
+    if (cudaDeviceSynchronize() != cudaSuccess) { return false; }
     const auto release_family = [&](detail::DecodeGraphFamily& family) {
         family.topologies.clear(); // DecodeGraphExecutable destructors destroy the execs
         for (auto& profile : family.profiles) { profile.definition.reset(); }
@@ -507,6 +507,11 @@ void Program::release_decode_graphs_for_memory() noexcept {
                  "[wddm-governor] released whole-step decode graphs for the idle pool resize "
                  "(controller will recapture them under the new plan)\n");
     std::fflush(stderr);
+    return true;
+}
+
+bool Program::decode_graphs_released() const noexcept {
+    return impl_ && impl_->decode_graphs_released;
 }
 
 bool Program::recapture_decode_graphs_for_memory() noexcept {

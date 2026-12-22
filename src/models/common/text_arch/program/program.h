@@ -799,7 +799,10 @@ public:
     // (definitions + executables) and keep decoding eagerly for the rest of the process. Called
     // only by the expert-pool idle contract, never during an execution round. One-way until
     // restart; no allocation is hidden. See docs section 205.
-    void release_decode_graphs_for_memory() noexcept;
+    [[nodiscard]] bool release_decode_graphs_for_memory() noexcept;
+    // True when a previous release left decode on the eager fallback path (including a failed
+    // recapture). Used by deferred vision-pool recapture to avoid reporting a false success.
+    [[nodiscard]] bool decode_graphs_released() const noexcept;
     // Rebuild the whole-step graph families after an idle expert-pool resize under the new pool
     // offset plan. Returns true when graphs are installed again. On failure decode stays eager
     // (one-way fallback logged) until restart.

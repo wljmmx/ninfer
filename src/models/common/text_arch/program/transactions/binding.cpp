@@ -473,7 +473,20 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                               .reused_tokens = tier ? transaction.reuse_frontier : 0U};
     request.base      = base.impl_;
     request.lifecycle = Lifecycle::Prefilling;
-    initialize_prefill(lane, transaction.reuse_frontier);
+    try {
+        initialize_prefill(lane, transaction.reuse_frontier);
+    } catch (...) {
+        // initialize_prefill can stop in its first-image vision constructor (task-60 upload-space
+        // guard throws before allocating). The transaction has not opened yet; roll the lane back
+        // to Empty so the caller can fail only this request instead of leaving a half-bound lane.
+        request.prefill.reset();
+        request.capture_groups.clear();
+        request.next_capture    = 0;
+        request.capture_pending = false;
+        request.base.reset();
+        request.lifecycle = Lifecycle::Empty;
+        throw;
+    }
     sequences[lane].lane = lane;
     for (const auto point : candidate.retired_points) {
         if (!release_checkpoint(point)) {
