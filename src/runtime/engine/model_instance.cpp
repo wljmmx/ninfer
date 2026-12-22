@@ -895,7 +895,24 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     const auto             tier      = choose_host_tier_mode(
         tier_facts, std::getenv("NINFER_EXPERT_HOST_MODE"));
     const bool residency = tier.mode == HostTierMode::pageable;
+    const auto dynamic_margin_bytes = [] {
+        const char* text = std::getenv("NINFER_HOST_DYNAMIC_MARGIN_MIB");
+        std::uint64_t mib =
+            text != nullptr && *text != '\0' ? std::strtoull(text, nullptr, 10) : 16384;
+        mib = std::max<std::uint64_t>(8192, std::min<std::uint64_t>(16384, mib));
+        return mib << 20;
+    };
+    const std::uint64_t pageable_margin = dynamic_margin_bytes();
+    const std::uint64_t pageable_cap =
+        tier_facts.free_bytes > pageable_margin ? tier_facts.free_bytes - pageable_margin : 0;
     std::uint64_t routed_ask = [&] {
+        // User resource rule: when expert weights do not fit host RAM, reserve a free-RAM
+        // safety margin (default16GiB, clamp8-16) and let the lazy window read misses from
+        // artifact/SSD. Pageable dynamic scenes must skip the preload/freeze full-payload
+        // bypass and must never expand slots to make an exact static partition "feasible".
+        if (residency && std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
+            return std::min(host_want, std::min(pageable_cap, tier.want_bytes));
+        }
         // The freeze formula is the budget: bypass the working-set clamp, which would cut a
         // complement-sized tier (about 12 GiB here) down to 4 GiB and silently turn the static set
         // back into a churning one. An explicit override still wins, so an experiment can ask for
@@ -1004,6 +1021,18 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     }
     const bool host_tier_wanted = short_pool && !streams.empty();
     std::uint64_t host_ask = routed_ask + prefetch_bytes + second_chance_ask;
+    if (host_tier_wanted && residency &&
+        std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
+        std::fprintf(stderr,
+                     "[host] pageable dynamic window: free=%llu MiB margin=%llu MiB cap=%llu MiB "
+                     "grant=%llu MiB payload=%llu MiB; lazy window, misses read artifact/SSD on demand\n",
+                     static_cast<unsigned long long>(tier_facts.free_bytes >> 20),
+                     static_cast<unsigned long long>(pageable_margin >> 20),
+                     static_cast<unsigned long long>(pageable_cap >> 20),
+                     static_cast<unsigned long long>(host_ask >> 20),
+                     static_cast<unsigned long long>(host_want >> 20));
+        std::fflush(stderr);
+    }
     models::text_arch::execution::HostArenaBlock host_block;
     if (host_tier_wanted) {
         // An explicitly named size is asked for as named (P0.3: a refusal there is the caller's
@@ -1011,6 +1040,39 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         const char* explicit_mb = std::getenv("NINFER_EXPERT_HOST_ARENA_MB");
         const bool  exact_size  = explicit_mb != nullptr && *explicit_mb != '\0' &&
                                  std::strtoull(explicit_mb, nullptr, 10) != 0;
+        // User resource rule: when weights do not fit host RAM, leave a free-RAM safety margin and
+        // let the lazy host window read misses from the artifact/SSD on demand. In particular a
+        // pageable dynamic scene must never let a pageable grant expand slots to make an exact
+        // static partition "feasible" and then preheat the whole complement.
+        const bool pageable_dynamic_budget = residency;
+        if (pageable_dynamic_budget) {
+            const std::uint64_t free_bytes = tier_facts.free_bytes;
+            const std::uint64_t margin_bytes = pageable_margin;
+            const std::uint64_t budget = pageable_cap;
+            if (!exact_size && host_ask > budget) {
+                const std::uint64_t before = host_ask;
+                routed_ask = std::min(routed_ask, budget);
+                prefetch_bytes = 0;
+                second_chance_ask = 0;
+                host_ask = routed_ask;
+                std::fprintf(stderr,
+                             "[host] pageable dynamic budget capped: free=%llu MiB margin=%llu MiB "
+                             "plan=%llu -> %llu MiB; lazy window, misses read artifact/SSD on demand\n",
+                             static_cast<unsigned long long>(free_bytes >> 20),
+                             static_cast<unsigned long long>(margin_bytes >> 20),
+                             static_cast<unsigned long long>(before >> 20),
+                             static_cast<unsigned long long>(host_ask >> 20));
+                std::fflush(stderr);
+            } else {
+                std::fprintf(stderr,
+                             "[host] pageable dynamic budget: free=%llu MiB margin=%llu MiB "
+                             "plan=%llu MiB; lazy window, misses read artifact/SSD on demand\n",
+                             static_cast<unsigned long long>(free_bytes >> 20),
+                             static_cast<unsigned long long>(margin_bytes >> 20),
+                             static_cast<unsigned long long>(host_ask >> 20));
+                std::fflush(stderr);
+            }
+        }
         // port (sm_89): which arena architecture this construction gets. The rule is arithmetic on
         // two measured numbers (payload vs free RAM after the reserve) and lives in
         // host_arena_budget.h with its unit test, so the log line below and the test cannot drift.
@@ -1462,9 +1524,10 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             const std::uint64_t host_slots = residency->routed_capacity();
             const char* host_mode_env = std::getenv("NINFER_EXPERT_HOST_MODE");
             const bool pageable_dynamic_scene =
-                host_mode_env != nullptr &&
-                std::strcmp(host_mode_env, "pageable") == 0 &&
-                std::getenv("NINFER_STATIC_PLACEMENT") == nullptr;
+                host_block.pinned_bytes == 0 ||
+                (host_mode_env != nullptr &&
+                 std::strcmp(host_mode_env, "pageable") == 0 &&
+                 std::getenv("NINFER_STATIC_PLACEMENT") == nullptr);
             const bool feasible = !pageable_dynamic_scene &&
                                   required_complement <= host_slots &&
                                   total_experts <= pool_seats + host_slots;
@@ -1473,12 +1536,15 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 if (residency->static_seats()) residency->disable_static_seats_runtime();
                 std::fprintf(stderr,
                              "[host] static host-leg disabled: pageable dynamic host-window scene "
-                             "(complement=%llu host_slots=%llu total=%llu pool=%llu); no whole-block "
-                             "pin, seat plan/preheat/pivot skipped\n",
+                             "(complement=%llu host_slots=%llu total=%llu pool=%llu cold_range=%llu); "
+                             "no whole-block pin, seat plan/preheat/pivot skipped\n",
                              static_cast<unsigned long long>(required_complement),
                              static_cast<unsigned long long>(host_slots),
                              static_cast<unsigned long long>(total_experts),
-                             static_cast<unsigned long long>(pool_seats));
+                             static_cast<unsigned long long>(pool_seats),
+                             static_cast<unsigned long long>(
+                                 required_complement > host_slots
+                                     ? required_complement - host_slots : 0));
                 std::fflush(stderr);
             } else if (!feasible) {
                 if (residency->static_seats()) residency->disable_static_seats_runtime();
@@ -3956,9 +4022,15 @@ void apply_family_decode_defaults(EngineOptions& options,
     const auto fam_variant = ninfer::controller_recipe_variant_from_artifact(
         artifact.filename().string());
     const bool q4x_dynamic_scene =
-        ggml_expert_banks && family == models::Architecture::Qwen4Exp &&
+        family == models::Architecture::Qwen4Exp &&
         (fam_variant == ninfer::ControllerRecipeVariant::Qwen4ExpE2 ||
          fam_variant == ninfer::ControllerRecipeVariant::Qwen4ExpNative);
+    if (q4x_dynamic_scene) {
+        // Native/e2v5 long-context scenes cannot hold an exact static partition: host tier is a
+        // lazy pageable dynamic window, no whole-block pin, no static placement. QSA host tier is
+        // independent of static placement.
+        set_env_default("NINFER_EXPERT_HOST_MODE", "pageable");
+    }
     // Static placement + mapped tier alias are the GGML/host-leg resident recipe (precision and
     // Flash-Next). A native e2 (per-expert q4_g64/q5_g64 objects) artifact must NOT pivot its
     // device pool at startup: its host tier is the complement (not a mapped staging arena), and
