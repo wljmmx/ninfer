@@ -11340,7 +11340,7 @@ applied（没有 queued 介入）：
 - **结果**：`guard_task18_e2v5_262k_hc4096.json` returncode1 **killed=true**, reason `free 10801 MiB < kill floor 12000 MiB`, **min_free=10272.8 MiB**, elapsed10.6s；wrapper rc=124；启动阶段杀，无请求结果（`task18_e2v5_262k_c1_hc4096.err` 末尾 budget/pinned split阶段）。guard后无ninfer、GPU735MiB、RAM恢复54.8GB。按lead规则**停止后续GPU测试**：未跑 native 262k、q4native/precision floor regression、24-id/PPL、LMCache、c1 T2。
 - 结论：e2v5 262k 在host-context-mib4096下启动仍掉~44GB RAM（可能expert host arena/pinned预算导致），未到pivot/请求阶段；不是HTTP500代码失败，但当前24GB/54GB主机+12GB guard安全边界下无法验证，需更小host expert arena/预算策略或更大内存窗口；native同理未测。IQ3 PASS结论保持；docs更新，release未动。
 
-## 269. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
+## 270. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
 
 **状态**：代码 `4a8965d4a`（仅 `src/runtime/engine/model_instance.cpp` 4 hunks，已在 HEAD）；本节是其验证。
 GPU 本轮 GRANT：bench_mutex 外层 + bench_guard 内层（min-free 12000 / start-min 16000），一次一个 server，

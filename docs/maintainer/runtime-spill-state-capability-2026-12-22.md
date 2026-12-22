@@ -4,6 +4,16 @@
 - 六 artifact（下文短名）：`Q4-q4native`=`qwen4_35b_a3b_q4native.ninfer`，`Q4-precision`=`qwen4_35b_a3b.ninfer`，`Q4-e2`=`qwen4_35b_a3b_e2.ninfer`，`Q4X-IQ3`=`qwen3_8_flash_next_iq3xxs_full.ninfer`，`Q4X-e2v5`=`qwen3_8_flash_next_v5_e2.ninfer`，`Q4X-native`=`qwen3_8_flash_next_iq3xxs_native_full.ninfer`。
 - 口径：矩阵的命令是 serve `--controller-mode auto --kv-capacity auto --kv-residency-slack-mib auto --kv-evict auto --wddm-evictable-budget --spec none --default-max-tokens 32 --max-context 262144`（Qwen4 三变体）或按 prompt 设 `max-context` 8192/33280/262144（Flash-Next），clean env 只加 `NINFER_CONTROLLER_RECIPE=1`（Qwen4 三变体）；**该 env 是 opt-in，不是默认**。无 recipe 的干净 q4native 见 `.temp/bench-regress/continuous/final3b_clean4k.err`。
 - 关键结论：**六者都有 expert host tier（默认），并且都有 runtime artifact-SSD 读回/上传证据**；但 host 是 pinned 还是 pageable、有没有 CPU split、KV 是否在 RAM/SSD 溢出，并不相同。**没有任何 artifact 有已验证的 runtime KV→SSD 溢出**（`NINFER_KV_SPILL_MB` 代码路径在，但无端到端证据）；`NINFER_KV_TIER_DIR` 与 LMCache 是**跨进程前缀恢复**，不是显存不足时的 runtime spill。
+- **更正（2026-12-22 10:xx，CPU-only 复核；task-17/lead）**：Qwen4Exp 三件（`Q4X-IQ3` / `Q4X-e2v5` /
+  `Q4X-native`）**不是 `per_expert_objects`**——只有 `Q4-e2`（Qwen4-35B e2）打印
+  `[defaults] ... per-expert native experts (e2); resident-expert family defaults skipped`；Qwen4Exp 三件
+  打印 generic family defaults 行并有 `[pivot]` 输出。它们走 generic family defaults
+  （`NINFER_STATIC_PLACEMENT=1`、`NINFER_TIER_ALIAS=1`、`NINFER_HOST_FULL_PIN=1`、
+  `NINFER_QWEN4EXP_LEGACY_STATIC_SEATS=1`），QSA streamed 在 `max_context`≥128k 由 controller auto
+  **本来就默认开启**。因此 task-17 的 `4a8965d4a`（删 per-expert 的 `NINFER_QSA_STREAMED=0` + QSA helper
+  调 per-expert）**只影响 Q4-35B e2**，不改变 Qwen4Exp 三件的默认。下文的“Q4X e2v5/native 默认
+  QSA_STREAMED=0（per-expert）”是审计时的误归因（第 2 节 QSA row / §5 的措辞已按此更正）；
+  native 262k 的 static 几何不可行见 controller-wire 的 generic feasibility gate（主文档 §268，`e126e2cfe`）。
 
 ## 0. 结论（先回答用户的三个问题）
 
@@ -39,7 +49,7 @@
 
 | 机制 | 它是什么 | 默认/opt-in；触发 | 六件证据 |
 |---|---|---|---|
-| QSA streamed `host tier` | QSA streamed 运行时把 4-token block 的 host authority（KV + QSA index planes）放在 host RAM；device 只留 slots/索引，按需读 | 由 `max_context` 与 controller mode 决定：auto ≥128k，stable ≥262k，performance ≥64k；`NINFER_QSA_STREAMED=0/1` 可覆盖。**不是按 free VRAM 动态触发**。per-expert artifact（e2/e2v5/native）默认 `NINFER_QSA_STREAMED=0`（family e2 默认） | q4native/precision 在 262k：`[qsa-stream] layers=10 ... host_tiered=1 host_total_mib=1360.0`；4k/262k 的 max-context 都分配。e2：无 `[qsa-stream]`（默认关），262k KV 全 device。Q4X-IQ3 的 max-context 8192/33280 低于阈值，无 stream；**Q4X 262k 未测**（按代码 auto≥128k 会开，但无实测） |
+| QSA streamed `host tier` | QSA streamed 运行时把 4-token block 的 host authority（KV + QSA index planes）放在 host RAM；device 只留 slots/索引，按需读 | 由 `max_context` 与 controller mode 决定：auto ≥128k，stable ≥262k，performance ≥64k；`NINFER_QSA_STREAMED=0/1` 可覆盖。**不是按 free VRAM 动态触发**。**更正**：只有 per-expert 的 `Q4-e2` 曾默认 `NINFER_QSA_STREAMED=0`（family e2 默认，task-17 `4a8965d4a` 后也改为跟随 controller auto）；Qwen4Exp 三件不是 `per_expert_objects` → 走 generic family defaults，QSA streamed 在 ≥128k **本来就默认开启**（见顶部更正） | q4native/precision 在 262k：`[qsa-stream] layers=10 ... host_tiered=1 host_total_mib=1360.0`；4k/262k 的 max-context 都分配。e2：修前无 `[qsa-stream]`（默认关），262k KV 全 device；修后 262k 默认 streamed（§270）。Q4X-IQ3 的 max-context 8192/33280 低于阈值，无 stream；**Q4X 262k 当时未测**（auto≥128k 本来会开；后经 task-19 测得 host_tiered=1） |
 | legacy `host_kv_store` / page-in | 分页 KV 的 host arena（默认 host-context budget≈可用 RAM 一半，lazy）；device KV 页池 < logical 时 demote，page-in 按需 | host context budget 默认有（日志 `[host-kv] ... budget=~25 GB lazy=on`）；`NINFER_KV_PAGE_IN` 默认 on（但要求 tiered arena + host budget；`program_impl.cpp:425-459`）；纯 paged QSA 路径（streamed 关闭时） | 矩阵 4k/32k 多为 `[host-kv] extents=0`（KV 全 device resident：Flash IQ3 4k declared=147=resident，32k 595=resident；e2 262k 4682=resident）。**q4native 262k 末 `[host-kv] extents=7 pinned=448 MiB`**；precision 262k 只看到 extents=0。不能写成“所有 artifact 都实际 KV spill” |
 | `NINFER_KV_SPILL_MB`（+ `NINFER_KV_SPILL_DIR`） | 给 legacy `host_kv_store` 挂 `KVSpillFile`：host extent 不够时落盘，之后按需读回（**唯一 runtime KV→SSD 路径**） | **opt-in，默认关**；需要 host KV extent store 存在；只作用于 legacy host_kv（paged）路径，**QSA streamed host tier 不吃这个文件**；文件默认临时目录 `ninfer-kv-spill.bin`，容量由 env 给 | **无端到端证据**：docs/temp 未发现实际用它的 run；只有代码与单测 `tests/test_kv_spill_file.cpp`。不要宣称可用/已测。 |
 | `NINFER_KV_TIER_DIR` / DiskKvTier | 第三层前缀缓存：capture 时把 checkpoint（KV+state 等）store 到目录；**新进程**可 restore 到 prefix（T1/T2/loop）；也可为更长 prompt 的前缀 note 命中 | **opt-in**（未设目录就没有 tier；构造时 selftest）；Qwen4Exp（PLE）需 `NINFER_TIER_PLE=1`，否则 store 跳过/restore 以 safe miss 拒绝；`NINFER_TIER_PLE` 在 q4native recipe 默认开，precision/e2 recipe 不自动给；spec backend 活跃时 `restore_for_cache` 拒绝 | 旧 §188/190/207：只有 **q4native 262k** 的 store→fresh restore（C1/C2 T1/T2；§207 C1/C2 T2 通过；与 LMCache hash 逐位同）。其余五件未验证，task-13 不覆盖。**不是 runtime spill**。 |
@@ -92,7 +102,7 @@
 1. **完成 task-13 LMCache 六件 T1/T2**，并单独为 `NINFER_KV_TIER_DIR` 做六件跨进程 store→fresh restore（不同目录、verification：cached tokens/content/PPL）；不要把 LMCache pass 当 DiskKvTier pass。
 2. **`NINFER_KV_SPILL_MB` 端到端门**：选一个 legacy paged KV 变体（e2/e2v5/native 或短 max-context）强制 host budget 小、device KV 池小，验证 host→disk→page-in 的读回与输出；若短期不会做，保持“experimental/untested”，不要在 console/能力表里宣称为可用 spill。
 3. **解释 precision 的 `host tier 26973 MiB pinned` 与 `[upload-src] ram=0, ssd=21.4GB` 的关系**：host 只供 host-leg/static seats、GPU 上传仍走 artifact？还是上传源统计的选择问题？这直接决定 host tier 的预算是否浪费/可调优。建议单列 A/B（需 GPU，排队）。
-4. **如果要在长上下文/24GB 声称“显存不足也能继续”**：补 Q4X-IQ3 262k（QSA host tier）与 Q4X-e2v5/native 的 262k/1m（QSA streamed 默认关时 legacy host_kv）实测，并记录 free/WDDM/host0。
+4. **如果要在长上下文/24GB 声称“显存不足也能继续”**：补 Q4X-IQ3 262k（QSA host tier）与 Q4X-e2v5/native 的 262k/1m 实测（**更正**：QSA streamed 在 ≥128k 对 Qwen4Exp 本来就默认开，不是“默认关时 legacy host_kv”），并记录 free/WDDM/host0。
 5. **q4native clean（无 recipe）的 host tier 是默认 family budget 16000?/19000 的结果**：建议把 19000 budget 与 `[ctl] host tier` 的日志写进 release notes，避免“全驻留 20.1GiB”与“host 5440MiB”两种说法并存。并把 `NINFER_HOST_LEG_*`（GPU 读 host alias）与 CPU half 的概念写明。
 6. **把 `docs/lmcache.md:6` 的 “restore path only” 更新**（当前代码有 store；task-13 有 T1/T2 证据）；`NINFER_KV_TIER_DIR` 的旧 q4native-only 证据要在文档里标注“不是六件覆盖”。
 
