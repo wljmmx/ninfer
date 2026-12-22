@@ -40,3 +40,29 @@ inline std::atomic<bool>& window_capture_flag() noexcept {
 }
 inline bool window_capture() noexcept { return window_capture_flag().load(); }
 inline void set_window_capture(bool on) noexcept { window_capture_flag().store(on); }
+
+// The verification rectangle (target verify, and the MTP draft block that consumes its
+// alignment columns) is a wide multi-column form. The permanent host-leg partition is only a
+// fast fixed-address path for the one-token decode step: for a wide verify its sparse routes
+// fall through to the PCIe host alias per expert, and skipping ensure() also leaves the
+// dynamic seat window unmanaged (measured ~3x slower on near tier). Mark the phase so
+// host_leg_decode() refuses it and verify stays on the split path until the device-only
+// placement path exists. Scoped so ordinary C=4 decode (same column count as a k=3 verify)
+// keeps its host-leg fast path.
+inline std::atomic<bool>& verification_pass_flag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline bool verification_pass() noexcept { return verification_pass_flag().load(); }
+inline void set_verification_pass(bool on) noexcept { verification_pass_flag().store(on); }
+
+struct VerificationPassScope {
+    bool previous;
+    explicit VerificationPassScope(bool on = true) noexcept
+        : previous(verification_pass_flag().load()) {
+        verification_pass_flag().store(on);
+    }
+    ~VerificationPassScope() { verification_pass_flag().store(previous); }
+    VerificationPassScope(const VerificationPassScope&) = delete;
+    VerificationPassScope& operator=(const VerificationPassScope&) = delete;
+};

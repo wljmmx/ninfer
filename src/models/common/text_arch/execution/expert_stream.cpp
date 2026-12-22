@@ -4,6 +4,7 @@
 #include "models/common/text_arch/execution/expert_prefetch.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/cpu_path_policy.h"
+#include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
 #include "core/expert_stage_stats.h"
 #include "core/expert_route_adaptive.h"
@@ -4212,11 +4213,18 @@ std::int32_t host_leg_decode_batch_limit() noexcept {
 } // namespace
 
 bool ExpertStream::host_leg_decode(int columns) const noexcept {
-    // One token per decode step is the shape this form is measured for. A prefill chunk (or a wider
-    // decode step) keeps the upload-turn path, which is also the pivot seam: the pivot happens on the
-    // first columns==1 step, after the prefill's last chunk has been announced.
-    //
-    // NINFER_HOST_LEG_PREFILL=1 removes that split: the startup pivot publishes one address per
+  // One token per decode step is the shape this form is measured for. A prefill chunk (or a wider
+  // decode step) keeps the upload-turn path, which is also the pivot seam: the pivot happens on the
+  // first columns==1 step, after the prefill's last chunk has been announced.
+  //
+  // P0 (task-57): a wide verify rectangle (or the MTP alignment block) must not take the fixed
+  // host-leg partition. Its sparse routes hit the PCIe host alias much more often than a single
+  // token's top-k, and this branch skips ensure()'s dynamic seat update; measured ~3x decode
+  // regression. Refuse >1 column while the verification phase is active; columns==1 draft AR
+  // steps and ordinary C=4 decode keep the host-leg path (the latter never sets the flag).
+  if (columns > 1 && ::verification_pass()) { return false; }
+  //
+  // NINFER_HOST_LEG_PREFILL=1 removes that split: the startup pivot publishes one address per
     // expert, so a chunk can read the same partition the decode reads (VRAM seats plus the pinned
     // Host alias) instead of re-streaming the expert bytes through the upload ring. The caller skips
     // ensure() in that mode, so the partition is never re-armed.

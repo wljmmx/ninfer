@@ -3138,7 +3138,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // decode batch, NINFER_HOST_LEG_GRAPH_BATCH) did not reset the pivot and must not arm the
     // prefill re-arm marker; otherwise every multi-lane decode would redo the 40-stream re-arm.
     const bool host_leg_wide = moe.stream != nullptr && moe.stream->host_leg_decode(columns);
-    if (columns > 1 && (graph_doorbell_on || host_leg_graph_on) && !host_leg_wide) {
+    if (columns > 1 && (graph_doorbell_on || host_leg_graph_on) && !host_leg_wide &&
+        !::verification_pass()) {
         // A prefill chunk reset the pivot and republished the split masks for its own window set;
         // the next decode step must re-arm the permanent partition (graph-doorbell runs that step
         // eagerly, the host-leg graph re-arms it outside the launch in decode.cpp).

@@ -2,6 +2,7 @@
 #include "models/common/text_arch/program/graph_execution.h"
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/program/execution_context.h"
+#include "models/common/text_arch/execution/layer_capture.h"
 #include "core/nvtx.h"
 #include "core/transfer.h"
 #include "ninfer/ops/mtp_round.h"
@@ -367,9 +368,17 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                                         ar_positions, ar_rope_positions, ar_valid_columns,
                                         static_cast<std::int32_t>(state.text_cache.max_context()),
                                         state.execution.device.stream);
-            card.mtp_forward_decode_batch(alignment_ids, target_hidden, target_positions,
-                                          target_rope, licensed_counts, mtp_rows, envelopes.batch,
-                                          alignment_hidden, &alignment_conditioning);
+            {
+                // P0 (task-57): the alignment block consumes the wide verify rectangle's columns;
+                // it must not take the one-token host-leg partition either (this was the MTP
+                // near-tier crash with host_leg + a 123-bank seat plan). The per-step AR draft
+                // calls below keep host-leg for columns==1.
+                ::VerificationPassScope alignment_verify_scope;
+                card.mtp_forward_decode_batch(alignment_ids, target_hidden, target_positions,
+                                              target_rope, licensed_counts, mtp_rows,
+                                              envelopes.batch, alignment_hidden,
+                                              &alignment_conditioning);
+            }
             ops::speculative_select_accepted_hidden(alignment_hidden, accepted, ar_hidden,
                                                     state.execution.device.stream);
             // The selector op takes the batch from hidden.ne[2], so the source and destination have

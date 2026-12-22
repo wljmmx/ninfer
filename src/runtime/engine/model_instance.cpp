@@ -1664,7 +1664,34 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 }
                 std::fclose(profile);
                 const std::size_t profile_banks = experts != 0 ? rows.size() / experts : 0;
-                if (profile_banks >= descs.size()) {
+                // task-57 P0: an MTP model has one extra draft block (3 expert banks) at the end
+                // of the text stack, while the shipped profile was dumped without MTP (120 banks
+                // for q4native's 40 text layers). Without a row for the draft block the seat plan
+                // falls back to id-prefix seats and the 123-bank pivot refuses. Extend only the
+                // missing final block, copying the last complete layer's same-role rows: which
+                // experts are hot for the draft block is uncalibrated, but the partition itself
+                // only needs a valid ranking per bank.
+                if (profile_banks > 0 && profile_banks < descs.size() && experts != 0 &&
+                    profile_banks % 3 == 0 && profile_banks + 3 == descs.size()) {
+                    const std::size_t last_layer = profile_banks / 3 - 1;
+                    std::vector<float> extended(descs.size() * experts);
+                    std::copy_n(rows.data(), profile_banks * experts, extended.data());
+                    for (std::size_t b = profile_banks; b < descs.size(); ++b) {
+                        const std::size_t source_row = last_layer * 3 + (b % 3);
+                        std::copy_n(rows.data() + source_row * experts, experts,
+                                    extended.data() + b * experts);
+                    }
+                    rows.swap(extended);
+                    std::fprintf(stderr,
+                                 "[host] static seat plan: profile %s has %zu banks, need %zu; "
+                                 "extending the missing banks from the last complete layer's "
+                                 "same-role rows\n",
+                                 profile_path, profile_banks, descs.size());
+                    std::fflush(stderr);
+                }
+                const std::size_t effective_profile_banks =
+                    experts != 0 ? rows.size() / experts : 0;
+                if (effective_profile_banks >= descs.size()) {
                     // A profile dumped without NINFER_SPLIT_HOT_SCORE=1 is all zeros: the split form
                     // never scored its routes, so the "ranking" is just id order. Say so - the seat
                     // plan would otherwise look profile-ranked while being the id prefix again.

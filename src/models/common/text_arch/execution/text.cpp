@@ -1941,6 +1941,11 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                                            Tap& tap,
                                            std::span<const ops::SamplingMask> row_masks,
                                            std::int32_t mask_positions) {
+    // P0 (task-57): the whole verify rectangle is a wide multi-column phase. Keep its expert
+    // FFN on the split path instead of the fixed host-leg partition (which is fast only for the
+    // one-token k1 decode step). Load-bearing for ordinary C=4 decode too: its columns match a
+    // k=3 verify, so the phase flag (not the column count) is the discriminator.
+    ::VerificationPassScope verification_scope;
     const std::int32_t width = ids.ne[0];
     const std::int32_t batch = ids.ne[1];
     if (width <= 0 || width > static_cast<std::int32_t>(kDFlashDecodeMaximumWidth) || batch <= 0 ||
