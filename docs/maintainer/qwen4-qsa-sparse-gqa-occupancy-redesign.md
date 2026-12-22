@@ -11866,6 +11866,21 @@ the default; NINFER_PLE_ROW_LRU remains override/opt-out only. GPU released afte
 - **Healthy-service state**：e2v5 auto state `compiled=true,policy=auto,auto_detect=true,available=true,attached=true,mode=attached,selection_reason=auto:attached,tier_ple_effective=on,tier_ple_basis=auto-lmcache,tier_ple_requested=true,t2_supported=false,t2_support=requires_loop_adapter` guard min32340.3MiB。explicit `NINFER_TIER_PLE=0` state attached但 `tier_ple_effective=off,tier_ple_basis=env,tier_ple_requested=false,t2_supported=false` guard min32371.2MiB；对应 e2v5 T1 optout store cached0/store=True、restore1/2 **cached0**、guard **min30736.5MiB** → optout miss正确。
 - **限制/未测**：IQ3 auto T1未测(pin内存)；T2 no-env未做paired测试（healthy state无loop adapter仅t2_supported=false/requires_loop_adapter；task40 e2v5 T2 PASS为stability env/L1=4配置，不等同L2 no-env自动验证）；fake/forced absent ready~43–45s（错误协议configure timeout30s，非快速）；task41 auto T1 validated q4native+e2v5+native，不宣称Qwen4Exp IQ3/T2 no-env全过。LMCache service still up pending stability stop；token released after tests。
 
+### 295 addendum. 2026-12-22 15:4x stability-ttft：task41 service 已停；auto T1 partial results / remaining limits confirmed
+
+- **LMCache stopped** at lead request: `start_lmcache.cmd stop` → `stopped`, `status not running`；vmmem 释放；无 ninfer；GPU 429MiB；free44.9GB。LMCache no longer occupies host memory for c1 task43.
+- **task41 healthy auto results（已确认为 controller-wire 15:2x–15:3x 的日志）**：
+  - q4native recipe auto T1: prompt1256，store cached1249（已有同模型 cache record；`store_seen=False` 是 harness 日志检测 caveat，非 miss），restore1/2 cached1249；guard min15795.5 MiB。
+  - Qwen4Exp e2v5 auto T1 (L2 auto PLE): prompt1039, store cached0 `store=True`, restore1/2 cached1030；guard min29718.3 MiB。
+  - Qwen4Exp native auto T1 (L2 auto PLE): prompt1039 store cached0 store=True, restore1/2 cached1030；guard min33379.5 MiB。
+  - explicit `NINFER_TIER_PLE=0` optout e2v5: state PLE basis=env/effective=off；store cached0/store=True，restore1/2 cached0；guard min30736.5 MiB。
+  - healthy e2v5 auto state: `policy=auto, auto_detect=true, attached=true, available=true, selection_reason=auto:attached, tier_ple_effective=on, tier_ple_basis=auto-lmcache, t2_supported=false, t2_support=requires_loop_adapter`；PLE0 state `tier_ple_basis=env,effective=off`。这是 no-env auto T1 的证据仅 q4native/e2v5/native；**不含 IQ3/T2**。
+- **未测/限制（不再宣称更多）**：
+  - **Qwen4Exp IQ3 auto T1 未测**：两次 startup pin失败（free40217/allowance27929<ask28395；free39759/allowance27471<28395），not guard kill（guard killed=false 3–6s）。待 task43 之后可用 L1=1/2（或更低未使用内存）重试。
+  - **T2 no-env paired 未测**：healthy state 未配 loop adapter → `t2_supported=false/t2_support=requires_loop_adapter`；task-40 e2v5 T2 PASS 是 stability env（L1=4/arena8192/upload2/guard8000）配置，非 auto no-env T2 验收。T2 auto仍只 readiness (loop_adapter+ple ready) 而不 auto 加载 adapter。
+  - **fake/forced absent** configure timeout 30s（ready43–45s）；bounded TCP probe只判可达，不保证协议健康/快速失败。
+  - auto A/B (L2) verified on 3 artifacts T1 only (q4native/e2v5/native); Qwen4Exp IQ3 + T2 pending；无 GPU 进程，无后续测试未授权。
+
 ## 289. 2026-12-22 14:3x controller-wire：task33 CLOSED LIMITED/NO-GO — C1 IQ3 recipe A1 两次guard-kill（min11992.7/11950.9<12000）；无完成transition diag，不能归因Q4X学习慢；报告 `.temp/strata_q4xperf/REPORT.md`
 - **尝试**：c1-decode 用含task33 diag的snapshot291932FA做A1 IQ3 4k C1 auto（recipe=1,NINFER_Q4X_LEARN_DIAG=1）：maxctx8192/max_new32 guard kill @22.2s **min_free11992.7**；减maxctx4608 @19.2s **min_free11950.9**；两次state0 learning route6720/need65536 gen1/sw0/cov0，**未到阈值、无transition**；idle nochange state_machine_ms 0.25–0.45（一次49.8 at prompt1192）/0.25–0.79ms。maxctx缩小未省到host free（host tier pinned28395MiB+preheat/file cache主导，KV差~30MB）。C1 guard limit记 `.temp/strata_q4xperf/RUN_STATUS.md`；**不retry同配置**，未跑A0/其它臂；无ninfer，host free~41.99GB（file cache residue），GPU432MiB。
 - **分析**：现有task18 learn序列有大量TTFT/wall波动（e2v5 learn3 prime16.5s/grow2 19.7s；native same0.54/grow2 6.05；IQ3 short2.4–4.8s；q4 e2控制），但不同prompt/cache状态、非prompt-warm切换会release prefix cache，且无diag changed-transition分段/placement timing/老配置同prompt干净baseline；早期q4e2 3.4–5.1s vs old0.4–1s来自不同请求cache状态，**不能归因placement/preset_window/set_resident/route-count**。diag只验证idle nochange开销很小。**task33按LIMITED/NO-GO关闭**：未得结论、未采用优化、无default change；instrumentation保留供未来lead批准的内存安全/语义可控A/B。
