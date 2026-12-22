@@ -47,11 +47,12 @@ inline std::atomic<bool>& expert_route_adaptive_flag() noexcept {
     return expert_route_adaptive_flag().load(std::memory_order_acquire);
 }
 
-// R1 prompt-warm control: unset/empty = controller auto on; explicit 0 is a temporary A/B
-// opt-out/debug override. Final behavior never requires setting an environment variable.
+// R1 prompt-warm control (experimental, 12:5x): default OFF until the cache-preserving
+// prompt-warm install is validated. Temporary A/B explicit 1 enables it; 0/unset disables it.
+// Once cache-preservation + repeated A/B pass, controller auto becomes the default (no env).
 inline bool expert_prompt_warm_enabled() noexcept {
     const char* value = std::getenv("NINFER_PROMPT_WARM");
-    return value == nullptr || *value == '\0' || value[0] != '0';
+    return value != nullptr && *value != '\0' && value[0] != '0';
 }
 
 // Startup warmup (short + 4096-token prefill) runs through the same ensure_split route loop as a

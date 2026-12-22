@@ -2683,7 +2683,15 @@ public:
                 .count());
         const bool changed = instance_.apply_adaptive_hot_set_state_machine(bucket, now_ms);
         if (!changed) return;
-        resources_.release_all(*instance_.program);
+        // Prompt-warm changes only expert seat placement; KV/state prefix checkpoints do not
+        // depend on expert seats. Preserve retained contexts for this transition so the next
+        // same-prefix request can still hit its cache (otherwise R1-1b costs a full re-prefill).
+        // Normal decode-count learning/fallback and WDDM pressure still release all resources.
+        const bool prompt_warm_transition =
+            ninfer::expert_profile_selection().profile == "adaptive://prompt-warm";
+        if (!prompt_warm_transition) {
+            resources_.release_all(*instance_.program);
+        }
         instance_.program->release_decode_graphs_for_memory();
         models::text_arch::execution::discard_layer_graph_captures();
         instance_.program->repivot_experts_for_pool_resize();
@@ -2691,11 +2699,12 @@ public:
         instance_.expert_pool_pinned = graphed;
         std::fprintf(stderr,
                      "[hot-set] idle state transition applied: prompt_tokens=%u bucket=%s "
-                     "phase=%s profile=%s graphs=%s\n",
+                     "phase=%s profile=%s graphs=%s prefix_cache=%s\n",
                      tokens, bucket.c_str(),
                      ninfer::expert_profile_selection().phase.c_str(),
                      ninfer::expert_profile_selection().profile.c_str(),
-                     graphed ? "recaptured" : "eager");
+                     graphed ? "recaptured" : "eager",
+                     prompt_warm_transition ? "preserved" : "released");
         std::fflush(stderr);
     }
 
