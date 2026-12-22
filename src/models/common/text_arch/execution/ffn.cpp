@@ -3071,7 +3071,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const bool force_resident = resident_switch != nullptr && resident_switch[0] != '0';
     const bool resident = force_resident || !streaming || moe.stream->fully_resident() ||
                           moe.stream->host_leg_decode(columns);
-    if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
+    if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr && columns <= 8) {
         static std::atomic<int> entry_logs{0};
         if (entry_logs.fetch_add(1) < 16) {
             std::fprintf(stderr,
@@ -3361,8 +3361,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // learn its first hot set from route samples (docs 255).
             const bool precision_variant =
                 ninfer::expert_profile_selection().variant == "precision";
+            const bool q4x_variant =
+                ninfer::expert_profile_selection().variant.rfind("qwen4exp-", 0) == 0;
             if (columns <= 8 && ninfer::expert_route_adaptive_enabled() &&
-                (static_partition || precision_variant)) {
+                (static_partition || precision_variant || q4x_variant)) {
                 static thread_local std::vector<std::int32_t> adaptive_route_ids;
                 const auto route_count = static_cast<std::size_t>(top_k) * columns;
                 adaptive_route_ids.resize(route_count);
@@ -4400,7 +4402,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
 void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& residual,
   WorkspaceArena& workspace, DeviceExecutionView execution,
   const Tensor* predictor_input, const RoutedMoeParameters* predict_next) {
-  if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
+  if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr && hidden.ne[1] <= 8) {
     static std::atomic<int> streamed_logs{0};
     if (streamed_logs.fetch_add(1) < 16) {
       std::fprintf(stderr, "[streamed-ffn] columns=%d adaptive_enabled=%d\n", hidden.ne[1],
@@ -5613,7 +5615,7 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         // port (sm_89): the gate/up/down form first. It carries `stream` too when the banks are not
         // resident, but its layer is not the fused one streamed_ffn() runs: three pool runs, a
         // separate routing call and the shared expert as its own projection pair.
-        if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
+        if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr && columns <= 8) {
             static std::atomic<int> dispatch_logs{0};
             if (dispatch_logs.fetch_add(1) < 16) {
                 std::fprintf(stderr, "[ffn-dispatch] split=%d stream=%d columns=%d bank=%u\n",

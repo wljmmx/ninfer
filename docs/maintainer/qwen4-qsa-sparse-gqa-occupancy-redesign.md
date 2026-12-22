@@ -11560,6 +11560,16 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
   - `streamed_ffn`入口：`[streamed-ffn] columns=%d adaptive_enabled=%d`
 - CPU compile：首次因并发cl ffn.obj Permission denied失败，等15s重试链接成功；serve **11:40:48** sha **E8479A82359571D51203E729F097FB79DD3C227377A04DE042B5455E7AE98C66**（含debug instrumentation；未GPU）。**stability-ttft持有GPU token，未启动任何ninfer**；等lead重新GRANT后只跑一次e2v5 4k C1 debug（guard12/16），看日志是resident分支还是streamed_ffn，再确定补计数位置。已CPU询问flashnext-perf路径洞察。q4native env_lock修复仍待GPU验证。未宣称学习修复。
 
+## 277. 2026-12-22 11:4x controller-wire：Q4X route0 真根因 = state-machine `experts>256` guard；debug列宽51证明仅prefill；修复512/route_samples可见/IQ3 static+resident计数（CPU+compile）
+- **GPU debug pass**（e2v5 4k C1，snapshot E8479A82 debug build；guard min_free **33653.5MiB** elapsed68.1s，rc0，6请求ok）：`[ffn-dispatch] split=1 stream=1 columns=51 bank=0/3/6...`；`[split-entry] columns=51 ... streaming1 fully_res0 host_leg0 resident0 adaptive_enabled1`。debug日志前16条全被 prefill columns51 占满→没显示decode；但证明Qwen4Exp是split_moe_ffn路径、非streamed_ffn、非resident。flashnext-perf CPU确认parameters.cpp Q4X始终 `out.split=engaged`；C1 decode columns1、fully_resident false、host_leg_decode false→走split分支hook（ffn.cpp~3685，ensure_split 4818可能再计）；**真正阻塞：state-machine在model_instance.cpp:3249 `if(experts==0||experts>256) return false`**（2828旧函数同）→Q4X 512 experts永远提前return，phase bootstrap；route_samples字段只在switch成功时写，所以UI一直0。
+- **修复**：
+  1. 两处 `experts > 256`→`> 512`（Q4X 512；Q4 256兼容）。
+  2. state machine算完total后、min_samples early-return前 `mutate_expert_profile_state` 写 `s.route_samples=total`；bootstrap/learning且total<needed时 `s.phase="learning"` + reason collecting total/need；UI route_samples不再0（即使未达65536阈值）。
+  3. IQ3 static可行场景 `static_seat_variant` 增加 `qwen4exp-iq3`（两处）：IQ3走static-seat replan而非dynamic-resident；e2v5/native保持dynamic-resident。
+  4. ffn resident分支hook gate `(static_partition || precision_variant)` 增加 `q4x_variant`（variant starts `qwen4exp-`）以覆盖IQ3 static host-leg decode无ensure_split计数；dynamic e2v5/native仍走split hook。split分支3685与ensure_split 4818可能双计，数量权重比例一致但route_samples可能~2x，后续按真实总量再调/二选一。
+  5. 之前 kMaxExperts512、env-lock默认修复保留。
+- **compile CPU-only**：`build_q4x_state_fix.log` rc0，serve **11:49:18** sha **26E80CE537960B2CDBFE0F77C80269B199BDA256D19E8691D01124F62FF3C209**；未GPU重测（已用本次debug token，按lead要求释放；stability等）。**待重新GRANT**：e2v5 4k C1 6请求 state route_samples>0→learning（达阈值→profiled/dynamic-resident switches/gen）；IQ3 4k C1 static route/profiled；native 4k；q4native maxctx8192 hot_set 200+explicit env lock409；q4 e2回归。不宣称学习已修复验证。
+
 ## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
 
 结论：RowReader 的持久行缓存（`src/models/common/text_arch/ple/row_reader.cpp`）默认就是审计说的

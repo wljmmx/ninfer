@@ -2825,7 +2825,7 @@ bool ModelInstance::apply_adaptive_hot_set_from_counts(const std::string& bucket
     const std::uint32_t banks = host.static_profile_bank_count();
     if (banks == 0) return false;
     const std::uint32_t experts = host.static_profile_expert_count(0);
-    if (experts == 0 || experts > 256) return false;
+    if (experts == 0 || experts > 512) return false;
     // A WDDM pool shrink can leave the static seat count inconsistent with the family geometry;
     // precision then runs the dynamic host-leg fallback. Do not attempt a hot-set re-seat until
     // the geometry matches again (restart / explicit layout).
@@ -3036,7 +3036,8 @@ bool ModelInstance::apply_expert_profile_runtime_request(
         }
     };
     const bool static_seat_variant =
-        selection.variant == "q4native" || selection.variant == "precision";
+        selection.variant == "q4native" || selection.variant == "precision" ||
+        selection.variant == "qwen4exp-iq3";
     // Dynamic-resident adapter for e2 and Flash-Next: no permanent host seats. The device pool
     // keeps the learned top-held set per bank; the remaining experts stay dynamic/host-streamed.
     auto apply_dynamic_resident = [&](const std::vector<float>& rows,
@@ -3246,7 +3247,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const std::uint32_t banks = host.static_profile_bank_count();
     if (banks == 0) return false;
     const std::uint32_t experts = host.static_profile_expert_count(0);
-    if (experts == 0 || experts > 256) return false;
+    if (experts == 0 || experts > 512) return false;
     std::vector<std::uint32_t> held_by_bank(banks, 0);
     for (std::uint32_t b = 0; b < banks; ++b) {
         const auto count = host.static_profile_expert_count(b);
@@ -3356,12 +3357,25 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_SAMPLES", std::uint64_t{65536});
     const std::uint64_t min_per_layer =
         env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_PER_LAYER", std::uint64_t{1024});
+    const std::uint64_t needed_samples =
+        std::max(min_samples, min_per_layer * layers);
+    if (total > 0) {
+        ninfer::mutate_expert_profile_state([&](auto& s) {
+            s.route_samples = total;
+            if ((s.phase == "bootstrap" || s.phase == "learning") &&
+                total < needed_samples) {
+                s.phase = "learning";
+                s.reason = "collecting route samples: total=" + std::to_string(total) +
+                           " need=" + std::to_string(needed_samples);
+            }
+        });
+    }
     if (total < min_samples || total < min_per_layer * layers) {
         if (selection.phase == "bootstrap" || selection.phase == "learning") {
             ninfer::note_expert_profile_metrics(
                 "learning", 0.0, 0.0, 0.0, 0,
                 "collecting route samples: total=" + std::to_string(total) +
-                    " need=" + std::to_string(std::max(min_samples, min_per_layer * layers)));
+                    " need=" + std::to_string(needed_samples));
         }
         return false;
     }
@@ -3431,7 +3445,8 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         }
     };
     const bool static_seat_variant =
-        selection.variant == "q4native" || selection.variant == "precision";
+        selection.variant == "q4native" || selection.variant == "precision" ||
+        selection.variant == "qwen4exp-iq3";
     auto apply_dynamic_resident = [&](const std::vector<float>& rows,
                                       const std::vector<std::uint32_t>& held) {
         bool any = false;
