@@ -3295,6 +3295,171 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             std::fclose(file);
         }
     }
+    // Generic seat policy (debug/test only; default remains legacy static unless the old
+    // explicit test env is set). All inputs below are runtime capabilities/measurements: no
+    // variant or bucket strings participate in the decision.
+    const bool static_installed = host.static_seats();
+    const bool static_available = static_installed || host.runtime_static_seats_supported();
+    const bool static_feasible = host.static_host_leg_feasible();
+    // With no policy env, preserve the previous safe default outcome exactly; the new
+    // capability/cost choice is reachable only through NINFER_ADAPTIVE_SEAT_POLICY (debug/test).
+    const bool legacy_static_seat_variant =
+        selection.variant == "q4native" || selection.variant == "precision" ||
+        selection.variant == "qwen4exp-iq3";
+    const bool legacy_iq3_dynamic_fallback =
+        selection.variant == "qwen4exp-iq3" && !host.static_seats() &&
+        !host.runtime_static_seats_supported();
+    const bool legacy_static_default = legacy_static_seat_variant && !legacy_iq3_dynamic_fallback;
+    std::uint64_t held_total = 0;
+    for (const auto held : held_by_bank) held_total += held;
+    bool dynamic_supported =
+        banks > 0 && experts > 0 && expert_cache != nullptr &&
+        static_cast<std::uint32_t>(expert_cache->bank_count()) >= banks && held_total > 0 &&
+        host.slot_bytes() > 0;
+    const std::uint64_t slot_bytes = host.slot_bytes();
+    std::uint64_t complement_experts = 0, pool_experts = 0;
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        const auto count = host.static_profile_expert_count(b);
+        const auto held = std::min<std::uint32_t>(held_by_bank[b], count);
+        complement_experts += count - held;
+        pool_experts += held;
+    }
+    // Calibrated from task43 IQ3 4k runs: ~40.2GB preload/4.25s and ~11.3GB pivot upload/2.55s.
+    constexpr double kPreloadBytesPerMs = 10000000.0; // ~10 GB/s
+    constexpr double kPivotBytesPerMs = 4000000.0;   // ~4 GB/s
+    const double complement_bytes = static_cast<double>(complement_experts) * slot_bytes;
+    const double pool_bytes = static_cast<double>(pool_experts) * slot_bytes;
+    const double preload_estimate_ms = slot_bytes ? complement_bytes / kPreloadBytesPerMs : 0.0;
+    const double pivot_estimate_ms = slot_bytes ? pool_bytes / kPivotBytesPerMs : 0.0;
+    const double full_conversion_estimate_ms = preload_estimate_ms + pivot_estimate_ms;
+    std::uint64_t incremental_delta_seats = 0;
+    const bool incremental_delta_known =
+        static_installed && adaptive_profile_rows_.size() ==
+                               static_cast<std::size_t>(banks) * experts;
+    if (incremental_delta_known && slot_bytes) {
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const auto count = host.static_profile_expert_count(b);
+            const auto held = std::min<std::uint32_t>(held_by_bank[b], count);
+            const auto seats = count - held;
+            std::vector<std::uint32_t> order(count);
+            std::iota(order.begin(), order.end(), 0U);
+            const float* row = adaptive_profile_rows_.data() +
+                                static_cast<std::size_t>(b) * experts;
+            std::partial_sort(order.begin(), order.begin() + seats, order.end(),
+                              [row](std::uint32_t a, std::uint32_t c) {
+                                  return row[a] > row[c];
+                              });
+            std::vector<std::uint8_t> wanted(experts, 0);
+            for (std::uint32_t i = 0; i < seats; ++i) {
+                if (order[i] < experts) wanted[order[i]] = 1;
+            }
+            const auto current = host.static_seat_experts(b);
+            for (const auto expert : current) {
+                if (expert >= experts || wanted[expert] == 0) ++incremental_delta_seats;
+            }
+        }
+    }
+    const double incremental_bytes = static_cast<double>(incremental_delta_seats) * slot_bytes;
+    const double incremental_estimate_ms =
+        slot_bytes ? incremental_bytes / kPreloadBytesPerMs + incremental_bytes / kPivotBytesPerMs : 0.0;
+    const double dynamic_estimate_ms = static_cast<double>(banks) * 0.01; // task43 ~1.4ms/144 banks
+    const double coverage_gain = selection.coverage - selection.baseline_coverage;
+    const bool static_benefit_known = false; // no runtime static-vs-dynamic benefit measurement yet
+    const double memory_free_mb =
+        static_cast<double>(current_free_host_bytes()) / (1024.0 * 1024.0);
+    bool policy_choice_dynamic = false;
+    bool policy_model_choice_dynamic = false;
+    std::string policy_reason = "default-static";
+    bool policy_active = false;
+    const char* policy_env = std::getenv("NINFER_ADAPTIVE_SEAT_POLICY");
+    const std::string policy_mode =
+        policy_env != nullptr && *policy_env != '\0' ? std::string(policy_env) : std::string();
+    const char* legacy_dynamic_env = std::getenv("NINFER_Q4X_IQ3_DYNAMIC_LEARN");
+    const bool legacy_dynamic_force =
+        legacy_dynamic_env != nullptr && *legacy_dynamic_env != '\0' &&
+        std::strcmp(legacy_dynamic_env, "0") != 0;
+    if (!policy_mode.empty()) {
+        policy_active = true;
+        if (policy_mode == "static") {
+            policy_reason = "env:static";
+        } else if (policy_mode == "dynamic") {
+            if (dynamic_supported) {
+                policy_choice_dynamic = true;
+                policy_model_choice_dynamic = true;
+                policy_reason = "env:dynamic";
+            } else {
+                policy_reason = "env:dynamic_unavailable_static_fallback";
+            }
+        } else if (policy_mode == "auto" || policy_mode == "cost" || policy_mode == "log") {
+            bool auto_choice = false;
+            std::string auto_reason;
+            if (!dynamic_supported) {
+                auto_reason = "dynamic_unsupported";
+            } else if (!static_installed) {
+                auto_choice = true;
+                auto_reason = "no_static_seats_full_conversion_unproven_benefit";
+            } else if (!incremental_delta_known) {
+                auto_reason = "existing_static_delta_unknown_keep_static";
+            } else if (incremental_delta_seats == 0) {
+                auto_reason = "static_seats_unchanged";
+            } else if (incremental_estimate_ms <= dynamic_estimate_ms * 1.25) {
+                auto_reason = "existing_static_incremental_within_1.25x_dynamic";
+            } else {
+                auto_choice = true;
+                auto_reason = "existing_static_incremental_above_1.25x_dynamic";
+            }
+            // cost/log are observation-only arms: keep the legacy outcome, but log the would-be
+            // choice. auto is the only test arm that applies the cost-model choice.
+            policy_model_choice_dynamic = auto_choice;
+            policy_choice_dynamic = (policy_mode == "auto") ? auto_choice : false;
+            policy_reason = policy_mode == "auto" ? auto_reason : ("log_only:" + auto_reason);
+        } else {
+            policy_reason = "env:unknown_policy_static_fallback";
+        }
+    } else if (legacy_dynamic_force) {
+        policy_active = true;
+        policy_choice_dynamic = true;
+        policy_model_choice_dynamic = true;
+        policy_reason = "legacy-env_force_dynamic";
+    }
+    const bool policy_effective_dynamic =
+        policy_active ? (!static_available || policy_choice_dynamic) : !legacy_static_default;
+    if (policy_active) {
+        std::fprintf(stderr,
+                     "[adaptive-seat-policy] mode=%s choice=%s applied=%s reason=%s static_installed=%d "
+                     "static_available=%d static_feasible=%d dynamic_supported=%d "
+                     "slot_bytes=%llu complement_experts=%llu complement_bytes=%.0f "
+                     "preload_ms=%.1f pivot_ms=%.1f full_conversion_ms=%.1f "
+                     "delta_known=%d delta_seats=%llu delta_bytes=%.0f incremental_ms=%.1f "
+                     "dynamic_ms=%.1f static_benefit=%s static_benefit_ms=unknown "
+                     "memory_free_mb=%.1f coverage=%.4f baseline_coverage=%.4f "
+                     "coverage_gain=%.4f confidence=%.4f samples=%llu\n",
+                     policy_mode.empty() ? "legacy" : policy_mode.c_str(),
+                     policy_model_choice_dynamic ? "dynamic" : "static",
+                     policy_effective_dynamic ? "dynamic" : "static",
+                     policy_reason.c_str(), static_installed ? 1 : 0, static_available ? 1 : 0,
+                     static_feasible ? 1 : 0, dynamic_supported ? 1 : 0,
+                     static_cast<unsigned long long>(slot_bytes),
+                     static_cast<unsigned long long>(complement_experts), complement_bytes,
+                     preload_estimate_ms, pivot_estimate_ms, full_conversion_estimate_ms,
+                     incremental_delta_known ? 1 : 0,
+                     static_cast<unsigned long long>(incremental_delta_seats), incremental_bytes,
+                     incremental_estimate_ms, dynamic_estimate_ms,
+                     static_benefit_known ? "known" : "unknown", memory_free_mb,
+                     selection.coverage, selection.baseline_coverage, coverage_gain,
+                     selection.confidence,
+                     static_cast<unsigned long long>(selection.route_samples));
+        std::fflush(stderr);
+    }
+    if (policy_choice_dynamic && host.static_seats()) {
+        host.disable_static_seats_runtime();
+        for (auto* stream : expert_streams) {
+            if (stream != nullptr) stream->refresh_host_static_mode();
+        }
+    }
+    const bool use_static_seats =
+        policy_active ? (static_available && !policy_choice_dynamic) : legacy_static_default;
+
     if (selection.phase == "profiled" && host.static_seats() &&
         adaptive_profile_rows_.size() == static_cast<std::size_t>(banks) * experts) {
         bool geometry_changed = false;
@@ -3614,160 +3779,6 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             if (!complement.empty()) host.ensure(ExpertBankId{b}, complement, nullptr);
         }
     };
-    // Generic seat policy (debug/test only; default remains legacy static unless the old
-    // explicit test env is set). All inputs below are runtime capabilities/measurements: no
-    // variant or bucket strings participate in the decision.
-    const bool static_installed = host.static_seats();
-    const bool static_available = static_installed || host.runtime_static_seats_supported();
-    const bool static_feasible = host.static_host_leg_feasible();
-    // With no policy env, preserve the previous safe default outcome exactly; the new
-    // capability/cost choice is reachable only through NINFER_ADAPTIVE_SEAT_POLICY (debug/test).
-    const bool legacy_static_seat_variant =
-        selection.variant == "q4native" || selection.variant == "precision" ||
-        selection.variant == "qwen4exp-iq3";
-    const bool legacy_iq3_dynamic_fallback =
-        selection.variant == "qwen4exp-iq3" && !host.static_seats() &&
-        !host.runtime_static_seats_supported();
-    const bool legacy_static_default = legacy_static_seat_variant && !legacy_iq3_dynamic_fallback;
-    std::uint64_t held_total = 0;
-    for (const auto held : held_by_bank) held_total += held;
-    bool dynamic_supported =
-        banks > 0 && experts > 0 && expert_cache != nullptr &&
-        static_cast<std::uint32_t>(expert_cache->bank_count()) >= banks && held_total > 0 &&
-        host.slot_bytes() > 0;
-    const std::uint64_t slot_bytes = host.slot_bytes();
-    std::uint64_t complement_experts = 0, pool_experts = 0;
-    for (std::uint32_t b = 0; b < banks; ++b) {
-        const auto count = host.static_profile_expert_count(b);
-        const auto held = std::min<std::uint32_t>(held_by_bank[b], count);
-        complement_experts += count - held;
-        pool_experts += held;
-    }
-    // Calibrated from task43 IQ3 4k runs: ~40.2GB preload/4.25s and ~11.3GB pivot upload/2.55s.
-    constexpr double kPreloadBytesPerMs = 10000000.0; // ~10 GB/s
-    constexpr double kPivotBytesPerMs = 4000000.0;   // ~4 GB/s
-    const double complement_bytes = static_cast<double>(complement_experts) * slot_bytes;
-    const double pool_bytes = static_cast<double>(pool_experts) * slot_bytes;
-    const double preload_estimate_ms = slot_bytes ? complement_bytes / kPreloadBytesPerMs : 0.0;
-    const double pivot_estimate_ms = slot_bytes ? pool_bytes / kPivotBytesPerMs : 0.0;
-    const double full_conversion_estimate_ms = preload_estimate_ms + pivot_estimate_ms;
-    std::uint64_t incremental_delta_seats = 0;
-    if (static_installed && slot_bytes) {
-        for (std::uint32_t b = 0; b < banks; ++b) {
-            const auto count = host.static_profile_expert_count(b);
-            const auto held = std::min<std::uint32_t>(held_by_bank[b], count);
-            const auto seats = count - held;
-            std::vector<std::uint32_t> order(count);
-            std::iota(order.begin(), order.end(), 0U);
-            const float* row = next.data() + static_cast<std::size_t>(b) * experts;
-            std::partial_sort(order.begin(), order.begin() + seats, order.end(),
-                              [row](std::uint32_t a, std::uint32_t c) {
-                                  return row[a] > row[c];
-                              });
-            std::vector<std::uint8_t> wanted(experts, 0);
-            for (std::uint32_t i = 0; i < seats; ++i) {
-                if (order[i] < experts) wanted[order[i]] = 1;
-            }
-            const auto current = host.static_seat_experts(b);
-            for (const auto expert : current) {
-                if (expert >= experts || wanted[expert] == 0) ++incremental_delta_seats;
-            }
-        }
-    }
-    const double incremental_bytes = static_cast<double>(incremental_delta_seats) * slot_bytes;
-    const double incremental_estimate_ms =
-        slot_bytes ? incremental_bytes / kPreloadBytesPerMs + incremental_bytes / kPivotBytesPerMs : 0.0;
-    const double dynamic_estimate_ms = static_cast<double>(banks) * 0.01; // task43 ~1.4ms/144 banks
-    const double coverage_gain = candidate_coverage - selection.baseline_coverage;
-    const bool static_benefit_known = false; // no runtime static-vs-dynamic benefit measurement yet
-    const double memory_free_mb =
-        static_cast<double>(current_free_host_bytes()) / (1024.0 * 1024.0);
-    bool policy_choice_dynamic = false;
-    bool policy_model_choice_dynamic = false;
-    std::string policy_reason = "default-static";
-    bool policy_active = false;
-    const char* policy_env = std::getenv("NINFER_ADAPTIVE_SEAT_POLICY");
-    const std::string policy_mode =
-        policy_env != nullptr && *policy_env != '\0' ? std::string(policy_env) : std::string();
-    const char* legacy_dynamic_env = std::getenv("NINFER_Q4X_IQ3_DYNAMIC_LEARN");
-    const bool legacy_dynamic_force =
-        legacy_dynamic_env != nullptr && *legacy_dynamic_env != '\0' &&
-        std::strcmp(legacy_dynamic_env, "0") != 0;
-    if (!policy_mode.empty()) {
-        policy_active = true;
-        if (policy_mode == "static") {
-            policy_reason = "env:static";
-        } else if (policy_mode == "dynamic") {
-            if (dynamic_supported) {
-                policy_choice_dynamic = true;
-                policy_model_choice_dynamic = true;
-                policy_reason = "env:dynamic";
-            } else {
-                policy_reason = "env:dynamic_unavailable_static_fallback";
-            }
-        } else if (policy_mode == "auto" || policy_mode == "cost" || policy_mode == "log") {
-            bool auto_choice = false;
-            std::string auto_reason;
-            if (!dynamic_supported) {
-                auto_reason = "dynamic_unsupported";
-            } else if (!static_installed) {
-                auto_choice = true;
-                auto_reason = "no_static_seats_full_conversion_unproven_benefit";
-            } else if (incremental_delta_seats == 0) {
-                auto_reason = "static_seats_unchanged";
-            } else if (incremental_estimate_ms <= dynamic_estimate_ms * 1.25) {
-                auto_reason = "existing_static_incremental_within_1.25x_dynamic";
-            } else {
-                auto_choice = true;
-                auto_reason = "existing_static_incremental_above_1.25x_dynamic";
-            }
-            // cost/log are observation-only arms: keep the legacy outcome, but log the would-be
-            // choice. auto is the only test arm that applies the cost-model choice.
-            policy_model_choice_dynamic = auto_choice;
-            policy_choice_dynamic = (policy_mode == "auto") ? auto_choice : false;
-            policy_reason = policy_mode == "auto" ? auto_reason : ("log_only:" + auto_reason);
-        } else {
-            policy_reason = "env:unknown_policy_static_fallback";
-        }
-    } else if (legacy_dynamic_force) {
-        policy_active = true;
-        policy_choice_dynamic = true;
-        policy_model_choice_dynamic = true;
-        policy_reason = "legacy-env_force_dynamic";
-    }
-    if (policy_active) {
-        std::fprintf(stderr,
-                     "[adaptive-seat-policy] mode=%s choice=%s applied=%s reason=%s static_installed=%d "
-                     "static_available=%d static_feasible=%d dynamic_supported=%d "
-                     "slot_bytes=%llu complement_experts=%llu complement_bytes=%.0f "
-                     "preload_ms=%.1f pivot_ms=%.1f full_conversion_ms=%.1f "
-                     "delta_seats=%llu delta_bytes=%.0f incremental_ms=%.1f "
-                     "dynamic_ms=%.1f static_benefit=%s static_benefit_ms=unknown "
-                     "memory_free_mb=%.1f coverage=%.4f baseline_coverage=%.4f "
-                     "coverage_gain=%.4f confidence=%.4f samples=%llu\n",
-                     policy_mode.empty() ? "legacy" : policy_mode.c_str(),
-                     policy_model_choice_dynamic ? "dynamic" : "static",
-                     policy_choice_dynamic ? "dynamic" : "static",
-                     policy_reason.c_str(), static_installed ? 1 : 0, static_available ? 1 : 0,
-                     static_feasible ? 1 : 0, dynamic_supported ? 1 : 0,
-                     static_cast<unsigned long long>(slot_bytes),
-                     static_cast<unsigned long long>(complement_experts), complement_bytes,
-                     preload_estimate_ms, pivot_estimate_ms, full_conversion_estimate_ms,
-                     static_cast<unsigned long long>(incremental_delta_seats), incremental_bytes,
-                     incremental_estimate_ms, dynamic_estimate_ms,
-                     static_benefit_known ? "known" : "unknown", memory_free_mb,
-                     candidate_coverage, selection.baseline_coverage, coverage_gain,
-                     selection.confidence, static_cast<unsigned long long>(total));
-        std::fflush(stderr);
-    }
-    if (policy_choice_dynamic && host.static_seats()) {
-        host.disable_static_seats_runtime();
-        for (auto* stream : expert_streams) {
-            if (stream != nullptr) stream->refresh_host_static_mode();
-        }
-    }
-    const bool use_static_seats =
-        policy_active ? (static_available && !policy_choice_dynamic) : legacy_static_default;
     auto apply_dynamic_resident = [&](const std::vector<float>& rows,
                                       const std::vector<std::uint32_t>& held) {
         const char* diag_env = std::getenv("NINFER_Q4X_LEARN_DIAG");
