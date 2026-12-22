@@ -2849,8 +2849,209 @@ bool ModelInstance::apply_adaptive_hot_set_from_counts(const std::string& bucket
     return true;
 }
 
+bool ModelInstance::apply_expert_profile_runtime_request(
+    const ninfer::ExpertProfileRuntimeRequest& request, const std::string& bucket,
+    std::uint64_t now_ms) {
+    if (!expert_host_residency || !expert_cache) return false;
+    auto& host = *expert_host_residency;
+    const auto selection = ninfer::expert_profile_selection();
+    const std::string summary = ninfer::expert_profile_request_summary(request);
+    auto next = selection;
+    next.pending = false;
+    next.pending_action.clear();
+    next.applied = summary;
+    if (next.variant != "q4native" && next.variant != "precision") {
+        next.reason = "runtime hot-set request ignored: variant has no adaptive hot-set";
+        ninfer::mutate_expert_profile_state([&](auto& s) { s = next; });
+        return false;
+    }
+    const std::uint32_t banks = host.static_profile_bank_count();
+    const std::uint32_t experts = host.static_profile_expert_count(0);
+    auto held_by_bank = [&]() {
+        std::vector<std::uint32_t> held(banks, 0);
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const auto cache_bank =
+                b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+            held[b] = std::min<std::uint32_t>(
+                host.static_profile_expert_count(b), expert_cache->resident_capacity(cache_bank));
+        }
+        return held;
+    };
+    auto refresh_streams = [&] {
+        for (auto* stream : expert_streams) {
+            if (stream != nullptr) stream->refresh_host_static_mode();
+        }
+    };
+    auto preload_complement = [&] {
+        host.set_seat_partition(true);
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            std::vector<std::int32_t> complement;
+            for (const auto expert : host.static_seat_experts(b)) {
+                complement.push_back(static_cast<std::int32_t>(expert));
+            }
+            if (!complement.empty()) host.ensure(ExpertBankId{b}, complement, nullptr);
+        }
+    };
+    bool layout_changed = false;
+    bool bump_switch = false;
+    // 1) adaptive on/off
+    if (request.adaptive_set) {
+        next.adaptive = request.adaptive;
+        ninfer::expert_route_adaptive_enable(next.adaptive);
+        if (!next.adaptive) {
+            next.reason = "runtime adaptive off: placement held, automatic loop paused";
+        } else if (next.profile.empty()) {
+            next.phase = "bootstrap";
+            next.policy = next.policy == "off-runtime" ? "dynamic" : next.policy;
+            next.reason = "runtime adaptive on: automatic loop resumed";
+        } else {
+            next.phase = "profiled";
+            next.reason = "runtime adaptive on: monitoring/rebuild resumed";
+        }
+    }
+    // 2) policy auto/off
+    if (request.policy_set) {
+        if (request.policy == "off") {
+            next.adaptive = false;
+            next.policy = "off-runtime";
+            next.phase = "fixed";
+            next.reason = "runtime policy=off: current placement fixed, automatic selection stopped";
+            ninfer::expert_route_adaptive_enable(false);
+        } else {
+            next.adaptive = true;
+            const bool dynamic_fallback = next.profile.empty() ||
+                                          next.profile.rfind("dynamic://", 0) == 0;
+            if (dynamic_fallback) {
+                next.profile.clear();
+                next.policy = "dynamic";
+                next.phase = "bootstrap";
+                next.fallback = false;
+            } else {
+                next.policy = next.policy == "fixed-runtime" ? "fixed-runtime" : "auto-seed";
+                next.phase = "profiled";
+            }
+            next.reason = "runtime policy=auto: controller-managed selection";
+            ninfer::expert_route_adaptive_enable(true);
+        }
+    }
+    // 3) explicit profile from the discovered model list ("" clears back to auto/dynamic)
+    if (request.profile_set) {
+        if (request.profile.empty()) {
+            if (host.static_seats()) {
+                host.disable_static_seats_runtime();
+                layout_changed = true;
+            }
+            refresh_streams();
+            adaptive_profile_rows_.clear();
+            ninfer::expert_route_adaptive_reset();
+            next.profile.clear();
+            next.policy = "dynamic";
+            next.phase = "bootstrap";
+            next.fallback = false;
+            next.adaptive = true;
+            next.reason = "runtime profile cleared: dynamic bootstrap";
+            ninfer::expert_route_adaptive_enable(true);
+        } else {
+            std::string resolved;
+            for (const auto& name : selection.available_profiles) {
+                if (name == request.profile ||
+                    std::filesystem::path(name).filename().string() ==
+                        std::filesystem::path(request.profile).filename().string()) {
+                    resolved = (std::filesystem::path(selection.profile_base_dir) / name).string();
+                    break;
+                }
+            }
+            std::vector<float> rows;
+            if (!resolved.empty()) {
+                if (std::FILE* file = std::fopen(resolved.c_str(), "rb")) {
+                    std::fseek(file, 0, SEEK_END);
+                    const auto bytes = static_cast<std::size_t>(std::ftell(file));
+                    std::fseek(file, 0, SEEK_SET);
+                    rows.resize(bytes / sizeof(float));
+                    if (rows.empty() ||
+                        std::fread(rows.data(), sizeof(float), rows.size(), file) != rows.size()) {
+                        rows.clear();
+                    }
+                    std::fclose(file);
+                }
+            }
+            bool installed = false;
+            if (rows.size() == static_cast<std::size_t>(banks) * experts) {
+                const auto held = held_by_bank();
+                installed = host.static_seats()
+                                ? host.replan_static_seats_from_scores(rows, experts, held)
+                                : host.enable_static_seats_from_scores(rows, experts, held);
+                if (installed) {
+                    refresh_streams();
+                    preload_complement();
+                    adaptive_profile_rows_ = rows;
+                    ninfer::expert_route_adaptive_reset();
+                    next.profile = resolved;
+                    next.policy = "fixed-runtime";
+                    next.phase = "profiled";
+                    next.fallback = false;
+                    next.adaptive = true;
+                    next.reason = "runtime explicit profile applied: " + request.profile;
+                    ninfer::expert_route_adaptive_enable(true);
+                    layout_changed = true;
+                    bump_switch = true;
+                }
+            }
+            if (!installed) {
+                if (host.static_seats()) host.disable_static_seats_runtime();
+                refresh_streams();
+                adaptive_profile_rows_.clear();
+                ninfer::expert_route_adaptive_reset();
+                next.profile = "dynamic://fallback";
+                next.policy = "dynamic";
+                next.phase = "fallback_dynamic";
+                next.reason = "runtime explicit profile rejected (not found or seat geometry); dynamic fallback";
+                layout_changed = true;
+                bump_switch = true;
+            }
+        }
+    }
+    // 4) actions: fallback dynamic, or force relearn/reprofile
+    if (request.action_set) {
+        if (request.action == "fallback") {
+            if (host.static_seats()) {
+                host.disable_static_seats_runtime();
+                layout_changed = true;
+            }
+            refresh_streams();
+            adaptive_profile_rows_.clear();
+            ninfer::expert_route_adaptive_reset();
+            next.profile = "dynamic://fallback";
+            next.policy = "dynamic";
+            next.phase = "fallback_dynamic";
+            next.reason = "runtime action=fallback: dynamic placement";
+            bump_switch = true;
+        } else if (request.action == "relearn" || request.action == "reprofile") {
+            ninfer::expert_route_adaptive_reset();
+            next.phase = "learning";
+            next.adaptive = true;
+            ninfer::expert_route_adaptive_enable(true);
+            if (next.policy == "off-runtime" || next.policy.empty()) next.policy = "dynamic";
+            next.reason = "runtime action=" + request.action +
+                          ": route counts reset; learning for a new profile";
+        }
+    }
+    if (layout_changed) ++next.generation;
+    if (bump_switch) ++next.switches;
+    next.last_switch_ms = now_ms;
+    ninfer::mutate_expert_profile_state([&](auto& s) { s = next; });
+    std::fprintf(stderr, "[hot-set] runtime request applied: %s (phase=%s profile=%s)\n",
+                 summary.c_str(), next.phase.c_str(), next.profile.c_str());
+    std::fflush(stderr);
+    return layout_changed;
+}
+
 bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& bucket,
                                                           std::uint64_t now_ms) {
+    const auto runtime_request = ninfer::take_expert_profile_runtime_request();
+    if (runtime_request.sequence != 0) {
+        return apply_expert_profile_runtime_request(runtime_request, bucket, now_ms);
+    }
     if (!expert_host_residency || !expert_cache) return false;
     const auto selection = ninfer::expert_profile_selection();
     if (!selection.adaptive || (selection.variant != "q4native" &&
@@ -3700,9 +3901,20 @@ void apply_family_decode_defaults(EngineOptions& options,
             controller_recipe_variant_from_artifact(artifact.filename().string()));
         selection.kv_dtype = expert_profile_kv_name(options.kv_cache);
         selection.mode = controller_mode_name(controller_mode());
+        const bool adaptive_env_explicit =
+            std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr;
         const char* policy_env = std::getenv("NINFER_EXPERT_PROFILE_POLICY");
         const char* named = std::getenv("NINFER_EXPERT_PROFILE");
         const bool policy_off = policy_env != nullptr && std::strcmp(policy_env, "off") == 0;
+        selection.env_locked =
+            (named != nullptr && *named != '\0') ||
+            (policy_env != nullptr && *policy_env != '\0') || adaptive_env_explicit;
+        if (selection.env_locked) {
+            selection.env_lock_reason =
+                (named != nullptr && *named != '\0') ? "NINFER_EXPERT_PROFILE"
+                : (policy_env != nullptr && *policy_env != '\0') ? "NINFER_EXPERT_PROFILE_POLICY"
+                : "NINFER_EXPERT_PROFILE_ADAPTIVE";
+        }
         // Task-11 controller state machine: automatic hot-set is independent of
         // NINFER_CONTROLLER_RECIPE (that gate only owns the recipe's other perf defaults). Unless
         // the operator names a fixed profile or disables the policy, bootstrap always starts in
@@ -3832,6 +4044,28 @@ void apply_family_decode_defaults(EngineOptions& options,
             }
         }
         selection.profile = profile;
+        selection.profile_base_dir = std::filesystem::path(artifact).parent_path().string();
+        // Discovered model profiles for the runtime console (relative to the artifact directory).
+        {
+            std::error_code ec;
+            const auto root = std::filesystem::path(artifact).parent_path();
+            const auto pdir = root / "profiles";
+            if (std::filesystem::is_directory(pdir, ec) && !ec) {
+                std::vector<std::string> names;
+                for (const auto& entry : std::filesystem::directory_iterator(pdir, ec)) {
+                    if (ec) break;
+                    if (!entry.is_regular_file(ec) || ec) continue;
+                    if (entry.path().extension() != ".bin") continue;
+                    names.push_back("profiles/" + entry.path().filename().string());
+                }
+                std::sort(names.begin(), names.end());
+                selection.available_profiles.insert(selection.available_profiles.end(),
+                                                    names.begin(), names.end());
+            }
+            if (std::filesystem::is_regular_file(root / "expert-profile.bin", ec) && !ec) {
+                selection.available_profiles.push_back("expert-profile.bin");
+            }
+        }
         selection.key = selection.variant + "/" + selection.bucket + "/" +
                         selection.kv_dtype + "/" + selection.mode + "/" + selection.profile;
         note_expert_profile_selection(selection);

@@ -5,6 +5,7 @@
 #include "models/common/text_arch/program/runtime_types.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "core/expert_file.h"
+#include "core/expert_profile_policy.h"
 #include "core/memory_ledger.h"
 #include "core/tier_plan.h"
 #include "runtime/engine/kv_capacity.h"
@@ -111,6 +112,9 @@ struct ModelInstance {
     // bootstrap dynamic -> learning -> enable static seats -> profiled -> rebuild/fallback.
     bool apply_adaptive_hot_set_state_machine(const std::string& bucket,
                                               std::uint64_t now_ms);
+    bool apply_expert_profile_runtime_request(
+        const ninfer::ExpertProfileRuntimeRequest& request, const std::string& bucket,
+        std::uint64_t now_ms);
     // Bytes of Device pool one decode step needs so that every expert a lane routes is resident when
     // its layer runs: per bank, the routed top-k times the lane count (capped by the bank's own
     // count), summed over banks and multiplied by the pool's slot. Zero for a dense artifact. A

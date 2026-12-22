@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -34,30 +35,30 @@ Json control_payload(const Engine::ControllerControlState& state) {
 // "restart_required" names profile defaults that differ for the current mode but were read into
 // startup layout/buffers and therefore have not changed. An operator-set env still wins over the
 // profile, so these are profile defaults, not a claim about every env in the process.
+Json hot_set_json() {
+    using namespace ninfer;
+    const auto hot_set = expert_profile_selection();
+    return Json{
+        {"policy", hot_set.policy}, {"variant", hot_set.variant},
+        {"bucket", hot_set.bucket}, {"kv_dtype", hot_set.kv_dtype},
+        {"mode", hot_set.mode}, {"profile", hot_set.profile},
+        {"key", hot_set.key}, {"reason", hot_set.reason},
+        {"fallback", hot_set.fallback}, {"adaptive", hot_set.adaptive},
+        {"phase", hot_set.phase}, {"coverage", hot_set.coverage},
+        {"baseline_coverage", hot_set.baseline_coverage},
+        {"confidence", hot_set.confidence}, {"low_windows", hot_set.low_windows},
+        {"generation", hot_set.generation}, {"switches", hot_set.switches},
+        {"route_samples", hot_set.route_samples},
+        {"last_switch_ms", hot_set.last_switch_ms},
+        {"pending", hot_set.pending}, {"pending_action", hot_set.pending_action},
+        {"applied", hot_set.applied}, {"profiles", hot_set.available_profiles},
+        {"env_locked", hot_set.env_locked}, {"env_lock_reason", hot_set.env_lock_reason}};
+}
+
 Json recipe_control_json(const Engine::ControllerControlState& control) {
     using namespace ninfer;
     Json out = Json::object();
-    const auto hot_set = expert_profile_selection();
-    out["hot_set"] = Json{
-        {"policy", hot_set.policy},
-        {"variant", hot_set.variant},
-        {"bucket", hot_set.bucket},
-        {"kv_dtype", hot_set.kv_dtype},
-        {"mode", hot_set.mode},
-        {"profile", hot_set.profile},
-        {"key", hot_set.key},
-        {"reason", hot_set.reason},
-        {"fallback", hot_set.fallback},
-        {"adaptive", hot_set.adaptive},
-        {"phase", hot_set.phase},
-        {"coverage", hot_set.coverage},
-        {"baseline_coverage", hot_set.baseline_coverage},
-        {"confidence", hot_set.confidence},
-        {"low_windows", hot_set.low_windows},
-        {"generation", hot_set.generation},
-        {"switches", hot_set.switches},
-        {"route_samples", hot_set.route_samples},
-        {"last_switch_ms", hot_set.last_switch_ms}};
+    out["hot_set"] = hot_set_json();
     const bool enabled = controller_recipe_enabled();
     out["enabled"] = enabled;
     if (!enabled) { return out; }
@@ -208,6 +209,123 @@ void HttpServer::register_control_routes() {
             res.set_content(out.dump(), "application/json");
         } catch (const std::exception& error) {
             write_control_error(res, 500, "control state unavailable", error.what());
+        }
+    });
+
+    // POST /control/hot_set  {adaptive?, policy?, action?, profile?}
+    // Runtime hot-set controller state machine. The request is parked and applied only at an
+    // idle boundary; a busy engine answers 202 queued and never switches mid-request.
+    server_.Post("/control/hot_set", [this](const httplib::Request& req, httplib::Response& res) {
+        if (service_ == nullptr) {
+            write_control_error(res, 503, "engine is not attached yet");
+            return;
+        }
+        using namespace ninfer;
+        const auto current = expert_profile_selection();
+        if (current.env_locked) {
+            write_control_error(res, 409, "hot-set is locked by startup environment",
+                                current.env_lock_reason);
+            return;
+        }
+        if (current.variant != "q4native" && current.variant != "precision") {
+            write_control_error(res, 400, "hot-set control is not applicable to this variant",
+                                current.variant);
+            return;
+        }
+        if (req.body.empty()) {
+            write_control_error(res, 400, "missing JSON body");
+            return;
+        }
+        Engine::HotSetControlRequest request;
+        bool any = false;
+        try {
+            const Json body = Json::parse(req.body);
+            if (!body.is_object()) {
+                write_control_error(res, 400, "body must be a JSON object");
+                return;
+            }
+            if (body.contains("adaptive")) {
+                if (!body["adaptive"].is_boolean()) {
+                    write_control_error(res, 400, "\"adaptive\" must be a boolean");
+                    return;
+                }
+                request.adaptive_set = true;
+                request.adaptive = body["adaptive"].get<bool>();
+                any = true;
+            }
+            if (body.contains("policy")) {
+                if (!body["policy"].is_string()) {
+                    write_control_error(res, 400, "\"policy\" must be auto|off");
+                    return;
+                }
+                request.policy = body["policy"].get<std::string>();
+                if (request.policy != "auto" && request.policy != "off") {
+                    write_control_error(res, 400, "\"policy\" must be auto|off");
+                    return;
+                }
+                request.policy_set = true;
+                any = true;
+            }
+            if (body.contains("action")) {
+                if (!body["action"].is_string()) {
+                    write_control_error(res, 400, "\"action\" must be relearn|reprofile|fallback");
+                    return;
+                }
+                request.action = body["action"].get<std::string>();
+                if (request.action != "relearn" && request.action != "reprofile" &&
+                    request.action != "fallback") {
+                    write_control_error(res, 400, "\"action\" must be relearn|reprofile|fallback");
+                    return;
+                }
+                request.action_set = true;
+                any = true;
+            }
+            if (body.contains("profile")) {
+                if (!body["profile"].is_string()) {
+                    write_control_error(res, 400, "\"profile\" must be a discovered profile name");
+                    return;
+                }
+                request.profile = body["profile"].get<std::string>();
+                if (!request.profile.empty()) {
+                    bool found = false;
+                    const auto wanted_base =
+                        std::filesystem::path(request.profile).filename().string();
+                    for (const auto& name : current.available_profiles) {
+                        if (name == request.profile ||
+                            std::filesystem::path(name).filename().string() == wanted_base) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        write_control_error(res, 400, "unknown profile; select one from recipe.hot_set.profiles",
+                                            request.profile);
+                        return;
+                    }
+                }
+                request.profile_set = true;
+                any = true;
+            }
+        } catch (const std::exception& error) {
+            write_control_error(res, 400, "invalid JSON body", error.what());
+            return;
+        }
+        if (!any) {
+            write_control_error(res, 400, "no hot-set field supplied (adaptive|policy|action|profile)");
+            return;
+        }
+        try {
+            const auto result = service_->apply_hot_set_control(request);
+            Json payload{{"ok", true}, {"accepted", result.accepted},
+                         {"applied", result.applied}, {"queued", result.queued},
+                         {"detail", result.detail}, {"hot_set", hot_set_json()}};
+            res.status = result.queued ? 202 : 200;
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(payload.dump(), "application/json");
+        } catch (const std::invalid_argument& error) {
+            write_control_error(res, 400, "invalid hot-set request", error.what());
+        } catch (const std::exception& error) {
+            write_control_error(res, 500, "hot-set request failed", error.what());
         }
     });
 

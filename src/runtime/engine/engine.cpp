@@ -1079,6 +1079,51 @@ Engine::apply_expert_freeze_policy(const ExpertFreezePolicy& policy) {
         impl_->core);
 }
 
+Engine::HotSetControlResult Engine::apply_hot_set_control(
+    const HotSetControlRequest& input) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ninfer::ExpertProfileRuntimeRequest request;
+    request.adaptive_set = input.adaptive_set;
+    request.adaptive = input.adaptive;
+    request.policy_set = input.policy_set;
+    request.policy = input.policy;
+    request.action_set = input.action_set;
+    request.action = input.action;
+    request.profile_set = input.profile_set;
+    request.profile = input.profile;
+    const auto sequence = ninfer::note_expert_profile_runtime_request(request);
+    return std::visit(
+        [&](auto& core) -> HotSetControlResult {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
+                typename Impl::GenerationCore::ControlRequest wake;
+                wake.hot_set_wake = true;
+                (void)core->park_control(wake);
+                // Give an idle worker a short moment to apply; a busy engine stays queued and
+                // the next idle scheduling point consumes the pending state-machine request.
+                HotSetControlResult out;
+                out.accepted = true;
+                out.applied = !ninfer::expert_profile_runtime_pending();
+                out.queued = !out.applied;
+                out.detail = out.applied ? "applied at idle scheduling point"
+                                         : "queued (engine mid-round; applies at next idle boundary)";
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds{120};
+                while (ninfer::expert_profile_runtime_pending() &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                }
+                out.applied = !ninfer::expert_profile_runtime_pending();
+                out.queued = !out.applied;
+                if (out.applied) out.detail = "applied at idle scheduling point";
+                return out;
+            } else {
+                throw std::logic_error("hot-set control requires a generation Engine");
+            }
+        },
+        impl_->core);
+}
+
 Engine::ControllerControlState Engine::controller_control_state() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(

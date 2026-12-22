@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -37,6 +38,25 @@ struct ExpertProfileSelection {
     std::uint64_t switches = 0;
     std::uint64_t route_samples = 0;
     std::uint64_t last_switch_ms = 0;
+    bool pending = false;
+    std::string pending_action;
+    std::string applied;
+    std::vector<std::string> available_profiles;
+    std::string profile_base_dir; // artifact parent directory for resolving available_profiles
+    bool env_locked = false;
+    std::string env_lock_reason;
+};
+
+struct ExpertProfileRuntimeRequest {
+    std::uint64_t sequence = 0;
+    bool adaptive_set = false;
+    bool adaptive = true;
+    bool policy_set = false;
+    std::string policy;   // auto | off
+    bool profile_set = false;
+    std::string profile;  // "" = clear explicit; else discovered name/path
+    bool action_set = false;
+    std::string action;   // relearn | reprofile | fallback
 };
 
 namespace expert_profile_policy_detail {
@@ -46,6 +66,14 @@ inline std::mutex& mutex() {
 }
 inline ExpertProfileSelection& state() {
     static ExpertProfileSelection value;
+    return value;
+}
+inline std::uint64_t& request_sequence() {
+    static std::uint64_t value = 0;
+    return value;
+}
+inline ExpertProfileRuntimeRequest& pending_request() {
+    static ExpertProfileRuntimeRequest value;
     return value;
 }
 } // namespace expert_profile_policy_detail
@@ -61,6 +89,56 @@ inline ExpertProfileSelection expert_profile_selection() {
     std::lock_guard<std::mutex> guard(expert_profile_policy_detail::mutex());
     static_cast<void>(guard);
     return expert_profile_policy_detail::state();
+}
+
+inline std::string expert_profile_request_summary(const ExpertProfileRuntimeRequest& request) {
+    std::string out;
+    const auto add = [&out](const std::string& item) {
+        if (item.empty()) return;
+        if (!out.empty()) out += "; ";
+        out += item;
+    };
+    if (request.adaptive_set) add(std::string("adaptive=") + (request.adaptive ? "true" : "false"));
+    if (request.policy_set) add("policy=" + request.policy);
+    if (request.action_set) add("action=" + request.action);
+    if (request.profile_set) add("profile=" + (request.profile.empty() ? "auto" : request.profile));
+    return out;
+}
+
+inline std::uint64_t note_expert_profile_runtime_request(const ExpertProfileRuntimeRequest& request) {
+    std::lock_guard<std::mutex> guard(expert_profile_policy_detail::mutex());
+    static_cast<void>(guard);
+    auto copy = request;
+    copy.sequence = ++expert_profile_policy_detail::request_sequence();
+    expert_profile_policy_detail::pending_request() = copy;
+    auto& value = expert_profile_policy_detail::state();
+    value.pending = true;
+    value.pending_action = expert_profile_request_summary(copy);
+    return copy.sequence;
+}
+
+inline bool expert_profile_runtime_pending() {
+    std::lock_guard<std::mutex> guard(expert_profile_policy_detail::mutex());
+    static_cast<void>(guard);
+    return expert_profile_policy_detail::state().pending;
+}
+
+inline ExpertProfileRuntimeRequest take_expert_profile_runtime_request() {
+    std::lock_guard<std::mutex> guard(expert_profile_policy_detail::mutex());
+    static_cast<void>(guard);
+    ExpertProfileRuntimeRequest out;
+    if (!expert_profile_policy_detail::state().pending) return out;
+    out = expert_profile_policy_detail::pending_request();
+    // Keep pending set until the state machine commits the new state (including any seat
+    // repivot), so the HTTP waiter observes applied only after the worker's mutation is visible.
+    return out;
+}
+
+inline void mutate_expert_profile_state(
+    const std::function<void(ExpertProfileSelection&)>& mutate) {
+    std::lock_guard<std::mutex> guard(expert_profile_policy_detail::mutex());
+    static_cast<void>(guard);
+    mutate(expert_profile_policy_detail::state());
 }
 
 // Record a runtime adaptive re-seat without discarding the startup key/policy metadata.

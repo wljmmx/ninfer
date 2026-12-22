@@ -2465,6 +2465,7 @@ public:
         std::uint32_t freeze_after    = 0;
         std::uint32_t freeze_reselect = 0;
         bool freeze_thaw_on_request   = false;
+        bool hot_set_wake             = false;
         std::uint64_t sequence        = 0;
     };
     struct ControlState {
@@ -2533,6 +2534,9 @@ public:
         }
         using models::text_arch::execution::param_bus;
         std::string detail = "applied";
+        if (request.hot_set_wake) {
+            detail = "hot_set queued (idle state machine)";
+        }
         if (request.mode >= 0) {
             const auto mode = static_cast<ninfer::ControllerMode>(request.mode);
             requested_mode_ = mode;
@@ -2652,11 +2656,13 @@ public:
     // changes first (same seat count), then retained contexts/prefixes and whole-step graphs are
     // invalidated, the tier is repivoted and (q4native) recaptured. No live request is touched.
     void apply_adaptive_hot_set_at_idle() {
-        if (!ninfer::expert_route_adaptive_enabled()) return;
+        const bool hot_pending = ninfer::expert_profile_runtime_pending();
+        if (!ninfer::expert_route_adaptive_enabled() && !hot_pending) return;
         const auto adaptive_selection = ninfer::expert_profile_selection();
         const bool seeded_startup = adaptive_selection.phase == "profiled" &&
                                     adaptive_selection.policy == "auto-seed";
-        if (adaptive_prompt_tokens_.load(std::memory_order_acquire) == 0 && !seeded_startup) {
+        if (adaptive_prompt_tokens_.load(std::memory_order_acquire) == 0 && !seeded_startup &&
+            !hot_pending) {
             return;
         }
         std::lock_guard serialize(resize_mutex_);
@@ -4419,9 +4425,11 @@ private:
                                pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                                pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
-                               control_pending_.load(std::memory_order_acquire);
+                               control_pending_.load(std::memory_order_acquire) ||
+                               ninfer::expert_profile_runtime_pending();
                     };
-                    if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled()) {
+                    if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
+                        ninfer::expert_profile_runtime_pending()) {
                         // The idle engine still has to sample pressure and apply a parked shrink;
                         // a timed wait is the cheap wake-up. Without the governor the original
                         // untimed wait is unchanged.
@@ -4451,7 +4459,8 @@ private:
                     (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                      pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
-                             ninfer::expert_route_adaptive_enabled());
+                             ninfer::expert_route_adaptive_enabled() ||
+                             ninfer::expert_profile_runtime_pending());
             }
             if (idle_for_pool_dial) {
                 apply_pending_pool_resize();

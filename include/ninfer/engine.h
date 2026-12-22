@@ -237,6 +237,25 @@ public:
     [[nodiscard]] ControllerControlState apply_controller_mode(std::string_view mode);
     [[nodiscard]] ControllerControlState apply_expert_freeze_policy(const ExpertFreezePolicy&);
     [[nodiscard]] ControllerControlState controller_control_state() const;
+    // Task-12 runtime hot-set control. All fields optional (set flags); the worker parks the
+    // request and applies it only at an idle scheduling point through the profile state machine.
+    struct HotSetControlRequest {
+        bool adaptive_set = false;
+        bool adaptive = true;
+        bool policy_set = false;
+        std::string policy;   // auto | off
+        bool action_set = false;
+        std::string action;   // relearn | reprofile | fallback
+        bool profile_set = false;
+        std::string profile;  // discovered name; "" clears explicit
+    };
+    struct HotSetControlResult {
+        bool accepted = true;
+        bool applied = false;
+        bool queued = false;
+        std::string detail;
+    };
+    [[nodiscard]] HotSetControlResult apply_hot_set_control(const HotSetControlRequest&);
 
     // Loop adapter runtime depth control. `passes` is the adapter's loaded capacity (the largest
     // selectable T); active_passes is what requests execute now (1 = stock single pass). `mode`

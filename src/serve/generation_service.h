@@ -172,6 +172,10 @@ public:
     apply_expert_freeze_policy(const ninfer::Engine::ExpertFreezePolicy& policy) {
         return engine_->apply_expert_freeze_policy(policy);
     }
+    [[nodiscard]] ninfer::Engine::HotSetControlResult apply_hot_set_control(
+        const ninfer::Engine::HotSetControlRequest& request) {
+        return engine_->apply_hot_set_control(request);
+    }
 
     // Loop adapter runtime switch (Engine::set_loop_bypass): the control plane forwards it,
     // so the forward path's bypass can be changed while the server is running.
