@@ -5626,8 +5626,17 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
             }
         }
         if (moe->split) {
-            split_moe_ffn(hidden, *moe, residual, workspace, execution, predict_next, loop_pass,
-                          loop_layer);
+            if (mtp) {
+                // task-57 P0: the draft block's routed FFN stays on the split path. See
+                // layer_capture.h (mtp_draft_block): the host-leg partition fails for its extra
+                // banks at the first MTP round.
+                ::MtpDraftBlockScope draft_block_scope;
+                split_moe_ffn(hidden, *moe, residual, workspace, execution, predict_next,
+                              loop_pass, loop_layer);
+            } else {
+                split_moe_ffn(hidden, *moe, residual, workspace, execution, predict_next,
+                              loop_pass, loop_layer);
+            }
             return;
         }
         if (moe->stream) {

@@ -66,3 +66,26 @@ struct VerificationPassScope {
     VerificationPassScope(const VerificationPassScope&) = delete;
     VerificationPassScope& operator=(const VerificationPassScope&) = delete;
 };
+
+// The MTP draft block is the extra layer fused into the artifact (q4native: banks 120-122 after
+// the 40 text layers). Its routed FFN does not belong to the permanent host-leg partition: with
+// the 123-bank seat plan installed, taking the one-token host-leg branch there fails at the first
+// MTP decode round (cudaErrorLaunchFailure). Keep that block on the split path inside ffn() while
+// its layer index / bank mapping is not yet part of the device-placement design (task-57 P2).
+inline std::atomic<bool>& mtp_draft_block_flag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline bool mtp_draft_block() noexcept { return mtp_draft_block_flag().load(); }
+inline void set_mtp_draft_block(bool on) noexcept { mtp_draft_block_flag().store(on); }
+
+struct MtpDraftBlockScope {
+    bool previous;
+    explicit MtpDraftBlockScope(bool on = true) noexcept
+        : previous(mtp_draft_block_flag().load()) {
+        mtp_draft_block_flag().store(on);
+    }
+    ~MtpDraftBlockScope() { mtp_draft_block_flag().store(previous); }
+    MtpDraftBlockScope(const MtpDraftBlockScope&) = delete;
+    MtpDraftBlockScope& operator=(const MtpDraftBlockScope&) = delete;
+};

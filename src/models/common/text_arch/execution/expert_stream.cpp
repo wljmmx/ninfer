@@ -4223,6 +4223,10 @@ bool ExpertStream::host_leg_decode(int columns) const noexcept {
   // regression. Refuse >1 column while the verification phase is active; columns==1 draft AR
   // steps and ordinary C=4 decode keep the host-leg path (the latter never sets the flag).
   if (columns > 1 && ::verification_pass()) { return false; }
+  // task-57 P0: the fused MTP draft block (extra expert banks 120-122 on q4native) must not use
+  // the fixed host-leg partition at all. Its one-token step takes the same host-leg branch that
+  // works for the 40 text layers but fails at the first MTP round with 123 banks seated.
+  if (::mtp_draft_block()) { return false; }
   //
   // NINFER_HOST_LEG_PREFILL=1 removes that split: the startup pivot publishes one address per
     // expert, so a chunk can read the same partition the decode reads (VRAM seats plus the pinned
