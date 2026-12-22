@@ -81,6 +81,9 @@ head 占 round：C1 round ~7.4 ms（c1-decode report best 7.44）→ **0.36/7.4 
   → 比原路径**慢 ~86%**。即使 stage2 零开销也只有 0.81 的上限（19%），而界根本剪不掉。
 - 改进也不行：per-64-group rho（已用，比 Strata 8 组更紧）已是最细；hi3+lo2 省更多字节但残差更大
   （B 更松）；C-S 对 lo1 的 ~3.5σ 松是本质。→ q5_g64 hi4+lo1 VHEAD **不可行**（NO-GO 更确定）。
+- **caveat**：以上是 x~N(0,1)^2048 的随机激活模拟，不是真实 final-hidden 分布（B 与 A 都随 ||x|| 同比例
+  缩放，相对松紧不变；但若真实 logits 分布更宽，候选比例会变）。结论只依赖“B 是 σ_A 的 ~3.5×”这一点。
+  strata-qwen4-audit 已独立复算复核通过（数值/哈希/offset 均一致）。
 
 ## 5. task-39 复核：task-31 的“scale 异常”是读取偏移 bug（假警报，artifact 无问题）
 
