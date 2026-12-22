@@ -14,6 +14,33 @@ bool ProgramImpl::checkpoint_matches(CheckpointHandle handle, const RequestBaseP
         return false;
     }
     const auto& record = checkpoint(handle);
+    // Task-64: a checkpoint that ends after the first vision token has been observed to return
+    // another request's state when a later text request ran between the two image requests (also
+    // without concurrency, even with several StateImage slots; final4 baseline). The checkpoint's
+    // token/media identity is correct, so this is a state-lifetime problem rather than a digest
+    // collision. Until that stale-state lifetime is fixed, never resume a media-bearing prefix:
+    // only the text-only prefix before the first vision token is eligible for reuse. This keeps
+    // same-image answers correct (the image is prefilled cold) and prevents different images from
+    // ever matching a checkpoint that includes image tokens.
+    if (base.impl_->prompt->has_media()) {
+        for (const auto& item : base.impl_->prompt->vision_items) {
+            if (item.token_spans.empty() ||
+                record.frontier > item.token_spans.front().begin) {
+                if (std::getenv("NINFER_PREFIX_MATCH_DEBUG") != nullptr) {
+                    std::fprintf(stderr,
+                                 "[prefix-match] refusing vision-span checkpoint frontier=%u "
+                                 "first_vision_begin=%zu prompt=%zu\n",
+                                 record.frontier,
+                                 item.token_spans.empty()
+                                     ? std::size_t{0}
+                                     : static_cast<std::size_t>(item.token_spans.front().begin),
+                                 base.impl_->prompt->token_ids.size());
+                    std::fflush(stderr);
+                }
+                return false;
+            }
+        }
+    }
     if (record.frontier > base.summary().prompt_tokens ||
         record.key.identity_tag != base.impl_->prefix_identity_tag || !record.identity ||
         record.key.loop_key != base.impl_->loop_key ||
@@ -29,8 +56,39 @@ bool ProgramImpl::checkpoint_matches(CheckpointHandle handle, const RequestBaseP
                                         : 0U;
         if (!record.kv || record.kv->loop_passes.size() < needed) { return false; }
     }
-    return prefix_matches(*base.impl_->prompt, record.identity->ledger,
-                          record.identity->prefix_identity, record.frontier);
+    const bool matched = prefix_matches(*base.impl_->prompt, record.identity->ledger,
+                                        record.identity->prefix_identity, record.frontier);
+    if (matched && std::getenv("NINFER_PREFIX_MATCH_DEBUG") != nullptr &&
+        base.impl_->prompt->has_media()) {
+        const auto& prompt = *base.impl_->prompt;
+        std::fprintf(stderr,
+                     "[prefix-match] prompt=%zu frontier=%u vision_items=%zu digest=%016llx%016llx "
+                     "record_frontier=%u record_tokens=%zu\n",
+                     prompt.token_ids.size(), record.frontier, prompt.vision_items.size(),
+                     static_cast<unsigned long long>(record.key.digests[0]),
+                     static_cast<unsigned long long>(record.key.digests[1]), record.frontier,
+                     record.identity->ledger.size());
+        for (const auto& item : prompt.vision_items) {
+            std::fprintf(stderr,
+                         "[prefix-match] item spans=%zu first=%zu+%zu last=%zu+%zu patches=%zu\n",
+                         item.token_spans.size(),
+                         item.token_spans.empty()
+                             ? std::size_t{0}
+                             : static_cast<std::size_t>(item.token_spans.front().begin),
+                         item.token_spans.empty()
+                             ? std::size_t{0}
+                             : static_cast<std::size_t>(item.token_spans.front().count),
+                         item.token_spans.empty()
+                             ? std::size_t{0}
+                             : static_cast<std::size_t>(item.token_spans.back().begin),
+                         item.token_spans.empty()
+                             ? std::size_t{0}
+                             : static_cast<std::size_t>(item.token_spans.back().count),
+                         item.patch_count);
+        }
+        std::fflush(stderr);
+    }
+    return matched;
 }
 
 std::optional<SourceCandidate>

@@ -2889,7 +2889,10 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
                 const auto bytes = static_cast<std::size_t>(std::ftell(file));
                 std::fseek(file, 0, SEEK_SET);
                 std::vector<float> loaded(bytes / sizeof(float));
-                if (loaded.size() == static_cast<std::size_t>(banks) * experts &&
+                // Accept a 120-bank profile for a 123-bank MTP static plan here: the shared
+                // extract/extension below adds the missing final draft block. Checking
+                // banks*experts before that made every MTP vision reclaim refuse with rows=0.
+                if (!loaded.empty() &&
                     std::fread(loaded.data(), sizeof(float), loaded.size(), file) ==
                         loaded.size()) {
                     rows = std::move(loaded);
