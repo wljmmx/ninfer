@@ -11829,3 +11829,18 @@ the default; NINFER_PLE_ROW_LRU remains override/opt-out only. GPU released afte
 - **尝试**：c1-decode 用含task33 diag的snapshot291932FA做A1 IQ3 4k C1 auto（recipe=1,NINFER_Q4X_LEARN_DIAG=1）：maxctx8192/max_new32 guard kill @22.2s **min_free11992.7**；减maxctx4608 @19.2s **min_free11950.9**；两次state0 learning route6720/need65536 gen1/sw0/cov0，**未到阈值、无transition**；idle nochange state_machine_ms 0.25–0.45（一次49.8 at prompt1192）/0.25–0.79ms。maxctx缩小未省到host free（host tier pinned28395MiB+preheat/file cache主导，KV差~30MB）。C1 guard limit记 `.temp/strata_q4xperf/RUN_STATUS.md`；**不retry同配置**，未跑A0/其它臂；无ninfer，host free~41.99GB（file cache residue），GPU432MiB。
 - **分析**：现有task18 learn序列有大量TTFT/wall波动（e2v5 learn3 prime16.5s/grow2 19.7s；native same0.54/grow2 6.05；IQ3 short2.4–4.8s；q4 e2控制），但不同prompt/cache状态、非prompt-warm切换会release prefix cache，且无diag changed-transition分段/placement timing/老配置同prompt干净baseline；早期q4e2 3.4–5.1s vs old0.4–1s来自不同请求cache状态，**不能归因placement/preset_window/set_resident/route-count**。diag只验证idle nochange开销很小。**task33按LIMITED/NO-GO关闭**：未得结论、未采用优化、无default change；instrumentation保留供未来lead批准的内存安全/语义可控A/B。
 - **未来需要**：lead批准的保持timing语义的内存安全配置或更大RAM窗口（先单A1 arm, kill即停）；A0/A1同prompt2–3 repeats；C1需过阈值或C8 lane-normalized study；changed-transition分段+placement timings；24-id/PPL gates。不花更多GPU。REPORT `.temp/strata_q4xperf/REPORT.md`；task33 board closed limited。
+
+## 278 addendum (cont.) 2026-12-22 14:4x task-34：reduced-prompt e2v5 T2（supplemental，NOT equivalent）仍 guard-kill + restore miss
+
+- lead 批准唯一一次 **reduced-prompt functional T2**（**不算 3571-token T1/T2 等价**）：63E5 snapshot /
+  L1=1 / upload_turns2 / **arena6144** / `--chars 4000` → **prompt1244 tokens**（不是1192），`--phases t2`，
+  guard12/16。`t2_store` **ok**，prompt1244 cached0，TTFT14.31/wall17.86，`store_seen=True`
+  (`store(async) 110.2 MiB in18.705s ok=1`；server `Stored1152 tokens in17.0s`)。
+  `t2_restore1` fresh server：`fetch candidates1244` → **`restore miss at1244: prepare_retrieve missed`**
+  → cold prefill `248.4 tok/s (1,244 tok) | decode1.4 tok/s (7 tok)` → guard kill
+  `initial46345.3 / min_free11664.0 MiB`, elapsed100.7s (`free11664<12000`)。restore1/2 均无成功；
+  `_cap5.json` 只保存了 t2_store phase。**e2 v5 T2 remains UNVERIFIED，第6次失败（5 full-prompt + 1 reduced-prompt）；
+  不再重试**。观察到 L1=1 下 `store ok=1` 但 fresh restore miss（原因未定：L1=1/短prompt archive coverage/其他）。
+  证据 `.temp/stability_ttft/lmcache_task13_exp_e2_t2_cap5_guard.json`、`lmc/qwen4exp_e2_cap5.json`、
+  `lmc/lmc13_qwen4exp_e2_cap5_t2_{store,restore1}.err`；report §2.2a。无 ninfer；GPU431MiB；free43.7GB；
+  LMCache stopped；task34 已完成（limit documented）。

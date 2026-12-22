@@ -2,10 +2,13 @@
 
 > **状态：FINAL（2026-12-22 ~12:00）**。**T1：六 artifact 全部通过**；**T2：五个 artifact 通过，
 > Qwen4Exp e2 v5 T2 未验证（unverified，不宣称 pass；见 §2.2）**。
-> 时间：2026-12-22 08:27–11:59（Asia/Hong_Kong；期间经历两次 host reboot，所有残缺均已重测/记录）。
+> 时间：2026-12-22 08:27–11:59 + 14:0x–14:4x 的 task-34 后续（Asia/Hong_Kong；期间经历两次 host reboot，
+> 所有残缺均已重测/记录）。**e2v5 T2：五次 full-prompt (3571 tok) 失败/guard-kill 见 §2.2，另一次
+> lead 批准的 reduced-prompt (chars4000→**1244 tok**, supplemental、NOT equivalent to 3571-token T1/T2)
+> 仍失败 → 见 §2.2a；e2v5 T2 仍 UNVERIFIED（6 次失败）。**
 > GPU: RTX 4090 24 GB；host 63.7 GB；Windows + WSL LMCache 6555（chunk 128）。所有 GPU 启动/请求都经
 > `.temp/qsa_stream/bench_mutex.py`；中后期加 `bench_guard.py --min-free-mb 12000 --start-min-free-mb 16000`，
-> 一次一个 server。**e2v5 T2 五次失败/guard-kill 的 exact 数值见 §2.2。**
+> 一次一个 server。
 > **User-facing final path policy：最终用户路径不能要求用户设 env 才启用 LMCache；controller 应在 LMCache
 > service 可用时 auto-detect/自动决定使用，env 只作 override/debug/opt-out。本报告全部是 env-gated
 > A/B 验证（`NINFER_LMCACHE_RESTORE=1`, `NINFER_TIER_PLE=1` 等），不是 auto-enable 的实现/验收；该
@@ -149,6 +152,27 @@ LMCache 每次 fresh restart）：
   通过 e2v5 T2 的确定配置；不再重试。所有这些都是 test-only env，非默认改动；**最终 no-env auto path
   仍需 controller-wire 实现/验收**（见 §5）。
 
+
+### 2.2a Task-34 supplemental reduced-prompt attempt（**NOT equivalent to 3571-token T1/T2**）
+
+Lead 批准的唯一一次“短 prompt 功能性 T2”补充尝试（不改变原 3571-token 结果，不算 T1/T2 配对）：
+**63E5 snapshot / L3_L1_GB=1 / NINFER_UPLOAD_TURNS=2 / NINFER_EXPERT_HOST_ARENA_MB=6144 /
+`--chars 4000` → prompt=1244 tokens**（不是 1192），guard12/16，`--phases t2`。
+
+- `t2_store`: **ok**；prompt1244, cached0, TTFT14.31/wall17.86, `store_seen=True`
+  （`[lmcache] store(async) 110.2 MiB in 18.705s ... 1244 token(s) | ok=1`；LMCache server
+  `Stored 1152 tokens in 17.000s`）；`_cap5` JSON 保存了此 phase。
+- `t2_restore1`（fresh server）: `fetch candidates: 1244` → **`restore miss at 1244 token(s):
+  prepare_retrieve missed`** → cold prefill `prefill 248.4 tok/s (1,244 tok) | decode 1.4 tok/s (7 tok)`
+  → **guard-killed**：initial46345.3 / **min_free 11664.0 MiB** / elapsed **100.7s** / `free11664<12000`。
+  restore1/2 没有成功记录（guard 杀死时在该 phase；`_cap5.json` 只到 t2_store）。
+- **结论：reduced-prompt 也失败，仍 UNVERIFIED**（这是第6次尝试：5 次 full-prompt + 1 次 reduced-prompt）。
+  此次还观察到 L1=1 下 `store ok=1` 但 fresh restore 报 `prepare_retrieve missed`（原因未定：
+  L1=1 / 短 prompt archive coverage / 其他；未重试）。按 lead 指示不再重试 e2v5 T2；也不是 3571-token
+  T1/T2 的等价替代。
+- 证据：`.temp/stability_ttft/lmc/qwen4exp_e2_cap5.json`（t2_store only）、
+  `lmcache_task13_exp_e2_t2_cap5_guard.json`、`lmc/lmc13_qwen4exp_e2_cap5_t2_store.err` /
+  `..._t2_restore1.err`。
 
 ## 3. 证据/复现
 
