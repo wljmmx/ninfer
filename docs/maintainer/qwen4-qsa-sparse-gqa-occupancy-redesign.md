@@ -11594,6 +11594,7 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 - **R1-1b**：在`apply_adaptive_hot_set_state_machine` decode threshold之前新增独立gate：若phase∈bootstrap/learning/fallback_dynamic 或 (profiled+auto-seed+generation1)，variant q4native/precision，prefill snapshot total>0且held>0、warm coverage>0→用现有static replan/enable seats安装`adaptive://prompt-warm`，失败保留旧placement并reset prefill；空/(过短)prefill不声称coverage。decode `route_samples`/min_samples/coverage/fallback统计不被prompt warm改变；note_runtime_seat传当前decode total。R1-1a threshold-scoped prior保留（达到65536后在ranking加prior）。
 - **precision host-leg prefill 0样本限制**：R1-0只在`ensure_split`（decode_step_==false）计prefill；precision static host-leg prefill若不走ensure_split则prefill.total=0，**R1-1b不触发、不声称覆盖/prefill prior**；R1-1b对q4native bootstrap（ensure_split路径）可用。后续若需precision prompt-warm，只允许独立有界chunk-level IDs copy实验，不在本次auto默认加入。
 - **compile CPU-only**：`build_task25_r11b2.log` rc0，serve **12:28:53** sha **A7D0CA109681EBED6EBE5E6B58A7685DD7AC8A10ED3B80D98714080C417616CF**；未GPU（等GRANT A/B）。R1-1b carryover有GPU数据前不宣称Turn1/性能。plans `.temp/strata_t2/PLAN.md`。
+- **temporary A/B opt-out**：加 `NINFER_PROMPT_WARM=0`（仅debug/opt-out；unset/empty=controller auto on）disable prefill计数与prior；最终验收用unset auto。最终compile serve **12:29:53** sha **E4F064023F19E94A90CC4F00B067F07081B4C1407B8C1F2D0191A7E3005E37E7**。
 
 ## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
 

@@ -47,6 +47,13 @@ inline std::atomic<bool>& expert_route_adaptive_flag() noexcept {
     return expert_route_adaptive_flag().load(std::memory_order_acquire);
 }
 
+// R1 prompt-warm control: unset/empty = controller auto on; explicit 0 is a temporary A/B
+// opt-out/debug override. Final behavior never requires setting an environment variable.
+inline bool expert_prompt_warm_enabled() noexcept {
+    const char* value = std::getenv("NINFER_PROMPT_WARM");
+    return value == nullptr || *value == '\0' || value[0] != '0';
+}
+
 // Runtime state-machine flag (set by the model loader from the profile policy state). It is not
 // tied to NINFER_CONTROLLER_RECIPE: bootstrap dynamic placement always collects when policy auto.
 inline void expert_route_adaptive_enable(bool enabled) noexcept {
