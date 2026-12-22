@@ -3344,11 +3344,112 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             }
         }
     }
-    if (layers == 0) return false;
+    if (layers == 0 && ninfer::expert_route_prefill_snapshot().total == 0) return false;
     std::uint64_t total = 0;
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         for (std::uint32_t expert = 0; expert < experts; ++expert) {
             total += snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert];
+        }
+    }
+    // R1-1b independent prompt-prior gate. Separate from decode route_samples/min_samples and
+    // from decode coverage/fallback statistics: with real prompt prefill routes, seed/replan
+    // static seats at the idle boundary for bootstrap/learning or the first precision auto-seed
+    // pass. Only q4native/precision static-seat variants are enabled first. Empty/short prefill
+    // counts do nothing and never claim coverage; failure keeps the old placement.
+    {
+        const auto prefill = ninfer::expert_route_prefill_snapshot();
+        const bool prompt_phase =
+            selection.phase == "bootstrap" || selection.phase == "learning" ||
+            selection.phase == "fallback_dynamic" ||
+            (selection.phase == "profiled" && selection.policy == "auto-seed" &&
+             selection.generation == 1);
+        const bool prompt_variant =
+            selection.variant == "q4native" || selection.variant == "precision";
+        if (prompt_phase && prompt_variant && prefill.total != 0) {
+            std::uint32_t prompt_layers = 0;
+            for (std::uint32_t layer = 0; layer < prefill.layers; ++layer) {
+                for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                    if (prefill.counts[static_cast<std::size_t>(layer) * prefill.experts + expert] != 0) {
+                        prompt_layers = layer + 1;
+                        break;
+                    }
+                }
+            }
+            if (prompt_layers != 0) {
+                const std::uint32_t prompt_replica =
+                    banks % prompt_layers == 0 ? banks / prompt_layers : 1U;
+                std::vector<float> warm(static_cast<std::size_t>(banks) * experts, 0.0F);
+                for (std::uint32_t b = 0; b < banks; ++b) {
+                    const std::uint32_t layer =
+                        prompt_replica ? b / prompt_replica : b % prompt_layers;
+                    if (layer >= prompt_layers) continue;
+                    std::uint64_t layer_total = 0;
+                    for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                        layer_total += prefill.counts[
+                            static_cast<std::size_t>(layer) * prefill.experts + expert];
+                    }
+                    if (layer_total == 0) continue;
+                    float* row = warm.data() + static_cast<std::size_t>(b) * experts;
+                    for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                        const double p = static_cast<double>(prefill.counts[
+                                           static_cast<std::size_t>(layer) * prefill.experts +
+                                           expert]) / static_cast<double>(layer_total);
+                        row[expert] = static_cast<float>(
+                            std::min(6.0, 0.5 * p * static_cast<double>(experts)));
+                    }
+                }
+                double covered = 0.0, counted = 0.0;
+                bool any_held = false;
+                std::vector<std::uint32_t> order;
+                for (std::uint32_t b = 0; b < banks; ++b) {
+                    const auto count = host.static_profile_expert_count(b);
+                    const auto held = std::min<std::uint32_t>(held_by_bank[b], count);
+                    if (held == 0 || held > count) continue;
+                    any_held = true;
+                    order.resize(count);
+                    std::iota(order.begin(), order.end(), 0U);
+                    const float* row = warm.data() + static_cast<std::size_t>(b) * experts;
+                    std::partial_sort(order.begin(), order.begin() + held, order.end(),
+                                      [row](std::uint32_t a, std::uint32_t c) { return row[a] > row[c]; });
+                    double all = 0.0, hit = 0.0;
+                    for (std::uint32_t i = 0; i < held; ++i) hit += row[order[i]];
+                    for (std::uint32_t e = 0; e < count; ++e) all += row[e];
+                    covered += hit;
+                    counted += all;
+                }
+                const double warm_coverage = counted != 0.0 ? covered / counted : 0.0;
+                bool installed = false;
+                if (any_held && warm_coverage > 0.0) {
+                    installed = host.static_seats()
+                                    ? host.replan_static_seats_from_scores(warm, experts, held_by_bank)
+                                    : host.enable_static_seats_from_scores(warm, experts, held_by_bank);
+                }
+                if (installed) {
+                    for (auto* stream : expert_streams) {
+                        if (stream != nullptr) stream->refresh_host_static_mode();
+                    }
+                    host.set_seat_partition(true);
+                    for (std::uint32_t b = 0; b < banks; ++b) {
+                        std::vector<std::int32_t> complement;
+                        for (const auto expert : host.static_seat_experts(b)) {
+                            complement.push_back(static_cast<std::int32_t>(expert));
+                        }
+                        if (!complement.empty()) host.ensure(ExpertBankId{b}, complement, nullptr);
+                    }
+                    adaptive_profile_rows_ = std::move(warm);
+                    ninfer::note_expert_profile_runtime_seat(
+                        "adaptive://prompt-warm", total, now_ms, bucket, "profiled",
+                        warm_coverage, 0.0, warm_coverage);
+                    std::fprintf(stderr,
+                                 "[hot-set] prompt-warm prior applied: prefill=%llu samples, coverage=%.4f, phase=%s\n",
+                                 static_cast<unsigned long long>(prefill.total), warm_coverage,
+                                 selection.phase.c_str());
+                    std::fflush(stderr);
+                    ninfer::expert_route_prefill_reset();
+                    return true;
+                }
+            }
+            ninfer::expert_route_prefill_reset();
         }
     }
     const auto env_u64 = [](const char* name, std::uint64_t fallback) {

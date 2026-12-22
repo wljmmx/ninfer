@@ -11590,6 +11590,11 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 - **R1-1a**：state machine在decode `total/min_samples/cooldown` gate之后生成`next`，先计算**decode-only candidate_coverage/fallback统计**，再把prefill prior归一（per-layer sum；prior=min(6,0.5*(count/sum)*experts)）加入ranking；reset prefill counts。**明确 threshold-scoped**：q4native无seed在65536 decode samples前prior不会生效（precision auto-seed另算）；不宣称carryover/Turn1。`PLAN.md`已记录c1/lead review决议，R1-1b独立prompt-prior gate待做（不改decode route_samples/coverage/fallback），R1-2需新seam+fence，否则仅document/no-go；R2独立后续。
 - **compile CPU-only**：`build_task25_r10b.log` rc0，serve **12:26:55** sha **63C63EF9FAF765F6C0F2EBED8741D9AB07A124B265B84F6DAC66069BC231BA65**；未GPU（等GRANT）；无LMCache。PLAN `.temp/strata_t2/PLAN.md`；strata porting plan为strata-generic-audit提交未触碰。
 
+## 281. 2026-12-22 12:2x controller-wire：task25 R1-1b 独立 prompt-prior gate CPU实现（q4native/precision static；prior不改变decode stats；precision static host-leg prefill无ensure_split样本限制已文档）
+- **R1-1b**：在`apply_adaptive_hot_set_state_machine` decode threshold之前新增独立gate：若phase∈bootstrap/learning/fallback_dynamic 或 (profiled+auto-seed+generation1)，variant q4native/precision，prefill snapshot total>0且held>0、warm coverage>0→用现有static replan/enable seats安装`adaptive://prompt-warm`，失败保留旧placement并reset prefill；空/(过短)prefill不声称coverage。decode `route_samples`/min_samples/coverage/fallback统计不被prompt warm改变；note_runtime_seat传当前decode total。R1-1a threshold-scoped prior保留（达到65536后在ranking加prior）。
+- **precision host-leg prefill 0样本限制**：R1-0只在`ensure_split`（decode_step_==false）计prefill；precision static host-leg prefill若不走ensure_split则prefill.total=0，**R1-1b不触发、不声称覆盖/prefill prior**；R1-1b对q4native bootstrap（ensure_split路径）可用。后续若需precision prompt-warm，只允许独立有界chunk-level IDs copy实验，不在本次auto默认加入。
+- **compile CPU-only**：`build_task25_r11b2.log` rc0，serve **12:28:53** sha **A7D0CA109681EBED6EBE5E6B58A7685DD7AC8A10ED3B80D98714080C417616CF**；未GPU（等GRANT A/B）。R1-1b carryover有GPU数据前不宣称Turn1/性能。plans `.temp/strata_t2/PLAN.md`。
+
 ## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
 
 结论：RowReader 的持久行缓存（`src/models/common/text_arch/ple/row_reader.cpp`）默认就是审计说的
