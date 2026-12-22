@@ -74,7 +74,10 @@ int main() {
     check(!controller_wddm_governor_enabled(), "NINFER_WDDM_GOVERNOR=0 opts the governor out");
     set_env_value("NINFER_WDDM_GOVERNOR", nullptr);
     set_env_value("NINFER_CONTROLLER_RECIPE", "0");
-    check(!controller_wddm_governor_enabled(), "no recipe gate means no runtime governor");
+    // Task-18 made the WDDM governor universal for all supported variants; the recipe gate no
+    // longer gates it. Only the explicit NINFER_WDDM_GOVERNOR=0 opt-out (checked above) disables it.
+    check(controller_wddm_governor_enabled(),
+          "runtime WDDM governor stays enabled without the recipe gate");
     set_env_value("NINFER_CONTROLLER_RECIPE", "1");
 
     // Every supported lane count has a profile; arbitrary lane counts are refused.
