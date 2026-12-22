@@ -6,6 +6,7 @@
 #include "core/controller_recipe.h"
 #include "core/expert_route_adaptive.h"
 #include "core/lmcache_policy_state.h"
+#include "core/lmcache_probe.h"
 #include "serve/translate.h"
 #include "serve/request_validation.h"
 #include "ops/loop/loop_adapter.hpp"
@@ -1187,6 +1188,32 @@ bool GenerationService::attach_checkpoint_cache() {
     }
     ninfer::lmcache_policy_state_update(state);
     return false;
+  }
+  {
+    auto state = ninfer::lmcache_policy_state_get();
+    if (state.policy == "auto") {
+      int probe_ms = 250;
+      if (const char* text = std::getenv("NINFER_LMCACHE_PROBE_TIMEOUT_MS");
+          text != nullptr && *text != '\0') {
+        const int parsed = std::atoi(text);
+        if (parsed > 0) probe_ms = parsed;
+      }
+      std::string probe_error;
+      if (!ninfer::lmcache_tcp_probe(state.endpoint, probe_ms, probe_error)) {
+        state.available = false;
+        state.attached = false;
+        state.mode = "local";
+        state.last_error = probe_error;
+        state.selection_reason = "auto:unreachable";
+        ninfer::lmcache_policy_state_update(state);
+        checkpoint_cache_.reset();
+        std::fprintf(stderr,
+                     "[lmcache] auto probe failed (%s) within %d ms: staying local (%s)\n",
+                     state.endpoint.c_str(), probe_ms, probe_error.c_str());
+        std::fflush(stderr);
+        return false;
+      }
+    }
   }
 
     const ninfer::CacheGeometry geometry = cache_geometry();
