@@ -3165,6 +3165,15 @@ public:
     // that home run instead of a heat ranking. The plan is made in the constructor, before any
     // stream attaches, so the flag is read without the lock.
     [[nodiscard]] bool static_seats() const noexcept { return static_seats_; }
+    // Geometry feasibility decided before any preheat/seat plan: a static host-leg partition
+    // needs every non-pool expert to own a permanent host page. When the host tier cannot hold
+    // the whole complement (native 262k), the scene stays on dynamic window placement.
+    [[nodiscard]] bool static_host_leg_feasible() const noexcept {
+        return static_host_leg_feasible_;
+    }
+    void set_static_host_leg_feasible(bool feasible) noexcept {
+        static_host_leg_feasible_ = feasible;
+    }
     // P4.6b: arm / disarm the static-seat partition. It is decode-only: a prefill chunk releases the
     // reserved pages back to the ordinary dynamic window cache (used_dynamic_ = 0, no reserved-page
     // protection), and the first decode step arms it again. Arming keeps a mapping only when it is
@@ -3807,6 +3816,7 @@ private:
     // bump pointer stay where the fill left them, so the decode arm cannot drop the prefill's
     // core-expert pages (which would make the next request read the artifact again).
     bool prefill_full_resident_ = false;
+    bool static_host_leg_feasible_ = true;
     bool seat_preserve_ = false;
     std::array<std::uint32_t, kMaxClasses> seat_class_total_{};
     std::vector<std::uint32_t> seat_base_;

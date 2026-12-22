@@ -11458,3 +11458,13 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 `guard_32k.json`、`kvqsa_e2_262k_c1_{default,streamed0,stats}.{err,json}`、`kvqsa_e2_32k_default.{err,json}`、
 `gate24_e2_*.log`、`ppl_e2_*.log`。GPU 验证在 lead GRANT 下经 `bench_mutex.py` 外层 +
 `bench_guard.py --min-free-mb 12000 --start-min-free-mb 16000` 内层，一次一个 server。
+
+## 268. 2026-12-22 10:4x–10:5x controller-wire：task-18 native full 262k static host-leg 几何不可行 — generic feasibility gate，动态window placement（跳补集preheat/无pivot），CPU-only+compile
+- **native full 262k 失败证据（guard-killed before crash）**：`[experts] host tier slots=30855 banks=144`；preheat 144 banks complement rows合计 **56544**；pool seats 129×144=**18576**；total experts≈**75120**；pool+host capacity=18576+30855=**49431 < 75120**。即 exact static partition（pool seats ∪ host complement = all experts）物理不可能（需complement56544>host slots30855）；但 ggml family `NINFER_STATIC_PLACEMENT=1` 仍触发补集preheat（56544 rows装30855 slots→churn/启动RAM大降）和 host-leg pivot，`[pivot] bank=78 refused: tier holds364 experts but pool has129 seats`（preheat/动态window mapping≠精确complement）→ `every slot is in flight`。governor safe-floor已让pool16236不变（floor=current），不相关。
+- **修复（generic，非native特判）**：
+  1. `HostExpertResidency` 增 `static_host_leg_feasible_`（默认true）+ getter/setter。
+  2. `attach_expert_cache` residency构造后、stream attach/preheat/seat plan前计算：`required_complement=Σ(count-resident)`、`total=Σcount`、`pool_seats=Σresident`、`host_slots=routed_capacity()`；feasible=`required_complement<=host_slots && total<=pool_seats+host_slots`。不可行→`set_static_host_leg_feasible(false)`；如static_seats已规划则disable；日志 `[host] static host-leg infeasible: complement needs ... > host routed slots ... (total ... > pool ... + host ...); dynamic window placement (seat plan/pivot/preheat skipped)`。可行→日志feasible行。
+  3. preheat gate：`preload_mode && !feasible`→`[preheat] skipped ...`（不装56544 rows）；prefill-full dynamic reservoir也要求feasible。
+  4. `ExpertStream::host_leg_decode()` 增加 `static_host_leg_feasible() && static_seats()` 条件：不可行/无static seats不尝试pivot；q4native/precision static seats（profile/seed）与IQ3 feasible(scene: pool29054+host44674=all73728)保持原路径。
+  5. dynamic窗口 + QSA host tier + task18 dynamic-resident adaptive + governor safe-floor保留；不通过禁governor/静默no-op。
+- **compile**：`build_native_feas.log` rc0，serve 10:49:35 sha `5C9A7377C93FFB8F9D8F02283BE02CA487320DF0DC8EA73B07FAD501A69A99CB`（CPU-only未GPU验证；worktree仅本改动+docs）。**待GRANT**：native 262k C1 default snapshot+guard（期望log `static host-leg infeasible...`、`preheat skipped`、无pivot refusal、host_tiered1、governor enabled/safe floor、请求200；启动RAM应显著降低）；e2v5同；IQ3/static q4native/precision回归。未宣称native通过。

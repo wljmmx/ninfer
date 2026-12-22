@@ -4231,6 +4231,7 @@ bool ExpertStream::host_leg_decode(int columns) const noexcept {
     }
     if (!static_placement_ || host_leg_refused_ || split_.empty() || count_ == 0) { return false; }
     if (host_ == nullptr || host_->arena_device_base() == nullptr) { return false; }
+    if (!host_->static_host_leg_feasible() || !host_->static_seats()) { return false; }
     if (std::getenv("NINFER_SKIP_PLACEMENT") != nullptr) { return false; }
     const char* off = std::getenv("NINFER_HOST_LEG");
     return off == nullptr || off[0] != '0';

@@ -1442,6 +1442,50 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 .prefetch_bytes = grant_prefetch,
                 .second_chance_bytes = grant_second_chance},
             host_block);
+        // Generic static host-leg feasibility gate (task-18 follow-up). A permanent seat plan
+        // needs one host page per non-pool expert on every bank; when the host tier cannot hold
+        // the whole complement, preheating that complement churns the window and the first
+        // static pivot refuses (native 262k: complement 56544 rows > 30855 host slots). Decide
+        // once, before any preheat/seat plan/pivot, and stay on dynamic window placement with
+        // the task-18 dynamic-resident hot-set adapter instead.
+        {
+            std::uint64_t required_complement = 0;
+            std::uint64_t total_experts = 0;
+            std::uint64_t pool_seats = 0;
+            for (const auto& desc : descs) {
+                const std::uint64_t count = desc.entry.count;
+                const std::uint64_t resident = std::min<std::uint64_t>(desc.resident, count);
+                pool_seats += resident;
+                required_complement += count - resident;
+                total_experts += count;
+            }
+            const std::uint64_t host_slots = residency->routed_capacity();
+            const bool feasible = required_complement <= host_slots &&
+                                  total_experts <= pool_seats + host_slots;
+            residency->set_static_host_leg_feasible(feasible);
+            if (!feasible) {
+                if (residency->static_seats()) residency->disable_static_seats_runtime();
+                std::fprintf(stderr,
+                             "[host] static host-leg infeasible: complement needs %llu rows > "
+                             "host routed slots %llu (total %llu > pool %llu + host %llu); "
+                             "dynamic window placement (seat plan/pivot/preheat skipped)\n",
+                             static_cast<unsigned long long>(required_complement),
+                             static_cast<unsigned long long>(host_slots),
+                             static_cast<unsigned long long>(total_experts),
+                             static_cast<unsigned long long>(pool_seats),
+                             static_cast<unsigned long long>(host_slots));
+                std::fflush(stderr);
+            } else {
+                std::fprintf(stderr,
+                             "[host] static host-leg feasible: complement=%llu <= host_slots=%llu "
+                             "(total=%llu pool=%llu)\n",
+                             static_cast<unsigned long long>(required_complement),
+                             static_cast<unsigned long long>(host_slots),
+                             static_cast<unsigned long long>(total_experts),
+                             static_cast<unsigned long long>(pool_seats));
+                std::fflush(stderr);
+            }
+        }
         for (std::size_t i = 0; i < streams.size(); ++i) {
             streams[i]->attach_host(residency);
         }
@@ -1453,7 +1497,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         if (const char* prefill_full_env = std::getenv("NINFER_PREFILL_HOST_FULL");
             prefill_full_env != nullptr && *prefill_full_env != '\0' &&
             prefill_full_env[0] != '0' &&
-            std::getenv("NINFER_HOST_STATIC_SEATS") == nullptr) {
+            std::getenv("NINFER_HOST_STATIC_SEATS") == nullptr &&
+            residency->static_host_leg_feasible()) {
             std::uint64_t fitted = 0;
             const auto began = std::chrono::steady_clock::now();
             for (std::uint32_t b = 0; b < residency->bank_count(); ++b) {
@@ -1587,7 +1632,11 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // ring: fill every expert the Device does not keep, then close the tier so no later ensure
         // can evict one. This is the "装载期预热、之后不淘汰" shape - after it the per-layer read leg
         // is a lookup, and the tier's whole cost is paid once, here.
-        if (preload_mode) {
+        if (preload_mode && !residency->static_host_leg_feasible()) {
+            std::fprintf(stderr,
+                         "[preheat] skipped: static host-leg infeasible; dynamic window placement\n");
+            std::fflush(stderr);
+        } else if (preload_mode) {
             const auto fill_begin = Clock::now();
             std::uint64_t rows = 0, addressed = 0, filled_bytes = 0;
             std::vector<std::int32_t> complement;
