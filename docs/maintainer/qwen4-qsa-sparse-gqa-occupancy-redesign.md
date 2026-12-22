@@ -11622,6 +11622,11 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 - **默认安全**：实验性prompt-warm改为**默认OFF**（`NINFER_PROMPT_WARM=1`才enabled，0/unset off）直到cache-preserving修复经GPU重复A/B验证；最终再恢复controller auto/no-env（按user directive）。R1-1b不再默认启用净负行为。
 - **compile**：`build_task25_cachefix.log` rc0，serve **13:04:36** sha **E1B4634F0CB09C922AB8844C8C2EF721F18EAED48734FB3371F979D999CC542A**；未GPU。**待GRANT重测**：q4native4k C1 `NINFER_PROMPT_WARM=1` vs 0/unset×3：期望req1后applied、req2 cache hit/TTFT~0.09/wall~0.67、req3同grow收益、24-id/PPL；若cache仍失或内存/图recapture异常则R1-1b no-go。R1-2仍park。
 
+## 286. 2026-12-22 13:1x controller-wire：task25 **CLOSED NO-GO** — R1-1b cache已保住但idle transition阻塞req2 prepare~0.76s，2-turn净负，保持默认OFF；R2-1 idle-smoothed promotion无独立价值/前置未解，不单独推进
+- **R1-1b b50f2ced0 GPU结果（c1，3 repeats）**：on `NINFER_PROMPT_WARM=1` prompt-warm真实prompt在req#1后applied（prefill1288640, coverage0.9994）；req2 cache=4027 HIT（checkpoint恢复，上轮cache0已修好），state `adaptive://prompt-warm/gen2/sw1`；但req2 `TTFT 850/839/835ms, total1.5/1.4/1.4s, prepare768/759/750ms, engine-wall82.5ms` vs off `TTFT87.5/82.1/81.3ms, total.666/.657/.658s` → **多出的~0.76s是等待 idle transition（replan/ensure/repivot/recapture）完成，不是cache miss**；req3 grow_turn2 on61.8 vs off52.2 dec（+18.4%），wall.708 vs.767（−7.7%），但req2/req1代价抵消；2-turn净负。gates全PASS（q4native/precision/e2 24-id/PPL）。
+- **决策**：R1-1b **NO-GO（current carryover）**；`NINFER_PROMPT_WARM`保持**默认OFF**（仅显式=1实验A/B/debug），不恢复auto；最终no-env auto不适用于该no-go特性（不宣称启用）。cache-preserve修复保留但不启用。R1-2仍park。未 pursue async transition（risk）。
+- **R2-1评估**：R2-1 idle-smoothed promotion同样只能走现有idle transition（state machine replan/ensure + release graphs/repivot/recapture）；未解决idle transition阻塞/缓存/代价前，R2-1没有独立可测收益；且R1-1b net-negative说明idle replan成本主导。R2-1需以idle transition成本/延迟/缓存保留先解决为前提；当前不单独实现/不宣称价值。**task25 close as NO-GO**（R1-1b no-go; R2-1 not pursued, R2-2 deferred）。无GPU/LMCache；最终serve build E1B4634F… (13:04:36)。
+
 ## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
 
 结论：RowReader 的持久行缓存（`src/models/common/text_arch/ple/row_reader.cpp`）默认就是审计说的
