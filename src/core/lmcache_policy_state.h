@@ -22,6 +22,8 @@ struct LmcachePolicyState {
     std::string selection_reason = "not_probed";
     std::string last_error;
     std::string fallback = "local";
+    // Kept for schema compatibility: this records the effective PLE request after recipe
+    // defaults (same truth as tier_ple_effective=="on"), not the pre-recipe raw env sample.
     bool tier_ple_requested = false;
     std::string tier_ple_effective = "off"; // off | on | unsupported (L2 auto policy later)
     std::string tier_ple_basis = "unset";   // recipe | env | unset
