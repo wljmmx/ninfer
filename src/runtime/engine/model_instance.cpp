@@ -1460,10 +1460,27 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 total_experts += count;
             }
             const std::uint64_t host_slots = residency->routed_capacity();
-            const bool feasible = required_complement <= host_slots &&
+            const char* host_mode_env = std::getenv("NINFER_EXPERT_HOST_MODE");
+            const bool pageable_dynamic_scene =
+                host_mode_env != nullptr &&
+                std::strcmp(host_mode_env, "pageable") == 0 &&
+                std::getenv("NINFER_STATIC_PLACEMENT") == nullptr;
+            const bool feasible = !pageable_dynamic_scene &&
+                                  required_complement <= host_slots &&
                                   total_experts <= pool_seats + host_slots;
             residency->set_static_host_leg_feasible(feasible);
-            if (!feasible) {
+            if (pageable_dynamic_scene) {
+                if (residency->static_seats()) residency->disable_static_seats_runtime();
+                std::fprintf(stderr,
+                             "[host] static host-leg disabled: pageable dynamic host-window scene "
+                             "(complement=%llu host_slots=%llu total=%llu pool=%llu); no whole-block "
+                             "pin, seat plan/preheat/pivot skipped\n",
+                             static_cast<unsigned long long>(required_complement),
+                             static_cast<unsigned long long>(host_slots),
+                             static_cast<unsigned long long>(total_experts),
+                             static_cast<unsigned long long>(pool_seats));
+                std::fflush(stderr);
+            } else if (!feasible) {
                 if (residency->static_seats()) residency->disable_static_seats_runtime();
                 std::fprintf(stderr,
                              "[host] static host-leg infeasible: complement needs %llu rows > "
