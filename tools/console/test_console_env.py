@@ -74,6 +74,24 @@ if optin_profile.is_file():
     os.environ["NINFER_CONSOLE_TUNED"] = "0"
     assert mod.q4native_console_tuned_env(qmodel, 262144, 4) == {}
     os.environ.pop("NINFER_CONSOLE_TUNED", None)
+# Packaged releases place the profile beside the console (profiles/), not at the source-tree
+# .temp/qsa_stream path. Regression: the older lookup returned {} and silently skipped the preset.
+_saved_file = mod.__file__
+try:
+    with tempfile.TemporaryDirectory() as td:
+        pkg = Path(td) / "console"
+        pkg.mkdir()
+        (pkg / "lmcache_console.py").touch()
+        profile_dir = Path(td) / "profiles"
+        profile_dir.mkdir()
+        (profile_dir / "q4_expert_profile.bin").write_bytes(b"x")
+        mod.__file__ = str(pkg / "lmcache_console.py")
+        mod.gpu_free_mib = lambda: 23036.0
+        packaged = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
+        assert packaged, "packaged console must find profiles/q4_expert_profile.bin"
+        assert packaged["NINFER_EXPERT_PROFILE"] == str(profile_dir / "q4_expert_profile.bin")
+finally:
+    mod.__file__ = _saved_file
 # Long context must not silently rewrite the chosen precision artifact back to q4native.
 precision_model = Path(r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer")
 got, notes = mod.console_long_context_model(precision_model, 262144)

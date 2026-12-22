@@ -876,9 +876,15 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
         return {}
     if max_context < 131072 or max_concurrency != 4:
         return {}
-    profile = (Path(__file__).resolve().parents[2] / ".temp" / "qsa_stream" /
-               "q4_expert_profile.bin")
-    if not profile.is_file():
+    here = Path(__file__).resolve()
+    # Source checkout: <repo>/.temp/qsa_stream/q4_expert_profile.bin.
+    # Packaged release: <release>/profiles/q4_expert_profile.bin (the release manifest copies it
+    # there; the old source-tree-only lookup silently disabled the whole tuned preset).
+    profile = next((p for p in (
+        here.parents[2] / ".temp" / "qsa_stream" / "q4_expert_profile.bin",
+        here.parents[1] / "profiles" / "q4_expert_profile.bin",
+    ) if p.is_file()), None)
+    if profile is None:
         return {}
     env = {"NINFER_EXPERT_PROFILE": str(profile)}
     env.update(dict(_Q4NATIVE_C4_TUNED_ENV))
