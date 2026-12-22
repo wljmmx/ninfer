@@ -4324,6 +4324,7 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
     std::lock_guard<std::mutex> guard(g_pivot_mutex);
     auto& streams = pivot_streams();
     if (streams.empty() || cache_ == nullptr || host_ == nullptr) { return false; }
+    if (!host_->static_host_leg_feasible() || !host_->static_seats()) { return false; }
     const auto owner = static_cast<const void*>(cache_);
     if (pivot_state() == 2 && pivot_owner() == owner) { return true; }
     pivot_state() = 0;

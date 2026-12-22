@@ -3336,6 +3336,7 @@ public:
     // expert set in the pinned arena; when that fill was unavailable (or owns the mappings), the
     // state machine must stay on the dynamic bootstrap path instead of partially seating.
     [[nodiscard]] bool runtime_static_seats_supported() const noexcept {
+        if (!static_host_leg_feasible_) { return false; }
         const char* full = std::getenv("NINFER_PREFILL_HOST_FULL");
         if (full == nullptr || full[0] == '\0' || full[0] == '0') { return true; }
         if (prefill_full_resident_) { return false; }
@@ -3413,7 +3414,8 @@ public:
     bool enable_static_seats_from_scores(const std::vector<float>& rows, std::uint32_t experts,
                                          const std::vector<std::uint32_t>& held_by_bank) {
         std::unique_lock<std::mutex> guard(mutex_);
-        if (static_seats_ || rows.size() / std::max(1U, experts) < banks_.size() ||
+        if (!static_host_leg_feasible_ || static_seats_ ||
+            rows.size() / std::max(1U, experts) < banks_.size() ||
             held_by_bank.size() != banks_.size()) {
             return false;
         }
@@ -3551,6 +3553,7 @@ public:
     // new complement does not fit the host tier the caller needs false and falls back dynamic.
     bool replan_static_seats_from_scores(const std::vector<float>& rows, std::uint32_t experts,
                                          const std::vector<std::uint32_t>& held_by_bank) {
+        if (!static_host_leg_feasible_) return false;
         if (!static_seats_) return enable_static_seats_from_scores(rows, experts, held_by_bank);
         disable_static_seats_runtime();
         return enable_static_seats_from_scores(rows, experts, held_by_bank);

@@ -3936,13 +3936,19 @@ void apply_family_decode_defaults(EngineOptions& options,
         return;
     }
 
+    const auto fam_variant = ninfer::controller_recipe_variant_from_artifact(
+        artifact.filename().string());
+    const bool q4x_dynamic_scene =
+        ggml_expert_banks && family == models::Architecture::Qwen4Exp &&
+        (fam_variant == ninfer::ControllerRecipeVariant::Qwen4ExpE2 ||
+         fam_variant == ninfer::ControllerRecipeVariant::Qwen4ExpNative);
     // Static placement + mapped tier alias are the GGML/host-leg resident recipe (precision and
     // Flash-Next). A native e2 (per-expert q4_g64/q5_g64 objects) artifact must NOT pivot its
     // device pool at startup: its host tier is the complement (not a mapped staging arena), and
     // the first-start pivot preloads every pool expert from the artifact while every host slot is
     // held, which makes the first prefill fail with "every slot is in flight". Scope these two
     // defaults to ggml_expert_banks; carry the rest of the family defaults for both encodings.
-    if (ggml_expert_banks) {
+    if (ggml_expert_banks && !q4x_dynamic_scene) {
         set_env_default("NINFER_STATIC_PLACEMENT", "1");
         set_env_default("NINFER_TIER_ALIAS", "1");
     }
@@ -3955,8 +3961,16 @@ void apply_family_decode_defaults(EngineOptions& options,
         // prefill recipe that only the Qwen4-35B host-leg form should use. The legacy marker is
         // read by the seat partition and by the host tier's missing-seat fallback, both strictly
         // for this family; Qwen4-35B/q4native defaults and outcomes stay identical.
-        set_env_default("NINFER_HOST_FULL_PIN", "1");
-        set_env_default("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS", "1");
+        if (!q4x_dynamic_scene) {
+            set_env_default("NINFER_HOST_FULL_PIN", "1");
+            set_env_default("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS", "1");
+        } else {
+            // Native/e2v5 host complements exceed host slot capacity at long context: a
+            // whole-block pin would reserve ~29.7GiB for a partition that cannot be static.
+            // Use the same-grant pageable block and dynamic window placement (QSA host tier is
+            // independent of static placement; task-17/task-18 proven).
+            set_env_default("NINFER_EXPERT_HOST_MODE", "pageable");
+        }
         // Audit 247 (4K prefill, Flash-Next, final2 exe): the per-layer ensure_split host span is
         // mostly work that does not change a decision.
         //  - NINFER_ENSURE_SKIP_RESID: the 40500-route x 3-run residency STATISTICS loop (only the

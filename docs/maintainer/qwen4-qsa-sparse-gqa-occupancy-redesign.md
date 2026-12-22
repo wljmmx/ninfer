@@ -11340,7 +11340,7 @@ applied（没有 queued 介入）：
 - **结果**：`guard_task18_e2v5_262k_hc4096.json` returncode1 **killed=true**, reason `free 10801 MiB < kill floor 12000 MiB`, **min_free=10272.8 MiB**, elapsed10.6s；wrapper rc=124；启动阶段杀，无请求结果（`task18_e2v5_262k_c1_hc4096.err` 末尾 budget/pinned split阶段）。guard后无ninfer、GPU735MiB、RAM恢复54.8GB。按lead规则**停止后续GPU测试**：未跑 native 262k、q4native/precision floor regression、24-id/PPL、LMCache、c1 T2。
 - 结论：e2v5 262k 在host-context-mib4096下启动仍掉~44GB RAM（可能expert host arena/pinned预算导致），未到pivot/请求阶段；不是HTTP500代码失败，但当前24GB/54GB主机+12GB guard安全边界下无法验证，需更小host expert arena/预算策略或更大内存窗口；native同理未测。IQ3 PASS结论保持；docs更新，release未动。
 
-## 268. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
+## 269. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
 
 **状态**：代码 `4a8965d4a`（仅 `src/runtime/engine/model_instance.cpp` 4 hunks，已在 HEAD）；本节是其验证。
 GPU 本轮 GRANT：bench_mutex 外层 + bench_guard 内层（min-free 12000 / start-min 16000），一次一个 server，
@@ -11350,7 +11350,24 @@ GPU 本轮 GRANT：bench_mutex 外层 + bench_guard 内层（min-free 12000 / st
 shrink 与 static-seat geometry 冲突（`adaptive_pool_floor_mib()` 仅 precision 有效），不是本 host tier；已由
 controller-wire `24c725aea` 修（§265），IQ3 Qwen4Exp 复测待其完成。
 
-### (1) 改动（4a8965d4a，默认只影响 per-expert 的长上下文场景）
+### (0) 归因更正（CPU-only 复核，2026-12-22）
+
+- Qwen4Exp 三件（`Q4X-IQ3` / `Q4X-e2v5` / `Q4X-native`）**不是 `per_expert_objects`**：只有 Q4-35B
+  `Q4-e2` 的日志打印 `[defaults] ... per-expert native experts (e2); resident-expert family defaults skipped`；
+  Qwen4Exp 三件打印的是 generic `family=... static placement + mapped host tier ...` 行并有 `[pivot]` 输出。
+- 所以 Qwen4Exp 三件走 generic family defaults：`NINFER_STATIC_PLACEMENT=1`、`NINFER_TIER_ALIAS=1`、
+  `NINFER_HOST_FULL_PIN=1`、`NINFER_QWEN4EXP_LEGACY_STATIC_SEATS=1`；而 QSA streamed 在 max_context≥128k 由
+  controller auto **本来就默认开启**（`qsa_streamed_enabled(auto, ctx)`）。task-16 的“Q4X e2v5/native 默认
+  `QSA_STREAMED=0`（per-expert）”是误归因。
+- 因此 `4a8965d4a`（删除 per-expert 的 `NINFER_QSA_STREAMED=0` + 让 per-expert 调 QSA helper）**只影响
+  Q4-35B e2**，不改变 Qwen4Exp 三件的默认；它们的 262k `host_tiered=1` / free=0 现象不是该 commit 带来。
+- native 262k 的 static 几何不可行（host slots 30855 < complement 56544 等）由 controller-wire 的 generic
+  feasibility gate（`e126e2cfe`，§268）转 dynamic window placement；该 gate 还必须同时禁用 startup pivot 与
+  `ExpertStream::static_placement_` 的残余 static 分支（`program_impl.cpp:589` / `prefill.cpp:755` 的
+  `pivot_experts_for_decode()` 无 feasible 检查；`static_placement_` 仍是构造期 env 值）——已报
+  controller-wire。QSA defaults 与 static placement 无依赖（QSA state/ops/execution 不读这些 env）。
+
+### (1) 改动（4a8965d4a，默认只影响 Q4-35B e2 的长上下文场景；Qwen4Exp 三件非 per_expert_objects）
 
 - 把原 `apply_family_decode_defaults` 的 streamed-QSA 自动 profile 整段抽成
   `apply_qsa_streamed_profile_defaults(EngineOptions&)`：`NINFER_QSA_VISIBLE_TOKENS`(>262k)、
@@ -11433,8 +11450,8 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 | Q4 precision | 否 | streamed（既有） | 1 / 1360 MiB（C1，slots32768，free_after 0.0） | task-16 `mx_qwen4_precision_262k_single.err` |
 | Q4 e2 | **是** | **streamed（本次）** | 1 / 1360 MiB（C1，slots32768，free 2107.2） | 本节 (2)-(6) |
 | Q4X IQ3 full | 否 | streamed（同修前） | 1 / 1632 MiB（C1） | 初次 500 是 task-18 governor shrink 冲突（§265 修 24c725aea）；controller-wire §266 guarded retest **PASS**：ready78.4s，dt7.28s，free_after 58.0，`expert_pool cannot shrink further ... floor=16208`，error null（min_free 12343.4 MiB）|
-| Q4X e2 v5 | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，slots32768，free 0.0，pageable） | 初测(09:05 build = 4a8965+e115，无通用 governor) ready132.9s，TTFT48.0s，error null；24c725aea build 的 guarded 尝试只到启动阶段 guard-kill（§266/267：min_free 11478.5 / 10272.8 < 12000，未到请求）→ **当前未通过/未验证** |
-| Q4X native full | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，free_after 0.0） | c1-decode T2 **guard-kill @15.6s**（min_free 11860<12000，warmup 期）；`[qsa-stream] layers=12 ... host_tiered=1 host_total_mib=1632.0 streamed_device_mib=950.2 free_after_mib=0.0`；`[pivot] bank=78 refused: the tier holds 364 experts but the pool has 129 seats`（governor 受 24c725aea floor 保护未 shrink；未到 listening）→ **未通过** |
+| Q4X e2 v5 | 否* | streamed（≥128k auto，既有默认，不是 4a8965d4a 带来） | 1 / 1632 MiB（C1，slots32768，free 0.0，pageable） | 初测(09:05 build = 4a8965+e115，无通用 governor) ready132.9s，TTFT48.0s，error null；24c725aea build 的 guarded 尝试只到启动阶段 guard-kill（§266/267：min_free 11478.5 / 10272.8 < 12000，未到请求）→ **当前未通过/未验证** |
+| Q4X native full | 否* | streamed（≥128k auto，既有默认，不是 4a8965d4a 带来） | 1 / 1632 MiB（C1，free_after 0.0） | c1-decode T2 **guard-kill @15.6s**（min_free 11860<12000，warmup 期）；`[qsa-stream] layers=12 ... host_tiered=1 host_total_mib=1632.0 streamed_device_mib=950.2 free_after_mib=0.0`；`[pivot] bank=78 refused: the tier holds 364 experts but the pool has 129 seats`（governor 受 24c725aea floor 保护未 shrink；未到 listening）→ **未通过**（*非 per_expert_objects；走 generic family defaults，见 (0)） |
 
 边界/待办：
 - **e2 C1 默认 `n_slots=32768` 对“真 262k prompt”未验**：q4native 的 262k recipe 用 slots=65536；C1
@@ -11468,3 +11485,12 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
   4. `ExpertStream::host_leg_decode()` 增加 `static_host_leg_feasible() && static_seats()` 条件：不可行/无static seats不尝试pivot；q4native/precision static seats（profile/seed）与IQ3 feasible(scene: pool29054+host44674=all73728)保持原路径。
   5. dynamic窗口 + QSA host tier + task18 dynamic-resident adaptive + governor safe-floor保留；不通过禁governor/静默no-op。
 - **compile**：`build_native_feas.log` rc0，serve 10:49:35 sha `5C9A7377C93FFB8F9D8F02283BE02CA487320DF0DC8EA73B07FAD501A69A99CB`（CPU-only未GPU验证；worktree仅本改动+docs）。**待GRANT**：native 262k C1 default snapshot+guard（期望log `static host-leg infeasible...`、`preheat skipped`、无pivot refusal、host_tiered1、governor enabled/safe floor、请求200；启动RAM应显著降低）；e2v5同；IQ3/static q4native/precision回归。未宣称native通过。
+
+## 269. 2026-12-22 10:5x controller-wire：native feasibility 补全 — 提前 pageable/去static placement for native/e2v5 + pivot_partition gate + static API拒绝；修正实际计数
+- c1/c8kv review：e126 gate漏 startup pivot（`pivot_partition`只查env static placement）、static_placement残留、以及**最大风险NINFER_HOST_FULL_PIN=1 whole-block pinned29695MiB**（preheat在engine ready前已完成；guard在ready后warmup杀，跳preheat不足）。实际日志计数（修正§268）：total **73728**、pool resident **17184**、complement **56544**、host slots **30855**、pool+host capacity **48039**；129是bank78单bank seats非×144。c8kv确认Q4X三件均非per_expert_objects（native/e2v5走ggml defaults），QSA host tier不依赖static placement。
+- **补丁**：
+  1. `pivot_partition` 开头增加 `!host_->static_host_leg_feasible() || !host_->static_seats() → return false`（堵住 program_impl startup / prefill end pivot leak）。
+  2. `apply_family_decode_defaults` 识别 `Qwen4ExpE2/Qwen4ExpNative` 为 `q4x_dynamic_scene`：**不设** `NINFER_STATIC_PLACEMENT=1`/`NINFER_TIER_ALIAS=1`/`NINFER_HOST_FULL_PIN=1`/`NINFER_QWEN4EXP_LEGACY_STATIC_SEATS=1`；改设 `set_env_default("NINFER_EXPERT_HOST_MODE","pageable")`（同grant pageable block，不再whole-block pin29.7GB；ExpertStream构造期 `static_placement_` 即false，无static_set/fixed语义残留）。IQ3 precision仍走static/full pin可行路径；q4native/precision不变。
+  3. `enable_static_seats_from_scores`/`replan_static_seats_from_scores`/`runtime_static_seats_supported` 加 `static_host_leg_feasible()`拒绝兜底。
+  4. 之前 e126 的 generic feasibility gate/preheat skip/host_leg_decode gate保留。
+- **compile**：`build_native_feas2.log` rc0，serve **10:52:43** sha `8C720398D9CE909B38F942D6433D874343B3D4F9CB15E1919E00673DAC4A764F`；CPU-only，未GPU验证。**下一步**：snapshot新serve→bench_mutex outer+guard inner min12000/start16000 native262k C1 default（期望无whole pin/`arena block taken kind=pageable`或host mode pageable、`static host-leg infeasible`、`preheat skipped`、无pivot refusal、host_tiered1、governor floor=current、请求200/min_free安全）；若guard杀立即停。e2v5同；IQ3/static回归。
