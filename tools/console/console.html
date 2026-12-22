@@ -219,7 +219,7 @@ th.c,td.c{text-align:center}
   </div>
   <div class="grow"></div>
   <span class="pill" id="fleetState"><span class="dot"></span>— 运行 / — 启动中</span>
-  <span class="pill">LMCache 0.9.9 · tcp://127.0.0.1:6555 · WSL</span>
+  <span class="pill" title="版本未由指标上报；端点来自 LMCache 控制台契约">LMCache · tcp://127.0.0.1:6555 · WSL</span>
   <span class="pill" id="clock">—</span>
 </header>
 
@@ -229,13 +229,6 @@ th.c,td.c{text-align:center}
   <span class="k" id="srcDetail">解码 / prefill / TTFT 走引擎 /monitor（同源代理），断线 gap 分段不插值</span>
   <span class="grow"></span>
   <span class="k" id="srcGap">—</span>
-</div>
-
-<div class="plan-strip">
-  <span>当前阶段</span><b id="planStage">第 3 层 · 调优 / 控制器判据接线</b>
-  <span>当前项</span><b>并发 → 冻结 → 预取回退 → 预算 → warm_mirror → 图层</b>
-  <span class="grow"></span>
-  <span>门禁 <b>双通过</b> · 默认 930 MiB <b>4801 2.052284 / 7.785666</b> · 冻结 12 GiB <b>4801 2.049253 / 7.762104</b>（逐位）</span>
 </div>
 
 <!-- ================= 总控大屏 ================= -->
@@ -310,7 +303,7 @@ th.c,td.c{text-align:center}
         <thead><tr><th></th><th>实例 / 档位</th><th>状态</th><th class="n">decode</th><th class="n">TTFT p99</th><th class="n">覆盖</th><th class="n">capt</th><th>趋势</th></tr></thead>
         <tbody id="fleetRows"></tbody>
       </table>
-      <div class="note">已停档不占显存，仅作跨档对比与冷备。</div>
+      <div class="note">覆盖 / capt_ready 引擎未上报，此处显示「—」；点击行进入实例大屏。</div>
     </div>
   </div>
 
@@ -330,7 +323,7 @@ th.c,td.c{text-align:center}
       <div class="row"><span>miss / token</span><b id="f-miss">—</b></div>
       <div class="row"><span>表发布</span><b id="f-pub">—</b></div>
       <div class="row"><span>预取</span><b id="f-gate">—</b></div>
-      <div class="note">S 固定 8（实测 16/32 槽 −1.7%/−5.7%）；表发布 48→16 B/步。</div>
+      <div class="note">这些旧放置/预取指标当前 /monitor 不发布，读数保持「引擎未上报」；历史 demo 数字不能当作运行读数。</div>
     </div>
     <div class="card">
       <h3>三覆盖指标 <span class="r" title="static=表静态率；no_miss=无缺失步窗口占比；capt_ready=层捕获就绪率">能不能开图看这里</span></h3>
@@ -340,7 +333,7 @@ th.c,td.c{text-align:center}
         <div class="g"><div class="n" id="f-cap">—</div><div class="l">capt_ready</div></div>
       </div>
       <div class="row" style="margin-top:8px"><span>缺口归因</span><b id="f-fail">—</b></div>
-      <div class="note">缺口全部来自表发布+字节上传（fail_unaddr=0）；冻结可达 100%。锚点：12 GiB 36.0% / 16 GiB 70.8%。</div>
+      <div class="note">表静态率 / 无缺失步 / capt_ready / 缺口归因当前引擎未上报，卡片保持「引擎未上报」。</div>
     </div>
     <div class="card">
       <h3>告警</h3>
@@ -495,7 +488,7 @@ th.c,td.c{text-align:center}
     <label>KV 类型<select id="lKv"><option>bf16</option><option>int8</option><option>fp8</option><option>nvfp4</option><option>k8v4</option><option>rk8v4</option><option>rk4v4</option><option>rk4v4-e8</option><option>rk2v4-e8</option><option>rk4v2-e8</option></select></label>
   </div>
   <details><summary class="sub">额外参数（可选）</summary><div class="opts" id="lOpts"></div></details>
-  <details id="lHotSetDetails"><summary class="sub">Hot-set 启动 env / 策略（重启生效；后端没有运行时热集 API）</summary>
+  <details id="lHotSetDetails"><summary class="sub">Hot-set 启动 env / 策略（重启生效；运行期热集控件见上方卡片）</summary>
     <div class="lgrid">
       <label>Adaptive hot-set
         <select id="lHsAdaptive">
@@ -544,6 +537,7 @@ th.c,td.c{text-align:center}
   <div class="lrow"><label style="flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:12.5px"><input type="checkbox" id="lLmcache"> 接入 LMCache<span id="lLmcacheCost" style="color:#e0a030;font-size:11px"></span></label>
     <button id="lStart" class="primary">启动</button><button id="lStop">停止</button><span class="sub" id="lState">—</span></div>
   <pre id="lLog" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
+  <div class="note">日志提示：[vision] host-resident 是权重主机常驻；首图上传的 [vision-reclaim] … no shrink / shrink … upload allowed 是显存保护（非错误）；[graph] disabled: speculative decoding … 是 MTP/DFlash2 draft eager 的引擎决定——控制台从不自动加 --no-cuda-graph。task64 的 vision-span 复用禁用见实例页。</div>
 </div>
 </section>
 
@@ -579,7 +573,8 @@ th.c,td.c{text-align:center}
 
     <div class="card"><h3>TTFT / KV</h3><div class="metric" id="i-ttft">—<small>ms</small></div>
       <div class="row"><span>p50 / p99</span><b id="i-ttft2">—</b></div>
-      <div class="row"><span>前缀命中</span><b id="i-kvh">—</b></div>
+      <div class="row"><span title="reused_prompt_tokens / prompt_tokens（引擎自报）">前缀命中</span><b id="i-kvh">—</b></div>
+      <div class="note">视觉前缀：image-span checkpoint 复用当前<b>禁用</b>（仅图像前文本前缀可复用）；图像/第二张图 cache0 冷预填。</div>
       <svg class="spark" id="sp-ittft"></svg></div>
   </div>
 
@@ -644,12 +639,12 @@ th.c,td.c{text-align:center}
     <div class="card">
       <h3>生效策略 <span class="r">由控制器模式决定</span></h3>
       <div class="row"><span>模式</span><b id="p-mode">—</b></div>
-      <div class="row"><span>并发 C / lanes</span><b id="p-conc">—</b></div>
-      <div class="row"><span>放置</span><b>route · 环 S=8 · epoch 64</b></div>
+      <div class="row"><span>并发 C</span><b id="p-conc">—</b></div>
+      <div class="row"><span>放置</span><b>引擎未发布</b></div>
       <div class="row"><span>冻结</span><b id="p-freeze">—</b></div>
       <div class="row"><span>预取</span><b id="p-pf">—</b></div>
-      <div class="row"><span>图层</span><b id="p-graph">—</b></div>
-      <div class="row"><span>路径</span><b>host_direct 开 · static_fast 备</b></div>
+      <div class="row"><span>CUDA Graph</span><b id="p-graph">—</b></div>
+      <div class="row"><span>路径</span><b>引擎未发布</b></div>
       <div class="row"><span>二级缓存 C / 温区 S</span><b id="p-sc">—</b></div>
       <div class="note">环境变量只是初值；运行期策略唯一拥有者是控制器，控制台只选模式、看读数。</div>
     </div>
@@ -668,8 +663,8 @@ th.c,td.c{text-align:center}
       <div class="row"><span>并发</span><b id="d-conc" style="font-size:11px">—</b></div>
       <div class="row"><span>冻结</span><b id="d-freeze" style="font-size:11px">—</b></div>
       <div class="row"><span>预取</span><b id="d-pf" style="font-size:11px">—</b></div>
-      <div class="row"><span>图层</span><b id="d-graph" style="font-size:11px">—</b></div>
-      <div class="row"><span>SLO 准入</span><b>阈值模式 · 默认 0 不拒绝</b></div>
+      <div class="row"><span>CUDA Graph</span><b id="d-graph" style="font-size:11px">—</b></div>
+      <div class="row"><span>SLO 准入</span><b>引擎未发布</b></div>
       <div class="feed" id="d-feed" style="max-height:120px" aria-live="polite"></div>
     </div>
   </div>
@@ -689,7 +684,7 @@ th.c,td.c{text-align:center}
       </tr></thead>
       <tbody id="reqRows"></tbody>
     </table>
-    <div class="note">decode 批内 KV 分行已通；prefill 仍串行（advance_prefill 单请求，固定开销 ≈0.9–1.2 s/请求）。车道数随控制器并发决策；点击行看生命周期分解。观测不含 prompt 与输出文本。</div>
+    <div class="note">请求表只展示引擎已上报字段（Phase / ID / Context / Speed / TTFT / Gen / 复用 / Trace）；缺失量为「—」，没有本地演示值。观测不含 prompt 与输出文本；延迟/调度以引擎自报为准。</div>
   </div>
 
   <div class="card" style="margin-top:12px">
@@ -1033,6 +1028,12 @@ function lastCompletedText(events){
     ' · decode active ' + fmtRateNumber(dec, 1) + ' tok/s' +
     ' · prompt ' + int(Number(d.prompt_tokens)) + ' → output ' + int(ct) + ' tok' +
     ' · TTFT ' + ttft + ' · total ' + total;
+}
+/* /monitor/info.configuration publishes engine.cuda_graph (boolean). The console never adds
+   --no-cuda-graph itself; this is the engine's own startup/config value. */
+function engineCudaGraphFromInfo(){
+  const c = (ENGINE.info && ENGINE.info.configuration) || {};
+  return (typeof c['engine.cuda_graph'] === 'boolean') ? c['engine.cuda_graph'] : null;
 }
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
@@ -2013,7 +2014,7 @@ function renderFleetLive(){
   $('c-feed').innerHTML = feedHtml(5);
 
   const q = inst ? inst.ttftBins : null;
-  const p50 = q && q.count ? binsQuantile(q, 0.5) : null;
+  const p99 = q && q.count ? binsQuantile(q, 0.99) : null;
   $('fleetRows').innerHTML = inst ? (function(){
     const arr = inst.series.decode, n = Math.min(30, arr.length);
     const base = Math.max(1, ...arr.map(x => x[0] || 0)) || 1;
@@ -2027,7 +2028,7 @@ function renderFleetLive(){
       + '<td>' + inst.id + '<br><span class="sub">' + (ENGINE.model || '') + ' · :' + ENGINE.port + ' · 在线</span></td>'
       + '<td><span class="tag eng">引擎</span></td>'
       + '<td class="n">' + fmtNum(latest(inst, 'decode'), 1) + '</td>'
-      + '<td class="n">' + (p50 == null ? '—' : fmtMs(p50)) + '</td>'
+      + '<td class="n">' + (p99 == null ? '—' : fmtMs(p99)) + '</td>'
       + '<td class="n">—</td><td class="n">—</td>'
       + '<td><svg width="84" height="26" viewBox="0 0 84 26"><polyline fill="none" stroke="#3fb950" stroke-width="1.5" points="' + pts + '"/></svg></td>'
       + '</tr>';
@@ -2119,13 +2120,14 @@ function renderInstanceLive(){
   $('p-conc').textContent = 'C=' + fmtInt(m.max_concurrency) + '（/monitor/info 启动配置）';
   $('p-freeze').textContent = freezeText(ctl);
   $('p-pf').innerHTML = NOT_PUBLISHED;
-  $('p-graph').textContent = '启动配置未在 /monitor 发布';
+  const graphCfg = engineCudaGraphFromInfo();
+  $('p-graph').textContent = graphCfg == null ? '未发布' : (graphCfg ? '开' : '关') + '（engine.cuda_graph）';
   $('p-sc').innerHTML = NOT_PUBLISHED;
 
   $('d-conc').textContent = '判据只在 [ctl] 日志（引擎未发布）';
   $('d-freeze').textContent = ctl ? freezeText(ctl) : '引擎未发布';
   $('d-pf').textContent = '判据只在 [ctl] 日志（引擎未发布）';
-  $('d-graph').textContent = '构造期决策：/monitor 未发布';
+  $('d-graph').textContent = graphCfg == null ? '未发布' : ('engine.cuda_graph=' + (graphCfg ? 'on' : 'off'));
   $('d-feed').innerHTML = feedHtml(4);
 
   $('wband').innerHTML = '';
@@ -2915,7 +2917,7 @@ function tick(){
 }
 window.addEventListener('beforeunload', saveState);
 document.querySelectorAll('.segbtn').forEach(el => el.classList.toggle('on', el.getAttribute('data-m') === ctlMode));
-$('ft-left').textContent = '1s 采样 · 缓冲 ' + (HIST/60) + ' min · 带 = 采样 min–max · 断档分段显示';
+$('ft-left').textContent = '1s 采样 · 缓冲 ' + (HIST/60) + ' min · 带 = 1s min–max · 30s wall avg 主口径 · 断档分段显示';
 view('fleet');
 markDemoCards();
 renderSrcBar();
@@ -2964,7 +2966,7 @@ $('clock').textContent = new Date().toLocaleTimeString();
     } catch (e) {}
   }
   const LOPTS = [
-    {g:'推测解码', items:[['--spec','推测后端','enum',['none','mtp','dflash','dflash2'],'mtp'],['--draft-tokens','草稿窗口1..15（27B 稠密与 35B MoE 实测均 7 最优）','int',[1,15],7],['--proposal-head','提案头（full=全量/optimized=Q4 草稿头）','enum',['full','optimized'],'full']]},
+    {g:'推测解码', items:[['--spec','推测后端','enum',['none','mtp','dflash','dflash2'],'mtp'],['--draft-tokens','草稿窗口 1..15（默认 7；旧 q4native 262k/C4 调优预设且未显式指定时，DFlash2 自动补 k12；显式值原样传递）','int',[1,15],7],['--proposal-head','提案头（full=全量/optimized=Q4 草稿头）','enum',['full','optimized'],'full']]},
     {g:'执行与排队', items:[['--no-cuda-graph','关闭图','flag'],['--max-pending-requests','排队容量','int',[1,64],16],['--controller-mode','控制器','enum',['auto','stable','performance'],'auto']]},
     {g:'KV 与上下文', items:[['--kv-capacity','KV 容量(N/auto)','text','auto'],['--no-prefix-reuse','关闭前缀复用','flag'],['--host-context-mib','Host 上下文 MiB','int',[0,1048576],0],['--kv-residency-slack-mib','显存预留余量(MiB|auto)','text','auto'],['--kv-evict','驱逐契约','enum',['off','on','auto'],'auto'],['--wddm-evictable-budget','WDDM 可驱逐预算','flag']]},
     {g:'生成默认值', items:[['--no-thinking','关闭思考','flag'],['--preserve-thinking','保留思考','flag'],['--default-max-tokens','输出上限','int',[1,1048576],8192],['--temperature','温度','text','0.6'],['--top-p','top-p','text','0.95'],['--greedy','argmax','flag']]},
@@ -3082,9 +3084,12 @@ $('clock').textContent = new Date().toLocaleTimeString();
     L('lMsg').textContent = r.ok?'已停止':('失败：'+r.error); L('lStop').disabled=false; };
   async function tickLaunch(){
     try{ const s=await (await fetch('/api/launch/status.json')).json();
-      L('lState').textContent = s.running
+      const runText = s.running
         ? ((s.external || s.managed === false) ? '运行中（外部启动）' : ('运行中 pid '+s.pid))
         : (s.exit_code!=null?('已退出('+s.exit_code+')'):'未启动');
+      L('lState').textContent = runText;
+      // Heading must not still read 未启动 when the page reloaded against a live engine / external start.
+      if (!launching && s.running){ L('lMsg').textContent = runText; }
       L('lStart').disabled=launching; L('lStart').textContent=s.running?'重启':'启动';
       // Stopping belongs to whoever owns the process: an externally started engine is reported, not
       // killed from here.

@@ -12088,3 +12088,51 @@ active prefill=**607.2 tok/s**, active decode=**123.3 tok/s**（与 service wall
   当前 HTML 只展示 `request_completed`，不把 cancelled 算作 completed；无事件时显示 “—（尚无 request_completed 事件）”。
 - `console_rate_live_test.py` 的 30 s window 在 24.5 s 时点已有 `decode_tps/prefill_tps`（按 API 80% 覆盖规则）；若要 30.0 s 满窗值需等满 30 s。
 - release-final 未改 `lmcache_console.py`（stability-ttft 负责）；task62 docs 的 field-semantics 与实现一致。
+
+## 313. 2026-12-23 00:xx release-final/console：task63 publish-gate 全 HTML 控制台审计 — 修正陈旧文案/字段，live fleet+instance DOM/screenshot 证据
+
+范围：`console.html` / `README.md` / launch 帮助 / log hint 全量审计，不改 runtime。基线 `dc27bbf12`；
+最新 C++ snapshot `4736af0b`（task58/60/64 final validation，serve sha `4736af0bd91b2d1672d8d9a1c901e4b03e5bfaea533abc7f3626e1423377a10e`）。
+完整逐卡清单/证据/限制见 **`docs/maintainer/console-audit-2026-12-22.md`**，这里记关键结论。
+
+### 修复（copy/UI 仅）
+
+1. 删除 header 旧 `plan-strip`（`第 3 层 · 调优/控制器判据接线`、930 MiB 4801 … 旧门禁数字；不是 live 数据），
+   取掉静态 `LMCache 0.9.9` 版本声明（指标不发布版本）。
+2. launch 摘要 `后端没有运行时热集 API` → `运行期热集控件见上方卡片`；`--draft-tokens` 帮助旧“27B/35B 均 7 最优”
+   → 默认 7，旧 q4native 262k/C4 调优预设下 DFlash2 未显式指定时补 k12，显式 1..15 原样传递。
+3. `CUDA Graph`：state/controller 两处旧“未发布”占位错（`/monitor/info.configuration` 已发布 `engine.cuda_graph`），
+   新增 `engineCudaGraphFromInfo()` 读 boolean；label 由“图层”改 CUDA Graph。live：`p-graph=关（engine.cuda_graph）`，
+   `d-graph=engine.cuda_graph=off`；launch argv **无 `--no-cuda-graph`**；MTP `[graph] disabled: speculative decoding ... runs the draft path eagerly`。
+4. fleet 矩阵 `TTFT p99` 旧代码实际算/显示 p50 → 改真 p99（`binsQuantile(q,0.99)`）；覆盖/capt 列说明为未上报。
+5. instance `生效策略` 的静态旧值 `route · 环 S=8 · epoch 64`、`host_direct 开 · static_fast 备`、`SLO 准入 阈值模式…`
+   改 `引擎未发布`；`并发 C / lanes` 改 `并发 C`（只发布 C）。
+6. legacy demo notes（`S 固定8…`、`12 GiB 36%…` 等）改成“当前 /monitor 不发布，显示引擎未上报”，
+   不再把历史 demo 数值当实时；请求表 note 也改为只展示已上报字段。
+7. README 去掉“Flash-Next/e2 无 hot_set API / 返回 400”错误声明（`apply_hot_set_control` 服务 generation engine，
+   400 是校验错误；是否 adaptive seats 由 `recipe.hot_set` 报告）；新增 graph/vision/MTP/reclaim/vision-span/near-tier 当前行为小节。
+8. task64 vision 限制加在 TTFT/KV 卡：`视觉前缀：image-span checkpoint 复用当前禁用（仅图像前文本前缀可复用）；图像/第二张图 cache0 冷预填`；
+   当前 console/README 无“full vision prefix cache”吹法。
+9. `tickLaunch`：页面重载/外部启动时 lMsg 原来一直 `未启动`（只 lState 更新），现 running 时同步 `运行中 pid N`/`运行中（外部启动）`；
+ 直测 `lMsg=lState=运行中 pid 33416`。JS footer 重置旧 `带 = 采样 min–max` 改 `1s min–max · 30s wall avg 主口径`。
+10. console auto-spec 用户日志旧写 `q4native 128k+/native e2/precision`，实际 condition 排除 q4native → 改
+    `non-q4native: precision / native e2 / Qwen4Exp`（不改 policy）。
+
+### live 验证（q4native maxctx8192 C1 fp8, `--vision --spec mtp --draft-tokens 2 --no-thinking`，bench_mutex+guard floor8000）
+
+- guard: `guard_launch min_free=21593.9 killed=False 22.0s`、`guard_screenshot4 min_free=21495.6 killed=False 47.6s`。
+- 请求：text `OK` 0.44s；image1 `white` 1.231s；image2 `white` 0.131s；image 两次 prompt1216、reused=0、computed_prefill1216（task64 cache0）。
+- logs：`[vision] host-resident weights ... device upload deferred` → `[vision-reclaim] free=695.5 ... shrink 17692→16668` → `upload allowed (pool16672)` → `promoted host-resident weights ... 333 objects`；`[graph] disabled: speculative decoding (mtp) runs the draft path eagerly`；`[mtp]` 正常。
+  no-shrink 分支为同 log 站点（task58/60 evidence）；这次 live 走了 shrink。
+- live DOM/screenshot：`.temp/task63/console_fleet.png` / `console_instance.png` + `console_*_live_dom.html`（Chrome headless，CDP `view('inst')`；
+ 等 30s rate 窗口填满）；`f-last-req=最近完成 #1 · prefill active 76 tok/s · decode active 42.8 tok/s · prompt 28 → output 2 tok · TTFT 396 ms · total 0.42 s`；
+  `f-dec-sub=15s wall 0.0 · 5s wall avg incl. idle 0.0 · 5s band 1s min–max 0.0–0.0 · 累计均值 0.0 tok/s（27s wall）`；
+ `i-kvh=0/1,216 token 复用 · 0%`；`lMsg=运行中 pid 33416`；`i-art=MoE · Qwen4ExpForCausalLM · fp8-e4m3-row256 · max-context 8,192`。
+- tests：`test_console_loop.mjs`、`test_console_control_state.mjs`、`test_console_env.py` 全 PASS，inline JS syntax 2；新增 static/no-stale + engine.cuda_graph helper 断言。
+  `test_console_env.py` 已锁 near geometry threshold（heavy free22165→EC14900, 23000→near, <22000→EC14000）与 no-auto-no-graph。
+- 限制：本审计 live 是 8192/C1，不是 262k C4 新性能跑；near geometry 由单测/task51/58 evidence 支撑；30s/15s 前 80% 窗口 fallback 15→5；band 仅 5s 的 1s min–max；旧 demo 未发布场保持“引擎未上报”。
+
+### evidence / files
+
+`docs/maintainer/console-audit-2026-12-22.md`（逐卡清单/17 类），`.temp/task63/{audit_results.json,live_audit.out,launch_interesting_lines.txt,engine_ready.json,control_state_after.json,launch_status_after.json,screenshot_*}`；
+代码改动 `tools/console/console.html`、`test_console_control_state.mjs`、`README.md`、`lmcache_console.py`（仅 auto-spec 文案）、`docs/maintainer/qwen4-qsa-sparse-gqa-occupancy-redesign.md`、`final4-console-hotfix` addendum、`console-audit` 新报告。

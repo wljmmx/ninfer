@@ -48,3 +48,18 @@
   the faster route at 262k C4/long prompts; switching that default requires user confirmation.
 - DFlash2 draft semantics fixed after user review: `--draft-tokens` is **not capped**; k12 is only
   the default when the flag is absent. Explicit operator values 1..15 pass through untouched.
+
+## Addendum 2026-12-23 — task63 audit supersedes stale graph/vision copy
+
+- **Any statement above about an automatic `--no-cuda-graph` (including "auto only for q4native
+  1M/c8") is obsolete.** `7f57cc979` made the console never auto-add `--no-cuda-graph` for any
+  context/concurrency; the checkbox is explicit operator pass-through only. The state card now
+  shows `/monitor/info.configuration["engine.cuda_graph"]` as CUDA Graph (e.g. `关` when a
+  speculative MTP/DFlash2 path runs its draft eagerly; launch argv has no auto-`--no-cuda-graph`).
+- Current graph / host-resident vision / task60 `[vision-reclaim]` shrink & no-shrink / MTP+vision /
+  task64 vision-span checkpoint limitation / near geometry copy is in `tools/console/README.md`
+  ("Current graph, vision, MTP and memory-tier behavior") and the task63 review
+  `docs/maintainer/console-audit-2026-12-22.md`.
+- task64: only a text prefix before the first vision token is reusable; a same/different second
+  image re-prefills cache0 and still answers White. No current console/README copy claims a full
+  vision-prefix cache; the TTFT/KV card carries this limitation next to 前缀命中.

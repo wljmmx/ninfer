@@ -40,6 +40,16 @@ assert.match(html, /prefill 5s wall avg/);
 assert.match(html, /id="f-last-req"/);
 assert.match(html, /id="i-last-req"/);
 assert.match(html, /5 s band 1s min–max/);
+// Task-63 console audit: remove stale "no runtime hot-set API" / old plan strip / old footer text;
+// display CUDA Graph from /monitor info and state the task64 vision-prefix limit.
+assert.doesNotMatch(html, /后端没有运行时热集 API/);
+assert.doesNotMatch(html, /当前阶段.*第 3 层/);
+assert.doesNotMatch(html, /4801 2\.052284/);
+assert.doesNotMatch(html, /带 = 采样 min–max/);
+assert.match(html, /带 = 1s min–max · 30s wall avg 主口径/);
+assert.match(html, /engine\.cuda_graph/);
+assert.match(html, /image-span checkpoint 复用当前/);
+assert.match(html, /DFlash2 自动补 k12/);
 
 const start = html.indexOf('function engLoop()');
 const end = html.indexOf('function freezeText(', start);
@@ -106,8 +116,8 @@ const hsButtons = [{ disabled: false }, { disabled: false }, { disabled: false }
 globalThis.document.querySelectorAll = sel => (sel === '[data-hs-btn]' ? hsButtons : []);
 
 const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile,
-  rateBasisText, lastCompletedText } =
-  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile, rateBasisText, lastCompletedText };')();
+  rateBasisText, lastCompletedText, engineCudaGraphFromInfo } =
+  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile, rateBasisText, lastCompletedText, engineCudaGraphFromInfo };')();
 
 await refreshLoopState();
 assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
@@ -256,5 +266,13 @@ assert.match(el('s-hs-lock').textContent, /locked · NINFER_EXPERT_PROFILE/);
 const r2 = await postHotSet({ adaptive: false });
 assert.equal(r2, null);
 assert.match(el('hsResult').textContent, /Hot-set 控制被拒绝/);
+
+// CUDA Graph value comes from /monitor/info.configuration, never hard-coded by the page.
+globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': false } };
+assert.equal(engineCudaGraphFromInfo(), false);
+globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': true } };
+assert.equal(engineCudaGraphFromInfo(), true);
+globalThis.ENGINE.info = { configuration: {} };
+assert.equal(engineCudaGraphFromInfo(), null);
 
 console.log('console recipe/hot_set state: ok');

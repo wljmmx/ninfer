@@ -118,8 +118,41 @@ applied, detail, hot_set}`, and the card shows `pending`, `pending_action`, `app
 If startup env fixes the choice, `hot_set.env_locked=true` and the response is 409 with
 `env_lock_reason`; all runtime buttons and the profile select are disabled and the lock is
 shown. Invalid values are 400/409 from the engine and shown verbatim; a failed write never
-pretends success. The runtime API is not available for artifacts that have no controller hot-set
-(e.g. Flash-Next / e2 family profiles), where the backend returns 400.
+pretends success. The API is served by the generation engine; whether adaptive hot-set is active
+for a particular artifact is what `recipe.hot_set` (`variant`, `policy`, `phase`, `profiles`)
+reports. A valid write can leave the state unchanged when that artifact has no adaptive seats.
+
+### Current graph, vision, MTP and memory-tier behavior (task57/58/60/64; audit task63)
+
+* **CUDA Graph is the engine's decision.** The console never auto-adds `--no-cuda-graph` for any
+  context or concurrency; the checkbox is an explicit operator pass-through only. The state area
+  reads `/monitor/info.configuration["engine.cuda_graph"]` (the earlier "未发布" placeholder was
+  stale). MTP/DFlash2 speculative paths may run their draft path eagerly and therefore report
+  `engine.cuda_graph=false` (`[graph] disabled: speculative decoding (...) runs the draft path
+  eagerly`); task57 P0c fixes do not claim a speculative graph.
+* **Vision weights are host-resident by default** and are promoted to device on the first image
+  request (singleflight, no promotion for text-only requests). The startup log shows
+  `[vision] host-resident weights: ... device upload deferred to first image request`; the first
+  image logs `[vision] promoted host-resident weights to device: ... resident for reuse`.
+* **First-image reclaim (task60):** before that upload the engine logs one `[vision-reclaim]`
+  state — either `... -> no shrink` when free memory already meets the guard, or
+  `... -> shrink expert pool A -> B MiB` (replanning static host seats / graph recapture) followed
+  by `... -> upload allowed`; if the guard still cannot make room, the request is refused
+  (HTTP 503) at request level and the worker remains alive for text. `[vision-reclaim]` is a
+  memory-protection log, not a measurement of an error or a promise to shrink when not needed.
+* **MTP + vision is supported.** Verified with MTP draft + vision: both image answers are
+  `White`; the 120-bank reclaim profile is accepted before the MTP extension to 123 banks and
+  static host seats are replanned after a shrink.
+* **Vision-span checkpoint reuse is intentionally disabled (task64).** Only a text prefix
+  before the first vision token can be reused. A prompt containing image tokens — including a
+  second, identical image request — re-prefills from cache0 and must still answer `White`; do not
+  describe the page as offering a full vision-prefix cache. The "前缀命中" value is just
+  `reused_prompt_tokens / prompt_tokens` from `/monitor` (0 for these image prompts).
+* **Memory tier (console tuned preset, opt-in):** with `--vision` or `--spec dflash2` and start
+  free below 24300 MiB the measured safe near tier is EC14900/QSA slots49152/state1 (low tier
+  EC14000/32768/state1 below 22000 MiB); full geometry is used only with real headroom and
+  operator env always wins. Read `recipe.auto_safe` and the logged startup env as the actual
+  applied geometry, not the label.
 
 ### Startup env hot-set controls (advanced / opt-out)
 

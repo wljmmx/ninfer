@@ -1368,9 +1368,9 @@ class Launcher:
                         i += 1
                     extra = cleaned
                     auto_notes.append(
-                        f"controller auto-spec: long-context streamed line (q4native 128k+/"
-                        f"native e2/precision); dropped speculative flags --spec {spec_value} (verify batches "
-                        "multiply host expert fills; no-spec gave the stable decode)")
+                        "controller auto-spec: long-context streamed line (non-q4native: "
+                        f"precision / native e2 / Qwen4Exp); dropped speculative flags --spec {spec_value} "
+                        "(verify batches multiply host expert fills; no-spec gave the stable decode)")
             # Console never auto-adds --no-cuda-graph for any context/concurrency. An explicit
             # operator --no-cuda-graph flag is passed through unchanged; otherwise graph viability
             # (whole-layer/step graph, fallback if unsupported) belongs to the engine/controller.
