@@ -80,4 +80,7 @@ got, notes = mod.console_long_context_model(precision_model, 262144)
 assert got == precision_model and notes == []
 got, notes = mod.console_long_context_model(Path(qmodel), 262144)
 assert got == Path(qmodel) and notes and "q4native kept" in notes[0]
+# The same-origin POST proxy must route runtime hot-set writes to the engine.
+source = (here / "lmcache_console.py").read_text(encoding="utf-8")
+assert '"/api/control/hot_set": "/control/hot_set"' in source
 print("console startup env: ok")

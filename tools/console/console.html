@@ -367,6 +367,10 @@ th.c,td.c{text-align:center}
         <div class="row"><span>last_switch_ms</span><b id="s-hs-last">—</b></div>
         <div class="row"><span>profile / dynamic</span><b id="s-hs-profile">—</b></div>
         <div class="row"><span>key / reason</span><b id="s-hs-reason">—</b></div>
+        <div class="row"><span>pending / pending_action</span><b id="s-hs-pending">—</b></div>
+        <div class="row"><span>applied</span><b id="s-hs-applied">—</b></div>
+        <div class="row"><span>env locked / reason</span><b id="s-hs-lock">—</b></div>
+        <div class="row"><span>profiles discovered</span><b id="s-hs-profiles-count">—</b></div>
       </div>
       <div>
         <div class="sub" style="margin:2px 0 3px">Loop / WDDM governor / 控制面</div>
@@ -380,6 +384,28 @@ th.c,td.c{text-align:center}
         <div class="row"><span>controller sequence / detail</span><b id="s-ctl-detail">—</b></div>
       </div>
     </div>
+    <div class="controls" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line)">
+      <span class="lbl">运行期 Hot-set · POST /api/control/hot_set（引擎在 idle 边界应用；不打断在飞请求）</span>
+    </div>
+    <div class="controls">
+      <span class="lbl">adaptive</span>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({adaptive:true})" title="POST /control/hot_set {adaptive:true}">on</button>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({adaptive:false})" title="POST /control/hot_set {adaptive:false}">off</button>
+      <span class="lbl">policy</span>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({policy:'auto'})" title="POST /control/hot_set {policy:'auto'}">auto</button>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({policy:'off'})" title="POST /control/hot_set {policy:'off'}">off</button>
+      <span class="lbl">action</span>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'relearn'})" title="重置采样，phase 回到 learning；保留当前 seats">relearn</button>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'reprofile'})" title="按当前 route counts 重新 profile / enable seats">reprofile</button>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'fallback'})" title="disable static seats → dynamic fallback">fallback dynamic</button>
+    </div>
+    <div class="controls">
+      <span class="lbl">profile（来自 state.recipe.hot_set.profiles）</span>
+      <select id="hsProfileSelect" style="max-width:420px"><option value="">—</option></select>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="applyHotSetProfile()">设置 profile</button>
+      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({profile:''})">清除 → auto</button>
+      <span class="lbl" id="hsResult">—</span>
+    </div>
     <details style="margin-top:8px"><summary class="sub" id="s-env-sum">startup_env_defaults —</summary>
       <pre id="s-startup-env" style="margin-top:4px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45">—</pre></details>
     <div class="note">以上均直接取 <code>/control/state</code>（经同源代理 /api/control/state，1 Hz）。hot_set 的
@@ -387,7 +413,9 @@ th.c,td.c{text-align:center}
       low_windows / generation / switches / route_samples / last_switch_ms 为引擎自报。startup_env_defaults 是 profile 默认值，
       显式 NINFER_* env 优先；restart_required 中的项需重启才生效。WDDM 字段来自 <code>controller.wddm_governor</code>；
       auto-fit 的实际容量体现在 loop.max_passes / available_passes。请求级 <code>loop_passes</code>（1..max_passes）是
-      /v1/chat/completions 等请求体字段，只对该请求生效并在结束后恢复；本控制台只控制持久 mode（auto/off/tN）。</div>
+      /v1/chat/completions 等请求体字段，只对该请求生效并在结束后恢复；本控制台只控制持久 mode（auto/off/tN）。
+      运行期 hot-set 写入口是 <code>POST /api/control/hot_set</code>（同源代理到 /control/hot_set）；env_locked 时按钮禁用并显示
+      env_lock_reason。启动 env 控件仍保留，作为高级 opt-out / 显式固定配置（必须重启）；两者互不替代。</div>
   </div>
 
   <div class="card" style="margin-top:12px">
@@ -938,6 +966,9 @@ function stateText(id, value){
 function stateNameList(a){
   return (Array.isArray(a) && a.length) ? a.join('、') : '无';
 }
+function stateEscapeHtml(s){
+  return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
    short-context recognition without profile application, or no adapter) read as "—". */
@@ -974,9 +1005,29 @@ function renderControlState(){
     stateText('s-hs-last', hs.last_switch_ms == null ? '—' : String(hs.last_switch_ms) + ' ms');
     stateText('s-hs-profile', hs.profile || '(dynamic / none)');
     stateText('s-hs-reason', (hs.key || '—') + ' · ' + (hs.reason || '—'));
+    stateText('s-hs-pending', controlBool(hs.pending) + ' · ' + (hs.pending_action || '—'));
+    stateText('s-hs-applied', hs.applied || '—');
+    stateText('s-hs-lock', hs.env_locked ? ('locked · ' + (hs.env_lock_reason || '—')) : 'unlocked');
+    stateText('s-hs-profiles-count', Array.isArray(hs.profiles) ? String(hs.profiles.length) : '—');
   } else {
     for (const id of ['s-hs-phase','s-hs-policy','s-hs-key','s-hs-cov','s-hs-low',
-                      's-hs-gen','s-hs-last','s-hs-profile','s-hs-reason']) stateText(id, '—');
+                      's-hs-gen','s-hs-last','s-hs-profile','s-hs-reason','s-hs-pending',
+                      's-hs-applied','s-hs-lock','s-hs-profiles-count']) stateText(id, '—');
+  }
+  const hsSel = document.getElementById('hsProfileSelect');
+  const hsLocked = !hs || !!hs.env_locked;
+  if (hsSel){
+    const profiles = (hs && Array.isArray(hs.profiles)) ? hs.profiles : [];
+    const key = profiles.join('\n');
+    if (hsSel.dataset.profiles !== key){
+      hsSel.innerHTML = '<option value="">自动 / 清除显式 profile</option>' +
+        profiles.map(p => '<option value="' + stateEscapeHtml(p) + '">' + stateEscapeHtml(p) + '</option>').join('');
+      hsSel.dataset.profiles = key;
+    }
+    hsSel.disabled = hsLocked;
+  }
+  if (typeof document.querySelectorAll === 'function'){
+    document.querySelectorAll('[data-hs-btn]').forEach(el => { el.disabled = hsLocked; });
   }
   if (L && L.loaded){
     stateText('s-loop-active', 'mode=' + (L.mode || '—') + ' · active_passes=' + (L.active_passes ?? '—') + ' · bypass=' + controlBool(L.bypass));
@@ -997,6 +1048,49 @@ function renderControlState(){
     ? Object.entries(R.startup_env_defaults).sort((a, b) => a[0].localeCompare(b[0])) : [];
   stateText('s-env-sum', 'startup_env_defaults · ' + env.length + ' 项（profile 默认；显式 env 优先）');
   stateText('s-startup-env', env.length ? env.map(([k, v]) => (k + '=' + v)).join('\n') : '—');
+}
+/* Runtime hot-set control. POST /api/control/hot_set is the same-origin proxy of the engine's
+   controller-owned runtime API; it only parks a change and the worker applies it at an idle
+   boundary (never mid-request). The response is the engine's own state; failure is shown, not
+   assumed. Startup env remains the advanced / opt-out path (and can lock the runtime API). */
+async function postHotSet(body){
+  const resultEl = document.getElementById('hsResult');
+  const show = text => { if (resultEl) resultEl.textContent = text; };
+  try {
+    const r = await fetch('/api/control/hot_set', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    let j = null; try { j = await r.json(); } catch (e) { j = null; }
+    if (!j || !j.ok){
+      const msg = 'Hot-set 控制被拒绝：' + ((j && (j.error || ('HTTP ' + r.status))) || ('HTTP ' + r.status)) +
+                  (j && j.detail ? ' — ' + j.detail : '');
+      feedAdd(msg, 'gap');
+      show(msg);
+      await refreshLoopState();
+      return null;
+    }
+    if (j.hot_set){
+      if (!ENGINE.recipe) ENGINE.recipe = {};
+      ENGINE.recipe.hot_set = j.hot_set;
+    }
+    const state = j.queued ? 'queued（idle 边界应用）' : (j.applied ? 'applied' : 'accepted');
+    const msg = 'Hot-set ' + JSON.stringify(body) + ' → ' + state +
+                (j.detail ? ' · ' + j.detail : '');
+    feedAdd(msg, 'mode');
+    show(msg);
+    renderControlState();
+    await refreshLoopState();
+    return j;
+  } catch (e) {
+    const msg = 'Hot-set 控制不可达：' + (e && e.message ? e.message : e);
+    feedAdd(msg, 'gap');
+    show(msg);
+    return null;
+  }
+}
+function applyHotSetProfile(){
+  const sel = document.getElementById('hsProfileSelect');
+  if (!sel) return;
+  return postHotSet({profile: sel.value || ''});
 }
 function syncLoopSelect(){
   const L = engLoop();

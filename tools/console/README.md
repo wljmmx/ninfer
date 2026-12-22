@@ -47,7 +47,7 @@ the need for a CORS exception, and lets the same origin carry the rest:
 | `/api/lmcache.json` | LMCache Prometheus metrics, parsed into named fields |
 | `/api/gpu.json` | NVML telemetry (power/clocks/temperature/fan/PCIe), sampled on a side thread |
 | `/api/engine.json` | the engine's `/monitor/info|snapshot|events`, 1 Hz, one event subscription |
-| `POST /api/control/mode`, `POST /api/control/freeze` | forwarded verbatim to the engine's `/control/*` |
+| `POST /api/control/{mode,freeze,loop,hot_set}` | forwarded verbatim to the engine's `/control/*` |
 
 All of it is control-path only: it never touches a CUDA context, so it cannot move kernel timing,
 PPL or the hash gates.
@@ -64,7 +64,8 @@ The card is rendered from `GET /api/control/state` (a verbatim proxy of the engi
 * **Hot-set state machine** (`recipe.hot_set`): `phase` (bootstrap / learning / profiled /
   fallback_dynamic / fixed / off), `policy`, `adaptive`, `fallback`, variant/bucket/KV/mode,
   `coverage`, `baseline_coverage`, `confidence`, `low_windows`, `generation`, `switches`,
-  `route_samples`, `last_switch_ms`, `profile`, `key`, `reason`.
+  `route_samples`, `last_switch_ms`, `profile`, `key`, `reason`, `pending`, `pending_action`,
+  `applied`, `profiles` (discovered explicit-profile names), `env_locked`, `env_lock_reason`.
 * **Loop**: persistent `mode`, current `active_passes`, `bypass`, capacity `max_passes` /
   `passes`, startup `default_passes` and the currently selectable `available_passes`. Startup
   auto-fit is visible through a reduced `max_passes` / filtered `available_passes` (the
@@ -77,11 +78,34 @@ The card is rendered from `GET /api/control/state` (a verbatim proxy of the engi
   is active the effective mode can differ from the requested mode; the header buttons now follow
   `requested_mode` and the card shows both.
 
-### Startup-only hot-set controls
+### Runtime hot-set controls (POST /api/control/hot_set)
 
-There is **no runtime endpoint** for adaptive / policy / profile: the engine reads them while
-loading the model. The launch form therefore offers them as startup environment variables
-(restart to apply) and passes a validated `console_env` object to `/api/launch`:
+The state card has real runtime controls, proxied at `/api/control/hot_set` to the engine's
+`POST /control/hot_set`. The worker parks the request and applies it at the next idle boundary;
+it never switches mid-request. The response returns the engine's own `{ok, accepted, queued,
+applied, detail, hot_set}`, and the card shows `pending`, `pending_action`, `applied`, `reason`,
+`generation`, `switches` and the updated `hot_set`.
+
+| control | POST body | meaning |
+|---|---|---|
+| Adaptive on / off | `{"adaptive":true|false}` | stop / resume automatic hot-set learning and re-selection |
+| Policy auto / off | `{"policy":"auto"|"off"}` | resume auto policy or freeze the current placement (no auto changes) |
+| relearn | `{"action":"relearn"}` | reset route counts and return phase to learning, keeping current seats |
+| reprofile | `{"action":"reprofile"}` | rebuild the hot set from current counts / enable static seats |
+| fallback dynamic | `{"action":"fallback"}` | disable static seats and return to dynamic placement |
+| explicit profile | `{"profile":"<name from hot_set.profiles>"}` | load that profile's rows, replan seats, preload, repivot, recapture |
+| clear explicit profile | `{"profile":""}` | clear the explicit profile back to the auto controller path |
+
+If startup env fixes the choice, `hot_set.env_locked=true` and the response is 409 with
+`env_lock_reason`; all runtime buttons and the profile select are disabled and the lock is
+shown. Invalid values are 400/409 from the engine and shown verbatim; a failed write never
+pretends success. The runtime API is not available for artifacts that have no controller hot-set
+(e.g. Flash-Next / e2 family profiles), where the backend returns 400.
+
+### Startup env hot-set controls (advanced / opt-out)
+
+The launch form also keeps the startup environment variables (restart to apply) as the advanced
+override path; it passes a validated `console_env` object to `/api/launch`:
 
 | field | env | values |
 |---|---|---|

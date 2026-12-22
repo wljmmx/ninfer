@@ -11249,3 +11249,55 @@ seed prior + governor shrink floor / idle geometry reconcile，§255–258），
 - **A 身份/recipe 六件**：`ControllerRecipeVariant` 增 `Qwen4ExpPrecision/Qwen4ExpE2/Qwen4ExpNative`（names `qwen4exp-iq3/qwen4exp-e2/qwen4exp-native`）；mapping识别 `qwen3_8_flash_next_*`（native优先，_e2/_v5→e2，其余iq3 precision）；`controller_recipe_profile_for` 为Q4X三件提供supported/profile名/family_policy与mode live lane_quantum/keep_tail（Q4X不写memory env、prefill_chunk=0沿用family；recipe仅CONTROLLER_ACTIVE_CONCURRENCY/KEEP_TAIL_CAPTURE）；`apply_controller_recipe_defaults` Q4X eligibility max_context>=4096（Q4三件仍262144），跳过0 chunk覆盖。Q4X recipe `NINFER_CONTROLLER_RECIPE=1` 不再ignored；state.recipe variant六件可见。
 - **B governor/auto-safe 通用化**：`controller_wddm_governor_enabled()` 不再要求recipe gate（只保留显式 `NINFER_WDDM_GOVERNOR=0` opt-out），generation所有六件 governor enabled；auto-safe启动降档条件从 q4native-only 扩为六件（Q4X auto-safe启用 profile.auto_safe，env defaults加 `NINFER_CONTROLLER_ACTIVE_CONCURRENCY=1` + `NINFER_QSA_STREAM_SLOTS=32768` 实降内存；Q4旧行为保留）。precision adaptive floor/seed 保留。
 - **尚未**：Phase C e2/Flash dynamic-resident hot-set adapter（state machine目前仍只 q4native/precision；API仍400 non-applicable），Phase D API/console six，WDDM governor e2/Flash shrink/fallback实测；Phase E six-artifact tests。build `build_task18ab.log` rc0 serve09:05:44，但含 c8kv WIP model_instance 混合编译，最终验收待其task17 commit后干净重建；本commit仅stage controller_recipe.h + model_instance apply_controller_recipe_defaults三hunks（+docs），不stage c8kv hunks。
+
+## 262. 2026-12-22 08:2x–09:1x release-final/console：task-15 HTML 运行期 hot-set 控件 + `/api/control/hot_set` 代理（task-12 API 最终 shape 验证 + live）
+
+task-12（controller-wire，commit `55a11b138`）最终字段与 task-15 早先设计一致（`GET /control/state.recipe.hot_set`
+新增 `pending` / `pending_action` / `applied` / `profiles` / `env_locked` / `env_lock_reason`；`POST /control/hot_set`
+可选 `adaptive` / `policy` / `action` / `profile`，返回 `ok/accepted/applied/queued/detail/hot_set`，200/202/400/409）。
+release-final 只改 `tools/console/` + docs，不改 backend。
+
+### 修改
+
+- `console.html` 的 `#ctrlStateCard` 增加真实运行期控件（不是 env 表单）：
+  - `adaptive` on/off → `POST {adaptive:bool}`；`policy` auto/off → `{policy:"auto"|"off"}`；
+    `action` relearn/reprofile/fallback dynamic → `{action:"relearn"|"reprofile"|"fallback"}`；
+    `profile` 下拉来自 state 的 `hot_set.profiles`（例如 `profiles/expert-profile-4k-rk4v4.bin`），`设置 profile` / `清除 → auto`
+    → `{profile:name}` / `{profile:""}`。`postHotSet()` / `applyHotSetProfile()` 向同源 `/api/control/hot_set` 发 POST。
+  - 状态卡显示新字段：`pending` + `pending_action`、`applied`、`env_locked` + `env_lock_reason`、`profiles` 数量；保留
+    generation/switches/reason/phase/policy/adaptive/profile/coverage 等既有字段。`env_locked` 时所有运行期按钮与 profile 下拉
+    禁用并显示锁因。成功响应先应用返回的 `hot_set` 再刷新；200/202 显示 `applied` / `queued（idle 边界应用）`；
+    400/409 的 `error/detail` 原样显示在 `hsResult` + feed，不伪装成功。
+  - 启动 env 控件（adaptive/policy/bucket/profile/WDDM/旧 preset opt-in）仍保留为高级 opt-out / 固定配置（重启生效）。
+  - 读取 `got=hot_set.profiles` 每次刷新重建 options，仅当 profile 列表 key 变化才重建（不打断操作中的选择）。
+- `lmcache_console.py`：`/api/control/hot_set` → `/control/hot_set` 同源 POST 代理；timeout 60 s（profile replan/repivot 可能耗时）。
+- `tools/console/README.md`：增加 runtime hot-set 控件逐项语义、env_locked 409、env 高级 opt-out；更新 route 表。
+- 测试：
+  - `test_console_control_state.mjs` 增加 pending/applied/lock/profiles 渲染断言；模拟 202 queued → 采用 response 并显示 pending_action；
+    模拟 profile set/clear → 断言 POST body；模拟 `env_locked` → profile select 与 `[data-hs-btn]` 全部 disabled，409 显示拒绝文案。
+  - `test_console_env.py` 增加 proxy route 断言；其余 loop/state/env tests 全过（`console loop dropdown: ok`、
+    `console recipe/hot_set state: ok`、`console startup env: ok`；inline scripts syntax ok (2)；py_compile ok；无重复 id (227 ids)）。
+
+### live HTTP 验证（task-12 build，snapshot = `console_hotset_55a_serve.exe` sha256
+`f92978b1d7d65c865753a6e568b11ef3aa13c1c7e84a88f78928c25843316c61`，mtime 2026-12-22T00:42:16Z；HEAD 55a11b138）
+
+console server `:18099` + engine `:18098`，经 `bench_mutex`；precision C1 / max_context 262144 / recipe gate；live 窗口全部 200
+applied（没有 queued 介入）：
+
+- 启动 state0：`policy=auto-seed, phase=profiled, generation=2, switches=1, profiles=8, env_locked=false`；`pending/pending_action/
+  applied/env_lock_reason` 均在；`applied` 为空（初始）。
+- `{"adaptive":false}` → HTTP 200 applied，phase=profiled policy=auto-seed gen2 sw1 `applied=adaptive=false`
+- `{"adaptive":true}` → applied，`applied=adaptive=true`
+- `{"action":"relearn"}` → phase=learning policy=auto-seed gen2 sw1 `applied=action=relearn`，adaptive=true
+- `{"policy":"off"}` → phase=fixed policy=off-runtime gen2 sw1 adaptive=false
+- `{"policy":"auto"}` → phase=profiled policy=auto-seed gen2 sw1 adaptive=true
+- bad profile `{"profile":"profiles/no-such-profile.bin"}` → HTTP 400 `ok:false`，state 仍 pending=false（未改变 geometry）
+- `{"profile":"profiles/expert-profile-4k-rk4v4.bin"}` → HTTP 200 applied，phase=profiled policy=fixed-runtime **gen3 sw2**
+  （replan/preload/repivot 成功，profile 为解析后的路径）
+- `{"action":"fallback"}` → phase=fallback_dynamic policy=dynamic profile=dynamic://fallback **gen4 sw3**
+- `{"action":"reprofile"}` → phase=learning policy=dynamic gen4 sw3 adaptive=true
+- 启动 env `NINFER_EXPERT_PROFILE_ADAPTIVE=0` 的第二次 precision launch → `env_locked=true`，reason=`NINFER_EXPERT_PROFILE_ADAPTIVE`；
+  POST `{"adaptive":true}` → HTTP **409** `ok:false`；UI 侧同一字段 disabled（CPU DOM test）。
+- 证据：`.temp/release_final/console_hotset_live_run.out`、`console_hotset_live_results.json`、`console_hotset_live_engine.log`。
+  无残留 console 端口/引擎（snapshot 通过 bench_mutex；收尾后进程退出）。**非 q4native/precision 的 runtime API 目前仍 400**（task-18
+  Phase C/D 未完成）；`adaptive/policy/action/profile` 仅在 worker idle apply 后在 state 可见，不打断在飞请求。release-final 未改 backend。

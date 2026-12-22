@@ -12,7 +12,8 @@ const html = fs.readFileSync(path.join(here, 'console.html'), 'utf8');
 for (const id of ['ctrlStateCard', 's-recipe-state', 's-variant', 's-family', 's-profile',
   's-r-modes', 's-geom', 's-autosafe', 's-recipe-loop', 's-restart', 's-r-live',
   's-hs-phase', 's-hs-policy', 's-hs-key', 's-hs-cov', 's-hs-low', 's-hs-gen', 's-hs-last',
-  's-hs-profile', 's-hs-reason', 's-loop-active', 's-loop-cap', 's-loop-avail',
+  's-hs-profile', 's-hs-reason', 's-hs-pending', 's-hs-applied', 's-hs-lock',
+  's-hs-profiles-count', 'hsProfileSelect', 'hsResult', 's-loop-active', 's-loop-cap', 's-loop-avail',
   's-wddm', 's-wddm-free', 's-wddm-shrink', 's-ctl-modes', 's-ctl-detail',
   's-env-sum', 's-startup-env']) {
   assert.match(html, new RegExp(`id="${id}"`), `missing state element ${id}`);
@@ -24,6 +25,13 @@ assert.doesNotMatch(html, /id="lUseTuned"[^>]*checked/, 'legacy tuned preset mus
 for (const knob of ['NINFER_EXPERT_PROFILE_ADAPTIVE', 'NINFER_EXPERT_PROFILE_POLICY',
   'NINFER_EXPERT_PROFILE_BUCKET', 'NINFER_EXPERT_PROFILE', 'NINFER_WDDM_GOVERNOR', 'NINFER_CONSOLE_TUNED'])
   assert.match(html, new RegExp(knob), `startup env knob ${knob} is not named in the page`);
+assert.match(html, /data-hs-btn="1"/, 'runtime hot-set buttons missing');
+assert.match(html, /postHotSet\(\{adaptive:true\}\)/);
+assert.match(html, /postHotSet\(\{policy:'auto'\}\)/);
+assert.match(html, /postHotSet\(\{action:'relearn'\}\)/);
+assert.match(html, /postHotSet\(\{action:'reprofile'\}\)/);
+assert.match(html, /postHotSet\(\{action:'fallback'\}\)/);
+assert.match(html, /\/api\/control\/hot_set/);
 
 const start = html.indexOf('function engLoop()');
 const end = html.indexOf('function freezeText(', start);
@@ -72,6 +80,9 @@ const state = {
       fallback: false, adaptive: true, phase: 'profiled', coverage: 0.9062,
       baseline_coverage: 0.80, confidence: 0.9301, low_windows: 1, generation: 2,
       switches: 1, route_samples: 1600, last_switch_ms: 1234,
+      pending: false, pending_action: '', applied: 'idle',
+      profiles: ['profiles/expert-profile-4k-rk4v4.bin', 'profiles/expert-profile-262k-rk4v4.bin'],
+      env_locked: false, env_lock_reason: '',
     },
   },
   loop: { loaded: true, bypass: false, passes: 2, active_passes: 2, default_passes: 2,
@@ -83,8 +94,11 @@ globalThis.fetch = async (url) => {
   return { ok: true, status: 200, json: async () => state };
 };
 
-const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct } =
-  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct };')();
+const hsButtons = [{ disabled: false }, { disabled: false }, { disabled: false }];
+globalThis.document.querySelectorAll = sel => (sel === '[data-hs-btn]' ? hsButtons : []);
+
+const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile } =
+  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile };')();
 
 await refreshLoopState();
 assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
@@ -108,6 +122,13 @@ assert.equal(el('s-hs-gen').textContent, 'gen 2 · switches 1 · route_samples 1
 assert.equal(el('s-hs-last').textContent, '1234 ms');
 assert.equal(el('s-hs-profile').textContent, '(dynamic / none)');
 assert.match(el('s-hs-reason').textContent, /q4native\/4k\/rk4v4\/auto\/dynamic/);
+assert.equal(el('s-hs-pending').textContent, 'off · —');
+assert.equal(el('s-hs-applied').textContent, 'idle');
+assert.equal(el('s-hs-lock').textContent, 'unlocked');
+assert.equal(el('s-hs-profiles-count').textContent, '2');
+assert.match(el('hsProfileSelect').innerHTML, /profiles\/expert-profile-4k-rk4v4\.bin/);
+assert.equal(el('hsProfileSelect').disabled, false);
+assert.ok(hsButtons.every(b => b.disabled === false));
 assert.equal(el('s-loop-active').textContent, 'mode=auto · active_passes=2 · bypass=off');
 assert.equal(el('s-loop-cap').textContent, 'max=3 · passes=2 · default=2');
 assert.equal(el('s-loop-avail').textContent, '[2, 3]');
@@ -142,5 +163,52 @@ globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({})
 await refreshLoopState();
 assert.match(globalThis.ENGINE.controlStateError, /HTTP 503/);
 assert.match(el('s-driven').textContent, /控制面不可用：HTTP 503/);
+
+// Runtime hot-set write: POST /api/control/hot_set, adopt response, show queued/pending.
+const rtState = JSON.parse(JSON.stringify(state));
+globalThis.ENGINE.recipe = rtState.recipe;
+let lastHotPost = null;
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === '/api/control/hot_set') {
+    lastHotPost = JSON.parse(opts.body);
+    rtState.recipe.hot_set = Object.assign({}, rtState.recipe.hot_set, {
+      pending: true, pending_action: 'policy:off',
+    });
+    return { ok: true, status: 202, json: async () => ({ ok: true, queued: true, applied: false,
+      detail: 'queued; applied at next idle boundary', hot_set: rtState.recipe.hot_set }) };
+  }
+  if (url === '/api/control/state') return { ok: true, status: 200, json: async () => rtState };
+  throw new Error('unexpected fetch ' + url);
+};
+await renderControlState();
+const r1 = await postHotSet({ policy: 'off' });
+assert.deepEqual(lastHotPost, { policy: 'off' });
+assert.equal(r1.queued, true);
+assert.match(el('hsResult').textContent, /queued/);
+assert.match(el('s-hs-pending').textContent, /on · policy:off/);
+
+// Profile select posts the discovered profile name; clearing sends "".
+el('hsProfileSelect').value = 'profiles/expert-profile-262k-rk4v4.bin';
+await applyHotSetProfile();
+assert.deepEqual(lastHotPost, { profile: 'profiles/expert-profile-262k-rk4v4.bin' });
+await postHotSet({ profile: '' });
+assert.deepEqual(lastHotPost, { profile: '' });
+
+// env_locked: controls disabled, a 409 is surfaced as an error (not success).
+rtState.recipe.hot_set = Object.assign({}, rtState.recipe.hot_set, {
+  env_locked: true, env_lock_reason: 'NINFER_EXPERT_PROFILE=...' });
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === '/api/control/hot_set') return { ok: false, status: 409,
+    json: async () => ({ ok: false, error: 'hot-set is locked by startup environment', detail: 'explicit profile env' }) };
+  if (url === '/api/control/state') return { ok: true, status: 200, json: async () => rtState };
+  throw new Error('unexpected fetch ' + url);
+};
+await refreshLoopState();
+assert.equal(el('hsProfileSelect').disabled, true);
+assert.ok(hsButtons.every(b => b.disabled === true));
+assert.match(el('s-hs-lock').textContent, /locked · NINFER_EXPERT_PROFILE/);
+const r2 = await postHotSet({ adaptive: false });
+assert.equal(r2, null);
+assert.match(el('hsResult').textContent, /Hot-set 控制被拒绝/);
 
 console.log('console recipe/hot_set state: ok');

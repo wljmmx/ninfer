@@ -1907,6 +1907,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/control/mode": "/control/mode",
             "/api/control/freeze": "/control/freeze",
             "/api/control/loop": "/control/loop",
+            "/api/control/hot_set": "/control/hot_set",
         }
         target = routes.get(path)
         if target is None:
@@ -1920,9 +1921,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = self._read_body()
         try:
-            # /control/loop may re-fold the adapter weights (seconds on a slow disk) when the
-            # selected T changes; give it a longer proxy deadline than the cheap mode/freeze posts.
-            timeout = 60.0 if target == "/control/loop" else 10.0
+            # /control/loop may re-fold adapter weights (seconds on a slow disk); the runtime
+            # hot-set write can load a profile's rows and replan seats at the next idle boundary.
+            # Give both a longer proxy deadline than the cheap mode/freeze posts.
+            timeout = 60.0 if target in ("/control/loop", "/control/hot_set") else 10.0
             with urllib.request.urlopen(
                     engine.request(target, data=body, method="POST", timeout=timeout),
                     timeout=timeout) as response:
