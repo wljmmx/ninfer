@@ -3804,6 +3804,77 @@ void apply_family_decode_defaults(EngineOptions& options,
         // get. The controller-mode/max_context policy and an explicit NINFER_QSA_STREAMED=0/1
         // (and every other explicit NINFER_QSA_*) still win.
         apply_qsa_streamed_profile_defaults(options);
+        // Per-expert native artifacts (q4 e2 / Q4X e2 v5 / Q4X native) return before the fused
+        // route-profile policy below. Give them the same controller state-machine identity and
+        // dynamic-resident candidate state; no static seat plan is installed for this family.
+        {
+            using namespace ninfer;
+            ExpertProfileSelection selection;
+            selection.variant = controller_recipe_variant_name(
+                controller_recipe_variant_from_artifact(artifact.filename().string()));
+            selection.kv_dtype = expert_profile_kv_name(options.kv_cache);
+            selection.mode = controller_mode_name(controller_mode());
+            const bool adaptive_explicit =
+                std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr;
+            const char* policy_env = std::getenv("NINFER_EXPERT_PROFILE_POLICY");
+            const char* named = std::getenv("NINFER_EXPERT_PROFILE");
+            const bool policy_off =
+                policy_env != nullptr && std::strcmp(policy_env, "off") == 0;
+            selection.env_locked =
+                (named != nullptr && *named != '\0') ||
+                (policy_env != nullptr && *policy_env != '\0') || adaptive_explicit;
+            if (selection.env_locked) {
+                selection.env_lock_reason =
+                    (named != nullptr && *named != '\0') ? "NINFER_EXPERT_PROFILE"
+                    : (policy_env != nullptr && *policy_env != '\0')
+                        ? "NINFER_EXPERT_PROFILE_POLICY"
+                        : "NINFER_EXPERT_PROFILE_ADAPTIVE";
+            }
+            if (!selection.env_locked) {
+                set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE", "1");
+            }
+            selection.adaptive =
+                std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr &&
+                std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0;
+            if (named != nullptr && *named != '\0') {
+                selection.profile = named;
+                selection.policy = "fixed-env";
+                selection.phase = "fixed";
+                selection.reason = "explicit NINFER_EXPERT_PROFILE wins";
+            } else if (policy_off || !selection.adaptive) {
+                selection.policy = policy_off ? "off" : "disabled";
+                selection.phase = "fixed";
+                selection.reason = policy_off ? "NINFER_EXPERT_PROFILE_POLICY=off"
+                                              : "NINFER_EXPERT_PROFILE_ADAPTIVE=0";
+            } else {
+                selection.policy = "dynamic";
+                selection.phase = "bootstrap";
+                selection.reason = "per-expert dynamic hot-set bootstrap placement";
+            }
+            std::error_code ec;
+            const auto root = std::filesystem::path(artifact).parent_path();
+            selection.profile_base_dir = root.string();
+            const auto pdir = root / "profiles";
+            if (std::filesystem::is_directory(pdir, ec) && !ec) {
+                std::vector<std::string> names;
+                for (const auto& entry : std::filesystem::directory_iterator(pdir, ec)) {
+                    if (ec) break;
+                    if (!entry.is_regular_file(ec) || ec) continue;
+                    if (entry.path().extension() != ".bin") continue;
+                    names.push_back("profiles/" + entry.path().filename().string());
+                }
+                std::sort(names.begin(), names.end());
+                selection.available_profiles.insert(selection.available_profiles.end(),
+                                                    names.begin(), names.end());
+            }
+            if (std::filesystem::is_regular_file(root / "expert-profile.bin", ec) && !ec) {
+                selection.available_profiles.push_back("expert-profile.bin");
+            }
+            selection.key = selection.variant + "/" + selection.bucket + "/" +
+                            selection.kv_dtype + "/" + selection.mode + "/" + selection.profile;
+            note_expert_profile_selection(selection);
+            expert_route_adaptive_enable(selection.adaptive);
+        }
         return;
     }
 
