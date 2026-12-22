@@ -1940,7 +1940,10 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                                            Tensor& hidden, Tensor& logits, Tensor& target_tokens,
                                            Tap& tap,
                                            std::span<const ops::SamplingMask> row_masks,
-                                           std::int32_t mask_positions) {
+                                           std::int32_t mask_positions,
+                                           std::span<const std::int32_t> host_cache_positions,
+                                           std::span<const std::int32_t> host_valid_columns,
+                                           std::span<const std::int32_t> host_table_rows) {
     const std::int32_t width = ids.ne[0];
     const std::int32_t batch = ids.ne[1];
     if (width <= 0 || width > static_cast<std::int32_t>(kDFlashDecodeMaximumWidth) || batch <= 0 ||
@@ -1963,6 +1966,14 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                          "target verify batch logits");
     require_tensor_shape(target_tokens, DType::I32, {width, batch}, "target verify batch tokens");
 
+    // P4.2d: the verify rectangle is wider than one column; let the expert split path use the
+    // permanent host-leg partition (when one is installed) for the duration of this pass. Scoped:
+    // prefill chunks and ordinary decode are not affected.
+    set_verification_pass(true);
+    struct VerifyPassReset {
+        ~VerifyPassReset() { set_verification_pass(false); }
+    } verify_pass_reset;
+
     cudaStream_t stream = ctx_.stream;
     work_.reset();
     {
@@ -1973,6 +1984,21 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         ScopedValue<const Tensor*> state_binding(active_linear_state_source_slots_,
                                                  &linear_state_source_slots);
         ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
+        // P4.2d: the captured verify must not read its QSA metadata back. When the caller supplies
+        // the Host mirrors (speculative verify rectangles do), the streamed host-tier prepare takes
+        // its host-metadata branch instead of the D2H + stream-synchronise fallback.
+        // Only the captured body uses the Host mirrors: an eager verify keeps its existing
+        // device-readback path (and its demand-branch behaviour is unchanged).
+        const bool use_host_qsa_metadata = window_capture();
+        ScopedValue<std::span<const std::int32_t>> qsa_positions_host_binding(
+            active_qsa_positions_host_,
+            use_host_qsa_metadata ? host_cache_positions : std::span<const std::int32_t>{});
+        ScopedValue<std::span<const std::int32_t>> qsa_valid_host_binding(
+            active_valid_columns_host_,
+            use_host_qsa_metadata ? host_valid_columns : std::span<const std::int32_t>{});
+        ScopedValue<std::span<const std::int32_t>> qsa_table_rows_host_binding(
+            active_qsa_table_rows_host_,
+            use_host_qsa_metadata ? host_table_rows : std::span<const std::int32_t>{});
         ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
 
@@ -2009,6 +2035,13 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         ScopedValue<const Tensor*> qsa_destination_binding(
             active_qsa_destination_slots_, qsa.active ? &linear_state_source_slots : nullptr);
         if (ple_) {
+            if (ple_window_preset()) {
+                // P4.2d: the speculative whole-token graph stages its verify window on the Host side
+                // of the graph boundary (engine: stage_ple_verify_window). A captured body cannot
+                // read ids back or begin a window, so it only marks its local pass-level state; the
+                // engine opened the window (deferred) before the launch.
+                ple_window.opened(width, true);
+            } else {
             // PLE for a verify rectangle. The window holds EVERY candidate column - the verifier
             // needs each one's logits, so each one's embedding must be gathered - but only the
             // accepted prefix may advance the nine-column history, and that prefix is published
@@ -2048,14 +2081,27 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                 .tokens        = width};
             ple_->stage().begin(window, ctx_.execution_view());
             ple_window.opened(width, true);
+            }
         }
         if constexpr (Tap::enabled) { tap.begin(x); }
         try {
             run_layers(x, Phase::Verify, tap);
         } catch (...) {
+            if (probe_env("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+                try {
+                    throw;
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "[verify-catch] %s\n", error.what());
+                } catch (...) {
+                    std::fprintf(stderr, "[verify-catch] non-std exception\n");
+                }
+                std::fflush(stderr);
+            }
             // A half-run rectangle must not leave a window behind: the next pass's begin would be
             // refused with a message about this one.
-            if (ple_ && ple_->window_deferred()) { ple_->abort_window(ctx_.execution_view()); }
+            if (!window_capture() && ple_ && ple_->window_deferred()) {
+                ple_->abort_window(ctx_.execution_view());
+            }
             throw;
         }
         if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
@@ -2191,11 +2237,15 @@ void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_pos
                                       ops::CausalAttentionExecutionEnvelope envelope,
                                       Tensor& hidden, Tensor& logits, Tensor& target_tokens,
                                       std::span<const ops::SamplingMask> row_masks,
-                                      std::int32_t mask_positions) {
+                                      std::int32_t mask_positions,
+                                      std::span<const std::int32_t> host_cache_positions,
+                                      std::span<const std::int32_t> host_valid_columns,
+                                      std::span<const std::int32_t> host_table_rows) {
     NullTap tap;
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
                              linear_state_source_slots, ple_slots, envelope, hidden, logits,
-                             target_tokens, tap, row_masks, mask_positions);
+                             target_tokens, tap, row_masks, mask_positions, host_cache_positions,
+                             host_valid_columns, host_table_rows);
 }
 
 void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
@@ -2207,10 +2257,14 @@ void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_pos
                                       Tensor& hidden, Tensor& logits, Tensor& target_tokens,
                                       DFlashFeatureSink& sink,
                                       std::span<const ops::SamplingMask> row_masks,
-                                      std::int32_t mask_positions) {
+                                      std::int32_t mask_positions,
+                                      std::span<const std::int32_t> host_cache_positions,
+                                      std::span<const std::int32_t> host_valid_columns,
+                                      std::span<const std::int32_t> host_table_rows) {
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
                              linear_state_source_slots, ple_slots, envelope, hidden, logits,
-                             target_tokens, sink, row_masks, mask_positions);
+                             target_tokens, sink, row_masks, mask_positions, host_cache_positions,
+                             host_valid_columns, host_table_rows);
 }
 
 void TextContext::ple_commit_verify(const Tensor& accepted_columns) {

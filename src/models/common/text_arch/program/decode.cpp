@@ -190,6 +190,61 @@ namespace ninfer::models::text_arch::detail {
 
 namespace {} // namespace
 
+namespace {
+// P4.2d: the captured verify body runs the QSA host-tier "whole visible prefix pinned" branch
+// (tier_window_direct is fixed at capture time). Before a verify graph launch, pin the blocks the
+// rectangle's rows can read on the host, exactly as the ordinary host-leg decode pre-pin does.
+// Returns false when the batch's total visible prefix does not fit the mapped window: the caller
+// then runs this round eagerly (qsa_layer takes its demand branch there).
+template <class StreamRuntime>
+bool pre_pin_qsa_verify(StreamRuntime* runtime, const std::int32_t* table_rows,
+                        const std::int32_t* last_positions, std::size_t rows,
+                        cudaStream_t stream) {
+    if (runtime == nullptr || !runtime->enabled()) { return true; }
+    std::vector<std::pair<std::int32_t, std::uint64_t>> plan;
+    for (std::size_t row = 0; row < rows; ++row) {
+        if (last_positions[row] < 0 || table_rows[row] < 0) { continue; }
+        const std::uint64_t visible_blocks =
+            (static_cast<std::uint64_t>(last_positions[row]) + 1ULL + 3ULL) / 4ULL;
+        bool merged = false;
+        for (auto& entry : plan) {
+            if (entry.first == table_rows[row]) {
+                entry.second = std::max(entry.second, visible_blocks);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) { plan.emplace_back(table_rows[row], visible_blocks); }
+    }
+    if (plan.empty()) { return true; }
+    std::uint64_t total_blocks = 0;
+    for (const auto& entry : plan) { total_blocks += entry.second; }
+    std::uint64_t window_blocks = 0;
+    for (std::uint32_t index = 0; index < runtime->layers(); ++index) {
+        auto& layer = runtime->layer(index);
+        if (!layer.tiered()) { continue; }
+        window_blocks = window_blocks == 0
+                            ? layer.host_tier->window_blocks()
+                            : std::min(window_blocks, layer.host_tier->window_blocks());
+    }
+    if (window_blocks != 0 && total_blocks > window_blocks) { return false; }
+    const std::uint64_t per_row = static_cast<std::uint64_t>(runtime->blocks_per_row());
+    std::vector<std::uint64_t> pins;
+    for (std::uint32_t index = 0; index < runtime->layers(); ++index) {
+        auto& layer = runtime->layer(index);
+        if (!layer.tiered()) { continue; }
+        pins.clear();
+        for (const auto& entry : plan) {
+            for (std::uint64_t block = 0; block < entry.second; ++block) {
+                pins.push_back(static_cast<std::uint64_t>(entry.first) * per_row + block);
+            }
+        }
+        if (!pins.empty()) { layer.host_tier->pin_blocks(pins.data(), pins.size(), stream); }
+    }
+    return true;
+}
+} // namespace
+
 void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& request,
                                    const ops::SamplingConfig& config) {
     Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(sequence.lane), 1)
@@ -1694,8 +1749,80 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             (void)fill_grammar_mask(masks, row,
                                     {active_sequence(lanes[row]).mtp_drafts.data(), extent});
         }
+        if (round != nullptr) {
+            auto* qsa_runtime = decoder->text_kv.qsa_stream_runtime();
+            if (qsa_runtime != nullptr && qsa_runtime->enabled()) {
+                std::vector<std::int32_t> qsa_rows(lanes.size());
+                std::vector<std::int32_t> qsa_last(lanes.size());
+                for (std::size_t row = 0; row < lanes.size(); ++row) {
+                    const std::int32_t extent = std::max(
+                        0, std::min(static_cast<std::int32_t>(mtp_host_ingress->current_extents[row]),
+                                    static_cast<std::int32_t>(draft_window)));
+                    qsa_rows[row] = mtp_host_ingress->text_kv_table_rows[row];
+                    qsa_last[row] = mtp_host_ingress->base_frontiers[row] + extent;
+                }
+                if (!pre_pin_qsa_verify(qsa_runtime, qsa_rows.data(), qsa_last.data(),
+                                        lanes.size(), device.stream)) {
+                    round = nullptr;
+                    static bool told = false;
+                    if (!told) {
+                        told = true;
+                        std::fprintf(stderr,
+                                     "[spec-graph] QSA host-tier window cannot hold the verify visible "
+                                     "prefix; this MTP round runs eagerly (demand paging)\n");
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
+        // P4.2d: the captured MTP round opens its PLE verify window from the Host side of the graph
+        // boundary. Every id it needs is already in this round's Host ingress (anchors, drafts,
+        // extents), so stage the window here, outside the launch; the body's target_verify and
+        // target_accept then only read the staged window and queue the device commits.
+        if (round != nullptr && execution::o1_take_prefill_rearm()) {
+            // A prefill chunk reset the permanent partition; put it back before the round graph
+            // reads its tables. ensure(nullptr, ..., 1) takes the host-leg branch and rebases.
+            for (const auto& layer : parameters.text.layers) {
+                const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
+                if (moe == nullptr || moe->stream == nullptr) { continue; }
+                if (!moe->stream->host_leg_decode(1)) { continue; }
+                (void)moe->stream->ensure(nullptr, moe->profile.routed.top_k, 1, device.stream);
+            }
+        }
+        const bool spec_ple_graph = round != nullptr && ple != nullptr && ple->present();
+        if (spec_ple_graph) {
+            std::vector<std::int32_t> ids(lanes.size() * width);
+            std::vector<std::int32_t> slots(lanes.size());
+            std::vector<std::uint32_t> live(lanes.size());
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const std::int32_t extent = std::max(
+                    0, std::min(static_cast<std::int32_t>(mtp_host_ingress->current_extents[row]),
+                                static_cast<std::int32_t>(draft_window)));
+                const std::int32_t anchor = mtp_host_ingress->anchors[row];
+                for (std::uint32_t column = 0; column < width; ++column) {
+                    std::int32_t token = anchor;
+                    if (column >= 1 && column <= static_cast<std::uint32_t>(extent)) {
+                        token = mtp_host_ingress->current_drafts[static_cast<std::size_t>(row) *
+                                                                    draft_window +
+                                                                (column - 1)];
+                    }
+                    ids[row * width + column] = token;
+                }
+                slots[row] = mtp_host_ingress->ple_slots[row];
+                live[row]  = static_cast<std::uint32_t>(extent + 1);
+            }
+            const ple::PleStepWindow window{
+                .ids           = std::span<const std::int32_t>(ids.data(), ids.size()),
+                .slots         = std::span<const std::int32_t>(slots.data(), slots.size()),
+                .valid_columns = std::span<const std::uint32_t>(live.data(), live.size()),
+                .tokens        = static_cast<std::int32_t>(width)};
+            ple->stage().set_capture_embedding(true);
+            ple->stage().begin(window, device.execution_view(), /*defer_ready=*/false);
+            ple->window_opened(static_cast<std::int32_t>(width), /*deferred=*/true);
+        }
         execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,
                                     execution::SpeculativePhase::Round);
+        if (spec_ple_graph) { ple->stage().set_capture_embedding(false); }
         submit_range.reset();
         timing.begin_wait();
         {
@@ -1704,6 +1831,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             device.synchronize();
         }
         timing.end_wait();
+        if (ple != nullptr && ple->present() && ple->window_deferred()) {
+            // The captured accept queued the per-layer PLE device commits; finish the Host half
+            // (hash tail + stage end) now that the licensed counts are on the Host.
+            std::array<std::uint32_t, kMaximumConcurrency> accepted{};
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                accepted[row] = static_cast<std::uint32_t>(mtp_host_egress->licensed_counts[row]);
+            }
+            ple->finish_verify_after_graph(
+                std::span<const std::uint32_t>(accepted.data(), lanes.size()),
+                device.execution_view());
+        }
 
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -1850,20 +1988,32 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             grammar_dead_positions[row] = 0;
             constrained |= masks && masks->constrained(row);
         }
+        // P4.2d: the DFlash2 draft phase (pack-native context append + proposal) stays eager; the
+        // Finish phase now carries target verify + accept and is the captured graph.
         DecodeGraphExecutable* forward       = nullptr;
         DecodeGraphExecutable* finish        = nullptr;
         execution::DFlashEnvelopes envelopes = dflash_envelopes(maximum_frontier, draft_window);
         ops::CausalAttentionExecutionEnvelope target_envelope{1, maximum_target_tokens};
         if (use_cuda_graph && !decode_graphs_released) {
-            const auto batch = static_cast<std::uint32_t>(lanes.size());
-            auto& profile    = speculative_forward_graphs.select(batch, maximum_frontier);
-            forward          = &speculative_forward_graphs.install(profile);
-            finish           = &speculative_finish_graphs.install(
+            const auto batch          = static_cast<std::uint32_t>(lanes.size());
+            const auto forward_profiles =
+                dflash_graph_profiles(speculative_backend, capacity, draft_window);
+            const GraphExecutionProfile* chosen = nullptr;
+            for (const auto& candidate : forward_profiles) {
+                if (candidate.min <= maximum_frontier && maximum_frontier <= candidate.max) {
+                    chosen = &candidate;
+                    break;
+                }
+            }
+            if (chosen == nullptr) {
+                throw std::logic_error("DFlash graph profile coverage is incomplete");
+            }
+            finish = &speculative_finish_graphs.install(
                 speculative_finish_graphs.select(batch, maximum_frontier));
-            envelopes       = dflash_envelopes(profile.max_execution_frontier, draft_window);
+            envelopes       = dflash_envelopes(chosen->max, draft_window);
             target_envelope = {
                 1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                       capacity, static_cast<std::uint64_t>(profile.max_execution_frontier) +
+                       capacity, static_cast<std::uint64_t>(chosen->max) +
                                      draft_window + 1ULL))};
         }
 
@@ -1948,7 +2098,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                        execution::SpeculativePhase::Forward);
         trace("forward");
         if (constrained) {
-            // The forward graph signals draft readiness before running the target model.
+            // The Forward pass signals draft readiness; the constrained verifier needs the drafts
+            // on the Host to refresh its grammar masks before the Finish launch.
             timing.begin_constraint_wait();
             dflash_draft_handoff->ready.synchronize();
             timing.end_constraint_wait();
@@ -1959,11 +2110,81 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                 (void)fill_grammar_mask(
                     masks, row, schedule_state.host_drafts.subspan(row * draft_window, extent));
             }
+        } else if (finish != nullptr) {
+            // P4.2d: the captured Finish graph needs the PLE verify window staged on the Host, and
+            // that window names this round's device-produced drafts. Wait for the draft D2H copy
+            // (recorded as an external event at the end of the proposal) before reading host_drafts.
+            dflash_draft_handoff->ready.synchronize();
+        }
+        if (finish != nullptr && execution::o1_take_prefill_rearm()) {
+            for (const auto& layer : parameters.text.layers) {
+                const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
+                if (moe == nullptr || moe->stream == nullptr) { continue; }
+                if (!moe->stream->host_leg_decode(1)) { continue; }
+                (void)moe->stream->ensure(nullptr, moe->profile.routed.top_k, 1, device.stream);
+            }
+        }
+        if (finish != nullptr) {
+            auto* qsa_runtime = decoder->text_kv.qsa_stream_runtime();
+            if (qsa_runtime != nullptr && qsa_runtime->enabled()) {
+                std::vector<std::int32_t> qsa_rows(lanes.size());
+                std::vector<std::int32_t> qsa_last(lanes.size());
+                for (std::size_t row = 0; row < lanes.size(); ++row) {
+                    const std::int32_t extent = std::max(
+                        0, std::min(static_cast<std::int32_t>(dflash_host_ingress->proposal_extents[row]),
+                                    static_cast<std::int32_t>(draft_window)));
+                    qsa_rows[row] = dflash_host_ingress->text_kv_table_rows[row];
+                    qsa_last[row] = dflash_host_ingress->execution_frontiers[row] + extent;
+                }
+                if (!pre_pin_qsa_verify(qsa_runtime, qsa_rows.data(), qsa_last.data(), lanes.size(),
+                                        device.stream)) {
+                    finish = nullptr;
+                    static bool told = false;
+                    if (!told) {
+                        told = true;
+                        std::fprintf(stderr,
+                                     "[spec-graph] QSA host-tier window cannot hold the verify visible "
+                                     "prefix; this DFlash2 round runs eagerly (demand paging)\n");
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
+        const bool spec_ple_finish = finish != nullptr && ple != nullptr && ple->present();
+        if (spec_ple_finish) {
+            std::vector<std::int32_t> ids(lanes.size() * width);
+            std::vector<std::int32_t> slots(lanes.size());
+            std::vector<std::uint32_t> live(lanes.size());
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const std::int32_t extent = std::max(
+                    0, std::min(static_cast<std::int32_t>(dflash_host_ingress->proposal_extents[row]),
+                                static_cast<std::int32_t>(draft_window)));
+                const std::int32_t anchor = dflash_host_ingress->anchors[row];
+                for (std::uint32_t column = 0; column < width; ++column) {
+                    std::int32_t token = anchor;
+                    if (column >= 1 && column <= static_cast<std::uint32_t>(extent)) {
+                        token = static_cast<std::int32_t>(
+                            schedule_state.host_drafts[row * draft_window + (column - 1)]);
+                    }
+                    ids[row * width + column] = token;
+                }
+                slots[row] = dflash_host_ingress->ple_slots[row];
+                live[row]  = static_cast<std::uint32_t>(extent + 1);
+            }
+            const ple::PleStepWindow window{
+                .ids           = std::span<const std::int32_t>(ids.data(), ids.size()),
+                .slots         = std::span<const std::int32_t>(slots.data(), slots.size()),
+                .valid_columns = std::span<const std::uint32_t>(live.data(), live.size()),
+                .tokens        = static_cast<std::int32_t>(width)};
+            ple->stage().set_capture_embedding(true);
+            ple->stage().begin(window, device.execution_view(), /*defer_ready=*/false);
+            ple->window_opened(static_cast<std::int32_t>(width), /*deferred=*/true);
         }
         trace("forward");
         execution::dflash_decode_batch(schedule_state, batch, draft_window, envelopes,
                                        target_envelope, finish,
                                        execution::SpeculativePhase::Finish);
+        if (spec_ple_finish) { ple->stage().set_capture_embedding(false); }
         trace("finish");
         submit_range.reset();
         timing.begin_wait();
@@ -1974,6 +2195,15 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         }
         trace("sync");
         timing.end_wait();
+        if (ple != nullptr && ple->present() && ple->window_deferred()) {
+            std::array<std::uint32_t, kMaximumConcurrency> accepted{};
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                accepted[row] = static_cast<std::uint32_t>(dflash_host_egress->licensed_counts[row]);
+            }
+            ple->finish_verify_after_graph(
+                std::span<const std::uint32_t>(accepted.data(), lanes.size()),
+                device.execution_view());
+        }
 
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
         for (std::size_t row = 0; row < lanes.size(); ++row) {

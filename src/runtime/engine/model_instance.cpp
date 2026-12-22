@@ -1664,7 +1664,33 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 }
                 std::fclose(profile);
                 const std::size_t profile_banks = experts != 0 ? rows.size() / experts : 0;
-                if (profile_banks >= descs.size()) {
+                // MTP adds its own layer's banks to the text stack (Qwen4: 120 -> 123). The profile
+                // was ranked for the text layers, so the extra banks have no row. Giving them the
+                // last complete layer's same-role row keeps the seat plan an exact partition of
+                // every bank instead of falling back to the id-prefix seats (which made the MTP
+                // pivot refuse: tier held 256 experts while the pool has 191 seats).
+                if (experts != 0 && profile_banks > 0 && profile_banks < descs.size()) {
+                    std::vector<float> extended(descs.size() * experts, 0.0F);
+                    std::copy(rows.begin(), rows.end(), extended.begin());
+                    const std::size_t groups = profile_banks % 3 == 0 ? 3 : 1;
+                    for (std::size_t b = profile_banks; b < descs.size(); ++b) {
+                        const std::size_t role = groups == 3 ? b % 3 : 0;
+                        std::size_t source = profile_banks >= groups
+                                                 ? profile_banks - groups + role
+                                                 : b % profile_banks;
+                        if (source >= profile_banks) { source = profile_banks - 1; }
+                        std::copy_n(rows.data() + source * experts, experts,
+                                    extended.data() + b * experts);
+                    }
+                    rows.swap(extended);
+                    std::fprintf(stderr,
+                                 "[host] static seat plan: profile %s has %zu banks, need %zu; "
+                                 "extending the missing banks from the last complete layer's "
+                                 "same-role rows\n",
+                                 profile_path, profile_banks, descs.size());
+                    std::fflush(stderr);
+                }
+                if (experts != 0 && rows.size() / experts >= descs.size()) {
                     // A profile dumped without NINFER_SPLIT_HOT_SCORE=1 is all zeros: the split form
                     // never scored its routes, so the "ranking" is just id order. Say so - the seat
                     // plan would otherwise look profile-ranked while being the id prefix again.
@@ -4850,6 +4876,12 @@ void apply_family_decode_defaults(EngineOptions& options,
 }
 
 ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& device) {
+    // Speculative CUDA graphs are the default whenever the caller/controller requests a graph;
+    // NINFER_SPEC_GRAPH=0 is the opt-out for an A/B (the old a52153946 blanket gate is gone).
+    const auto speculative_graph_enabled = [] {
+        const char* value = std::getenv("NINFER_SPEC_GRAPH");
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
+    };
     // 0 = "derive from the context". The serve layer resolves it too (it builds the per-request
     // deadline from its own copy); this covers every other caller, and keeping the rule in one
     // function means the two cannot disagree.
@@ -4864,7 +4896,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // plans the pool already skips the graph; a fully resident plan (q4native) would still capture
     // and fail at the first draft step (cudaErrorStreamCaptureUnsupported). Disable it here, before
     // any plan is built, so the planner never promises a graph the draft path cannot run in.
-    if (options.speculative.backend != SpeculativeBackend::None && options.use_cuda_graph) {
+    // NINFER_SPEC_GRAPH=1 opts the speculative families back in (the blanket eager gate below is
+    // the a52153946 workaround). The capture paths are made capture-safe by their own changes;
+    // this only keeps the user's graph intent alive through planning.
+    if (options.speculative.backend != SpeculativeBackend::None && options.use_cuda_graph &&
+        !speculative_graph_enabled()) {
         std::fprintf(stderr,
                      "[graph] disabled: speculative decoding (%s) runs the draft path eagerly\n",
                      options.speculative.backend == SpeculativeBackend::Mtp ? "mtp" : "dflash2");
@@ -5597,7 +5633,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // DFlash2 drafter both synchronize their stream inside a step, which a capture forbids. On
         // a streamed precision plan the graph was already skipped (the pool cannot hold every
         // layer); on a fully resident q4native plan it is still requested, so disable it here.
-        if (graph_ok && options.speculative.backend != SpeculativeBackend::None) {
+        if (graph_ok && options.speculative.backend != SpeculativeBackend::None &&
+            !speculative_graph_enabled()) {
             std::fprintf(stderr,
                          "[graph] skipped: speculative decoding runs the draft path eagerly (its "
                          "stream syncs are illegal inside a capture)\n");

@@ -137,12 +137,18 @@ void PleLayerRuntime::ensure_step(std::uint32_t tokens, std::uint32_t batch) {
     if (step_ != nullptr && tokens == tokens_ && batch == batch_) return;
     // The gate and convolution insist on a contiguous [H,C,T,B] block, so the step scratch is
     // allocated at the step's own shape rather than as a slice of the capacity shape. A decode
-    // shape (tokens == 1) can be named by a captured whole-token graph, so its arena is kept for
-    // the rest of the run; a prefill shape is still released when the next one arrives.
+    // shape (tokens == 1) and a speculative verify rectangle (draft_window+1 <= 16 columns) can be
+    // named by a captured whole-token graph, so their arenas are cached by (tokens, batch) for the
+    // rest of the run: a shape that was only warmed eagerly and then re-allocated inside a capture
+    // invalidates the capture (cudaMalloc is not a capture operation). A wide prefill shape is
+    // still released when the next one arrives.
     StepScratch* next = nullptr;
-    if (tokens == 1) {
+    if (tokens <= 16) {
         for (auto& scratch : step_cache_) {
-            if (scratch->batch == batch) { next = scratch.get(); break; }
+            if (scratch->tokens == tokens && scratch->batch == batch) {
+                next = scratch.get();
+                break;
+            }
         }
         if (next == nullptr) {
             step_cache_.push_back(std::make_unique<StepScratch>());

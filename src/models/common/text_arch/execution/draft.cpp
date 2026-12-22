@@ -1575,6 +1575,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             ops::speculative_prepare_verify_inputs(anchors, drafts, frontiers, extents, verify_ids,
                                                    target_positions, state.execution.device.stream);
             if (timing) CUDA_CHECK(cudaEventRecord(timer.split, state.execution.device.stream));
+            // P4.2d: Forward is the draft phase only. The target verify (which needs the PLE verify
+            // window, staged by the engine from these host drafts) and the accept run in Finish, so
+            // the engine can sit between the two graph launches and stage that window on the host.
+            return;
         }
 
 
@@ -1584,6 +1588,21 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                          &state.text_cache, nullptr, state.execution.ple);
         DFlashFeatureSink sink =
             batch_feature_sink_impl(state, active_lanes, valid_columns, width, batch_size);
+        // P4.2d: Host mirrors of the verify rectangle's QSA metadata (see TargetVerifyFrameView).
+        std::vector<std::int32_t> host_verify_positions(static_cast<std::size_t>(width) * batch_size);
+        std::vector<std::int32_t> host_verify_valid(batch_size);
+        std::vector<std::int32_t> host_verify_rows(batch_size);
+        for (std::int32_t row = 0; row < batch_size; ++row) {
+            const std::int32_t extent = std::max(
+                0, std::min(state.host_ingress.proposal_extents[row],
+                            static_cast<std::int32_t>(k)));
+            for (std::int32_t column = 0; column < width; ++column) {
+                host_verify_positions[static_cast<std::size_t>(row) * width + column] =
+                    state.host_ingress.execution_frontiers[row] + std::min(column, extent);
+            }
+            host_verify_valid[row] = state.host_ingress.target_valid_columns[row];
+            host_verify_rows[row]  = state.host_ingress.text_kv_table_rows[row];
+        }
         {
             nvtx::ScopedRange target_range(nvtx::Name::DecodeDFlashTarget, nvtx::Category::DFlash,
                                            static_cast<std::uint64_t>(width) * batch_size);
@@ -1620,23 +1639,23 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 // unconstrained one carries all ones (see MtpDecodeIngress::verify_masks).
                 .row_masks      = std::span<const ops::SamplingMask>(
                     state.host_ingress.verify_masks.data(), static_cast<std::size_t>(batch_size)),
-                .mask_positions = static_cast<std::int32_t>(k) + 1,
-                .feature_sink    = &sink,
-            };
-            if (phase == SpeculativePhase::Forward) {
-                if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
-                    std::fprintf(stderr, "[dfl] verify phase forward batch=%d k=%d lanes=%d,%d\n",
-                                 batch_size, k, state.host_ingress.ple_slots[0],
-                                 state.host_ingress.ple_slots[1]);
-                    std::fflush(stderr);
-                }
-                target_verify_forward(state.execution, card, verify, target_envelope);
-                if (timing) CUDA_CHECK(cudaEventRecord(timer.end, state.execution.device.stream));
-                if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
-                    std::fprintf(stderr, "[dfl] verify forward done\n");
-                    std::fflush(stderr);
-                }
-                return;
+            .mask_positions = static_cast<std::int32_t>(k) + 1,
+            .feature_sink    = &sink,
+            .host_cache_positions = host_verify_positions,
+            .host_valid_columns   = host_verify_valid,
+            .host_table_rows      = host_verify_rows,
+        };
+            if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
+                std::fprintf(stderr, "[dfl] verify phase finish batch=%d k=%d lanes=%d,%d\n",
+                             batch_size, k, state.host_ingress.ple_slots[0],
+                             state.host_ingress.ple_slots[1]);
+                std::fflush(stderr);
+            }
+            target_verify_forward(state.execution, card, verify, target_envelope);
+            if (timing) CUDA_CHECK(cudaEventRecord(timer.end, state.execution.device.stream));
+            if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
+                std::fprintf(stderr, "[dfl] verify forward done\n");
+                std::fflush(stderr);
             }
             if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
                 std::fprintf(stderr, "[dfl] accept phase\n");

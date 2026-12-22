@@ -164,6 +164,13 @@ struct TargetVerifyFrameView {
     std::span<const ops::SamplingMask> row_masks;
     std::int32_t mask_positions            = 0;
     DFlashFeatureSink* feature_sink        = nullptr;
+    // Host mirrors of the verify rectangle's QSA metadata (cache position of every column, live
+    // column count per row, KV table row per row). The eager verify reads these from the Device;
+    // a captured verify must not, so the callers that own the Host ingress supply them and the
+    // QSA host-tier prepare takes its host-metadata branch without a read-back.
+    std::span<const std::int32_t> host_cache_positions;
+    std::span<const std::int32_t> host_valid_columns;
+    std::span<const std::int32_t> host_table_rows;
 };
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,

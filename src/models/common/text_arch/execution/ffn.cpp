@@ -3340,9 +3340,13 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // NINFER_HOST_LEG_PREFILL=1: the startup pivot has published one address per expert and
             // materialised every pool expert once, so ensure() would re-stream bytes that are already
             // resident. The resident prefill skips it and reads the published partition.
+            // A host-leg form wider than the upload-turn threshold (the speculative verify
+            // rectangle, draft_window+1 columns) reads the permanent partition the startup pivot
+            // published: calling ensure() here would see tokens > kSplitSetUpdateTokens, arm the
+            // dynamic window and host-synchronise, which is illegal inside a capture.
             const bool static_partition =
-                std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr &&
-                moe.stream->host_leg_decode(columns);
+                moe.stream->host_leg_decode(columns) &&
+                (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr || columns > 8);
             if (streaming && !static_partition &&
                 !moe.stream->ensure(routes.ids.data, top_k, columns, stream)) {
                 throw std::runtime_error(moe.split->parameter +

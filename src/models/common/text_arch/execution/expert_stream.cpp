@@ -4,6 +4,7 @@
 #include "models/common/text_arch/execution/expert_prefetch.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/cpu_path_policy.h"
+#include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
 #include "core/expert_stage_stats.h"
 #include "core/expert_route_adaptive.h"
@@ -4225,7 +4226,19 @@ bool ExpertStream::host_leg_decode(int columns) const noexcept {
             std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr && columns > 1 && host_leg_built_;
         const bool graph_batch =
             columns > 1 && columns <= host_leg_decode_batch_limit();
-        if (!prefill_alias && !graph_batch) {
+        // P4.2d: a speculative verify rectangle is draft_window+1 columns (up to 16). With the
+        // whole-token spec graph opted in, its verify (captured or its eager fallback) uses the
+        // same permanent host-leg partition the single-column decode uses; without this the
+        // split path's host fetch/sync would be inside the capture. The layers see the rectangle
+        // flattened as width*batch columns (up to 16 * 8 = 128).
+        static const bool speculative_graph_enabled = [] {
+            const char* value = std::getenv("NINFER_SPEC_GRAPH");
+            return value == nullptr || value[0] == '\0' || value[0] != '0';
+        }();
+        const bool spec_verify =
+            columns > 1 && columns <= 128 && verification_pass() &&
+            speculative_graph_enabled && host_leg_built_;
+        if (!prefill_alias && !graph_batch && !spec_verify) {
             return false;
         }
     }
