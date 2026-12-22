@@ -46,8 +46,8 @@
 - **zero-stall 晋升（Strata）**：`async_promo.hpp:34-135`（heat-density、1.25 滞回、min_heat=2、2 轮 cooldown、smooth swap 192→96/64/32）；`generate.cpp:20170-20182,20293-20438`（`STRATA_ADAPT_ZERO_STALL` 默认 on，仅 adaptive on + pinned source + 非 adapt_async/overlap + 非 deterministic）。我们 adaptive 只在 idle 边界做 static seat；无 window 级 async 预算/cooldown；需要结构改造。
 - **PLE**：Strata `src/ngram/ple_reader.cpp:34-90,499`（8-way 真 LRU、`kMaxPrefetch` 32、软件预取、n≥2048 并行）；共享 `kernels/ngram.cpp:52-68,252-303,975-1130`。我们 `src/models/common/text_arch/ple/row_reader.cpp:101-104` 是 `CacheSet{array<CacheEntry,4>; uint32_t next}`，`:325-330` lookup 不 touch，`:332-339` `next++ % ways` 是 round-robin/FIFO；**所有 PLE 用户（含 q4native/e2）共享此 reader**，可做独立小改，不改算术。
 - **W8A8 dense prefill（Strata）**：`src/prefill/gemm.cu:107,2414-2590`，per-row symmetric INT8，`run_w8a8_f16`/cuBLASLt；T≥16、beta=0、需 scratch；INT8 权重缓存默认上限 3GiB，但每个矩阵要求 `free_vram > entry + 3GiB`（:2455-2458）；非 bit-exact。它操作的是 Strata `W_blocks`（ggml 类型），不是我们的 native dense；我们 35B dense Q8 目前 A16，`fp8-coverage.md` 明说 47.9% FLOPs 无 A8 入口；已有 W4A8 为 Q4/Q5/27B 形状提供 int8 MMA。
-- **QSA Ada 默认**：`nv_defaults.cpp:182-201` 为 `AD102_QSA=1,AD102_OPT=1,NV8211=1`；`qsa_select.cu:4332`（nq≤8）、`:4554,4633`（TC v2）、`:5321,5354`（wide v2/512 topk/AD102 262K 路径）；`PA_I8_TR`（`qsa_prompt_attn.cu:2326,7446`）只接受纯 INT8 K+V（不支持 rk4v4 hybrid、fp8）。`AD102_OPT` 是 GGML K-quant dense GEMV；对我们无用。QSA 选择/router 思路是 kernel 研究项，不是可直接抄。
-- **VHEAD**：`kernels/vhead_bitplane.hpp:1-33`、`vhead_bitplane.cu`、`nv_defaults.cpp:209` 默认开（≥22GiB）；只支持 GGML `Q8_0/Q6_K/Q4_K/Q5_K`，T≤16，精确 greedy argmax。**我们 v6 / 35B 各线路的 head 是 q5_g64（generic audit 核对；q4native 旧文档亦同）**，原 kernel 全部不适用；只有“hi+lo+残差 L2 上界”的算法可在做完 head 耗时 profile 后再评估，列为研究项。
+- **QSA Ada 默认**：`nv_defaults.cpp:192-201` 为 `AD102_QSA=1,AD102_OPT=1,NV8211=1`；`qsa_select.cu:4332`（nq≤8）、`:4554,4633`（TC v2）、`:5321,5354`（wide v2/512 topk/AD102 262K 路径）；`PA_I8_TR`（`qsa_prompt_attn.cu:2326,7446`）只接受纯 INT8 K+V（不支持 rk4v4 hybrid、fp8）。`AD102_OPT` 是 GGML K-quant dense GEMV；对我们无用。QSA 选择/router 思路是 kernel 研究项，不是可直接抄。
+- **VHEAD**：`kernels/vhead_bitplane.hpp:1-33`（头文件注释仍只写 Q8_0/Q6_K，已滞后）、`src/kernels/cuda/vhead_bitplane.cu:1002-1005`（实现支持 `Q8_0/Q6_K/Q4_K/Q5_K`）、`nv_defaults.cpp:209` 默认开（≥22GiB）；T≤16，精确 greedy argmax。**我们 v6 / 35B 各线路的 head 是 q5_g64（generic audit 核对；q4native 旧文档亦同）**，原 kernel 全部不适用；只有“hi+lo+残差 L2 上界”的算法可在做完 head 耗时 profile 后再评估，列为研究项。
 
 ---
 
@@ -62,7 +62,7 @@
 | R3 W8A8 dense prefill | ◐（native dense；需新路径） | ◐ | ◐ | ◐（4K 目前 upload-bound，优先度低） | ◐ | 只 prefill T≥16；非 bit-exact；需 headroom/数值合同 |
 | R4 CPU-miss + PCIe 校准 | ○（无一般 host tier） | **●** | **●**（35% host complement，已有 CPU split） | **●**（host tier；先 env A/B） | **●** | decode/verify/batch；不是 prefill；已有负 A/B 红线 |
 | R5 layer-major pp-pool | ○（resident） | ◐（非驻留% 需量，需≥55%） | ○ 自动（35%<55%；显式另议） | ◐（32K+ 重 spill 才触发） | ◐ | 4K 不触发；huge effort |
-| R6 auto KV-spill + host ceiling | ◐（仅长上下文/WDDM 容量，不保护 host expert） | **●**（我们已有 host KV 增量） | **●**（streamed；QSA streamed 默认关） | **●**（262K free 96MiB；最有对象） | **●** | 我们的 KV 不是 UVA 环；只借预算/候选/ceiling |
+| R6 auto KV-spill + host ceiling | ◐（仅长上下文/WDDM 容量，不保护 host expert） | **●**（我们已有 host KV 增量） | ◐（e2 的 QSA streamed 默认关，见 `model_instance.cpp:3920-3922,3948-3953`；仅条件性） | **●**（262K free 96MiB；最有对象） | **●** | 我们的 KV 不是 UVA 环；只借预算/候选/ceiling |
 | R7 PLE 8-way LRU | **●** | **●** | **●** | **●** | **●** | 共享 RowReader；runtime-state，bit-identical |
 | R8 QSA AD102/NV8211 | ○（kernel 研究） | ◐（QSA kernel 研究） | ◐（QSA 共用） | ◐（12 QSA 层） | ◐ | 数据布局/selector 不同；无本机证据；P2 |
 | R9 VHEAD q5_g64 概念 | ○（head q5_g64，不直接） | ○ | ○ | ○ | ○ | 只可做算法 PoC；无 head profile 不动 |
@@ -111,17 +111,17 @@
 
 ### R5 — layer-major pp-pool + 分组双缓冲（先离线模拟）
 
-- **Strata 源码**：`engine/src/prefill/prefill.cpp:13643-13667`（`n >= 2*T`），`:13666`（≥55% nonresident/≥4GiB），`:13674-13690`（auto-enable），`:12291-12300,12379-12410`（层内排序、双缓冲、group prefetch）；`engine/include/strata/prefill/pp_pool_tracker.hpp:24-145`；`:1853,3610-3614`（restore 免拷贝）。
+- **Strata 源码**：`engine/src/prefill/prefill.cpp:13643-13667`（`n >= 2*T`），`:13666`（≥55% nonresident/≥4GiB），`:13674-13690`（auto-enable），`:12291-12300,12379-12410`（层内排序、双缓冲、group prefetch）；`engine/include/strata/prefill/pp_pool_tracker.hpp:24-145`；`:1853,3610-3614`（restore 免拷贝）；**已知非 bitwise**：`engine/include/strata/core/sm120_series.hpp:191-192`（“another summation order of the routed experts, so KL-checked, not bitwise”），`:214-216`（小卡路径同）。
 - **我们的等价/缺口**：我们的 prefill 是 chunk 级（`src/models/common/text_arch/program/prefill.cpp:96-147`，chunk 调用；`prefill_chunk`）的 per-chunk host-tier fill；没有 layer-major/super-chunk（`src/` 的 `layer_major` 命中仅在 vendored `src/ops/dflash2/strata/core/sm120_series.hpp` 的 Strata DF2 头，不是执行路径）。4K 实测 4052<2×4050；e2 35%<55%；q4native resident；precision/FlashNext 的 32K+ 重 spill 才是对象。
 - **变体**：precision **◐**（需量 nonres%）；FlashNext v6/v5_e2 **◐**（32K+）；e2 ○自动（35%，显式另议）；q4native ○；**4K 无收益**。
 - **预期收益**：Strata 2.05× 32K PP on spilled RX 7900 XT（非 4090/非我们）；最高的是长 prompt 的**重复 H2D 字节削减**。先做无 GPU 的 per-layer union-vs-chunk-sum 字节模拟；若 <2× 降幅则**停止**，不值得 L–XL。
-- **工作量/风险**：L–XL；高（GDN/QSA 状态跨 chunk、KV 写入顺序、PLE、prefix 语义、回滚）；**前置**：T1b 模拟通过；只做显式 env 原型，不按 Strata 自动阈值默认开；先 32K 单流 FlashNext/precision，4K 必须不变。
+- **工作量/风险**：L–XL；高（GDN/QSA 状态跨 chunk、KV 写入顺序、PLE、prefix 语义、回滚；**且已知非 bit-exact**：层主序改变路由专家的求和顺序，Strata 自己也是 KL-checked；要新数值合同 + lead 批准，不能用 24-id/PPL 逐位当门槛）；**前置**：T1b 模拟通过；只做显式 env 原型，不按 Strata 自动阈值默认开；先 32K 单流 FlashNext/precision，4K 必须不变。
 
 ### R6 — 自动 KV-spill 联合预算 + host pin ceiling（long context）
 
 - **Strata 源码**：`engine/include/strata/program/kv_auto_spill.hpp:36-39,44-117,176-378`（默认 on、候选 W、lazy pin、host ceiling）；`engine/include/strata/program/kve3_auto.hpp:57-73`（另一个 opt-in）；`engine/src/program/generate.cpp:9361-9617`（call site、预算、WDDM/cgroup/TTM）。
 - **我们的等价/缺口**：我们有 QSA `kv_stream` host-tier/分页/controller（`src/ops/softmax_attention/qsa/kv_stream*.cu,h`、`src/models/common/text_arch/state/qsa_stream_runtime.cpp`、`paged_kv_cache.cpp`）；不是 UVA `--kv-resident` 环，不能照搬候选 W。缺口是：统一的 host pin ceiling helper（cgroup/WDDM commit/DXGI/ttm）、KV-vs-experts 联合候选与 stream_opt 最小窗口守卫。Flash-Next 262K free ~96MiB 是最相关对象。
-- **变体**：FlashNext **●**；precision/e2 **●**（我们已有 host tier/controller，增量主要是预算/自动选择）；q4native **◐**（只长上下文/WDDM 容量，不保护 host expert）；4K 无收益。
+- **变体**：FlashNext **●**；precision **●**（我们已有 host tier/controller，增量主要是预算/自动选择）；e2 **◐**（e2 的 QSA streamed 默认关，`model_instance.cpp:3920-3922,3948-3953`，仅条件性相关）；q4native **◐**（只长上下文/WDDM 容量，不保护 host expert）；4K 无收益。
 - **预期收益**：容量/稳定性，避免全 KV 挤压 experts；Strata 3.78×/12.3× 是他机/他基线，不是我们的。**工作量 M，风险 M**（预算算错会 OOM/WDDM 换页；必须 fail-closed）。
 - **前置**：T1d 算术对照；FlashNext 262K C1/32K/128K 基线；不要替换我们 KV 分页；不要启用 opt-in 的 `STRATA_KV_EXPERT_BALANCE` 等价物。
 
@@ -157,7 +157,8 @@
 1. **先零代码/无 GPU/读-only**（T1），再写 env-gated 原型；任何默认开启都要单独批准。**现在不实现**。
 2. GPU 运行使用仓库的 `bench_mutex.py` 串行；每轮记录 A/B 同二进制、互斥顺序、ready/free VRAM、host0、OOM、CUDA error、TTFT、prefill tok/s、decode、C1/C2/C4/C8（适用时）。
 3. **数值合同先写死**：
-   - 纯放置/缓存（prompt-warm、zero-stall、CPU-miss、auto-KV、PLE LRU、layer-major）先以对应 24-id/PPL **逐位**为门；若 CPU/GPU 混合导致不逐位，不能叫 bit-exact，必须由 lead 明确是否接受新数值合同（默认拒绝/保持 opt-in）。
+   - 纯放置/缓存（prompt-warm、zero-stall、CPU-miss、auto-KV、PLE LRU）先以对应 24-id/PPL **逐位**为门；若 CPU/GPU 混合导致不逐位，不能叫 bit-exact，必须由 lead 明确是否接受新数值合同（默认拒绝/保持 opt-in）。
+   - **layer-major 已知不是 bit-exact**：Strata 源码明确为“another summation order of the routed experts, so KL-checked, not bitwise”（`sm120_series.hpp:191-192,214-216`）。它不能走“24-id/PPL 逐位”门；必须单独立 **PPL/first-token KL 容差 + lead 审批** 的新数值合同，否则 R5 永不进入实现。
    - W8A8 / KQP-like 是**有损**：只能 opt-in，先 PPL/golden 门与误差预算，不得靠“更快”默认化。
    - VHEAD / QSA selector：只改 greedy/选择路径时，逐项保持输出与 logits/PPL；无法保持就停止。
 4. **Strata 数字不是 gate**：4.90×/2.26×/3.78×/12.3×/2.05×/+18–33%/−40.5% 全是其它模型/卡/后端的自述。我们的接受标准是“本机 A/B 改善 + 现有 golden/PPL + 无 OOM/WDDM 换页 + 4K 不回退”。
@@ -182,7 +183,7 @@
 | R2 zero-stall | precision 32K/262K spill decode；C1（可选 C4）；measure adapt stalls/window、host/expert share、decode tok/s；与 R1 分开 A/B | adapt stall ms、host0、decode、free | 24-id/PPL；失败/回滚安全；q4native 不做 host 语义；e2/FlashNext 需先 gate |
 | R3 W8A8 | q4native 4K/32K canonical prefill（首选，无 host 干扰）、precision 32K；e2 后续；**Qwen4Exp 不列首批**；T≥16、N/K 对齐、`entry+3GiB` headroom 记录 | prefill tok/s、dense 占比、VRAM/free、是否缩专家池、PPL | 有损：opt-in + PPL/golden 门槛；24GB 无 headroom 或 PPL 超预算 → 不复；decode 不变 |
 | R4 CPU-miss | **零代码先做**：现有 env `NINFER_CPU_PATH_POLICY=on` + `NINFER_CPU_LEG_ACT=on` 对 Flash-Next 4K C1 decode/C8；precision/e2 次之；再 per-IQ CPU µs；通过才写 policy | CPU leg share、CPU µs/expert、upload µs、wall、C8、host0 | 旧 A/B 6.38→2.48 必须解释；无 wall 改善即关闭；不能把 4.9× 当 gate；需要 24-id/PPL/确定性 |
-| R5 layer-major | **先离线**：32K/95K route histogram，per-layer union 字节 vs 每 chunk 的 sum；若降幅 <2× 停止。原型只 FlashNext v6/precision 32K 单流；4K 必须不变；e2/q4native 不自动 | union/sum bytes、TTFT、prefill tok/s、workspace/free、first-token、4K unchanged | 32K TTFT + first-token 24-id/PPL；4K 不回退；无 ≥2× 字节降不做；显式 env、默认 on 暂不；高风险需 lead 批准 |
+| R5 layer-major | **先离线**：32K/95K route histogram，per-layer union 字节 vs 每 chunk 的 sum；若降幅 <2× 停止。原型只 FlashNext v6/precision 32K 单流；4K 必须不变；e2/q4native 不自动 | union/sum bytes、TTFT、prefill tok/s、workspace/free、first-token、4K unchanged | **非 bitwise**：PPL/first-token KL 容差（新数值合同，lead 批准）；4K 不回退；无 ≥2× 字节降不做；显式 env、默认 on 暂不；高风险需 lead 批准 |
 | R6 auto KV | FlashNext 262K C1、32K/128K；记录 free VRAM（现 ~96MiB）、TTFT、decode、OOM；precision/e2 次之；4K 不变；先做 ceiling 算术对照 | free、TTFT、decode、OOM/WDDM、命中 | 只借预算/候选/ceiling；4K 不变；不替换我们的 host-tier；失败 fail-closed；无 free 改善/无 perf 即记录 no win |
 | R7 PLE LRU | 全 PLE 变体；4K decode/prefill；对比 4-way→8-way LRU 的 cache hit-rate/耗时 | hit-rate、decode、prefill、PPL | **24-id/PPL 逐位一致**；纯 runtime-state；命中率升但耗时不变记 no win；先只 LRU，不同时改预取/并行 |
 | R8 QSA | 先 nsys 262K decode/selector 占比；再只对 Qwen4/precision 的 selector A/B；PA_I8_TR 不做（数据格式） | selector ms、decode、QSA mask、candidate | 24-id/PPL/seed deterministic；selector 选出 ids 必须保持或另立数值合同；无占比即停 |
