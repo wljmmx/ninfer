@@ -11543,6 +11543,16 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 - **修复**：per-expert/普通selection均不再set env default；`selection.adaptive`直接由 `adaptive_env_explicit ? env值!=0 : (未显式named/policy off且hot_set_variant)` 决定。显式operator `NINFER_EXPERT_PROFILE_ADAPTIVE=0/1`仍锁并产生409环境锁；显式PROFILE/POLICY off仍锁。移除env污染后第二次defaults保持env_locked=false，API adaptive/relearn等应可应用。
 - **compile CPU-only**：`build_q4x_counts.log` rc0，serve **11:22:14** sha **979AE48F507A022E371AFB3C7655CBB6A9E7A89A0968B8B91EAEE73864D76AD3**；未GPU重测（当前GPU token归decode262 PLE A/B）。待token GRANT后验证：Q4X 4k C1 6请求route_samples>0→phase learning/profiled/dynamic-resident switches/gen；q4native maxctx8192 hot_set POST HTTP200（不再409）、显式env lock仍409；回归q4 e2 learning与六件API/gates。未宣称修复已验证通过。
 
+## 275. 2026-12-22 11:3x–11:4x controller-wire：Q4X learning 仍route_samples0（kMaxExperts512后；进一步发现ffn split hook未执行/或取ids空），ffn hook移到fetch后+debug，未验证；token已转stability
+- **build背景**：decode262提交`6a88b6233`（PLE env-gated LRU）在HEAD；build-win serve11:26:19 sha`2E149C46…`包含b8b9/6a88（旧9B20? no）。我们按lead GRANT用snapshot重测；**注意lead期望的979AE snap已被build-win11:26覆盖为2E149C**（同含b8b9+decode262）。随后CPU rebuild fix ffn serve11:35:13 sha`9B20F38E…`再debug build11:41? sha`D93DA682…`（见下）。
+- **kMaxExperts512 alone未解决**：`mx_task18_iq3_4k_learn2`（snapshot2E149C含b8b9）：6请求result ok、guard min_free14154 elapsed43s，state1仍adaptive=true/bootstrap/dynamic **route_samples=0** switches0 gen1。
+- **ffn split hook位置修正+debug（本地WIP→commit见git）**：`ffn.cpp` split_moe_ffn line~4879 原hook在 `if(fetch.ids_only) fetch_host_routed_rest(...)` **之前** 读fetch.ids，Q4X dynamic/early=false路径此时为空→计数0；把hook移到该fetch之后（保留columns<=8、enabled、routed.experts/note；加env `NINFER_ROUTE_ADAPTIVE_DEBUG` 仅debug一次性log）。CPU compile serve11:35:13 sha9B20F38E。
+- **GPU results after hook move**（仍lead GRANT，随后token已转stability；无ninfer目前）：
+  - IQ3 4k learn3 两次启动在pin阶段失败（非guard：`registered-mapped host tier whole-block cannot be pinned ... free physical39639/39496MiB allowance27351/27208 ask28395`；RAM/页面缓存未恢复），无请求、未改state；不是代码失败。
+  - e2v5 4k `mx_task18_e2v5_4k_learn2`（9B20）：6请求result ok guard min_free29656.2MiB elapsed69.6s；state1仍bootstrap/dynamic/adaptive=true **route_samples0** switches0 gen1。
+  - e2v5 debug `mx_task18_e2v5_4k_dbg`（debug build D93DA682；`NINFER_ROUTE_ADAPTIVE_DEBUG=1`）：result ok guard min_free33258.7 elapsed72.1s；err **没有任何 `[route-adaptive]` debug行** → split_moe_ffn的hook块（移到fetch后+enabled+columns<=8）**根本未到达**（不是fetch空）；route仍0。可能Q4X decode走另一条执行路径（`streamed_ffn`/另一layout/columns>8）或graph/分支跳过；需在split_moe_ffn入口/其他decode分支加debug定位，CPU-only。
+- **未验证**：q4native env_lock修复未在GPU测试（409路径仍需GPU验证）；Q4X learning仍0；token已交stability-ttft（LMCache），我们不启动GPU直到重新GRANT。commit记录见git log（b8b9ebbfc + 本轮ffn/docs提交）。不宣称task18 learning修复成功。
+
 ## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
 
 结论：RowReader 的持久行缓存（`src/models/common/text_arch/ple/row_reader.cpp`）默认就是审计说的
@@ -11613,3 +11623,26 @@ golden + 原 RR 轨迹。长文（150k/300k chars）实测 hit-rate 有正收益
 
 本轮 commit 只含 `src/models/common/text_arch/ple/row_reader.cpp`、`tests/models/qwen3_8_flash/test_ple_row_lru.cpp`、
 `tests/models/qwen3_8_flash/tests.cmake` 与本文档 §275。
+
+### §275 addendum (2026-12-22, user directive: no-env controller auto; supersedes the opt-in-only wording above)
+
+- **Auto default（提交前 WIP）**：`NINFER_PLE_ROW_LRU` 从 opt-in 改为**仅显式 override**：未设 = controller auto
+  （`cache_bytes / sizeof(CacheSet8) != 0` → **8-way LRU**；预算不足一个 8-way set 时自动 4-way fallback），
+  `=0` = 显式 opt-out（4-way round-robin），`=1` = 显式强制 LRU。默认路径（无 env）就是 auto：64 MiB →
+  58,254 sets × 8 = 466,032 rows。决策/原因通过 `row_reader.h` 的 `ple_row_cache_decision()` /
+  `ple_row_cache_last_decision()` / `ple_row_cache_layout_name()` / `ple_row_cache_selection_name()` /
+  `ple_row_cache_reason()` 暴露；`/control/state` 的 `recipe.ple_row_cache` =
+  `{mode: lru8|round-robin4|disabled|unselected, selection: auto|env-override|env-opt-out|auto-fallback|env-override-fallback, ways, sets, rows_capacity, cache_bytes, constructed, reason}`
+  （读最后一个实际构造的 RowReader，src/serve/control.cpp）。改后单测覆盖 auto 默认 LRU、env 0 opt-out、env 1 强制、
+  小预算 auto fallback、零预算，已通过；`ninfer.exe`/`ninfer-serve.exe` 已 CPU 编译。**新 auto 默认的 24-id/PPL
+  GPU 门禁尚未重跑（等 lead 审核 + GRANT）；上面的 GPU 数字是旧默认臂与 env=1 臂的。**
+- **SLRU 50/50 评估（用户问）**：代码里 SLRU 只在 expert pool：`expert_stream.cpp:7409`
+  `slru_active = slru_policy_ || (auto_slru_ && lanes_seen_ >= 6)`，`:7513` `slru_n_protected_ > n_slots / 2`；
+  `tier_plan.h:48,118-119` 只是预算名；**PLE row cache 没有 SLRU**（`row_reader.cpp:102` 旧 4-way RR、
+  `:110-117` 新 8-way LRU；Strata `ple_reader.cpp:33-36` 也是 `WAYS=8` true LRU，不是 SLRU）。
+  建议**不为 PLE 做 SLRU 50/50 原型**：64 MiB 下 LRU8 已到命中上限附近（150k：RR 237,350→LRU 237,836 hits，
+  70.416→70.561%；300k：538,696→540,845，79.913→80.232%；shared 不变；残差 miss 133,260≈first-touch distinct
+  行数），可回收的 eviction 泄漏只有 0–0.3pp；PLE 行是 hash 均匀分布（每 token 16 行，约 1–2 行/set），
+  无 scan/burst pollution，而 SLRU 的 protected 4/8 上限会减少热点可用 associativity 并加每 request 记账。
+  若要证据而非判断：给 `RowReader::request` 加 env-gated CPU row-id trace，在已授权长 prompt 下离线重放
+  LRU/SLRU 即可（不阻塞默认）。更值得的后续：16-way / 更大 cache budget（预期收益 > SLRU）。

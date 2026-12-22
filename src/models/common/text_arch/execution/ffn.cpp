@@ -4874,17 +4874,6 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
         // layer rounds exactly like a resident or a fully hosted one.
         auto fetch           = early ? std::move(*early) : HostRoutedFetch{};
         const auto mask_host = moe.stream->resident_mask_host();
-        // Task-11 lightweight counts for the streamed fused/GGML host-leg decode path. The route
-        // ids are already in fetch.ids (no extra readback); decode only, prefill chunks excluded.
-        if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
-            const std::uint32_t layer = moe.stream->adaptive_layer_index();
-            for (const auto expert : fetch.ids) {
-                if (expert >= 0 && expert < routed.experts) {
-                    ninfer::expert_route_adaptive_note(layer,
-                                                       static_cast<std::uint32_t>(expert));
-                }
-            }
-        }
         // A layer that only brought the ids down has to fetch the rest now: the host half needs x,
         // the residual before the layer, and the coefficients. This is the case the two-phase shape
         // was betting against, so it is the one place that pays a second transfer - and it is also
@@ -4898,6 +4887,28 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
         // "ids changed between the two read-backs" warning that guarded the old re-fetch is gone.
         if (fetch.ids_only) {
             fetch_host_routed_rest(fetch, hidden, residual, routes, execution.stream, pack_device);
+        }
+        // Task-11 lightweight counts for the streamed fused/GGML host-leg decode path. Count
+        // AFTER the ids-only early fetch has materialised fetch.ids: Q4X/Flash-Next dynamic
+        // window decode uses early=false/ids_only path, so the old placement before this call
+        // counted an empty vector (route_samples stayed 0). Decode only; prefill excluded.
+        if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+            const std::uint32_t layer = moe.stream->adaptive_layer_index();
+            if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
+                static std::atomic<int> debug_logs{0};
+                if (debug_logs.fetch_add(1) < 16) {
+                    std::fprintf(stderr,
+                                 "[route-adaptive] layer=%u columns=%d fetch_ids=%zu bank=%u\n",
+                                 layer, columns, fetch.ids.size(), moe.stream->bank_index());
+                    std::fflush(stderr);
+                }
+            }
+            for (const auto expert : fetch.ids) {
+                if (expert >= 0 && expert < routed.experts) {
+                    ninfer::expert_route_adaptive_note(layer,
+                                                       static_cast<std::uint32_t>(expert));
+                }
+            }
         }
         // The pool decides how a layer MAY run; the routing decides how it HAS to run. When every
         // route this step publishes is already resident, the host half is empty and the whole split
