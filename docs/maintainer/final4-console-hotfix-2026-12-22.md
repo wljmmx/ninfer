@@ -37,9 +37,9 @@
   `H:\TeleAgentWorks\infer-4090-port\ninfer\.temp\final4_console_backup_20261222_1949.py`.
 - Executables, manifest.json, profile, docs, etc. unchanged. Only SHA256SUMS line for
   `console\lmcache_console.py` updated to
-  `32d5e93ff4183bcd23c20ca51527e91643c8be255e776e9c3c4aaadd6b7df98d`;
+  `88a1df9e1da25ecd73aa86f51591a48c4dba5373dfd3d1ecba6a94375868fdf4`;
   new SHA256SUMS SHA-256
-  `691e0363e80afe92bc5fe1b27433cf137e0a84974824980f84942047cf295326`.
+  `5adb1821aeb81a129ef460becac6a23fe52b88e53312c4e0ea5e891c275d9b5b`.
 - Console restarted with `NINFER_CONSOLE_TUNED=1`, q4native262k C4 vision dflash2 draft12,
   LMCache attached, `NINFER_TIER_PLE=0`; actual launch: chunk4096, no `--no-cuda-graph`, tuned preset
   40 env, near tier; `free_after_mib=1471.8`, WDDM inactive, mode auto; short smoke request
