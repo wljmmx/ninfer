@@ -3971,12 +3971,13 @@ void apply_family_decode_defaults(EngineOptions& options,
                         ? "NINFER_EXPERT_PROFILE_POLICY"
                         : "NINFER_EXPERT_PROFILE_ADAPTIVE";
             }
-            if (!selection.env_locked) {
-                set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE", "1");
-            }
+            // Do not materialise the default into the environment: apply_family_decode_defaults is
+            // called more than once, and a defaulted env var would look like an operator lock on
+            // the second call (q4native hot_set returned 409 on every POST at maxctx8192).
             selection.adaptive =
-                std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr &&
-                std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0;
+                adaptive_explicit
+                    ? (std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0)
+                    : (!selection.env_locked && !policy_off);
             if (named != nullptr && *named != '\0') {
                 selection.profile = named;
                 selection.policy = "fixed-env";
@@ -4269,14 +4270,12 @@ void apply_family_decode_defaults(EngineOptions& options,
         // NINFER_CONTROLLER_RECIPE (that gate only owns the recipe's other perf defaults). Unless
         // the operator names a fixed profile or disables the policy, bootstrap always starts in
         // dynamic placement and route collection is enabled for q4native/precision.
-        if (std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") == nullptr &&
-            named == nullptr && !policy_off &&
-            hot_set_variant &&
-            !(policy_env != nullptr && std::strcmp(policy_env, "off") == 0)) {
-            set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE", "1");
-        }
-        selection.adaptive = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr &&
-                             std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0;
+        // Same rule: remember the default in selection.adaptive, not in the environment. A
+        // second defaults pass must not misclassify our own default as an explicit startup lock.
+        selection.adaptive =
+            adaptive_env_explicit
+                ? (std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0)
+                : (named == nullptr && !policy_off && hot_set_variant);
         if (!hot_set_variant) {
             selection.policy = "not-applicable";
             selection.phase = "fixed";

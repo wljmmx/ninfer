@@ -23,7 +23,11 @@ struct ExpertRouteAdaptiveSnapshot {
 
 namespace expert_route_adaptive_detail {
 constexpr std::uint32_t kMaxLayers = 128;
-constexpr std::uint32_t kMaxExperts = 256;
+// Qwen4 (256 experts) and Qwen4Exp / Flash-Next (512 experts) share this table. The old 256
+// cap silently dropped every Q4X route sample (expert >= 256), leaving the Q4X hot-set state
+// machine stuck in bootstrap with route_samples=0. Keep the snapshot dimension >= the largest
+// generation expert count.
+constexpr std::uint32_t kMaxExperts = 512;
 inline std::array<std::atomic<std::uint32_t>, kMaxLayers * kMaxExperts>& cells() {
     static std::array<std::atomic<std::uint32_t>, kMaxLayers * kMaxExperts> value{};
     return value;
