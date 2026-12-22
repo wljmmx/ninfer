@@ -1523,8 +1523,16 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             }
             const std::uint64_t host_slots = residency->routed_capacity();
             const char* host_mode_env = std::getenv("NINFER_EXPERT_HOST_MODE");
+            // allocate_host_arena() (whole mapped pinned block, the q4native recipe path) leaves
+            // pinned_bytes at its default 0 and block.pageable=false; allocate_pageable_host_arena
+            // sets pageable=true and pinned_bytes=0. The old `pinned_bytes==0` test therefore
+            // misclassified a full pinned q4native recipe block (pinned=18999MiB) as a pageable
+            // dynamic scene and disabled its static host-leg. Use the block's actual pageable flag
+            // for the zero-pin pageable case; pinned-prefix blocks have pinned_bytes>0 and are
+            // likewise not pageable-dynamic.
+            const bool zero_pin_pageable = host_block.pageable && host_block.pinned_bytes == 0;
             const bool pageable_dynamic_scene =
-                host_block.pinned_bytes == 0 ||
+                zero_pin_pageable ||
                 (host_mode_env != nullptr &&
                  std::strcmp(host_mode_env, "pageable") == 0 &&
                  std::getenv("NINFER_STATIC_PLACEMENT") == nullptr);
