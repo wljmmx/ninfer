@@ -1721,6 +1721,14 @@ public:
     // evict coldest non-routed tail member). This is the first half of the graph-native install:
     // it produces the route-driven wanted set on device; the seat/slot assignment that consumes
     // it is not done yet.
+    // task-57 P2 groundwork: a verify rectangle routes top_k * columns ids (k12 C4: 8 * 52 =
+    // 416; a future C8 k12 is 8 * 104 = 832), so the original 32-id admission/mirror buffers
+    // cannot hold a verify round. Keep one generous compile-time cap; every consumer still
+    // honours the actual `values` field. The 41st stream slot is the fused MTP draft block's
+    // gate/up/down banks (120-122); its admission state is needed before verify can be captured
+    // on the device-only path.
+    static constexpr std::size_t kAdmitLayerSlots = 41;
+    static constexpr std::size_t kAdmitMaxIds = 1024;
     struct AdmitRun {
         std::uint32_t* set = nullptr;
         std::uint32_t* size = nullptr;
@@ -1738,7 +1746,7 @@ public:
         std::unique_ptr<DeviceBuffer> buffer;
         AdmitRun runs[3];
         std::uint32_t count = 0;
-        std::uint32_t max_ids = 32;
+        std::uint32_t max_ids = static_cast<std::uint32_t>(kAdmitMaxIds);
         std::uint32_t last_values = 0;
         bool valid = false;
         bool seat_valid = false;
@@ -1759,7 +1767,7 @@ public:
         static const ExpertMatrixRole kRoles[3] = {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
                                                    ExpertMatrixRole::Down};
         const int count = static_cast<int>(stream.count());
-        const std::uint32_t max_ids = 32;
+        const std::uint32_t max_ids = static_cast<std::uint32_t>(kAdmitMaxIds);
         if (count <= 0) { return; }
         if (admit_layers_.size() <= layer) {
             admit_layers_.resize(layer + 1);
@@ -1847,7 +1855,7 @@ public:
                 shadow.slots[r] = host_slots;
                 shadow.free_slots[r] = host_free;
                 const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
-                if (layer_slot < 40) {
+                if (layer_slot < kAdmitLayerSlots) {
                     seat_upload_streams_[layer_slot] = &stream;
                     seat_upload_previous_[layer_slot * 3 + static_cast<std::size_t>(r)] = host_slots;
                 }
@@ -1905,11 +1913,11 @@ public:
         if (!entry || !entry->valid || entry->buffer == nullptr) { return; }
         entry->last_values = static_cast<std::uint32_t>(values);
         // Per-layer bisect switch (NINFER_POOL_SEAT_LAYERS=k): enable seat/upload only for
-        // layer slots < k (0-based MoE layer index). Default all 40.
+        // layer slots < k (0-based MoE layer index). Default all 41 (40 text + MTP draft block).
         const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
         static const std::size_t seat_layer_limit = [] {
             const char* v = std::getenv("NINFER_POOL_SEAT_LAYERS");
-            if (v == nullptr || *v == '\0') { return std::size_t{40}; }
+            if (v == nullptr || *v == '\0') { return std::size_t{kAdmitLayerSlots}; }
             const long n = std::strtol(v, nullptr, 10);
             return n <= 0 ? std::size_t{0} : std::size_t(n);
         }();
@@ -1937,7 +1945,7 @@ public:
             if (seat_this_layer && seat_upload_active_ &&
                 std::getenv("NINFER_POOL_UPLOAD") != nullptr) {
                 const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
-                if (layer_slot < 40) {
+                if (layer_slot < kAdmitLayerSlots) {
                     auto* const mirrors = static_cast<std::uint32_t*>(seat_mirror_.dev);
                     for (int r = 0; r < 3; ++r) {
                         auto* const m =
@@ -2413,7 +2421,7 @@ private:
         if (seat_upload_active_) {
             seat_mirror_ = alloc_mapped(kSeatMirrorWords * kSeatMirrorCount * sizeof(std::uint32_t),
                                         "seat mirrors");
-            seat_upload_streams_.assign(40, nullptr);
+        seat_upload_streams_.assign(kAdmitLayerSlots, nullptr);
             seat_upload_previous_.resize(kSeatMirrorCount);
             (void)cudaStreamCreateWithFlags(&seat_upload_side_stream_, cudaStreamNonBlocking);
             seat_upload_thread_ = std::thread([this] { seat_upload_loop(); });
@@ -2587,20 +2595,21 @@ private:
     // graph-native pool admission prototype (NINFER_POOL_ADMIT)
     std::vector<std::unique_ptr<AdmitLayer>> admit_layers_;
     std::vector<AdmitShadow> admit_shadow_;
-    // NINFER_POOL_UPLOAD prototype: mapped seat mirrors for all 40 layers x 3 runs + upload thread.
+    // NINFER_POOL_UPLOAD prototype: mapped seat mirrors for all 41 layer slots x 3 runs +
+    // upload thread (the 41st is the fused MTP draft block).
     // Mirror words per (layer_slot, run): [0] gen (device), [1] done_gen (host), [2] set_size,
     // [3] free_count, set[256], slots[256] (i32), free_slots[2048].
     // Layout: [0] gen (device), [2] set_size, [3] free_count, [4..) set/slots/free list;
     // done_gen lives on its own cacheline at word 2576 - the host writes done_gen while the
     // device writes gen/data in the first lines, and sharing a line let the host's writeback
     // clobber the device's gen update (the nondeterministic step-2 flips).
-    static constexpr std::size_t kSeatMirrorWords = 2688;
+    static constexpr std::size_t kSeatMirrorWords = 2624 + kAdmitMaxIds;
     static constexpr std::size_t kSeatMirrorDoneWord = 2576;
     // routed ids for the upload service (same mirror region, lines of their own, away from the
     // host-written done_gen word): values count at 2592, ids at 2624..2655.
     static constexpr std::size_t kSeatMirrorValuesWord = 2592;
     static constexpr std::size_t kSeatMirrorIdWord = 2624;
-    static constexpr std::size_t kSeatMirrorCount = 40 * 3;
+    static constexpr std::size_t kSeatMirrorCount = kAdmitLayerSlots * 3;
     MappedBuffer seat_mirror_;
     std::thread seat_upload_thread_;
     std::vector<ExpertStream*> seat_upload_streams_;                 // per layer_slot (gate/3)
