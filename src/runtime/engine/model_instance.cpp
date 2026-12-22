@@ -3271,6 +3271,21 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         held_by_bank[b] =
             std::min<std::uint32_t>(count, expert_cache->resident_capacity(cache_bank));
     }
+    // Task43 candidate ① (temporary test-only override, no default change): for Qwen4Exp IQ3,
+    // force the route-counts transition through the existing dynamic-resident adapter instead
+    // of static-seat replan/preload/repivot. Static host seats are disabled first so the
+    // dynamic device set cannot violate the exact static partition. Final policy remains the
+    // controller default; this env is A/B/debug only.
+    const char* iq3_dynamic_env = std::getenv("NINFER_Q4X_IQ3_DYNAMIC_LEARN");
+    const bool iq3_dynamic_override =
+        selection.variant == "qwen4exp-iq3" && iq3_dynamic_env != nullptr &&
+        *iq3_dynamic_env != '\0' && std::strcmp(iq3_dynamic_env, "0") != 0;
+    if (iq3_dynamic_override && host.static_seats()) {
+        host.disable_static_seats_runtime();
+        for (auto* stream : expert_streams) {
+            if (stream != nullptr) stream->refresh_host_static_mode();
+        }
+    }
     // WDDM shrink can change per-bank resident capacities while a profile is active. Reconcile
     // the host seat geometry before any sampling threshold/cooldown gate: otherwise every
     // decode pivot sees the old complement count and refuses on every request (precision dynamic
@@ -3618,7 +3633,8 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const bool iq3_dynamic_fallback =
         selection.variant == "qwen4exp-iq3" && !host.static_seats() &&
         !host.runtime_static_seats_supported();
-    const bool use_static_seats = static_seat_variant && !iq3_dynamic_fallback;
+    const bool use_static_seats =
+        static_seat_variant && !iq3_dynamic_fallback && !iq3_dynamic_override;
     auto apply_dynamic_resident = [&](const std::vector<float>& rows,
                                       const std::vector<std::uint32_t>& held) {
         const char* diag_env = std::getenv("NINFER_Q4X_LEARN_DIAG");
