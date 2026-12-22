@@ -186,9 +186,26 @@ void check_lru() {
     PleTableSource table(reader, std::span(&shard, 1), controls);
     check(table.rows() == kRows, "fixture table row count");
 
-    set_env("NINFER_PLE_ROW_LRU", "1");
+    // Controller auto default (no env): the 8-way LRU cache, and the decision names it for state.
+    set_env("NINFER_PLE_ROW_LRU", "");
+    const auto auto_decision = ple_detail::ple_row_cache_decision(kCacheBytes8);
+    check(auto_decision.layout == ple_detail::RowCacheLayout::Lru8 &&
+              auto_decision.selection == ple_detail::RowCacheSelection::AutoLru8 &&
+              auto_decision.ways == 8 && auto_decision.sets == 1 &&
+              auto_decision.rows_capacity == 8,
+          "auto decision selects the 8-way LRU set");
+    check(std::strcmp(ple_detail::ple_row_cache_layout_name(auto_decision.layout), "lru8") == 0 &&
+              std::strcmp(ple_detail::ple_row_cache_selection_name(auto_decision.selection),
+                          "auto") == 0,
+          "auto decision names");
     std::vector<std::uint16_t> output(kRows * kPleRowElements, 0x7fa1);
     ple_detail::RowReader cache(table, 1, kRows, 8, kCacheBytes8, true);
+    {
+        const auto last = ple_detail::ple_row_cache_last_decision();
+        check(last.constructed && last.layout == ple_detail::RowCacheLayout::Lru8 &&
+                  last.selection == ple_detail::RowCacheSelection::AutoLru8,
+              "a constructed reader records the auto LRU decision");
+    }
 
     // Fill the single 8-way set with rows 0..7, one row per window so the insertion order does not
     // depend on page completion order. Row 0 is the oldest, row 7 the most recently used.
@@ -207,29 +224,68 @@ void check_lru() {
     check(window(cache, output, {0}) == 1, "touched row 0 is still cached");
     check(window(cache, output, {8}) == 1, "newly inserted row 8 is cached");
 
-    // Default: unset env -> the historical 4-way round-robin cache (no touch on hit; no
-    // recency, the next slot in the rotation is the victim).
-    set_env("NINFER_PLE_ROW_LRU", "");
+    // Explicit opt-out: NINFER_PLE_ROW_LRU=0 -> the historical 4-way round-robin cache (no touch
+    // on hit; no recency, the next slot in the rotation is the victim).
+    set_env("NINFER_PLE_ROW_LRU", "0");
+    check(ple_detail::ple_row_cache_decision(kCacheBytes8).selection ==
+                  ple_detail::RowCacheSelection::EnvOptOut4 &&
+              ple_detail::ple_row_cache_decision(kCacheBytes8).layout ==
+                  ple_detail::RowCacheLayout::RoundRobin4,
+          "env 0 opts out to the 4-way round-robin");
     std::vector<std::uint16_t> output4(kRows * kPleRowElements, 0x7fa1);
     ple_detail::RowReader rr(table, 1, kRows, 8, kCacheBytes4, true);
     for (std::uint32_t row = 0; row < 4; ++row)
-        check(window(rr, output4, {row}) == 0, "default cold fill");
-    check(window(rr, output4, {0, 1, 2, 3}) == 4, "default: four cached hits");
-    check(window(rr, output4, {4}) == 0, "default: row 4 is a miss");
-    check(window(rr, output4, {0}) == 0, "default: round-robin evicted row 0");
-    check(window(rr, output4, {4}) == 1, "default: row 4 is cached");
+        check(window(rr, output4, {row}) == 0, "opt-out cold fill");
+    check(window(rr, output4, {0, 1, 2, 3}) == 4, "opt-out: four cached hits");
+    check(window(rr, output4, {4}) == 0, "opt-out: row 4 is a miss");
+    check(window(rr, output4, {0}) == 0, "opt-out: round-robin evicted row 0");
+    check(window(rr, output4, {4}) == 1, "opt-out: row 4 is cached");
 
-    // Small-budget fallback: env on but the budget is smaller than one 8-way set -> the old 4-way
-    // cache, not a startup failure. cache_bytes=0 still disables the cache.
+    // Explicit force: NINFER_PLE_ROW_LRU=1 -> 8-way LRU (same layout as the auto default).
     set_env("NINFER_PLE_ROW_LRU", "1");
+    check(ple_detail::ple_row_cache_decision(kCacheBytes8).selection ==
+                  ple_detail::RowCacheSelection::EnvLru8 &&
+              ple_detail::ple_row_cache_decision(kCacheBytes8).layout ==
+                  ple_detail::RowCacheLayout::Lru8,
+          "env 1 forces the 8-way LRU");
+    std::vector<std::uint16_t> output_forced(kRows * kPleRowElements, 0x7fa1);
+    ple_detail::RowReader forced(table, 1, kRows, 8, kCacheBytes8, true);
+    for (std::uint32_t row = 0; row < 8; ++row)
+        check(window(forced, output_forced, {row}) == 0, "forced LRU cold fill");
+    check(window(forced, output_forced, {0}) == 1, "forced LRU row 0 is a cache hit");
+    check(window(forced, output_forced, {8}) == 0, "forced LRU row 8 is a miss");
+    check(window(forced, output_forced, {1}) == 0, "forced LRU evicted promoted-oldest row 1");
+
+    // Small-budget auto fallback: unset env, budget smaller than one 8-way set -> the old 4-way
+    // cache, not a startup failure. The same holds for an explicit LRU request.
+    set_env("NINFER_PLE_ROW_LRU", "");
+    check(ple_detail::ple_row_cache_decision(kCacheBytes4).selection ==
+                  ple_detail::RowCacheSelection::AutoFallback4 &&
+              ple_detail::ple_row_cache_decision(kCacheBytes4).layout ==
+                  ple_detail::RowCacheLayout::RoundRobin4,
+          "auto small-budget decision falls back to the 4-way cache");
     std::vector<std::uint16_t> output_small(kRows * kPleRowElements, 0x7fa1);
     ple_detail::RowReader small(table, 1, kRows, 8, kCacheBytes4, true);
     check(window(small, output_small, {0, 1, 2, 3}) == 0, "small budget cold fill");
     check(window(small, output_small, {0}) == 1, "small budget falls back to the 4-way cache");
+    set_env("NINFER_PLE_ROW_LRU", "1");
+    check(ple_detail::ple_row_cache_decision(kCacheBytes4).selection ==
+                  ple_detail::RowCacheSelection::EnvFallback4 &&
+              ple_detail::ple_row_cache_decision(kCacheBytes4).layout ==
+                  ple_detail::RowCacheLayout::RoundRobin4,
+          "forced small-budget LRU falls back to the 4-way cache");
+    std::vector<std::uint16_t> output_small2(kRows * kPleRowElements, 0x7fa1);
+    ple_detail::RowReader small2(table, 1, kRows, 8, kCacheBytes4, true);
+    check(window(small2, output_small2, {0, 1, 2, 3}) == 0, "forced small budget cold fill");
+    check(window(small2, output_small2, {0}) == 1, "forced small budget uses the 4-way cache");
+    set_env("NINFER_PLE_ROW_LRU", "");
+    check(ple_detail::ple_row_cache_decision(0).selection ==
+                  ple_detail::RowCacheSelection::Disabled &&
+              ple_detail::ple_row_cache_decision(0).rows_capacity == 0,
+          "zero cache budget disables the cache in the decision");
     std::vector<std::uint16_t> output_none(kRows * kPleRowElements, 0x7fa1);
     ple_detail::RowReader none(table, 1, kRows, 8, 0, true);
     check(window(none, output_none, {0}) == 0, "zero cache budget disables the cache");
-    set_env("NINFER_PLE_ROW_LRU", "");
 }
 
 } // namespace
@@ -242,6 +298,6 @@ int main() {
         return 1;
     }
     if (failures) return 1;
-    std::cout << "OK PLE RowReader 8-way LRU (env-gated) and default 4-way round-robin cache\n";
+    std::cout << "OK PLE RowReader auto 8-way LRU default, env override/opt-out and 4-way fallback\n";
     return 0;
 }

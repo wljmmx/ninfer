@@ -6,6 +6,41 @@
 
 namespace ninfer::models::text_arch::ple_detail {
 
+// Controller auto selection for the persistent PLE row cache. The automatic default is the 8-way
+// set-associative true-LRU set (Strata's PleReader row cache): it is bit-exact with the historical
+// 4-way round-robin cache and the same budget holds more rows. The env channel is an explicit
+// operator override only:
+//   unset -> auto (8-way LRU; a budget too small for one 8-way set falls back to the 4-way set)
+//   NINFER_PLE_ROW_LRU=0 -> opt out, historical 4-way round-robin
+//   NINFER_PLE_ROW_LRU=1 -> force 8-way LRU
+enum class RowCacheLayout : std::uint8_t { RoundRobin4 = 0, Lru8 = 1 };
+enum class RowCacheSelection : std::uint8_t {
+    AutoLru8 = 0,
+    AutoFallback4 = 1,
+    EnvLru8 = 2,
+    EnvFallback4 = 3,
+    EnvOptOut4 = 4,
+    Disabled = 5,
+};
+
+struct RowCacheDecision {
+    RowCacheLayout layout           = RowCacheLayout::Lru8;
+    RowCacheSelection selection     = RowCacheSelection::AutoLru8;
+    std::uint32_t ways              = 8;
+    std::uint32_t sets              = 0;
+    std::uint64_t rows_capacity     = 0;
+    std::size_t cache_bytes         = 0;
+    bool constructed                = false; // set only in last_decision()
+};
+
+// The decision a RowReader with this cache budget would take (pure; reads the env override).
+[[nodiscard]] RowCacheDecision ple_row_cache_decision(std::size_t cache_bytes) noexcept;
+// The decision the most recently constructed RowReader actually took, for /control/state.
+[[nodiscard]] RowCacheDecision ple_row_cache_last_decision() noexcept;
+[[nodiscard]] const char* ple_row_cache_layout_name(RowCacheLayout layout) noexcept;
+[[nodiscard]] const char* ple_row_cache_selection_name(RowCacheSelection selection) noexcept;
+[[nodiscard]] const char* ple_row_cache_reason(RowCacheSelection selection) noexcept;
+
 // Single-threaded row preparation mechanism. Each owner borrows a contiguous BF16 output;
 // destination row i occupies [160*i,160*(i+1)). Each destination is requested at most once.
 // Cancel suppresses output writes; release additionally requires all its reads to retire.

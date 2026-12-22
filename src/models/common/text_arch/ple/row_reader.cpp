@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 
@@ -48,21 +49,6 @@ std::uint64_t mix(std::uint64_t word) {
 std::uint32_t capacity(std::uint64_t value) {
     if (!value || value >= none / 2) throw std::invalid_argument("PLE read capacity is too large");
     return static_cast<std::uint32_t>(value);
-}
-
-// NINFER_PLE_ROW_LRU=1 (default off; anything else keeps the historical path): replace the 4-way
-// round-robin row cache with an 8-way set-associative true-LRU cache - Strata's PleReader
-// RowCache shape (engine/src/ngram/ple_reader.cpp). The cache stores the same raw encoded row
-// bytes under the same global row ids; only which entry a set evicts changes, so every decoded
-// row and every downstream value stays byte-identical. The budget (`cache_bytes`) is unchanged:
-// a CacheSet8 is 8 * 140 + 4 = 1124 payload bytes, aligned to 128 -> 1152 (the 4-way set is
-// 4 * 140 + 4 = 564 -> 640), so the same budget holds ~11.1% more rows at 8 ways (those extra
-// rows are the only observable difference besides the eviction order). A budget too small for
-// even one 8-way set (cache_bytes in [640, 1152)) falls back to the 4-way cache instead of
-// failing the reader.
-bool row_cache_lru_enabled() {
-    const char* value = std::getenv("NINFER_PLE_ROW_LRU");
-    return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
 // Fixed index into separately owned records. Backshift deletion avoids accumulating tombstones.
@@ -142,7 +128,94 @@ void cache_touch(CacheSet8& set, std::uint32_t way) noexcept {
     }
 }
 
+std::mutex row_cache_decision_mutex;
+RowCacheDecision last_row_cache_decision{};
+
 } // namespace
+
+// Controller auto selection for the persistent row cache: the 8-way set-associative true-LRU set
+// is the default (Strata's PleReader RowCache shape, engine/src/ngram/ple_reader.cpp). The cache
+// stores the same raw encoded row bytes under the same global row ids; only which entry a set
+// evicts and the number of sets changes, so every decoded row and every downstream value stays
+// byte-identical. At the same budget an 8-way set is 8 * 140 + 4 = 1124 payload bytes aligned to
+// 128 -> 1152 (the 4-way set is 564 -> 640), so the same 64 MiB holds ~11.1% more rows. A budget
+// too small for even one 8-way set (cache_bytes in [640, 1152)) falls back to the 4-way cache
+// instead of failing the reader. NINFER_PLE_ROW_LRU is an explicit override only: "0" opts out to
+// the historical 4-way round-robin, "1" forces the 8-way LRU; unset is auto.
+RowCacheDecision ple_row_cache_decision(std::size_t cache_bytes) noexcept {
+    RowCacheDecision decision;
+    decision.cache_bytes = cache_bytes;
+    const char* value    = std::getenv("NINFER_PLE_ROW_LRU");
+    const bool opt_out   = value != nullptr && std::strcmp(value, "0") == 0;
+    const bool force     = value != nullptr && std::strcmp(value, "1") == 0;
+    if (cache_bytes == 0) {
+        decision.layout       = RowCacheLayout::RoundRobin4;
+        decision.selection    = RowCacheSelection::Disabled;
+        decision.ways         = 0;
+        decision.sets         = 0;
+        decision.rows_capacity = 0;
+        return decision;
+    }
+    const auto sets8 = cache_bytes / sizeof(CacheSet8);
+    if (!opt_out && sets8 != 0) {
+        decision.layout        = RowCacheLayout::Lru8;
+        decision.selection     = force ? RowCacheSelection::EnvLru8
+                                       : RowCacheSelection::AutoLru8;
+        decision.ways          = 8;
+        decision.sets          = static_cast<std::uint32_t>(sets8);
+        decision.rows_capacity = std::uint64_t(decision.sets) * 8;
+        return decision;
+    }
+    decision.layout        = RowCacheLayout::RoundRobin4;
+    decision.ways          = 4;
+    decision.sets          = static_cast<std::uint32_t>(cache_bytes / sizeof(CacheSet));
+    decision.rows_capacity = std::uint64_t(decision.sets) * 4;
+    decision.selection     = opt_out ? RowCacheSelection::EnvOptOut4
+                                     : (force ? RowCacheSelection::EnvFallback4
+                                              : RowCacheSelection::AutoFallback4);
+    return decision;
+}
+
+RowCacheDecision ple_row_cache_last_decision() noexcept {
+    std::lock_guard<std::mutex> lock(row_cache_decision_mutex);
+    return last_row_cache_decision;
+}
+
+const char* ple_row_cache_layout_name(RowCacheLayout layout) noexcept {
+    return layout == RowCacheLayout::Lru8 ? "lru8" : "round-robin4";
+}
+
+const char* ple_row_cache_selection_name(RowCacheSelection selection) noexcept {
+    switch (selection) {
+    case RowCacheSelection::AutoLru8: return "auto";
+    case RowCacheSelection::AutoFallback4: return "auto-fallback";
+    case RowCacheSelection::EnvLru8: return "env-override";
+    case RowCacheSelection::EnvFallback4: return "env-override-fallback";
+    case RowCacheSelection::EnvOptOut4: return "env-opt-out";
+    case RowCacheSelection::Disabled: return "disabled";
+    }
+    return "unknown";
+}
+
+const char* ple_row_cache_reason(RowCacheSelection selection) noexcept {
+    switch (selection) {
+    case RowCacheSelection::AutoLru8:
+        return "auto: 8-way set-associative LRU (bit-exact with round-robin; the same budget holds "
+               "+11.1% rows)";
+    case RowCacheSelection::AutoFallback4:
+        return "auto: budget holds no 8-way set; using the 4-way round-robin cache";
+    case RowCacheSelection::EnvLru8:
+        return "NINFER_PLE_ROW_LRU=1 explicit override: 8-way LRU";
+    case RowCacheSelection::EnvFallback4:
+        return "NINFER_PLE_ROW_LRU=1 but budget holds no 8-way set; using the 4-way round-robin "
+               "cache";
+    case RowCacheSelection::EnvOptOut4:
+        return "NINFER_PLE_ROW_LRU=0 explicit opt-out: historical 4-way round-robin";
+    case RowCacheSelection::Disabled:
+        return "row cache disabled: cache_bytes=0";
+    }
+    return "unknown";
+}
 
 struct RowReader::Impl {
     struct Target {
@@ -241,10 +314,10 @@ struct RowReader::Impl {
           // One extra read of staging: the queue reserves its last slot for keep-alive reads.
           slab(std::size_t(depth) * read_bytes + read_bytes, read_bytes),
           completions(std::size_t(depth) + 1) {
+        const RowCacheDecision row_cache = ple_row_cache_decision(cache_bytes);
         if (cache_bytes) {
-            const auto sets8 = cache_bytes / sizeof(CacheSet8);
-            if (row_cache_lru_enabled() && sets8 != 0) {
-                cache8.assign(sets8, CacheSet8{});
+            if (row_cache.layout == RowCacheLayout::Lru8) {
+                cache8.assign(row_cache.sets, CacheSet8{});
             } else {
                 // The historical 4-way cache: also the fallback for a budget smaller than one
                 // 8-way set, which used to allocate a set and must keep doing so.
@@ -254,6 +327,11 @@ struct RowReader::Impl {
         if (!depth || depth > 65535 || !table.file_count() ||
             (cache_bytes && cache.empty() && cache8.empty()))
             throw std::invalid_argument("invalid PLE row reader resources");
+        {
+            std::lock_guard<std::mutex> lock(row_cache_decision_mutex);
+            last_row_cache_decision             = row_cache;
+            last_row_cache_decision.constructed = true;
+        }
         // Ledger 122: the mapping prefetcher. On by default; NINFER_PLE_PREFETCH=0 keeps every page
         // on the read queue (the ledger-121 behaviour), so the two can be A/B'd on one binary.
         if (const char* off = std::getenv("NINFER_PLE_PREFETCH"); off != nullptr && *off == '0')

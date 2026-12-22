@@ -3,6 +3,7 @@
 #include "serve/control.h"
 #include "core/controller_recipe.h"
 #include "core/expert_profile_policy.h"
+#include "models/common/text_arch/ple/row_reader.h"
 
 #include <algorithm>
 #include <chrono>
@@ -59,6 +60,30 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     using namespace ninfer;
     Json out = Json::object();
     out["hot_set"] = hot_set_json();
+    // Controller auto selection of the PLE persistent row cache layout (task-24): the automatic
+    // default is the 8-way true-LRU set (bit-exact; the same budget holds +11.1% rows); the env
+    // NINFER_PLE_ROW_LRU is an explicit override/opt-out only and is reflected in `selection`.
+    // Read from the last RowReader actually constructed, so this is what the engine uses.
+    {
+        using namespace ninfer::models::text_arch::ple_detail;
+        const auto decision = ple_row_cache_last_decision();
+        if (!decision.constructed) {
+            out["ple_row_cache"] = Json{{"mode", "unselected"},
+                                        {"selection", "auto"},
+                                        {"constructed", false},
+                                        {"reason", "no PLE row cache has been constructed"}};
+        } else {
+            out["ple_row_cache"] =
+                Json{{"mode", ple_row_cache_layout_name(decision.layout)},
+                     {"selection", ple_row_cache_selection_name(decision.selection)},
+                     {"ways", decision.ways},
+                     {"sets", decision.sets},
+                     {"rows_capacity", decision.rows_capacity},
+                     {"cache_bytes", decision.cache_bytes},
+                     {"constructed", true},
+                     {"reason", ple_row_cache_reason(decision.selection)}};
+        }
+    }
     const bool enabled = controller_recipe_enabled();
     out["enabled"] = enabled;
     if (!enabled) { return out; }
