@@ -11892,6 +11892,22 @@ the default; NINFER_PLE_ROW_LRU remains override/opt-out only. GPU released afte
   - **fake/forced absent** configure timeout 30s（ready43–45s）；bounded TCP probe只判可达，不保证协议健康/快速失败。
   - auto A/B (L2) verified on 3 artifacts T1 only (q4native/e2v5/native); Qwen4Exp IQ3 + T2 pending；无 GPU 进程，无后续测试未授权。
 
+### 295 addendum (cont.) 2026-12-22 15:4x task41 IQ3 auto T1 retry — **PASS with LMCache L1=1**；service stopped again
+
+- **Retry per lead GRANT**：snapshot A5E3E34D（sha verified），**L3_L1_GB=2** first → still pin denied
+  (`free40023 MiB, allowance27735 < ask28395`, guard safe 7.0s)；then **L1=1** → PASS:
+  - t1_store ok, prompt1039, cached0, TTFT1.81/wall2.63, `store_seen=True`（`store(async) 116.9 MiB in2.080s ok=1`）
+  - **restore1 cached1030 TTFT7.64/wall8.46；restore2 cached1030 TTFT7.46/wall8.32**（fresh server each）
+  - guard initial47326.2 / **min9630.8 MiB** / killedFalse / 67.6s；log `auto PLE sidecar enabled after reachable probe`、attached。
+  - state IQ3 auto no-env: attached/available=true, `tier_ple_basis=auto-lmcache, effective=on, requested=true,
+    t2_supported=false, t2_support=requires_loop_adapter`（state check guard min12342.6）。
+- **task41 healthy auto T1 now 4/4 validated for its scope**: q4native recipe + e2v5 + native + IQ3 (L1=1; L1=2
+  pinpointed as insufficient host free due pin requirement, no guard kill). **T2 no-env paired still NOT tested**:
+  auto state has requires_loop_adapter; setting `NINFER_LOOP_ADAPTER` is explicit env (no auto loop selection),
+  so a strictly no-env T2 paired test is not feasible yet. task-40 e2v5 T2 PASS is env L1=4 config, not no-env auto.
+  Proposed later (needs new GRANT): auto-PLE + explicit loop adapter + loop_passes2 + L1=4 paired T1/T2 test.
+- LMCache **stopped** after retry: status not running; no ninfer; GPU431MiB; free46.4GB; token released. No more GPU/service from stability.
+
 ## 289. 2026-12-22 14:3x controller-wire：task33 CLOSED LIMITED/NO-GO — C1 IQ3 recipe A1 两次guard-kill（min11992.7/11950.9<12000）；无完成transition diag，不能归因Q4X学习慢；报告 `.temp/strata_q4xperf/REPORT.md`
 - **尝试**：c1-decode 用含task33 diag的snapshot291932FA做A1 IQ3 4k C1 auto（recipe=1,NINFER_Q4X_LEARN_DIAG=1）：maxctx8192/max_new32 guard kill @22.2s **min_free11992.7**；减maxctx4608 @19.2s **min_free11950.9**；两次state0 learning route6720/need65536 gen1/sw0/cov0，**未到阈值、无transition**；idle nochange state_machine_ms 0.25–0.45（一次49.8 at prompt1192）/0.25–0.79ms。maxctx缩小未省到host free（host tier pinned28395MiB+preheat/file cache主导，KV差~30MB）。C1 guard limit记 `.temp/strata_q4xperf/RUN_STATUS.md`；**不retry同配置**，未跑A0/其它臂；无ninfer，host free~41.99GB（file cache residue），GPU432MiB。
 - **分析**：现有task18 learn序列有大量TTFT/wall波动（e2v5 learn3 prime16.5s/grow2 19.7s；native same0.54/grow2 6.05；IQ3 short2.4–4.8s；q4 e2控制），但不同prompt/cache状态、非prompt-warm切换会release prefix cache，且无diag changed-transition分段/placement timing/老配置同prompt干净baseline；早期q4e2 3.4–5.1s vs old0.4–1s来自不同请求cache状态，**不能归因placement/preset_window/set_resident/route-count**。diag只验证idle nochange开销很小。**task33按LIMITED/NO-GO关闭**：未得结论、未采用优化、无default change；instrumentation保留供未来lead批准的内存安全/语义可控A/B。
