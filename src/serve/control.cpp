@@ -227,7 +227,11 @@ void HttpServer::register_control_routes() {
                                 current.env_lock_reason);
             return;
         }
-        if (current.variant != "q4native" && current.variant != "precision") {
+        const bool hot_variant =
+            current.variant == "q4native" || current.variant == "precision" ||
+            current.variant == "e2" || current.variant == "qwen4exp-iq3" ||
+            current.variant == "qwen4exp-e2" || current.variant == "qwen4exp-native";
+        if (!hot_variant) {
             write_control_error(res, 400, "hot-set control is not applicable to this variant",
                                 current.variant);
             return;

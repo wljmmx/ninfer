@@ -11301,3 +11301,15 @@ applied（没有 queued 介入）：
 - 证据：`.temp/release_final/console_hotset_live_run.out`、`console_hotset_live_results.json`、`console_hotset_live_engine.log`。
   无残留 console 端口/引擎（snapshot 通过 bench_mutex；收尾后进程退出）。**非 q4native/precision 的 runtime API 目前仍 400**（task-18
   Phase C/D 未完成）；`adaptive/policy/action/profile` 仅在 worker idle apply 后在 state 可见，不打断在飞请求。release-final 未改 backend。
+
+## 263. 2026-12-22 10:0x controller-wire：task-18 Phase C/D 代码+编译完成（**未GPU验证**；等显式GPU GRANT）；e2/Flash dynamic-resident adapter + API六件开放
+从 `.temp/controller_recipe/task18c_wip.patch` 恢复（基于 `9a1e58266`），coding/compile-only；**未启动任何 ninfer/serve/test/bench/bench_mutex/GPU**（遵守 lead resource policy）。
+- **Phase C code**：六 variant 全进入 adaptive 默认（q4native/precision/e2/qwen4exp-iq3/qwen4exp-e2/qwen4exp-native）；state machine增加 `static_seat_variant`（仅q4native/precision）与 `apply_dynamic_resident(rows,held)`：对 e2/Flash 无static seats的变体，每 bank 按 scores 取 top `held=resident_capacity`，调用 `expert_cache->preset_window` + `set_resident_experts` 装动态 device hot-set（其余专家保持dynamic/host-stream）；bootstrap/learning coverage gate 得到 `adaptive://dynamic-resident` → profiled（switches/gen++）；profiled rebuild调用同一adapter；profiled fallback保持 current placement、phase fallback_dynamic（无static seats可disable；不冒充恢复到初始sets——需GPU smoke确认语义）。explicit profile for dynamic变体也走apply_dynamic_resident；static变体沿用replan/enable。
+- **Phase D code**：`/control/hot_set` variant gate 开放六件（`q4native/precision/e2/qwen4exp-iq3/qwen4exp-e2/qwen4exp-native`）；runtime request variant gate同步六件；state已有 pending/applied/reason/generation/switches/profiles/env_locked；adaptive/policy/action/profile 六件同一路径。发现 profiles：Q4X IQ3/native root `expert-profile.bin` 纳入 available；Q4 e2无profiles→列表空（explicit profile 不可用，其他adaptive/relearn/fallback可用）。
+- **compile**：`build_task18cd.log` rc0，serve 10:08:27 built（含 c8kv task17 已有commit + release-final console commit；当前 worktree修改仅model_instance.cpp+control.cpp+本文档，未触碰tools/console）。
+- **待GPU验证（等GRANT；计划命令）**：
+  1) `python .temp/qsa_stream/bench_mutex.py python .temp/stability_ttft/variant_matrix.py --artifact qwen4_e2 --context 4k --mode c1 --name mx_task18c_q4e2_4k --extra-env NINFER_CONTROLLER_RECIPE=1`（state phase bootstrap/learning→profiled/dynamic-resident、route_samples>0、switches/gen、无crash、4k outputs）；
+  2) 同 `--artifact qwen4exp_iq3 --context 4k --mode single`（及 e2/native）验证Q4X recipe applied/variant名、governor enabled、adaptive/dynamic adapter；若e2/Flash route hooks未命中则route_samples=0需补计数路径；
+  3) 六件 `/control/hot_set` adaptive/relearn/fallback/policy smoke（需扩 test_hot_set_api.py 的 model/artifact 参数），explicit profile 对 IQ3/native root bin；
+  4) 24-id/PPL golden六件、canonical q4native、WDDM governor low-free floor/fallback、clean4k等，24-id/PPL回归为必须。
+- **不宣称C/D通过**：仅编译，未运行；e2/Flash dynamic adapter是否实际改变placement/有效需GPU验证，若set_resident_experts被后续路由覆盖或route counts不命中，任务继续迭代。等 lead GPU GRANT 后从上述1开始。

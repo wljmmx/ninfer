@@ -2867,7 +2867,11 @@ bool ModelInstance::apply_expert_profile_runtime_request(
     next.pending = false;
     next.pending_action.clear();
     next.applied = summary;
-    if (next.variant != "q4native" && next.variant != "precision") {
+    const bool hot_variant =
+        next.variant == "q4native" || next.variant == "precision" || next.variant == "e2" ||
+        next.variant == "qwen4exp-iq3" || next.variant == "qwen4exp-e2" ||
+        next.variant == "qwen4exp-native";
+    if (!hot_variant) {
         next.reason = "runtime hot-set request ignored: variant has no adaptive hot-set";
         ninfer::mutate_expert_profile_state([&](auto& s) { s = next; });
         return false;
@@ -2898,6 +2902,34 @@ bool ModelInstance::apply_expert_profile_runtime_request(
             }
             if (!complement.empty()) host.ensure(ExpertBankId{b}, complement, nullptr);
         }
+    };
+    const bool static_seat_variant =
+        selection.variant == "q4native" || selection.variant == "precision";
+    // Dynamic-resident adapter for e2 and Flash-Next: no permanent host seats. The device pool
+    // keeps the learned top-held set per bank; the remaining experts stay dynamic/host-streamed.
+    auto apply_dynamic_resident = [&](const std::vector<float>& rows,
+                                      const std::vector<std::uint32_t>& held) {
+        bool any = false;
+        std::vector<std::uint32_t> order;
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const auto count = host.static_profile_expert_count(b);
+            const auto keep = std::min<std::uint32_t>(held[b], count);
+            if (keep == 0 || keep >= count) continue;
+            const auto cache_bank =
+                b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+            order.resize(count);
+            std::iota(order.begin(), order.end(), 0U);
+            const float* row = rows.data() + static_cast<std::size_t>(b) * experts;
+            std::partial_sort(order.begin(), order.begin() + keep, order.end(),
+                              [row](std::uint32_t a, std::uint32_t c) {
+                                  return row[a] > row[c];
+                              });
+            std::vector<std::uint32_t> ids(order.begin(), order.begin() + keep);
+            (void)expert_cache->preset_window(cache_bank, keep);
+            (void)expert_cache->set_resident_experts(cache_bank, ids, keep);
+            any = true;
+        }
+        return any;
     };
     bool layout_changed = false;
     bool bump_switch = false;
@@ -2985,12 +3017,18 @@ bool ModelInstance::apply_expert_profile_runtime_request(
             bool installed = false;
             if (rows.size() == static_cast<std::size_t>(banks) * experts) {
                 const auto held = held_by_bank();
-                installed = host.static_seats()
-                                ? host.replan_static_seats_from_scores(rows, experts, held)
-                                : host.enable_static_seats_from_scores(rows, experts, held);
+                if (static_seat_variant) {
+                    installed = host.static_seats()
+                                    ? host.replan_static_seats_from_scores(rows, experts, held)
+                                    : host.enable_static_seats_from_scores(rows, experts, held);
+                } else {
+                    installed = apply_dynamic_resident(rows, held);
+                }
                 if (installed) {
-                    refresh_streams();
-                    preload_complement();
+                    if (static_seat_variant) {
+                        refresh_streams();
+                        preload_complement();
+                    }
                     adaptive_profile_rows_ = rows;
                     ninfer::expert_route_adaptive_reset();
                     next.profile = resolved;
@@ -3061,8 +3099,11 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     }
     if (!expert_host_residency || !expert_cache) return false;
     const auto selection = ninfer::expert_profile_selection();
-    if (!selection.adaptive || (selection.variant != "q4native" &&
-                                selection.variant != "precision")) {
+    const bool hot_set_variant =
+        selection.variant == "q4native" || selection.variant == "precision" ||
+        selection.variant == "e2" || selection.variant == "qwen4exp-iq3" ||
+        selection.variant == "qwen4exp-e2" || selection.variant == "qwen4exp-native";
+    if (!selection.adaptive || !hot_set_variant) {
         return false;
     }
     if (selection.phase == "fixed" || selection.phase == "off" ||
@@ -3257,6 +3298,32 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             if (!complement.empty()) host.ensure(ExpertBankId{b}, complement, nullptr);
         }
     };
+    const bool static_seat_variant =
+        selection.variant == "q4native" || selection.variant == "precision";
+    auto apply_dynamic_resident = [&](const std::vector<float>& rows,
+                                      const std::vector<std::uint32_t>& held) {
+        bool any = false;
+        std::vector<std::uint32_t> order;
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const auto count = host.static_profile_expert_count(b);
+            const auto keep = std::min<std::uint32_t>(held[b], count);
+            if (keep == 0 || keep >= count) continue;
+            const auto cache_bank =
+                b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+            order.resize(count);
+            std::iota(order.begin(), order.end(), 0U);
+            const float* row = rows.data() + static_cast<std::size_t>(b) * experts;
+            std::partial_sort(order.begin(), order.begin() + keep, order.end(),
+                              [row](std::uint32_t a, std::uint32_t c) {
+                                  return row[a] > row[c];
+                              });
+            std::vector<std::uint32_t> ids(order.begin(), order.begin() + keep);
+            (void)expert_cache->preset_window(cache_bank, keep);
+            (void)expert_cache->set_resident_experts(cache_bank, ids, keep);
+            any = true;
+        }
+        return any;
+    };
     if (selection.phase == "bootstrap" || selection.phase == "learning" ||
         selection.phase == "fallback_dynamic") {
         if (candidate_coverage < min_coverage) {
@@ -3268,7 +3335,8 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             ninfer::expert_route_adaptive_reset();
             return false;
         }
-        if (!host.static_seats() && !host.runtime_static_seats_supported()) {
+        if (static_seat_variant && !host.static_seats() &&
+            !host.runtime_static_seats_supported()) {
             ninfer::note_expert_profile_metrics(
                 "fallback_dynamic", candidate_coverage, 0.0, candidate_coverage, 0,
                 "runtime static enable refused: prefill host-full reservoir cannot match "
@@ -3277,7 +3345,24 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             return false;
         }
         bool installed = false;
-        if (!host.static_seats()) {
+        if (!static_seat_variant) {
+            installed = apply_dynamic_resident(next, held_by_bank);
+            if (installed) {
+                adaptive_profile_rows_ = std::move(next);
+                ninfer::expert_route_adaptive_reset();
+                ninfer::note_expert_profile_runtime_seat(
+                    "adaptive://dynamic-resident", total, now_ms, bucket, "profiled",
+                    candidate_coverage, candidate_coverage, candidate_coverage);
+                std::fprintf(stderr,
+                             "[hot-set] dynamic-resident state %s -> profiled: %llu samples, "
+                             "bucket=%s coverage=%.4f\n",
+                             selection.phase.c_str(),
+                             static_cast<unsigned long long>(total), bucket.c_str(),
+                             candidate_coverage);
+                std::fflush(stderr);
+                return true;
+            }
+        } else if (!host.static_seats()) {
             installed = host.enable_static_seats_from_scores(next, experts, held_by_bank);
         } else {
             installed = host.plan_static_seat_lists_from_scores(next, experts);
@@ -3330,16 +3415,25 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const double current_coverage = coverage_of(current);
     if (candidate_coverage >= min_coverage &&
         candidate_coverage >= current_coverage + required_gain) {
-        if (!host.plan_static_seat_lists_from_scores(next, experts)) {
+        bool rebuilt = false;
+        if (static_seat_variant) {
+            rebuilt = host.plan_static_seat_lists_from_scores(next, experts);
+            if (rebuilt) {
+                refresh_streams();
+                preload_complement();
+            }
+        } else {
+            rebuilt = apply_dynamic_resident(next, held_by_bank);
+        }
+        if (!rebuilt) {
             ninfer::expert_route_adaptive_reset();
             return false;
         }
-        refresh_streams();
-        preload_complement();
         adaptive_profile_rows_ = std::move(next);
         ninfer::expert_route_adaptive_reset();
         ninfer::note_expert_profile_runtime_seat(
-            "adaptive://route-counts", total, now_ms, bucket, "profiled",
+            static_seat_variant ? "adaptive://route-counts" : "adaptive://dynamic-resident",
+            total, now_ms, bucket, "profiled",
             candidate_coverage, candidate_coverage, candidate_coverage);
         std::fprintf(stderr,
                      "[hot-set] profiled rebuild: %llu samples coverage %.4f -> %.4f\n",
@@ -3923,6 +4017,10 @@ void apply_family_decode_defaults(EngineOptions& options,
         selection.mode = controller_mode_name(controller_mode());
         const bool adaptive_env_explicit =
             std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr;
+        const bool hot_set_variant =
+            selection.variant == "q4native" || selection.variant == "precision" ||
+            selection.variant == "e2" || selection.variant == "qwen4exp-iq3" ||
+            selection.variant == "qwen4exp-e2" || selection.variant == "qwen4exp-native";
         const char* policy_env = std::getenv("NINFER_EXPERT_PROFILE_POLICY");
         const char* named = std::getenv("NINFER_EXPERT_PROFILE");
         const bool policy_off = policy_env != nullptr && std::strcmp(policy_env, "off") == 0;
@@ -3941,13 +4039,13 @@ void apply_family_decode_defaults(EngineOptions& options,
         // dynamic placement and route collection is enabled for q4native/precision.
         if (std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") == nullptr &&
             named == nullptr && !policy_off &&
-            (selection.variant == "q4native" || selection.variant == "precision") &&
+            hot_set_variant &&
             !(policy_env != nullptr && std::strcmp(policy_env, "off") == 0)) {
             set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE", "1");
         }
         selection.adaptive = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr &&
                              std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0;
-        if (selection.variant != "q4native" && selection.variant != "precision") {
+        if (!hot_set_variant) {
             selection.policy = "not-applicable";
             selection.phase = "fixed";
             selection.reason = "variant uses its own family profile/geometry";
