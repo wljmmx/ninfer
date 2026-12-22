@@ -4348,6 +4348,15 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
     if (!host_->static_host_leg_feasible() || !host_->static_seats()) { return false; }
     const auto owner = static_cast<const void*>(cache_);
     if (pivot_state() == 2 && pivot_owner() == owner) { return true; }
+    // task-57 P0d: pivot_install() rewrites every bank's resident set and slot table. Drain any
+    // upload turns left by the prefill (including the fused MTP draft block's extra banks, which
+    // are not part of this pivot) and wait for their copies to land before touching the cache.
+    // Without this a still-in-flight upload can write an old owner's bytes into a slot that the
+    // pivot has just reassigned; observed as a rare MTP warmup cudaErrorLaunchFailure right after
+    // the first post-prefill pivot. `wait_for_progress` orders the upload turns on this stream;
+    // the synchronize is what actually keeps the host from mutating the tables while they land.
+    cache_->wait_for_progress(stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) { return false; }
     pivot_state() = 0;
     pivot_owner() = owner;
     const auto began = std::chrono::steady_clock::now();
