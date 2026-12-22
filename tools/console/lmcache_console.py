@@ -841,7 +841,7 @@ _Q4NATIVE_C4_TUNED_ENV = (
 # (the capacity planner reallocates the freed budget; net device memory was worse). Keep the
 # full-lane KV setting and the original conservative auto-safe geometry threshold until a
 # measured intermediate geometry is available.
-_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP = 12
+_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT = 12
 
 
 def console_auto_no_cuda_graph(model: str, max_context: int) -> bool:
@@ -854,13 +854,13 @@ def console_auto_no_cuda_graph(model: str, max_context: int) -> bool:
 
 
 def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], list[str]]:
-    """Cap remembered DFlash2 draft length for the tuned q4native long-context scene.
+    """Fill the tuned q4native long-context DFlash2 draft default; never cap an explicit value.
 
     Task50 (262k console context) measured k12 fastest (C4 mean67.2 tok/s, C1 69.1; acceptance
     16.4/16.8); k6 acceptance28.5/26.9 but decode39.7/30.3 was slower. The docs' k6 numbers were
-    short-context 4k/64-out, not this scene. Keep the current k12 ceiling until the full-geometry
-    graph A/B shows a better length; the launch form remembered draft12 and must not be reduced
-    based on the old short-context result. Values <=12 remain the operator's explicit choice.
+    short-context 4k/64-out, not this scene. k12 is only the default when the draft flag is
+    absent: an explicit operator value (the launcher already validates 1..15) is passed through
+    untouched, so 13..15 remain available for experiments.
     """
     if not tuned:
         return extra, []
@@ -875,20 +875,11 @@ def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], 
     notes: list[str] = []
     draft_index = next((i for i, token in enumerate(out) if token == "--draft-tokens"), None)
     if draft_index is None:
-        out.extend(["--draft-tokens", str(_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP)])
+        out.extend(["--draft-tokens", str(_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT)])
         notes.append(
-            f"console tuned draft cap: DFlash2 q4native long-context draft length -> "
-            f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (task50 k12 fastest at 262k)")
+            f"console tuned draft default: DFlash2 q4native long-context draft length -> "
+            f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT} (task50 k12 fastest at 262k)")
         return out, notes
-    try:
-        current = int(out[draft_index + 1])
-    except (IndexError, ValueError):
-        return out, notes
-    if current > _Q4NATIVE_DFLASH2_LONG_DRAFT_CAP:
-        out[draft_index + 1] = str(_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP)
-        notes.append(
-            f"console tuned draft cap: DFlash2 q4native long-context draft length "
-            f"{current} -> k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (task50 k12 fastest at 262k)")
     return out, notes
 
 

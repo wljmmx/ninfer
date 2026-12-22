@@ -133,7 +133,8 @@ if optin_profile.is_file():
 # Task51: eager auto-graph only for q4native 1M/c8; 262k C4 keeps CUDA graph.
 assert mod.console_auto_no_cuda_graph(qmodel, 262144) is False
 assert mod.console_auto_no_cuda_graph(qmodel, 1048576) is True
-# Task51: DFlash2 draft cap for tuned long-context scene (task50 k12 fastest at262k); <=12 kept.
+# Task51: DFlash2 draft default for tuned long-context scene (task50 k12 fastest at262k); explicit
+# operator values (including 13..15) are never capped.
 tuned_flag = {"NINFER_TUNED_CONSOLE_PRESET": "q4native-262k-c4"}
 out, notes = mod.cap_console_draft_tokens(
     ["--spec", "dflash2", "--draft-tokens", "12", "--vision"], tuned_flag)
@@ -141,7 +142,7 @@ assert out[-3:] == ["--draft-tokens", "12", "--vision"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], tuned_flag)
 assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "15"], tuned_flag)
-assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
+assert out == ["--spec", "dflash2", "--draft-tokens", "15"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "4"], tuned_flag)
 assert out == ["--spec", "dflash2", "--draft-tokens", "4"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "12"], {})
