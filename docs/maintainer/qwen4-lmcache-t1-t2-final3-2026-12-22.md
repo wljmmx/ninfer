@@ -1,14 +1,15 @@
 # 六 artifact 真实 LMCache T1/T2 store→fresh-process restore（final3 / cap-build，task-13+20，2026-12-22）
 
-> **状态：FINAL（2026-12-22 ~12:00）**。**T1：六 artifact 全部通过**；**T2：五个 artifact 通过，
-> Qwen4Exp e2 v5 T2 未验证（unverified，不宣称 pass；见 §2.2）**。
-> 时间：2026-12-22 08:27–11:59 + 14:0x–14:4x 的 task-34 后续（Asia/Hong_Kong；期间经历两次 host reboot，
-> 所有残缺均已重测/记录）。**e2v5 T2：五次 full-prompt (3571 tok) 失败/guard-kill 见 §2.2，另一次
-> lead 批准的 reduced-prompt (chars4000→**1244 tok**, supplemental、NOT equivalent to 3571-token T1/T2)
-> 仍失败 → 见 §2.2a；e2v5 T2 仍 UNVERIFIED（6 次失败）。**
+> **状态：FINAL（2026-12-22 ~15:05，task-40 final resolution）**。**T1：六 artifact 全部通过 (6/6)**；
+> **T2：六 artifact 全部通过 (6/6)** —— **Qwen4Exp e2 v5 T2 最终 PASS**（task-40：63E5, L1=4,
+> arena8192, upload2, full prompt 3571, guard min-free8000 → two fresh restores cached3562；§2.2b）。
+> 时间：2026-12-22 08:27–11:59 + 14:0x–15:0x 的 task-34/task-40 后续（Asia/Hong_Kong；期间经历两次
+> host reboot，所有残缺均已重测/记录）。**早前 e2v5 T2 的 attempts 1–6 是历史失败/guard-kill/slot/
+> L1=1 restore-miss（§2.2/§2.2a）：2026-12-22 ~14:5x 之前的报告状态是 UNVERIFIED；task-40 用 L1=4
+> + guard8000 解决（§2.2b），最终状态为 PASS。**
 > GPU: RTX 4090 24 GB；host 63.7 GB；Windows + WSL LMCache 6555（chunk 128）。所有 GPU 启动/请求都经
-> `.temp/qsa_stream/bench_mutex.py`；中后期加 `bench_guard.py --min-free-mb 12000 --start-min-free-mb 16000`，
-> 一次一个 server。
+> `.temp/qsa_stream/bench_mutex.py`；中后期加 `bench_guard.py`：早期 floor12000/start16000；task-40
+> 由 lead 授权 **floor8000/start16000/poll250**（§2.2b），min_free实测8836.0。一次一个 server。
 > **User-facing final path policy：最终用户路径不能要求用户设 env 才启用 LMCache；controller 应在 LMCache
 > service 可用时 auto-detect/自动决定使用，env 只作 override/debug/opt-out。本报告全部是 env-gated
 > A/B 验证（`NINFER_LMCACHE_RESTORE=1`, `NINFER_TIER_PLE=1` 等），不是 auto-enable 的实现/验收；该
@@ -23,9 +24,11 @@
   （mtime 2026-12-22 11:41:24；`task18cd_bin` 快照在领到 D93D 许可后被 controller-wire 更新；JSON 记录
   `exe_sha256=63e511…`、`exe_path=.temp/controller_recipe/task18cd_bin/ninfer-serve.exe`、`extra_env=[]`）。
   这是 lead 已接受的 **新于 D93D、含 pageable cap 的 memory-safe build**；不重跑。
-- **e2v5 T2 尝试的 exe**：93F6（final3）guard-kill；D93D（`d93da682…`，task18cd_bin 当时值，
-  `lmc/qwen4exp_e2_cap.json` 留档 0 phase + guard log）；63E5（cap build，arena2048 slot失败 与
-  arena8192 guard-kill）→ **未验证**。
+- **e2v5 T2 最终 PASS 的 exe = `63E5111AAFB10FC1178F411DAADC08080D74779A8283184E41A4422856903755`**
+  （`.temp/stability_ttft/task13_63e5_bin/ninfer-serve.exe`，来自 `.temp/decode262/task24` 的同 sha；
+  task18cd_bin 后已被更新为其他 hash 所以未从它跑）。早前 attempts 的 exe：93F6 final3 guard-kill；
+  D93D d93da682（0 phase 留档）；63E5 arena2048/6144/8192 等历史失败/guard-kill（§2.2）；63E5 L1=1
+  restore miss 与 **63E5 L1=4 PASS（§2.2b）**。
 - 所有 JSON 在 `.temp/stability_ttft/lmc/<artifact>[*_cap*].json`，每 phase 记 `exe_sha256` / `git_head` /
   `ready_seconds` / `prompt_tokens` / `completion_tokens` / `cached_tokens` / `ttft` / `wall` /
   `request_error` / `store_seen` / `store_wait_s` / `log_stats` / `stop`；stderr 在 `lmc/lmc13_*_*.err`。
@@ -70,7 +73,7 @@
 | Qwen4Exp IQ3 full | T1 | 3571 | 4.73 (5.33) | 3562 / 7.97 / 8.56 | 3562 / 8.66 / 9.26 | 0 / 3.32 | 0 / 3.44 |
 | Qwen4Exp IQ3 full | T2 | 3571 | 51.30 (53.43) | 3562 / 59.77 / 60.56 | 3562 / 59.56 / 60.33 | 0 / 39.41 | 0 / 38.65 |
 | Qwen4Exp e2 v5 | T1 | 3571 | 45.22 (50.35) | 3562 / 10.51 / 14.14 | 3562 / 10.73 / 13.29 | 0 / 40.12 | 0 / 48.28 |
-| Qwen4Exp e2 v5 | T2 | 3571 | **未验证（§2.2：五次 guard-kill/失败；无成功 store→restore）** | — | — | — | — |
+| Qwen4Exp e2 v5 | T2（task-40 PASS） | 3571 | 73.97 (77.09) | 3562 / 55.29 / 57.95 | 3562 / 55.04 / 57.76 | 0 / 72.61 | 0 / 81.96 |
 | Qwen4Exp native full | T1 | 3571 | 5.14 (6.34) | 3562 / 7.70 / 8.76 | 3562 / 7.35 / 8.36 | 0 / 3.89 | 0 / 3.85 |
 | Qwen4Exp native full | T2 | 3571 | 8.65 (11.67) | 3562 / 54.17 / 56.95 | 3562 / 52.63 / 55.34 | 0 / 19.01 | 0 / 11.30 |
 
@@ -81,25 +84,30 @@
   log 各有 1 个 `[hang]`（host0=0，request 仍 200/cached3562）；其它 phase hang0。T2 store TTFT 51.3s
   （loop2），T2 restore TTFT ~59.6s。
 - **Qwen4Exp e2 v5 T1 五个 phase 全过**（exe=93F6；cold store TTFT 45.22s，restore cached3562
-  TTFT10.51/10.73s，optout/off cached0；`result=ok` 全 5 phase）。**T2 未验证**（不是 pass）：五次
-  guard-kill/失败、没有成功的 T2 store→restore；exact 数字/日志见 §2.2。10:07 早期 93F6 T2 store
-  还曾 `ok=0 receive failed`（后 10:20 reboot），未被计入成功。
+  TTFT10.51/10.73s，optout/off cached0；`result=ok` 全 5 phase）。**T2 最终 PASS（task-40；exe=63E5）**：
+  L1=4 + arena8192 + upload2 + full prompt3571, guard min8000：t2_store TTFT73.97/wall77.09 `store_seen=True`；
+  **restore1 cached3562 TTFT55.29/wall57.95；restore2 cached3562 TTFT55.04/wall57.76**；optout/off cached0
+  （TTFT72.61/81.96）；request_error None/cuda0；restore1/2 各1个 `[hang]`（host0=0）。guard
+  initial44594.5 / **min_free8836.0 MiB**, elapsed500.2s, killed=False。早前 attempts 1–6 的失败是历史
+  （§2.2/§2.2a）；task-40 先用 L1=1 得 restore miss（`prepare_retrieve missed`），换 **L1=4** 即命中
+  （§2.2b）——L1=1 不够存/还原 T2 110MiB state 记录。
 - **Qwen4Exp native full 十个 phase 全部 result=ok**（exe=**63E5**，mtime11:41:24；guard initial43595 /
   **min_free16060.4 MiB**, elapsed307.2s, killed=False）：T1 store cold 5.14s；restore×2 cached3562
   (TTFT7.70/7.35s)；T2 store cold 8.65s；restore×2 cached3562 (TTFT54.17/52.63s)；optout/off cached0。
   `t2_restore1/2` log 各有1个 `[hang]`（host0=0，仍200/cached3562），其它 phase hang0/cuda0。
-- **最终覆盖**：**T1 六 artifact 全 pass**（6/6；e2v5 T1=93F6，其余五件为各自 exe）。**T2 五 pass
-  / 一件 unverified**：q4native、precision、e2、IQ3 full、native full pass；**Qwen4Exp e2 v5 T2
-  unverified**（非伪装 pass）。
+- **最终覆盖**：**T1 六 artifact 全 pass（6/6）**；**T2 六 artifact 全 pass（6/6）**：q4native、
+  precision、q4 e2、Qwen4Exp IQ3 full、e2 v5（task-40）、native full。e2v5 T2 的最终 pass 使用
+  L1=4/guard8000 的 task-40 配置；早前 attempts 1–6 均保留为历史。
 
 ### 1.1 关键观察
 
 - T1 LMCache 恢复 hits 3576/3583 (Qwen4) 与 3562/3571 (Flash-Next)；fresh restore 两次命中一致
   （同一个 LMCache server 未重启时，两个新 server 进程都取回同一 record）。
-- T2（loop pass2）五个 artifact 命中，cached 数与 T1 相同（native 也在 63E5 上 pass）；**e2 v5 T2
-  unverified**（见 §2.2），所以不把它计为 T2 pass。
+- T2（loop pass2）**六个 artifact 全部命中**（e2 v5 用 task-40 的 L1=4 配置），cached 数与 T1 相同；
+  native 在 63E5、e2v5 T2 也是 63E5。
 - 恢复到 cached 后的 TTFT 比本地 warm hit 多出 LMCache L1→GPU state/image 传输成本：q4native T1
-  ~4.2s（cold store 1.14s 的本地 warm 不算）; Qwen4Exp IQ3 T2 59.6s；native T2 54.2/52.6s；e2 T2 未验证。
+  ~4.2s（cold store 1.14s 的本地 warm 不算）; Qwen4Exp IQ3 T2 59.6s；native T2 54.2/52.6s；
+  e2 v5 T2 55.3/55.0s。
 - 控制：所有已完成的 `optout`(TIER_PLE=0) 和 `off`(无 LMCACHE_RESTORE) 都 cached=0 / TTFT≈cold，
   说明命中确实来自 LMCache + sidecar，不是进程内缓存或 L1 误用。
 
@@ -120,7 +128,7 @@ host 内存/pin allowance 预算问题，不是 LMCache 路径不支持；测试
 不是源码默认）。重跑时的 host free 约 35–49GB。**建议**：LMCache 服务与 Flash-Next 同机时，L1 不宜
 占满 12GB；或用 pageable cap/更严格的 guard。
 
-### 2.2 Qwen4Exp e2 v5 T2 = **未验证**（五次 guard-kill/失败，无成功 T2 store→restore）
+### 2.2 历史（task-40 前）：e2 v5 T2 五次 full-prompt 失败/guard-kill（**已于 §2.2b task-40 PASS 解决**）
 
 五次 exact attempts（都是 12000 chars→3571 tok、max_context 8192、loop T2；guard `min-free12000/start16000`；
 LMCache 每次 fresh restart）：
@@ -136,7 +144,7 @@ LMCache 每次 fresh restart）：
 - 另有 10:07（第一次 host reboot 前，93F6）e2 T2 store 的 `publish failed ... receive failed:
   Resource temporarily unavailable` / `store(async) 110.3 MiB in 38.876 s ... ok=0` 历史记录；不在上述
   五次 attempt 计数内、同样不是 pass。
-- **结论：e2 v5 T2 unverified，不宣称通过**。T1 五 phase 全过（cached3562）记录有效。原因区分：
+- **当时的结论（task-40 前，历史）：e2 v5 T2 unverified，不宣称通过**；task-40 用 L1=4 于 §2.2b 解决，最终为 **PASS**。T1 五 phase 全过（cached3562）记录有效。原因区分：
   #1/#2/#4/#5 是 host free < 12GB guard 阈值（#2 已进 pageable-cap/prefill；#4 已过 prefill 到 decode5tok；
   #5 已过 warmup/listening 但请求长期 `materializing`/host0%）；#3 是 2048MiB 专家 arena 槽不足
   （内存安全但功能失败）。没有把 e2 T2 当作已通过。
@@ -153,7 +161,7 @@ LMCache 每次 fresh restart）：
   仍需 controller-wire 实现/验收**（见 §5）。
 
 
-### 2.2a Task-34 supplemental reduced-prompt attempt（**NOT equivalent to 3571-token T1/T2**）
+### 2.2a 历史：Task-34 supplemental reduced-prompt attempt（**NOT equivalent to 3571-token T1/T2；当时失败，后由 §2.2b L1=4 解决**）
 
 Lead 批准的唯一一次“短 prompt 功能性 T2”补充尝试（不改变原 3571-token 结果，不算 T1/T2 配对）：
 **63E5 snapshot / L3_L1_GB=1 / NINFER_UPLOAD_TURNS=2 / NINFER_EXPERT_HOST_ARENA_MB=6144 /
@@ -166,13 +174,38 @@ Lead 批准的唯一一次“短 prompt 功能性 T2”补充尝试（不改变�
   prepare_retrieve missed`** → cold prefill `prefill 248.4 tok/s (1,244 tok) | decode 1.4 tok/s (7 tok)`
   → **guard-killed**：initial46345.3 / **min_free 11664.0 MiB** / elapsed **100.7s** / `free11664<12000`。
   restore1/2 没有成功记录（guard 杀死时在该 phase；`_cap5.json` 只到 t2_store）。
-- **结论：reduced-prompt 也失败，仍 UNVERIFIED**（这是第6次尝试：5 次 full-prompt + 1 次 reduced-prompt）。
-  此次还观察到 L1=1 下 `store ok=1` 但 fresh restore 报 `prepare_retrieve missed`（原因未定：
-  L1=1 / 短 prompt archive coverage / 其他；未重试）。按 lead 指示不再重试 e2v5 T2；也不是 3571-token
-  T1/T2 的等价替代。
+- **当时的结论（历史）：reduced-prompt 也失败，仍 UNVERIFIED**（这是第6次尝试：5 次 full-prompt + 1 次 reduced-prompt）。
+  此次还观察到 L1=1 下 `store ok=1` 但 fresh restore 报 `prepare_retrieve missed`（task-40 证明根因是
+  **L1=1 容量**；L1=4 立即命中）。此 reduced-prompt 尝试不是 3571-token T1/T2 的等价替代；task-40 的
+  L1=4 PASS 是 3571-token full prompt（§2.2b）。
 - 证据：`.temp/stability_ttft/lmc/qwen4exp_e2_cap5.json`（t2_store only）、
   `lmcache_task13_exp_e2_t2_cap5_guard.json`、`lmc/lmc13_qwen4exp_e2_cap5_t2_store.err` /
   `..._t2_restore1.err`。
+
+### 2.2b Task-40 最终解决：e2 v5 T2 **PASS**（L1=4 + arena8192，guard floor8000）
+
+Lead 授权的 controlled guard **min-free8000 / start16000 / poll250**（有效 floor 从12000降为8000；仍然
+`bench_mutex`、一次一个 server、先 L1=1 后 L1=4 的已批准两步）：
+
+| # | 配置（都 63E5 full prompt 3571、loop T2、arena8192、upload2） | guard | 结果 |
+|---|---|---|---|
+| 7 | **L1=1** | initial45319.1 / **min9919.8**, killed=False, 593.9s | t2_store ok `store_seen=True`；restore1/2 **cached0** (`prepare_retrieve missed`, 每个 fresh server)；optout/off cached0。→ L1=1 无法还原该 110MiB T2 record。 |
+| 8 | **L1=4** | initial44594.5 / **min8836.0**, killed=False, **500.2s** | **t2_store ok** TTFT73.97/wall77.09；**restore1 cached3562 TTFT55.29/wall57.95；restore2 cached3562 TTFT55.04/wall57.76**；optout cached0 TTFT72.61；off cached0 TTFT81.96。**PASS** |
+
+- 两次都 `request_error=None`, HTTP200, out16, cuda_error0。L1=4 的 restore1/2 各1个 `[hang]`
+  （host0=0，仍200/cached3562）；store/optout/off 的 log host0=13/13/15（低floor下不 kill）。
+  guard min8836.0 > 8000 by ~836MiB；未 crash。`63E5` exe `63e5111a…3755`。
+- **根因结论**：e2v5 T2 一直缺的 hit 不是 prompt 长度/arena slot 的最终障碍；是 **LMCache L1=1 容量不足**
+  ——同一 full prompt 下 L1=1 store ok=1 但 fresh restore `prepare_retrieve missed`，换 L1=4 后两次
+  fresh restore 都 cached3562。**e2 v5 T2 正式 PASS**；**T2 6/6、T1 6/6**。
+  成功的 task-40 配置使用了 lead 授权的 floor8000（不是早先12GB floor）；必须把这一点注明，
+  不能把此 pass 混同于 floor12000 的早前结果。
+- 证据：`.temp/stability_ttft/lmc/qwen4exp_e2_cap6.json`（L1=1，5 phase all result=ok 但 restore cached0）、
+  `qwen4exp_e2_cap7.json`（L1=4 PASS，5 phase）、guard
+  `lmcache_task13_exp_e2_t2_cap6_guard.json` / `cap7_guard.json`、`.err` 同名；
+  run log `lmcache_task13_exp_e2_t2_cap6.run.txt` / `cap7.run.txt`。
+  （历史 #1–#6 的 exe/数值见 §2.2/§2.2a；原 `63E5` 由 `.temp/decode262/task24` 复制到
+  `.temp/stability_ttft/task13_63e5_bin/`，sha `63e5111a…` 已验证。）
 
 ## 3. 证据/复现
 
@@ -186,8 +219,12 @@ python .temp/qsa_stream/bench_mutex.py python .temp/stability_ttft/lmcache_task1
 原始 JSON：`.temp/stability_ttft/lmc/qwen4_{q4native,precision,e2}.json`、`qwen4exp_iq3.json`、
 `qwen4exp_e2.json`（93F6 T1 五 phase）、`qwen4exp_native.json`（63E5 十 phase）、以及 e2 T2 尝试
 `qwen4exp_e2_cap.json`（D93D header 0 phase）、`qwen4exp_e2_cap2.json`（63E5 arena2048 失败）、
-`qwen4exp_e2_cap3.json`（63E5 arena8192 guard-kill，若未写也看 stderr）。
-guard 记录：`.temp/stability_ttft/lmcache_task13_{exp_native,exp_e2_t2,exp_e2_t2_cap,exp_e2_t2_cap2,exp_e2_t2_cap3}_guard.json`。
+`qwen4exp_e2_cap3.json`（63E5 arena8192 guard-kill，若未写也看 stderr）、`qwen4exp_e2_cap4.json`
+（arena6144 guard-kill，0 phase）、`qwen4exp_e2_cap5.json`（reduced-prompt t2_store only）、
+**`qwen4exp_e2_cap6.json`（task-40 L1=1 5 phase，restore miss）**、**`qwen4exp_e2_cap7.json`
+（task-40 L1=4 PASS 5 phase）**。
+guard 记录：`.temp/stability_ttft/lmcache_task13_{exp_native,exp_e2_t2,exp_e2_t2_cap,exp_e2_t2_cap2,exp_e2_t2_cap3,exp_e2_t2_cap4,exp_e2_t2_cap5}_guard.json` + task-40 的
+`..._cap6_guard.json`（min9919.8）/ `..._cap7_guard.json`（min8836.0, killedFalse）。
 run 日志：同目录 `lmc13_<artifact>[*_cap*]_<phase>.err` 与 `.temp/stability_ttft/lmcache_task13_*.run.txt`。
 e2 尝试命令（exact）：
 `... bench_mutex.py python .temp/qsa_stream/bench_guard.py --min-free-mb 12000 --start-min-free-mb 16000 --poll-ms 500 --log <guard.json> -- python .temp/stability_ttft/lmcache_task13.py --artifact qwen4exp_e2 --phases t2 --no-restart-lmcache --exe ...task18cd_bin/ninfer-serve.exe --out-suffix _cap3 --extra-env NINFER_UPLOAD_TURNS=2 --extra-env NINFER_EXPERT_HOST_ARENA_MB=8192`。
@@ -201,22 +238,29 @@ e2 尝试命令（exact）：
 - `optout`/`off` 只证明本机不取回（cached0）；不等于 LMCache 服务端清理。
 - 未测 DFlash2/MTP speculative、vision、多并发、多轮对话增长；未测 DiskKvTier（§207）与 runtime spill。
 - Qwen4Exp（IQ3 full）在默认 LMCache L1=12GB 启动会触发 host-pin allowance 拒绝（精确错误见 §2.1）；
-  4GB L1 是操作参数，不是源码默认改动。**Qwen4Exp e2 v5 T2 unverified**（§2.2 五次 exact 失败）；
-  e2v5 T1 通过。Qwen4Exp native 的 T1/T2 在 63E5（非93F6/D93D）上通过。
+  4GB L1 是操作参数，不是源码默认改动。**Qwen4Exp e2 v5 T2 最终 PASS**（task-40: L1=4 + arena8192 +
+  upload2 + full prompt3571，guard min8000；早前 attempts 1–6 是历史；L1=1 store ok但 restore miss）。
+  e2v5 T1 通过。Qwen4Exp native T1/T2 在63E5上通过。
+- **task-40 成功配置用了 lead 特别授权的 guard kill floor=8000（不是早期 floor12000）**；实测
+  min_free8836.0、killedFalse。不得把 task-40 e2 T2 PASS 表示为沿用12GB floor 的通过；同配置在
+  floor12000 下曾 guard-kill（min11586.4）。这属于资源 floor 放宽后的成功，LMCache/L1=4 的事实已验证。
 - build provenance 不统一（每 JSON 自带 exe_sha256）：93F6=Qwen4三件+IQ3+e2 T1；63E5=native 十phase
-  与 e2 最后两次尝试；D93D 仅 e2 一次 kill 留档。这是 host reboot/构建迭代期间的真实运行；不假称全同 build。
+  + e2 v5 T2 最终 PASS（task-40）与早前 attempts；D93D 仅 e2 一次 kill 留档。这是 host reboot/构建迭代
+  期间的真实运行；不假称全同 build。
 - benchmark 是功能性 LMCache store→fresh restore 验证 + 单次 TTFT/wall，不是吞吐/多 rep 统计。
 - **policy 未实现**：本报告用显式 env 验证，不代表最终无-env 用户路径；controller auto-enable/opt-out
   仍待 controller-wire 接线与验收（见 §5）。
 
 ## 5. 最终结论 / no-env policy note
 
-**结论（task-13/20）**：**T1 六 artifact 全通过（6/6）**；**T2 五通过（q4native、precision、q4 e2、
-Qwen4Exp IQ3 full、Qwen4Exp native full），Qwen4Exp e2 v5 T2 unverified（0/1，未伪装 pass）**。
-所有通过的 T1/T2 都是“store→fresh-process restore ×2，两次 cached 一致 + optout/off controls cached0”；
-fresh restore cached 数：Qwen4 3583→3576（99.8%）、Flash 3571→3562（99.7%）。LMCache L1=4GB 基线
-可服务五件；Qwen4Exp e2 T2 在 guard 12GB floor 下无可复现安全配置，记录为已有 host memory 限制
-（不是 LMCache 路径不支持；e2 T1 已通）。
+**结论（task-13/20 + task-34/40 最终）**：**T1 六 artifact 全通过（6/6）**；**T2 六 artifact 全通过
+（6/6）**——q4native、precision、q4 e2、Qwen4Exp IQ3 full、Qwen4Exp native full、**Qwen4Exp e2 v5
+(task-40)**。所有通过的 T1/T2 都是“store→fresh-process restore ×2，两次 cached 一致 + optout/off
+controls cached0”；fresh restore cached 数：Qwen4 3583→3576（99.8%）、Flash 3571→3562（99.7%）。
+e2 v5 T2 的 PASS 需要 **L1=4 + arena8192 + upload2 + full prompt3571 + guard floor8000**（min8836.0）；
+早前 floor12000 的5次失败、reduced-prompt supplemental、L1=1 时的 restore-miss 全部保留在
+§2.2/§2.2a/§2.2b 作为历史/限制；根因是 L1=1 不能还原 110MiB T2 record。**T2 的 PASS 是在较低
+guard floor（lead明确授权）下取得，不是原先12GB floor下的结果**。
 
 **新用户 policy 要求**：最终 user-facing path 必须 **无需用户设 env** —— controller 在 LMCache service
 可用时应 auto-detect/自动决定使用；env 仅 override/debug/opt-out。本报告全部是 env-gated A/B

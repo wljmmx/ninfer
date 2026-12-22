@@ -11867,3 +11867,21 @@ the default; NINFER_PLE_ROW_LRU remains override/opt-out only. GPU released afte
   证据 `.temp/stability_ttft/lmcache_task13_exp_e2_t2_cap5_guard.json`、`lmc/qwen4exp_e2_cap5.json`、
   `lmc/lmc13_qwen4exp_e2_cap5_t2_{store,restore1}.err`；report §2.2a。无 ninfer；GPU431MiB；free43.7GB；
   LMCache stopped；task34 已完成（limit documented）。
+
+## 278 addendum (task-40 final resolution) 2026-12-22 15:0x：e2v5 T2 **PASS**（L1=4 解决 restore miss）→ T1 6/6、T2 6/6
+
+Lead 授权 controlled guard **min-free8000/start16000/poll250**（早期 floor12000 的失败为历史）：
+- **#7 L1=1 + arena8192 + upload2，full prompt3571，63E5**：guard initial45319.1 / min9919.8 / killedFalse /
+  593.9s；t2_store ok `store_seen=True`，但 restore1/2 **cached0** (`prepare_retrieve missed`，fresh server)；
+  optout/off cached0。→ L1=1 不能还原该 110MiB T2 record。
+- **#8 L1=4 + arena8192 + upload2，full prompt3571，63E5**：guard initial44594.5 / **min8836.0 MiB** /
+  killedFalse / **500.2s**；t2_store TTFT73.97/wall77.09；**restore1 cached3562 TTFT55.29/wall57.95；restore2
+  cached3562 TTFT55.04/wall57.76**；optout cached0 TTFT72.61；off cached0 TTFT81.96。request_error None、
+  HTTP200/out16、cuda_error0；restore1/2 各1个 `[hang]`（host0=0，仍200/cached3562）；store/optout/off host0
+  13/13/15（低floor下不kill）。**e2v5 T2 PASS**。
+- **根因**：L1=1 的 `store ok=1` 之后 fresh restore 报 `prepare_retrieve missed`；L1=4 立即命中两次。
+  → task-34 的 reduced-prompt 失败不是 prompt 长度；e2v5 T2 需要 L1=4 才能还原 T2 record。
+- **最终覆盖**：**T1 6/6、T2 6/6 pass**。task-40 PASS 必须注明使用 **floor8000（lead 授权）**，不是原先
+  floor12000 下的结果。证据 `lmc/qwen4exp_e2_cap6.json`（L1=1）、`_cap7.json`（L1=4 PASS）+
+  `lmcache_task13_exp_e2_t2_cap6_guard.json` / `cap7_guard.json`；report §2.2b。无 ninfer；GPU419MiB；
+  free42.3GB；LMCache stopped；task40 完成后 token released。
