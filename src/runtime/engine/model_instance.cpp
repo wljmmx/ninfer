@@ -2848,6 +2848,100 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     return after;
 }
 
+std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target_bytes) {
+    if (!expert_cache) { return 0; }
+    const auto before = expert_cache->capacity_bytes();
+    if (target_bytes >= before) { return before; }
+    auto* host = expert_host_residency.get();
+    if (host == nullptr || !host->static_seats()) {
+        return resize_expert_pool(target_bytes, /*allow_graph_release=*/true);
+    }
+    // q4native/Qwen4Exp have a static host complement sized from the startup pool seats. A plain
+    // pool shrink invalidates that seat plan (adaptive_pool_floor_mib deliberately refused it).
+    // For the one-time vision upload we first free the captured graphs, resize the device pool,
+    // then rebuild the static seat lists from the same profile rows and let the engine repivot.
+    const std::uint32_t banks = host->static_profile_bank_count();
+    const std::uint32_t experts = host->static_profile_expert_count(0);
+    if (banks == 0 || experts == 0) { return 0; }
+    std::vector<float> rows = adaptive_profile_rows_;
+    if (rows.size() != static_cast<std::size_t>(banks) * experts) {
+        const auto selection = ninfer::expert_profile_selection();
+        if (selection.profile.size() > 4 &&
+            selection.profile.compare(selection.profile.size() - 4, 4, ".bin") == 0) {
+            if (std::FILE* file = std::fopen(selection.profile.c_str(), "rb")) {
+                std::fseek(file, 0, SEEK_END);
+                const auto bytes = static_cast<std::size_t>(std::ftell(file));
+                std::fseek(file, 0, SEEK_SET);
+                std::vector<float> loaded(bytes / sizeof(float));
+                if (loaded.size() == static_cast<std::size_t>(banks) * experts &&
+                    std::fread(loaded.data(), sizeof(float), loaded.size(), file) ==
+                        loaded.size()) {
+                    rows = std::move(loaded);
+                }
+                std::fclose(file);
+            }
+        }
+    }
+    if (rows.size() != static_cast<std::size_t>(banks) * experts) {
+        std::fprintf(stderr,
+                     "[vision-reclaim] refused: static seat rows unavailable (%zu vs %u*%u)\n",
+                     rows.size(), banks, experts);
+        std::fflush(stderr);
+        return 0;
+    }
+    if (program) {
+        program->release_decode_graphs_for_memory();
+        expert_pool_pinned = false;
+    }
+    const auto after = expert_cache->resize(target_bytes);
+    std::vector<std::uint32_t> held_by_bank(banks, 0);
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        const auto count = host->static_profile_expert_count(b);
+        const auto cache_bank =
+            b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+        held_by_bank[b] = std::min<std::uint32_t>(count, expert_cache->resident_capacity(cache_bank));
+    }
+    bool replanned = host->replan_static_seats_from_scores(rows, experts, held_by_bank);
+    if (replanned) {
+        adaptive_profile_rows_ = std::move(rows);
+        for (auto* stream : expert_streams) {
+            if (stream != nullptr) stream->refresh_host_static_mode();
+        }
+        host->set_seat_partition(true);
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            std::vector<std::int32_t> complement;
+            for (const auto expert : host->static_seat_experts(b)) {
+                complement.push_back(static_cast<std::int32_t>(expert));
+            }
+            if (!complement.empty()) host->ensure(ExpertBankId{b}, complement, nullptr);
+        }
+    } else {
+        // Never leave the old static tables pointing at a resized pool. The dynamic host-tier
+        // fallback is safe (and logged); the next text request will not silently reuse stale
+        // host-leg addresses.
+        if (host->static_seats()) host->disable_static_seats_runtime();
+        for (auto* stream : expert_streams) {
+            if (stream != nullptr) stream->refresh_host_static_mode();
+        }
+    }
+    bool graphed = false;
+    if (program) {
+        program->repivot_experts_for_pool_resize();
+        graphed = program->recapture_decode_graphs_for_memory();
+    }
+    expert_pool_pinned = graphed;
+    std::fprintf(stderr,
+                 "[vision-reclaim] expert pool %.1f -> %.1f MiB, static_host_seats=%s, "
+                 "graphs=%s, target=%.1f MiB\n",
+                 static_cast<double>(before) / 1048576.0,
+                 static_cast<double>(after) / 1048576.0,
+                 replanned ? "replanned" : "dynamic-fallback",
+                 graphed ? "recaptured" : "eager",
+                 static_cast<double>(target_bytes) / 1048576.0);
+    std::fflush(stderr);
+    return after;
+}
+
 bool ModelInstance::apply_adaptive_hot_set_from_counts(const std::string& bucket,
                                                        std::uint64_t now_ms) {
     if (!expert_host_residency) return false;

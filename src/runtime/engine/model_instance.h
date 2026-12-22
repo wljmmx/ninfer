@@ -97,6 +97,10 @@ struct ModelInstance {
     // pins the pool offsets, release the decode graphs first (eager afterwards, one-way) and then
     // resize. Ordinary callers keep the strict refusal. Caller must hold the engine idle contract.
     std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false);
+    // Task-60: reclaim device VRAM for the first vision-weight upload. Shrinks the expert pool,
+    // replans static host seats when needed, repivots and recaptures decode graphs. Must run on
+    // the engine worker at a safe binding point (the engine execution lock is already held).
+    std::uint64_t reclaim_expert_pool_for_vision(std::uint64_t target_bytes);
     [[nodiscard]] std::uint64_t expert_pool_capacity() const noexcept;
     // Minimum pool size that still leaves the precision host-leg dynamic window enough class
     // capacity for the complement after a WDDM governor shrink (0 when no adaptive cap applies).

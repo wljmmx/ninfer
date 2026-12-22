@@ -124,6 +124,87 @@ public:
     // property of the model, not of the core, so both cores hand the instance back here.
     [[nodiscard]] const Instance& instance() const noexcept { return instance_; }
 
+    // Task-60: the first-image vision upload calls this from the engine worker (inside the
+    // execution round's binding path, before any device work for the new request). Time is not
+    // free to wait for another idle window: if free VRAM cannot pay for vision plus a safety
+    // headroom, shrink the MoE pool now, replan static host seats, repivot and recapture graphs,
+    // then verify the final free. Never allocate vision memory past the safety floor.
+    void ensure_vision_upload_room(DeviceContext& device, std::size_t need_bytes) {
+        if (std::this_thread::get_id() != worker_.get_id()) {
+            throw std::logic_error(
+                "vision upload reclaim must run on the engine worker (binding path)");
+        }
+        const auto env_positive = [](const char* name, double fallback) {
+            const char* value = std::getenv(name);
+            if (value == nullptr || *value == '\0') return fallback;
+            char* end = nullptr;
+            const double parsed = std::strtod(value, &end);
+            return end != value && parsed > 0.0 ? parsed : fallback;
+        };
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            throw std::runtime_error("[vision-reclaim] cudaMemGetInfo failed; refusing upload");
+        }
+        const double need_mib = static_cast<double>(need_bytes) / 1048576.0;
+        const double free_mib = static_cast<double>(free_bytes) / 1048576.0;
+        const double min_free_mib = env_positive("NINFER_MIN_FREE_AFTER_MIB", 600.0);
+        const double wddm_low_mib =
+            wddm_governor_enabled_ ? wddm_low_mib_ : env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 0.0);
+        const double safety_mib = env_positive("NINFER_VISION_UPLOAD_SAFETY_MIB", 128.0);
+        const double desired_after_mib = std::max(min_free_mib, wddm_low_mib) + safety_mib;
+        const double required_mib = need_mib + desired_after_mib;
+        if (free_mib >= required_mib) {
+            std::fprintf(stderr,
+                         "[vision-reclaim] free=%.1f MiB need=%.1f required=%.1f (headroom %.1f) "
+                         "-> no shrink\n",
+                         free_mib, need_mib, required_mib, desired_after_mib);
+            std::fflush(stderr);
+            return;
+        }
+        const double pool_floor_mib =
+            std::max(1024.0, env_positive("NINFER_WDDM_GOVERNOR_POOL_FLOOR_MIB", 1024.0));
+        const double step_mib = std::max(64.0, env_positive("NINFER_VISION_RECLAIM_STEP_MIB", 512.0));
+        double pool_mib = static_cast<double>(instance_.expert_pool_capacity()) / 1048576.0;
+        double free_now = free_mib;
+        for (int attempt = 0; attempt < 3 && free_now + 0.5 < required_mib; ++attempt) {
+            const double deficit = required_mib - free_now;
+            const double units = std::max(1.0, std::ceil(deficit / step_mib));
+            const double target = std::floor(std::max(pool_floor_mib, pool_mib - units * step_mib));
+            if (target >= pool_mib - 0.5) { break; }
+            std::fprintf(stderr,
+                         "[vision-reclaim] free=%.1f need=%.1f required=%.1f -> shrink expert pool "
+                         "%.1f -> %.1f MiB (step %.1f, floor %.1f)\n",
+                         free_now, need_mib, required_mib, pool_mib, target, step_mib,
+                         pool_floor_mib);
+            std::fflush(stderr);
+            const auto after = instance_.reclaim_expert_pool_for_vision(
+                static_cast<std::uint64_t>(target * 1048576.0));
+            if (after == 0) {
+                throw std::runtime_error(
+                    "[vision-reclaim] expert-pool reclaim refused/failed; refusing vision upload");
+            }
+            pool_mib = static_cast<double>(after) / 1048576.0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                throw std::runtime_error("[vision-reclaim] cudaMemGetInfo after shrink failed");
+            }
+            free_now = static_cast<double>(free_bytes) / 1048576.0;
+        }
+        // Hard safety: vision allocation must not take the card below the configured free floor.
+        const double minimum_after_upload = std::max(min_free_mib, 64.0);
+        if (free_now < need_mib + minimum_after_upload - 0.5) {
+            throw std::runtime_error(
+                "[vision-reclaim] insufficient free VRAM after reclaim: free=" +
+                std::to_string(free_now) + " MiB need=" + std::to_string(need_mib) +
+                " MiB min_free_after=" + std::to_string(minimum_after_upload) + " MiB");
+        }
+        std::fprintf(stderr,
+                     "[vision-reclaim] free=%.1f MiB need=%.1f required=%.1f -> upload allowed "
+                     "(pool %.1f MiB)\n",
+                     free_now, need_mib, required_mib, pool_mib);
+        std::fflush(stderr);
+        (void)device;
+    }
+
     EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options,
                ContextMachineCostModel context_cost)        : instance_(instance), device_(device), max_context_(options.max_context),
           max_concurrency_(options.max_concurrency),
@@ -167,6 +248,10 @@ public:
                      max_concurrency_);
         std::fflush(stderr);
         paused_.reserve(max_outstanding_);
+        // Task-60: first-image vision promotion calls back into the engine before allocating its
+        // device arena. Only Parameters holding vision weights will ever invoke this guard.
+        instance_.parameters.set_vision_upload_guard(
+            [this](DeviceContext& d, std::size_t n) { ensure_vision_upload_room(d, n); });
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
