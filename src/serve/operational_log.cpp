@@ -463,6 +463,11 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
         report.interval_seconds > 0.0 ? host_seconds / report.interval_seconds : 0.0;
     out << " | host " << product::format_pretty_percent(host_ratio) << " ("
         << product::format_pretty_duration(host_seconds) << ')';
+    // Task-62: the rate above is a SERVICE INTERVAL WALL average (tokens over the 5 s reporting
+    // window, including idle/prefill wait); it is not a request's active-work speed. Keep the
+    // legacy numeric prefix so existing parsers keep reading the raw interval, and make the basis
+    // explicit in the human line. The JSON record carries the same basis in structured fields.
+    out << " | basis interval-wall (idle included)";
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 

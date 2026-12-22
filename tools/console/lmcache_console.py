@@ -341,6 +341,16 @@ class GpuCollector:
         }
 
 
+def empty_rate_payload() -> dict:
+    """Task-62: versioned shape even when no engine/rate is known yet."""
+    window = {"window_seconds": None, "decode_tps": None, "prefill_tps": None}
+    return {"basis": "service_interval_wall", "idle_included": True,
+            "decode_tps": None, "prefill_tps": None, "window_seconds": None,
+            "band": {"decode": None, "prefill": None, "ttft": None},
+            "rolling_15s": dict(window), "rolling_30s": dict(window),
+            "cumulative": dict(window)}
+
+
 class EngineCollector:
     """Polls the engine's /monitor endpoints on this process's own threads.
 
@@ -355,10 +365,14 @@ class EngineCollector:
     instead of drawing a break. Fields the engine does not publish stay absent rather than zero.
     """
 
-    HISTORY = 12         # 1 Hz points kept for the ~5 s window rate and its min/max band
+    HISTORY = 64         # 1 Hz points kept for 5 s band + 15/30 s rolling wall averages
     EVENT_TAIL = 64      # events handed to the page per poll
     INFO_EVERY = 1.0     # /monitor/info is static; still polled at the same 1 Hz cadence
     WINDOW = 5.0         # engine's own throughput log uses a 5 s interval
+    # Task-62: these are wall-clock service averages (idle/prefill wait included), not active-work
+    # request speeds. Keep the 5 s value for compatibility and expose longer rolling windows from
+    # the same 1 Hz samples (no extra polling, no per-token work).
+    ROLLING_WINDOWS = (15.0, 30.0)
     # A single missed poll is normal (a busy control path). Breaking on it used to cost more than
     # the miss: _failed clears the rate history, so the next success needed a full 5 s window
     # again - one lost sample became a 6-7 s hole in the curve.
@@ -385,6 +399,9 @@ class EngineCollector:
         self.history: collections.deque = collections.deque(maxlen=self.HISTORY)
         self.counter_hist: collections.deque = collections.deque(maxlen=self.HISTORY)
         self.prev: dict | None = None
+        # Task-62 cumulative is since this collector's first good sample (or last engine restart);
+        # it is a wall average too, so it includes any idle between requests after attach.
+        self.cumulative_origin: dict | None = None
         self.failures = 0
         self.ok = False
         self.reason = "尚未采样"
@@ -497,15 +514,23 @@ class EngineCollector:
                     raw = {"window_seconds": dt, "decode_tokens": d_decode,
                            "prefill_tokens": d_prefill,
                            "ttft_samples": ttft_count - self.prev["ttft_count"],
-                           "ttft_sum_seconds": ttft_sum - self.prev["ttft_sum"]}
+                           "ttft_sum_seconds": ttft_sum - self.prev["ttft_sum"],
+                           "basis": "service_interval_wall", "idle_included": True}
             else:
                 point["decode_rate"] = None
                 point["prefill_rate"] = None
 
+            if self.prev is None:
+                # First good sample, or the first after a counter reset/collector gap: cumulative
+                # starts here so a restart never divides a new counter by an old baseline.
+                self.cumulative_origin = {"at": at, "decode": counters["decode_tokens"],
+                                          "prefill": counters["prefill_tokens"]}
             self.history.append(point)
             self.counter_hist.append(point)
 
             window = self._window_rate()
+            rolling = self._rolling_rates()
+            cumulative = self._cumulative_rate(at)
             self.prev = {"at": at, "decode": counters["decode_tokens"],
                          "prefill": counters["prefill_tokens"],
                          "ttft_sum": ttft_sum, "ttft_count": ttft_count}
@@ -517,49 +542,71 @@ class EngineCollector:
             self.last_success = at
             self.samples += 1
             self._refresh_info(at)
-            self._publish(snapshot, counters, service, window, rate_1s, raw)
+            self._publish(snapshot, counters, service, window, rate_1s, raw, rolling, cumulative)
             self._sleep_until(at + self.interval)
 
-    def _window_rate(self) -> dict:
-        """Rate over the newest WINDOW seconds of 1 Hz points, plus the band of those points.
+    def _rate_window(self, seconds: float, include_band: bool = False) -> dict:
+        """Wall-clock token rate over the newest `seconds` of 1 Hz counter samples.
 
-        The window is a TIME window, never a count of points. The deque holds more points than
-        the window needs precisely so that a slow poll cannot silently stretch "5 s" into 11-13 s:
-        with a count window every extra second of history drags a finished burst along, so the
-        board reads near zero for several seconds while the engine is decoding at full speed, and
-        keeps reading a decaying value after it stopped. Both read as "the page is not live".
+        All values are SERVICE INTERVAL WALL AVERAGES: idle, queue/prefill wait and time spent on
+        other requests are in the denominator. They are not active-work request speeds. The window
+        is a TIME window, never a count of points: the deque holds more points than the window
+        needs so a slow poll cannot silently stretch a declared window.
         """
+        empty = {"window_seconds": None, "decode_tps": None, "prefill_tps": None}
+        if include_band:
+            empty["band"] = {"decode": None, "prefill": None, "ttft": None}
         if len(self.history) < 2:
-            return {"window_seconds": None, "decode_tps": None, "prefill_tps": None,
-                    "ttft_ms": None, "band": {"decode": None, "prefill": None, "ttft": None}}
+            return empty
         newest = self.history[-1]
-        cutoff = newest["at"] - self.WINDOW
+        cutoff = newest["at"] - seconds
         window = [p for p in self.history if p["at"] >= cutoff]
-        # Cover the whole window: start at the newest point that is at or before the cutoff, so the
-        # reported span is the declared 5 s and never a shorter stretch that would over-read a burst.
+        # Start at the newest point at or before the cutoff so the reported span is the declared
+        # window and never a shorter stretch that would over-read a burst.
         earlier = [p for p in self.history if p["at"] <= cutoff]
         if earlier:
             window = [earlier[-1], *window]
         span = (newest["at"] - window[0]["at"]) if len(window) > 1 else 0.0
-        decode_band = [p["decode_rate"] for p in window if p["decode_rate"] is not None]
-        prefill_band = [p["prefill_rate"] for p in window if p["prefill_rate"] is not None]
-        band = {
-            "decode": [min(decode_band), max(decode_band)] if decode_band else None,
-            "prefill": [min(prefill_band), max(prefill_band)] if prefill_band else None,
-            "ttft": None,
-        }
-        if span < self.WINDOW * 0.8:
-            # Not enough of a window yet: report nothing rather than a 1-point "5 s" rate.
-            return {"window_seconds": span if span else None, "decode_tps": None,
-                    "prefill_tps": None, "ttft_ms": None, "band": band}
+        if include_band:
+            decode_band = [p["decode_rate"] for p in window if p.get("decode_rate") is not None]
+            prefill_band = [p["prefill_rate"] for p in window if p.get("prefill_rate") is not None]
+            empty["band"] = {
+                "decode": [min(decode_band), max(decode_band)] if decode_band else None,
+                "prefill": [min(prefill_band), max(prefill_band)] if prefill_band else None,
+                "ttft": None,
+            }
+        if span < seconds * 0.8:
+            return {"window_seconds": span if span else None,
+                    "decode_tps": None, "prefill_tps": None, **(
+                        {"band": empty["band"]} if include_band else {})}
         oldest = window[0]
-        return {
-            "window_seconds": span,
-            "decode_tps": (newest["decode"] - oldest["decode"]) / span,
-            "prefill_tps": (newest["prefill"] - oldest["prefill"]) / span,
-            "ttft_ms": None,
-            "band": band,
-        }
+        result = {"window_seconds": span,
+                  "decode_tps": (newest["decode"] - oldest["decode"]) / span,
+                  "prefill_tps": (newest["prefill"] - oldest["prefill"]) / span}
+        if include_band:
+            result["band"] = empty["band"]
+        return result
+
+    def _rolling_rates(self) -> dict:
+        return {f"rolling_{int(seconds)}s": self._rate_window(seconds)
+                for seconds in self.ROLLING_WINDOWS}
+
+    def _cumulative_rate(self, at: float) -> dict:
+        """Cumulative wall average since this collector attached (reset after engine restart)."""
+        origin = self.cumulative_origin
+        newest = self.history[-1] if self.history else None
+        span = (at - origin["at"]) if origin is not None else 0.0
+        if origin is None or newest is None or span <= 0.0:
+            return {"window_seconds": None, "decode_tps": None, "prefill_tps": None}
+        return {"window_seconds": span,
+                "decode_tps": (newest["decode"] - origin["decode"]) / span,
+                "prefill_tps": (newest["prefill"] - origin["prefill"]) / span}
+
+    def _window_rate(self) -> dict:
+        """Legacy 5 s wall window plus its 1 s min/max band (kept for compatibility)."""
+        window = self._rate_window(self.WINDOW, include_band=True)
+        window["ttft_ms"] = None
+        return window
 
     def _refresh_info(self, at: float) -> None:
         if self.info is not None and at - self.info_at < self.INFO_EVERY:
@@ -573,7 +620,10 @@ class EngineCollector:
             pass  # identity is optional; the snapshot is the source of truth for numbers
 
     def _publish(self, snapshot: dict, counters: dict, service: dict, window: dict,
-                 rate_1s: dict | None, raw: dict | None) -> None:
+                 rate_1s: dict | None, raw: dict | None, rolling: dict | None = None,
+                 cumulative: dict | None = None) -> None:
+        empty_window = {"window_seconds": None, "decode_tps": None, "prefill_tps": None}
+        rolling = rolling or {}
         with self.lock:
             self.data = {
                 "ok": True,
@@ -586,13 +636,24 @@ class EngineCollector:
                 "snapshot": snapshot,
                 "counters": counters,
                 "rate": {
+                    # Task-62 semantics: all throughput values below are service-interval WALL
+                    # averages (idle/prefill wait included). They are not active request speeds.
+                    "basis": "service_interval_wall",
+                    "idle_included": True,
                     "decode_tps_1s": (rate_1s or {}).get("decode_tps"),
                     "prefill_tps_1s": (rate_1s or {}).get("prefill_tps"),
                     "ttft_ms_1s": (rate_1s or {}).get("ttft_ms"),
+                    # Legacy 5 s window: top-level numbers kept for compatibility. band is the
+                    # min/max of the per-second (1 Hz) rates inside that window, not a CI.
                     "decode_tps": window["decode_tps"],
                     "prefill_tps": window["prefill_tps"],
                     "window_seconds": window["window_seconds"],
                     "band": window["band"],
+                    "rolling_15s": rolling.get("rolling_15s") or dict(empty_window),
+                    "rolling_30s": rolling.get("rolling_30s") or dict(empty_window),
+                    # Cumulative wall average since this collector attached (resets on engine
+                    # restart/counter rollback); window_seconds is its elapsed wall time.
+                    "cumulative": cumulative or dict(empty_window),
                 },
                 "last_interval": raw,
                 "service": service,
@@ -680,8 +741,7 @@ class EngineCollector:
                 "info": self.info,
                 "snapshot": None,
                 "counters": None,
-                "rate": {"decode_tps": None, "prefill_tps": None, "window_seconds": None,
-                         "band": {"decode": None, "prefill": None, "ttft": None}},
+                "rate": empty_rate_payload(),
                 "service": None,
                 "events": self._recent_events(),
                 "recent_ttft_ms": [],
@@ -740,7 +800,7 @@ class EngineCollector:
             if self.data:
                 return dict(self.data)
         return {"ok": False, "base": self.base, "error": self.reason,
-                "rate": {"decode_tps": None, "prefill_tps": None, "window_seconds": None},
+                "rate": empty_rate_payload(),
                 "events": [], "recent_ttft_ms": [], "service": None, "info": None,
                 "snapshot": None}
 
@@ -1820,7 +1880,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/engine.json":
             body = self.engine.snapshot() if self.engine is not None else {
                 "ok": False, "error": "engine collector not started",
-                "rate": {"decode_tps": None, "prefill_tps": None}}
+                "rate": empty_rate_payload()}
             self._send(200, json.dumps(body, ensure_ascii=False).encode(), "application/json")
             return
         if path == "/api/engine/snapshot.json":

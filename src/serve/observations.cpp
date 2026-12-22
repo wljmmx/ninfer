@@ -226,7 +226,16 @@ void ServiceObservations::done(std::uint64_t id, const GenerationOutcome& outcom
     }
     event(cancelled ? "request_cancelled" : "request_completed", id,
           {{"prompt_tokens", outcome.prompt_tokens},
-           {"completion_tokens", outcome.completion_tokens}});
+           {"completion_tokens", outcome.completion_tokens},
+           // Task-62: existing per-request settlement metrics let the console show a completed
+           // request's active-work speed without diffing interval counters or adding per-token
+           // timers. Prefill active speed = computed_prefill_tokens / prefill_seconds; decode
+           // active speed = (completion_tokens - 1) / decode_seconds (the first token is prefill's).
+           {"prefill_seconds", outcome.metrics.prefill_seconds},
+           {"decode_seconds", outcome.metrics.decode_seconds},
+           {"ttft_seconds", outcome.metrics.ttft_seconds},
+           {"total_seconds", outcome.metrics.total_seconds},
+           {"computed_prefill_tokens", outcome.metrics.computed_prefill_tokens}});
 }
 
 void ServiceObservations::rejected(std::uint64_t id) {

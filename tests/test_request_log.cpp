@@ -768,7 +768,8 @@ int main() {
                   // `materializing`; replayed_tokens moves 128 -> 896 in this fixture, so it renders.
                   "recomputed 768 tok | "
                   "materializing 1 | "
-                  "capture-pending 1 | terminal-pending 1 | batch 1.80 | host 0.8% (15.0 ms)",
+                  "capture-pending 1 | terminal-pending 1 | batch 1.80 | host 0.8% (15.0 ms) | "
+                  "basis interval-wall (idle included)",
               "pretty throughput record mismatch");
     ThroughputReport single_decode;
     single_decode.interval_seconds                     = 5.000168;
@@ -782,13 +783,17 @@ int main() {
     failures += check(
         single_decode_pretty ==
                 "throughput | 5.0s | decode 205.0 tok/s (1,025 tok) | running 1 (decode-ready 1) | "
-                "batch 1.00 | host 1.4% (69.2 ms)" &&
+                "batch 1.00 | host 1.4% (69.2 ms) | basis interval-wall (idle included)" &&
             single_decode_pretty.find("prefill") == std::string::npos &&
             single_decode_pretty.find("waiting") == std::string::npos,
         "single-request pretty throughput is noisy or incomplete");
     const Json throughput_json =
         Json::parse(format_throughput_json("serve-test", 5000, throughput));
     failures += check(throughput_json.at("event") == "throughput", "throughput event mismatch");
+    failures += check(throughput_json.at("rate_basis") == "service_interval_wall" &&
+                          throughput_json.at("idle_included").get<bool>() &&
+                          throughput_json.at("interval_seconds") == 2.0,
+                      "throughput rate basis or raw interval was not published");
     failures += check(!throughput_json.at("final_interval").get<bool>(),
                       "periodic interval was marked as shutdown tail");
     ThroughputReport tail = throughput;

@@ -761,6 +761,10 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                                            {"committed_decode", report.committed_decode_tokens}};
     record["throughput_tokens_per_second"] =
         Json{{"prefill", prefill_rate}, {"decode", decode_rate}};
+    // Task-62: these are service-interval wall averages (all wall time, idle/prefill wait included),
+    // not active-work request speeds. The raw interval and token deltas stay in this record.
+    record["rate_basis"]    = "service_interval_wall";
+    record["idle_included"] = true;
     record["scheduler"]  = Json{{"running", current.running_requests},
                                 {"prefilling", current.prefilling_requests},
                                 {"decode_ready", current.decode_ready_requests},
