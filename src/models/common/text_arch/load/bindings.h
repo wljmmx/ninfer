@@ -33,7 +33,8 @@ public:
                                      std::optional<QType> exact_format = {},
                                      artifact::Residency residency    = artifact::Residency::Device);
     [[nodiscard]] WeightId direct(std::string name, artifact::Shape shape,
-                                  QType format = QType::BF16);
+                                  QType format = QType::BF16,
+                                  artifact::Residency residency = artifact::Residency::Device);
 
     // Qwen4Exp stores some parameters under its own binding names. `aliased` keeps `name` as the
     // logical parameter and reads its value from `binding` instead; `banked` additionally takes

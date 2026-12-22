@@ -80,6 +80,12 @@ public:
     // registration is created on first use and kept for the artifact's lifetime.
     [[nodiscard]] CudaHostView host_transfer_view(ObjectHandle handle) const;
 
+    // Task-58: allocate a fresh device arena for objects that were intentionally materialized
+    // Host-resident (currently the vision tower), copy their retained Host bytes, and publish
+    // device parents. The Host bytes stay owned, so an already-promoted object is left untouched.
+    void promote_host_objects_to_device(DeviceContext& device,
+                                       std::span<const ObjectHandle> handles);
+
     [[nodiscard]] const MaterializationStats& stats() const noexcept { return stats_; }
 
 private:
@@ -96,6 +102,8 @@ private:
     };
 
     std::unique_ptr<DeviceArena> arena_;
+    // Task-58: device allocations made after startup for Host-resident lazy components.
+    std::vector<std::unique_ptr<DeviceArena>> promoted_arenas_;
     std::vector<ObjectStorage> objects_;
     std::vector<std::optional<WeightParent>> streamed_;
     MaterializationStats stats_;

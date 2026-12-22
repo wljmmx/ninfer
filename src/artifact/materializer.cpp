@@ -3,12 +3,14 @@
 #include "artifact/file_io.h"
 #include "artifact/framing.h"
 #include "artifact/reader.h"
+#include "core/device_scope.h"
 #include "core/startup.h"
 #include "core/transfer.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -388,6 +390,80 @@ CudaHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const
             static_cast<std::size_t>(object.host->geometry.bytes), cuda_ordinal_);
     }
     return registration->view();
+}
+
+void MaterializedArtifact::promote_host_objects_to_device(
+    DeviceContext& device, std::span<const ObjectHandle> handles) {
+    DeviceScope device_scope(Device::cuda(device.device));
+    std::vector<std::uint8_t> seen(objects_.size(), 0);
+    std::vector<ObjectHandle> unique;
+    std::uint64_t capacity = 0;
+    for (const auto handle : handles) {
+        if (handle.index >= objects_.size()) {
+            throw ArtifactError("promote object handle is outside the materialized artifact");
+        }
+        if (seen[handle.index]) { continue; }
+        seen[handle.index] = 1;
+        auto& storage = objects_[handle.index];
+        if (storage.device) { continue; } // already promoted/copied; leave it resident
+        if (!storage.host || storage.host_data.empty()) {
+            throw ArtifactError("promote requires a retained Host weight object");
+        }
+        const auto alignment = std::max<std::uint64_t>(1, storage.host->geometry.alignment);
+        if (capacity > std::numeric_limits<std::uint64_t>::max() - alignment) {
+            throw ArtifactError("lazy promotion capacity overflow");
+        }
+        capacity = ((capacity + alignment - 1) / alignment) * alignment;
+        const auto bytes = storage.host->geometry.bytes;
+        if (capacity > std::numeric_limits<std::uint64_t>::max() - bytes) {
+            throw ArtifactError("lazy promotion capacity overflow");
+        }
+        capacity += bytes;
+        unique.push_back(handle);
+    }
+    if (unique.empty()) { return; }
+    if (capacity > std::numeric_limits<std::size_t>::max()) {
+        throw ArtifactError("lazy promotion capacity exceeds size_t");
+    }
+    auto arena = std::make_unique<DeviceArena>(static_cast<std::size_t>(capacity));
+    struct Copied {
+        ObjectHandle handle;
+        void* device = nullptr;
+    };
+    std::vector<Copied> copied;
+    copied.reserve(unique.size());
+    const cudaStream_t stream = device.stream;
+    for (const auto handle : unique) {
+        auto& storage = objects_[handle.index];
+        const auto& geometry = storage.host->geometry;
+        auto destination = arena->alloc_bytes(static_cast<std::size_t>(geometry.bytes),
+                                              static_cast<std::size_t>(geometry.alignment));
+        core::copy_bytes(destination.data, storage.host_data.data(),
+                         static_cast<std::size_t>(geometry.bytes),
+                         core::TransferDirection::HostToDevice, stream);
+        copied.push_back({handle, destination.data});
+    }
+    check_cuda(cudaStreamSynchronize(stream), "lazy Host weight upload sync");
+    std::uint64_t uploaded = 0;
+    for (const auto& item : copied) {
+        auto& storage = objects_[item.handle.index];
+        const auto& geometry = storage.host->geometry;
+        storage.device = WeightParent{geometry, static_cast<const std::byte*>(item.device),
+                                      storage.host->weight_scale_divisor,
+                                      Device::cuda(device.device), storage.weight_divisors,
+                                      static_cast<std::uint64_t>(item.handle.index)};
+        uploaded += geometry.bytes;
+        ++stats_.device_object_count;
+    }
+    stats_.device_capacity_bytes += capacity;
+    stats_.h2d_bytes += uploaded;
+    promoted_arenas_.push_back(std::move(arena));
+    std::fprintf(stderr,
+                 "[vision] promoted host-resident weights to device: %llu bytes (%.1f MiB) in "
+                 "%zu objects; resident for reuse\n",
+                 static_cast<unsigned long long>(uploaded),
+                 static_cast<double>(uploaded) / (1024.0 * 1024.0), copied.size());
+    std::fflush(stderr);
 }
 
 } // namespace ninfer::artifact

@@ -44,6 +44,10 @@ public:
 
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
 
+    // Task-58: promote the Host-resident vision weight objects to a device arena on first image
+    // use and rebind their logical WeightViews. No other component is touched; idempotent.
+    void ensure_vision_weights_device(DeviceContext& device) const;
+
     // port (sm_89): payload of a Host-resident object, used as the expert cache source.
     [[nodiscard]] std::span<const std::byte> host_bytes(artifact::ObjectHandle handle) const {
         return backing_.host_bytes(handle);
@@ -83,11 +87,12 @@ private:
           std::optional<artifact::ObjectHandle> dflash2_pack, artifact::MaterializedArtifact backing);
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
-    artifact::MaterializedArtifact backing_;
+    // backing_/bound_ are mutable only for the task-58 first-image vision promotion above.
+    mutable artifact::MaterializedArtifact backing_;
     Config config_;
     LoadOptions options_;
     ModelWeights weights_;
-    std::vector<BoundWeight> bound_;
+    mutable std::vector<BoundWeight> bound_;
     FrontendResources resources_;
     InstanceInfo info_;
     std::optional<artifact::ObjectHandle> dflash2_pack_;

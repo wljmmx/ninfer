@@ -1123,4 +1123,20 @@ Parameters::Parameters(const Model& source, PleTableBinding ple) : model(source)
     }
 }
 
+void Parameters::ensure_vision_device(DeviceContext& device) const {
+    if (!vision) { return; }
+    // Singleflight: two first-image requests may reach the binding path before either has uploaded.
+    // Only the first performs the Host->Device promotion; the waiter observes ready below and reuses
+    // the same device parents. Text-only requests never call this function.
+    std::lock_guard<std::mutex> guard(vision_device_mutex_);
+    if (vision_device_ready_) { return; }
+    model.ensure_vision_weights_device(device);
+    if (const auto& vision_weights = model.weights().vision) {
+        // Rebuild the linear/norm/direct views now that model.input() names the promoted device
+        // parents. Plan fields (shapes, qtypes, policies) are identical; only pointers change.
+        vision = Prepare(model).vision(*vision_weights);
+    }
+    vision_device_ready_ = true;
+}
+
 } // namespace ninfer::models::text_arch::execution

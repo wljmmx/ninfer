@@ -91,8 +91,9 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
     return bind(std::move(name), std::move(shape), std::move(inputs), exact_format, residency, {});
 }
 
-WeightId Bindings::direct(std::string name, artifact::Shape shape, QType format) {
-    return bind(std::move(name), std::move(shape), {}, format, artifact::Residency::Device, {});
+WeightId Bindings::direct(std::string name, artifact::Shape shape, QType format,
+                          artifact::Residency residency) {
+    return bind(std::move(name), std::move(shape), {}, format, residency, {});
 }
 
 WeightId Bindings::aliased(std::string name, std::string binding, artifact::Shape shape,

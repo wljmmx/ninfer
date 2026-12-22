@@ -9,6 +9,7 @@
 #include <array>
 #include <memory>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -343,12 +344,22 @@ public:
     Parameters(Parameters&&)                 = delete;
     Parameters& operator=(Parameters&&)      = delete;
 
+    // Task-58: vision weights are materialized Host-resident and promoted to a private device arena
+    // when an image request first needs them. The first caller performs the upload under this
+    // mutex and refreshes the vision views; concurrent first-image callers wait for that one
+    // upload and then reuse the resident device weights. Text-only requests never call this.
+    void ensure_vision_device(DeviceContext& device) const;
+
     const Model& model;
     TextParameters text;
     std::optional<MtpParameters> mtp;
-    std::optional<VisionParameters> vision;
+    mutable std::optional<VisionParameters> vision;
     std::optional<DraftParameters> draft;
     std::optional<ProposalParameters> proposal;
+
+private:
+    mutable std::mutex vision_device_mutex_;
+    mutable bool vision_device_ready_ = false;
 };
 
 } // namespace ninfer::models::text_arch::execution

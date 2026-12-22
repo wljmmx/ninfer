@@ -420,13 +420,23 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     }
 }
 
+namespace {
+DeviceContext& ensure_vision_ready(DeviceContext& device,
+                                   const execution::Parameters& parameters) {
+    // Task-58: pure-text requests never reach a VisionPrefillSession, so the Host-resident vision
+    // tower is promoted here at the first image request and reused by all later image requests.
+    parameters.ensure_vision_device(device);
+    return device;
+}
+} // namespace
+
 VisionPrefillSession::VisionPrefillSession(
     DeviceContext& device, const execution::Parameters& parameters, DeviceSpan workspace,
     const VisionWorkspacePlan& workspace_plan, const text_arch::PreparedPromptData& prompt,
     const VisionPrefillPlan& plan, VisionHandoffState& handoff, std::size_t& handoff_peak_bytes)
     : device_(device), workspace_(workspace), workspace_plan_(workspace_plan), prompt_(prompt),
       plan_(plan), handoff_(handoff), handoff_peak_bytes_(handoff_peak_bytes),
-      context_(device, parameters) {
+      context_(ensure_vision_ready(device, parameters), parameters) {
     if (plan_.control == nullptr || plan_.control->items.empty() || plan_.uses.empty()) {
         throw std::invalid_argument("Vision prefill plan has no suffix item spans");
     }
