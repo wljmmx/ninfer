@@ -11340,7 +11340,7 @@ applied（没有 queued 介入）：
 - **结果**：`guard_task18_e2v5_262k_hc4096.json` returncode1 **killed=true**, reason `free 10801 MiB < kill floor 12000 MiB`, **min_free=10272.8 MiB**, elapsed10.6s；wrapper rc=124；启动阶段杀，无请求结果（`task18_e2v5_262k_c1_hc4096.err` 末尾 budget/pinned split阶段）。guard后无ninfer、GPU735MiB、RAM恢复54.8GB。按lead规则**停止后续GPU测试**：未跑 native 262k、q4native/precision floor regression、24-id/PPL、LMCache、c1 T2。
 - 结论：e2v5 262k 在host-context-mib4096下启动仍掉~44GB RAM（可能expert host arena/pinned预算导致），未到pivot/请求阶段；不是HTTP500代码失败，但当前24GB/54GB主机+12GB guard安全边界下无法验证，需更小host expert arena/预算策略或更大内存窗口；native同理未测。IQ3 PASS结论保持；docs更新，release未动。
 
-## 266. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
+## 268. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
 
 **状态**：代码 `4a8965d4a`（仅 `src/runtime/engine/model_instance.cpp` 4 hunks，已在 HEAD）；本节是其验证。
 GPU 本轮 GRANT：bench_mutex 外层 + bench_guard 内层（min-free 12000 / start-min 16000），一次一个 server，
@@ -11432,9 +11432,9 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 | Q4 q4native | 否 | streamed（既有；helper 重构等价） | 1 / 1360 MiB（C1，recipe slots65536） | task-16 `mx_qwen4_q4native_262k_c1.err` |
 | Q4 precision | 否 | streamed（既有） | 1 / 1360 MiB（C1，slots32768，free_after 0.0） | task-16 `mx_qwen4_precision_262k_single.err` |
 | Q4 e2 | **是** | **streamed（本次）** | 1 / 1360 MiB（C1，slots32768，free 2107.2） | 本节 (2)-(6) |
-| Q4X IQ3 full | 否 | streamed（同修前） | 1 / 1632 MiB（C1） | c1-decode T1：host tier 成功，**请求 500 是 task-18 governor shrink 冲突**（§265 已修 24c725aea，待重测）|
-| Q4X e2 v5 | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，slots32768，free 0.0，pageable） | c1-decode：ready 132.9s，TTFT48.0s，prefill260tok/s，decode1.6tok/s，error null |
-| Q4X native full | 是 | **streamed（本次）** | [待测] | c1-decode task-19 |
+| Q4X IQ3 full | 否 | streamed（同修前） | 1 / 1632 MiB（C1） | 初次 500 是 task-18 governor shrink 冲突（§265 修 24c725aea）；controller-wire §266 guarded retest **PASS**：ready78.4s，dt7.28s，free_after 58.0，`expert_pool cannot shrink further ... floor=16208`，error null（min_free 12343.4 MiB）|
+| Q4X e2 v5 | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，slots32768，free 0.0，pageable） | 初测(09:05 build) ready132.9s，TTFT48.0s，error null；后续 guarded 尝试被 guard-kill（§266/267：min_free 11478.5 / 10272.8 < 12000，启动阶段未到请求）→ **当前未通过/未验证** |
+| Q4X native full | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，free_after 0.0） | c1-decode T2 **guard-kill @15.6s**（min_free 11860<12000，warmup 期）；`[qsa-stream] layers=12 ... host_tiered=1 host_total_mib=1632.0 streamed_device_mib=950.2 free_after_mib=0.0`；`[pivot] bank=78 refused: the tier holds 364 experts but the pool has 129 seats`（governor 受 24c725aea floor 保护未 shrink；未到 listening）→ **未通过** |
 
 边界/待办：
 - **e2 C1 默认 `n_slots=32768` 对“真 262k prompt”未验**：q4native 的 262k recipe 用 slots=65536；C1
@@ -11442,8 +11442,16 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
   检查，§153/§154）。若要让 e2 也支持真 262k prompt：加 `NINFER_QSA_STREAM_SLOTS=65536`（+~680 MiB device；
   e2 free 2107 MiB 可承受）或 `NINFER_QSA_TIER_DIRECT_GUARD=1 NINFER_QSA_SAFE_HOST_FALLBACK=1`（§154 已在
   C1/C8 262k 证明）。本轮只验到 max_context=262144 + 31k token prompt（且 31k 时 union≤visible=7780<32768）。
-- Qwen4Exp e2v5 host tier 生效但 host pageable (56892 MiB) + free_after=0.0、prefill 260 tok/s 很慢；
-  IQ3/native 等 c1-decode T1/T2 与 governor 修复后的复测；不要把“host_tiered=1”写成“e2v5 生产可用”。
+- **Qwen4Exp 后续（task-19，controller-wire §266/267 + c1-decode，10:4x–10:5x）**：IQ3 full 262k C1 在
+  `24c725aea` snapshot 上 guarded retest **PASS**（ready78.4s，dt7.28s，host_tiered=1，free_after 58.0，
+  governor enabled 但 `cannot shrink further ... floor=16208`，无 HTTP500，min_free 12343.4 MiB）。e2v5
+  guarded 尝试两次均启动阶段被 guard-kill（min_free 11478.5 / 10272.8 < 12000，未到请求；加
+  `--host-context-mib 4096` 仍同）→ 未验证，不是 500 代码失败。**native full 262k C1 default guard-kill
+  @15.6s**（min_free 11860<12000，warmup 阶段）：host tier + streamed QSA 已建（host_tiered=1，
+  host_total_mib=1632.0，free_after 0.0，engine ready 11.7s），但 `[pivot] bank=78 refused: the tier holds
+  364 experts but the pool has 129 seats`；governor 受 24c725aea safe-floor 保护未 shrink；未到 listening、
+  未跑 gates → **未通过**。不要把“host_tiered=1”写成 e2v5/native 可用；它们仍受 host RAM 20GB guard 边界
+  与 preheated complement/seat geometry 阻塞（task-19/lead 后续）。
 - 本轮未重测 q4native/precision（helper 是语义等价重构；其 final3/task-16 证据保留）。
 
 工具/证据：`.temp/kvqsa/{smoke.py,gates_task17.py,batch_final.py}`、`gates_task17.json`、`guard_final.json`、
