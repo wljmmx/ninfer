@@ -3683,6 +3683,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const double memory_free_mb =
         static_cast<double>(current_free_host_bytes()) / (1024.0 * 1024.0);
     bool policy_choice_dynamic = false;
+    bool policy_model_choice_dynamic = false;
     std::string policy_reason = "default-static";
     bool policy_active = false;
     const char* policy_env = std::getenv("NINFER_ADAPTIVE_SEAT_POLICY");
@@ -3699,6 +3700,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         } else if (policy_mode == "dynamic") {
             if (dynamic_supported) {
                 policy_choice_dynamic = true;
+                policy_model_choice_dynamic = true;
                 policy_reason = "env:dynamic";
             } else {
                 policy_reason = "env:dynamic_unavailable_static_fallback";
@@ -3721,6 +3723,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             }
             // cost/log are observation-only arms: keep the legacy outcome, but log the would-be
             // choice. auto is the only test arm that applies the cost-model choice.
+            policy_model_choice_dynamic = auto_choice;
             policy_choice_dynamic = (policy_mode == "auto") ? auto_choice : false;
             policy_reason = policy_mode == "auto" ? auto_reason : ("log_only:" + auto_reason);
         } else {
@@ -3729,11 +3732,12 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     } else if (legacy_dynamic_force) {
         policy_active = true;
         policy_choice_dynamic = true;
+        policy_model_choice_dynamic = true;
         policy_reason = "legacy-env_force_dynamic";
     }
     if (policy_active) {
         std::fprintf(stderr,
-                     "[adaptive-seat-policy] mode=%s choice=%s reason=%s static_installed=%d "
+                     "[adaptive-seat-policy] mode=%s choice=%s applied=%s reason=%s static_installed=%d "
                      "static_available=%d static_feasible=%d dynamic_supported=%d "
                      "slot_bytes=%llu complement_experts=%llu complement_bytes=%.0f "
                      "preload_ms=%.1f pivot_ms=%.1f full_conversion_ms=%.1f "
@@ -3742,6 +3746,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
                      "memory_free_mb=%.1f coverage=%.4f baseline_coverage=%.4f "
                      "coverage_gain=%.4f confidence=%.4f samples=%llu\n",
                      policy_mode.empty() ? "legacy" : policy_mode.c_str(),
+                     policy_model_choice_dynamic ? "dynamic" : "static",
                      policy_choice_dynamic ? "dynamic" : "static",
                      policy_reason.c_str(), static_installed ? 1 : 0, static_available ? 1 : 0,
                      static_feasible ? 1 : 0, dynamic_supported ? 1 : 0,
