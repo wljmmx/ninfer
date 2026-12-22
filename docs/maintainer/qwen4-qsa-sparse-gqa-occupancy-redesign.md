@@ -12043,3 +12043,48 @@ Lead 授权 controlled guard **min-free8000/start16000/poll250**（早期 floor1
 - **precision 4K C1 static**（`NINFER_ADAPTIVE_SEAT_POLICY=static`）：policy log now appears **before WDDM reconcile** (multiple logs; static_installed=1, static_available=1, delta_known1, delta_seats3351, incremental_ms1037.7, dynamic_ms1.2); WDDM reconcile still runs; total**7.395s**, guard **min9065.7** killed=false, profile adaptive://route-counts, cache preserved.
 - **precision 4K C1 dynamic**（`=dynamic`）：policy log before geometry; choice=dynamic applied=dynamic，static seats disabled，no WDDM reconcile/static preload; actual profile **adaptive://dynamic-resident**; but total**139.063s** vs static7.395s (**~18.8× slower**), guard min9858.0 killed=false, elapsed308.2s；cache preserved/logs correctly show dynamic actual. This is a **massive regression on static-capable precision**; `static_installed=1` but cost model with static_benefit=unknown compares incremental1037.7ms > dynamic1.2ms*1.25 → would choose dynamic, so generic auto default would wrongly pick slow dynamic for precision. **generic auto default NOT justified; keep legacy static; close generic default limited**.
 - Stopped further GPU after this decisive regression per instruction (did not rerun q4e2 true dynamic/q4native/v6 quick/24-id dynamic gates after task46; prior task45 q4native dynamic good but static-capable precision regresses). No default change; token released; no ninfer. Keep NINFER_ADAPTIVE_SEAT_POLICY test-only; legacy unset static default. Future needs online measured static benefit input and/or dynamic regression guard before auto default.
+
+## 312. 2026-12-22 23:xx release-final/console：task63 throughput 观测接线 — 30 s 主口径 + 15/5 s/cumulative + band 1s min–max + last-completed active-work 行
+
+backend task62（stability-ttft，commit `e8cadc5e7`；字段语义见 `docs/maintainer/throughput-sampling-field-semantics.md`）已把
+`/api/engine.json.rate` 扩成：`basis="service_interval_wall"`, `idle_included=true`, legacy 5 s `decode_tps/prefill_tps/window_seconds/band`
+（band 为窗口内逐秒 1 s min–max，非置信区间），`rolling_15s`, `rolling_30s`, `cumulative` 各 `{decode_tps,prefill_tps,window_seconds}`；
+`request_completed.details` 新增 `prefill_seconds, decode_seconds, ttft_seconds, total_seconds, computed_prefill_tokens`
+（保留 prompt/completion tokens）。release-final 只改 `tools/console/console.html` + JS test + README，不改 `lmcache_console.py`。
+
+### 修改
+
+- **主口径**：`METRICS.decode/prefill` 的 1 Hz 序列改为主值 **30 s service-interval wall avg**（首 30 s 未满时依次回落 15 s/5 s，`sample()` 用
+  `rolling_30s → rolling_15s → legacy`）；另保留 `decode5/prefill5` 两个可选序列（5 s wall avg + 1 s min–max band），默认实例图仍画
+  decode/prefill/upload（即 30 s 的 decode/prefill）。`fleetMetric` 下拉有独立的 `decode 30 s wall avg (tok/s)` / `prefill 30 s wall avg`
+  / `decode 5 s wall avg` / `prefill 5 s wall avg`，默认第一项；图表窗口标签追加 `M.label`，`instWinLbl` 标“默认 30 s wall avg（5 s 可切换）”。
+  `drawInst` 的 axis/width 将 decode5/prefill5 归左轴。
+- **聚合卡片**：fleet decode/prefill 与 instance Decode/Prefill 标题标 **“30 s wall avg · incl. idle”**；`f-dec-sub`/`f-pre-sub`/`i-dec-sub`/`i-pre-sub`
+  追加 `rateBasisText(kind, digits)`：`15 s wall … · 5 s wall avg incl. idle … · 5 s band 1s min–max … · 累计均值 … tok/s（x min wall）`，
+  后接累计 token 数/chunk 信息。注意 `rateBasisText('decode'|'prefill', …)` 用短 kind 查 `band.decode/prefill` 与 `decode_tps/prefill_tps`（已修早先键混用）。
+- **last completed request**：新增 fleet `#lastCompletedCard/#f-last-req` 与 instance `#iLastCompletedCard/#i-last-req`（`markDemoCards` 离线清空）。
+  `lastCompletedText(ENGINE.events)` 选最新 `request_completed`，显示 `prefill active = computed_prefill_tokens/prefill_seconds` 与
+  `decode active = max(completion_tokens-1,0)/decode_seconds`（首 token 属 prefill），以及 prompt/output、TTFT、total。
+  说明文案明确 active-work 与 service wall avg 不可相加/比较。
+- 数据源说明/ chart note/footer 同步改为“30 s 主口径；5 s wall avg + 1 s min–max；last completed active-work”，不再写旧的“5 s 窗口”单一说法。
+- `tools/console/README.md` 增加 Throughput observability 小节；`tools/console/test_console_control_state.mjs` 新增 `rateBasisText`（band 用 decode/prefill key）、
+  `lastCompletedText`（active 公式）、`sample()`（30 s→15 s→5 s 回落 / 5 s series）断言；所有 console tests + inline syntax / py_compile 通过。
+
+### live HTTP 验证（serve snapshot sha256 `4736af0bd91b2d1672d8d9a1c901e4b03e5bfaea533abc7f3626e1423377a10e`，task62 C++ build 23:23；GPU guard floor8000 + bench_mutex）
+
+console `:18099` → engine `:18098`，q4native max-context8192 C1，`/api/launch` 成功；发一条短 chat（HTTP 200）后通过 console `/api/engine.json` 取到
+`rate.basis=service_interval_wall, idle_included=true`, `band={decode:[0,0],prefill:[0,0],ttft:None}`, `rolling_15s
+{window_seconds:15.13, decode_tps:0, prefill_tps:0}`, `rolling_30s {window_seconds:24.55, decode_tps:0.0407, prefill_tps:1.0999}`,
+`cumulative {window_seconds:24.55, …}`（24.5 s 时点）；`request_completed.details` 含 completion_tokens2, computed_prefill_tokens27,
+decode_seconds0.0081072, prefill_seconds0.0444644, prompt_tokens27, total_seconds0.0655913, ttft_seconds0.0571601。
+active prefill=**607.2 tok/s**, active decode=**123.3 tok/s**（与 service wall avg 是两个量）。证据：`.temp/release_final/console_rate_live_run.out`,
+`console_rate_live_results.json`, engine log；测试收尾后无遗留 console/engine（guard min_free44689.9, killed=false, 28.3s）。
+
+### 限制/说明
+
+- 30 s/15 s rolling 需要至少 ~80% 窗口的 1 Hz 样本才给非空值；之前主序列用 15 s→5 s 回落，sub-line 始终显示当前值或 `—`。
+- band 只对 5 s 窗口的逐秒 1 s rates 给出（`r.band.decode/prefill`），不是置信区间；30 s 无 band。
+- last-completed 的 active speed 只用该请求自己的 prefill/decode active 秒数，不跨请求求和；`request_completed` 新字段由 task62 backend 提供。
+  当前 HTML 只展示 `request_completed`，不把 cancelled 算作 completed；无事件时显示 “—（尚无 request_completed 事件）”。
+- `console_rate_live_test.py` 的 30 s window 在 24.5 s 时点已有 `decode_tps/prefill_tps`（按 API 80% 覆盖规则）；若要 30.0 s 满窗值需等满 30 s。
+- release-final 未改 `lmcache_console.py`（stability-ttft 负责）；task62 docs 的 field-semantics 与实现一致。

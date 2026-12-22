@@ -1,6 +1,8 @@
 # Throughput sampling and field semantics (task 62)
 
-Status: backend/API implemented on CPU; C++ build and console.html follow-up by release-final.
+Status: backend/API implemented and built (task62 `e8cadc5e7`); console.html wired by release-final
+(ledger §312; top cards primary 30 s wall avg, 15/5 s/cumulative, 5 s band = 1 s min–max,
+last-completed active-work line; 30 s and 5 s chart series separately labelled).
 This document is the field-semantics reference for the console chart/HTML audit (task 63).
 
 ## Two different quantities

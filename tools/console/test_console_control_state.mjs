@@ -32,6 +32,14 @@ assert.match(html, /postHotSet\(\{action:'relearn'\}\)/);
 assert.match(html, /postHotSet\(\{action:'reprofile'\}\)/);
 assert.match(html, /postHotSet\(\{action:'fallback'\}\)/);
 assert.match(html, /\/api\/control\/hot_set/);
+// Task-62 throughput semantics: 30 s primary / 5 s secondary labels + last-completed line.
+assert.match(html, /decode 30s wall avg/);
+assert.match(html, /prefill 30s wall avg/);
+assert.match(html, /decode 5s wall avg/);
+assert.match(html, /prefill 5s wall avg/);
+assert.match(html, /id="f-last-req"/);
+assert.match(html, /id="i-last-req"/);
+assert.match(html, /5 s band 1s min–max/);
 
 const start = html.indexOf('function engLoop()');
 const end = html.indexOf('function freezeText(', start);
@@ -97,8 +105,9 @@ globalThis.fetch = async (url) => {
 const hsButtons = [{ disabled: false }, { disabled: false }, { disabled: false }];
 globalThis.document.querySelectorAll = sel => (sel === '[data-hs-btn]' ? hsButtons : []);
 
-const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile } =
-  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile };')();
+const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile,
+  rateBasisText, lastCompletedText } =
+  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile, rateBasisText, lastCompletedText };')();
 
 await refreshLoopState();
 assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
@@ -129,6 +138,43 @@ assert.equal(el('s-hs-profiles-count').textContent, '2');
 assert.match(el('hsProfileSelect').innerHTML, /profiles\/expert-profile-4k-rk4v4\.bin/);
 assert.equal(el('hsProfileSelect').disabled, false);
 assert.ok(hsButtons.every(b => b.disabled === false));
+
+// Task-62 rate basis text: band uses decode/prefill keys (not decode_tps) and labels 5 s/15 s/cumulative.
+globalThis.ENGINE.rate = {
+  basis: 'service_interval_wall', idle_included: true, decode_tps: 111.234, prefill_tps: 819.2,
+  window_seconds: 5, band: { decode: [90.0, 150.0], prefill: [800.0, 900.0] },
+  rolling_15s: { decode_tps: 120.001, prefill_tps: 900.0, window_seconds: 15 },
+  rolling_30s: { decode_tps: 130.5, prefill_tps: 1000.0, window_seconds: 30 },
+  cumulative: { decode_tps: 100.0, prefill_tps: 700.0, window_seconds: 180 },
+};
+assert.equal(rateBasisText('decode', 1),
+  '15 s wall 120.0 · 5 s wall avg incl. idle 111.2 · 5 s band 1s min–max 90.0–150.0 · 累计均值 100.0 tok/s（3.0 min wall）');
+assert.equal(rateBasisText('prefill', 0),
+  '15 s wall 900 · 5 s wall avg incl. idle 819 · 5 s band 1s min–max 800–900 · 累计均值 700 tok/s（3.0 min wall）');
+assert.equal(lastCompletedText([]), '最近完成请求：—（尚无 request_completed 事件）');
+const lm = lastCompletedText([
+  { kind: 'first_token', request_id: 7, timestamp_unix_ms: 100, details: { ttft_seconds: 2.1 } },
+  { kind: 'request_completed', request_id: 7, timestamp_unix_ms: 101,
+    details: { prompt_tokens: 100, completion_tokens: 24, prefill_seconds: 2.0, decode_seconds: 0.5,
+               ttft_seconds: 2.1, total_seconds: 2.6, computed_prefill_tokens: 1024 } },
+]);
+assert.equal(lm, '最近完成 #7 · prefill active 512 tok/s · decode active 46.0 tok/s · prompt 100 → output 24 tok · TTFT 2.10 s · total 2.60 s');
+
+// sample(): main decode/prefill series use 30 s rolling (15 s then 5 s fallback); 5 s series
+// remain available for the chart toggle with their 1 s band.
+const s0 = html.indexOf('function sample('), s1 = html.indexOf('function demoSample(', s0);
+assert.ok(s0 > 0 && s1 > s0);
+const makeSample = new Function('ENGINE', 'METRICS', 'triple', 'engineLive',
+  html.slice(s0, s1) + '; return sample;');
+const MT = Object.fromEntries(['decode','prefill','decode5','prefill5','ttft','upload','cover','prefetch','publish','spill','capt','miss'].map(k => [k, {}]));
+const tr = (v, band) => (v == null || !isFinite(v)) ? [null, null, null]
+  : [v, (band && band[0] != null) ? band[0] : v, (band && band[1] != null) ? band[1] : v];
+const sampleFn = makeSample({ rate: globalThis.ENGINE.rate, recentTtft: [] }, MT, tr, () => true);
+const sv = sampleFn({ live: true });
+assert.equal(sv.decode[0], 130.5);
+assert.equal(sv.prefill[0], 1000);
+assert.equal(sv.decode5[0], 111.234);
+assert.deepEqual(sv.decode5.slice(1), [90, 150]);
 assert.equal(el('s-loop-active').textContent, 'mode=auto · active_passes=2 · bypass=off');
 assert.equal(el('s-loop-cap').textContent, 'max=3 · passes=2 · default=2');
 assert.equal(el('s-loop-avail').textContent, '[2, 3]');

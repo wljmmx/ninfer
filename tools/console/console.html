@@ -243,12 +243,18 @@ th.c,td.c{text-align:center}
 
   <h2 class="sec">集群概览（单卡 24 GB 一次驻留一个池档）</h2>
   <div class="grid g6">
-    <div class="card"><h3>聚合 decode</h3><div class="metric" id="f-dec">—<small>tok/s</small></div><div class="sub" id="f-dec-sub">—</div><svg class="spark" id="sp-fdec"></svg></div>
-    <div class="card"><h3>聚合 prefill</h3><div class="metric" id="f-pre">—<small>tok/s</small></div><div class="sub" id="f-pre-sub">—</div><svg class="spark" id="sp-fpre"></svg></div>
+    <div class="card"><h3>聚合 decode <span class="r">30 s wall avg · incl. idle</span></h3><div class="metric" id="f-dec">—<small>tok/s</small></div><div class="sub" id="f-dec-sub">—</div><svg class="spark" id="sp-fdec"></svg></div>
+    <div class="card"><h3>聚合 prefill <span class="r">30 s wall avg · incl. idle</span></h3><div class="metric" id="f-pre">—<small>tok/s</small></div><div class="sub" id="f-pre-sub">—</div><svg class="spark" id="sp-fpre"></svg></div>
     <div class="card"><h3>显存 <span class="r" id="f-vram-r"></span></h3><div class="metric" id="f-vram">—<small>GiB</small></div><div class="bar" id="f-vram-bar"></div><div class="sub" id="f-vram-sub">—</div><svg class="spark" id="sp-fvram"></svg></div>
     <div class="card"><h3>主机 RAM</h3><div class="metric" id="f-ram">—<small>GiB</small></div><div class="bar" id="f-ram-bar"></div><div class="sub" id="f-ram-sub">—</div><svg class="spark" id="sp-fram"></svg></div>
     <div class="card"><h3>KV 盘级</h3><div class="metric" id="f-disk">—<small>GiB</small></div><div class="bar" id="f-disk-bar"></div><div class="sub" id="f-disk-sub">—</div><svg class="spark" id="sp-fdisk"></svg></div>
     <div class="card"><h3>上传带宽</h3><div class="metric" id="f-up">—<small>GB/s</small></div><div class="sub" id="f-up-sub">—</div><svg class="spark" id="sp-fup"></svg></div>
+  </div>
+
+  <div class="card" id="lastCompletedCard" style="margin-top:12px">
+    <h3>最近完成请求 <span class="r">request_completed · active-work 口径（非 service wall）</span></h3>
+    <div class="sub" id="f-last-req">—</div>
+    <div class="note">prefill active = computed_prefill_tokens / prefill_seconds；decode active = max(completion_tokens - 1, 0) / decode_seconds（首 token 属于 prefill）。这是单个请求的 active-work 速度，不能与上方 service-interval wall avg 相加/比较；TTFT、total 用 request-done 自报值。</div>
   </div>
 
   <h2 class="sec">GPU 状态 <span style="text-transform:none;letter-spacing:0;color:var(--dim)">（NVML 旁路线程 · 1 Hz；PCIe 每 5 s，单次调用阻塞 ~31 ms）</span></h2>
@@ -268,8 +274,10 @@ th.c,td.c{text-align:center}
       <div class="controls">
         <span class="lbl">指标</span>
         <select id="fleetMetric" onchange="drawFleet()">
-          <option value="decode">decode (tok/s)</option>
-          <option value="prefill">prefill (tok/s)</option>
+          <option value="decode" selected>decode 30 s wall avg (tok/s)</option>
+          <option value="prefill">prefill 30 s wall avg (tok/s)</option>
+          <option value="decode5">decode 5 s wall avg (tok/s)</option>
+          <option value="prefill5">prefill 5 s wall avg (tok/s)</option>
           <option value="ttft">TTFT (ms)</option>
           <option value="upload">上传 (MB/层)</option>
           <option value="cover">覆盖率 (%)</option>
@@ -293,7 +301,7 @@ th.c,td.c{text-align:center}
         <button class="btn ghost sm" onclick="togglePause()" id="pauseBtn">暂停</button>
       </div>
       <div class="legend" id="fleetLegend"></div>
-      <div class="note">带 = 采样 min–max；悬停读极值；采样断档分段显示不连线。</div>
+      <div class="note">曲线默认 = 30 s wall avg（含 idle；可在指标下拉切到 5 s wall avg，二者标签分开）；带 = 5 s 窗口内 1 s 采样的 min–max（不是置信区间）；悬停读极值；采样断档分段显示不连线。</div>
     </div>
 
     <div class="card">
@@ -559,12 +567,12 @@ th.c,td.c{text-align:center}
       </div>
     </div>
 
-    <div class="card"><h3>Decode</h3><div class="metric" id="i-dec">—<small>tok/s</small></div>
+    <div class="card"><h3>Decode <span class="r">30 s wall avg · incl. idle</span></h3><div class="metric" id="i-dec">—<small>tok/s</small></div>
       <div class="sub" id="i-dec-sub">单请求 / 峰值</div>
       <div class="bar"><i id="i-dec-bar" style="width:0;background:var(--accent)"></i></div>
       <svg class="spark" id="sp-idec"></svg></div>
 
-    <div class="card"><h3>Prefill</h3><div class="metric" id="i-pre">—<small>tok/s</small></div>
+    <div class="card"><h3>Prefill <span class="r">30 s wall avg · incl. idle</span></h3><div class="metric" id="i-pre">—<small>tok/s</small></div>
       <div class="sub" id="i-pre-sub">chunked prefill</div>
       <div class="bar"><i id="i-pre-bar" style="width:0;background:var(--good)"></i></div>
       <svg class="spark" id="sp-ipre"></svg></div>
@@ -573,6 +581,11 @@ th.c,td.c{text-align:center}
       <div class="row"><span>p50 / p99</span><b id="i-ttft2">—</b></div>
       <div class="row"><span>前缀命中</span><b id="i-kvh">—</b></div>
       <svg class="spark" id="sp-ittft"></svg></div>
+  </div>
+
+  <div class="card" id="iLastCompletedCard" style="margin-top:12px">
+    <h3>最近完成请求 <span class="r">request_completed · active-work 口径</span></h3>
+    <div class="sub" id="i-last-req">—</div>
   </div>
 
   <div class="grid g2" style="margin-top:12px">
@@ -602,7 +615,7 @@ th.c,td.c{text-align:center}
         <button class="btn ghost sm" onclick="togglePause()" id="pauseBtn2">暂停</button>
         <button class="btn ghost sm" onclick="exportSeries()">导出 CSV</button>
       </div>
-      <div class="note">每条序列按自己的量纲画；带 = 采样 min–max；点图例可开关；历史在本地缓冲与持久化里，切走再切回不丢。</div>
+      <div class="note">每条序列按自己的量纲画；30 s / 5 s wall avg 是两种口径，默认画 30 s；带 = 5 s 窗口内 1 s 的 min–max；点图例可开关；历史在本地缓冲与持久化里，切走再切回不丢。</div>
     </div>
 
     <div class="card">
@@ -688,7 +701,7 @@ th.c,td.c{text-align:center}
 </section>
 
 <footer class="pagefoot">
-  <span id="ft-left">1s 采样 · 缓冲 15 min · 带 = 采样 min–max · 断档分段显示</span>
+<span id="ft-left">1s 采样 · 缓冲 15 min · 带 = 1s min–max · 30s wall avg 主口径 · 断档分段显示</span>
   <span id="ft-mid"></span>
   <span class="grow"></span>
   <span>请求观测不含 prompt 与输出文本</span>
@@ -707,8 +720,10 @@ const numF = (v, d) => (v == null || !isFinite(v)) ? '—' : Number(v).toFixed(d
 
 /* ---------- 指标定义：每个实例各存一条环形缓冲（[值, min, max] 三元组） ---------- */
 const METRICS = {
-  decode:  {label:'decode',     unit:'tok/s',  color:'#4c9aff'},
-  prefill: {label:'prefill',    unit:'tok/s',  color:'#3fb950'},
+  decode:  {label:'decode 30s wall avg', unit:'tok/s', color:'#4c9aff'},
+  prefill: {label:'prefill 30s wall avg', unit:'tok/s', color:'#3fb950'},
+  decode5: {label:'decode 5s wall avg', unit:'tok/s', color:'#8cc4ff'},
+  prefill5:{label:'prefill 5s wall avg', unit:'tok/s', color:'#7fe3a0'},
   ttft:    {label:'TTFT',       unit:'ms',     color:'#d29922'},
   upload:  {label:'上传/层',    unit:'MB',     color:'#7c5cff'},
   cover:   {label:'覆盖率',     unit:'%',      color:'#39c5cf'},
@@ -719,7 +734,7 @@ const METRICS = {
   miss:    {label:'miss/token', unit:'个',     color:'#fb923c'}
 };
 const SERIES_DEFAULT = ['decode','prefill','upload'];
-const SERIES_ORDER = ['decode','prefill','ttft','upload','cover','prefetch','publish','spill','capt','miss'];
+const SERIES_ORDER = ['decode','prefill','decode5','prefill5','ttft','upload','cover','prefetch','publish','spill','capt','miss'];
 const HIST = 900;   // 15 分钟 @1 Hz
 const MAX_CONTEXT = 8192;   // token 容量估计（用于请求上下文条）
 
@@ -968,6 +983,56 @@ function stateNameList(a){
 }
 function stateEscapeHtml(s){
   return String(s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function fmtRateNumber(v, d){
+  return (typeof v === 'number' && isFinite(v)) ? v.toFixed(d) : '—';
+}
+function fmtRateSpan(sec){
+  if (!(typeof sec === 'number' && isFinite(sec) && sec >= 0)) return '—';
+  return sec < 60 ? Math.round(sec) + ' s' : (sec / 60).toFixed(1) + ' min';
+}
+/* Task-62 throughput basis line. The API values are service-interval WALL averages: idle and
+   prefill-wait are in the denominator. 15 s/30 s/cumulative live beside the legacy 5 s window;
+   the band is the 1 s min–max range, NOT a confidence interval. */
+function rateBasisText(kind, digits){
+  const r = ENGINE.rate || {};
+  const r15 = r.rolling_15s || {}, cum = r.cumulative || {};
+  const key = kind + '_tps';
+  const band = (r.band || {})[kind];
+  const bandTxt = (Array.isArray(band) && band[0] != null)
+    ? (' · 5 s band 1s min–max ' + fmtRateNumber(band[0], digits) + '–' + fmtRateNumber(band[1], digits))
+    : '';
+  const cw = cum.window_seconds;
+  return '15 s wall ' + fmtRateNumber(r15[key], digits) +
+    ' · 5 s wall avg incl. idle ' + fmtRateNumber(r[key], digits) + bandTxt +
+    ' · 累计均值 ' + fmtRateNumber(cum[key], digits) + ' tok/s' +
+    (cw != null ? '（' + fmtRateSpan(cw) + ' wall）' : '');
+}
+/* Last completed request uses the request-done ACTIVE-WORK denominators, never the service
+   interval wall averages above: prefill = computed_prefill_tokens/prefill_seconds;
+   decode = max(completion_tokens - 1, 0)/decode_seconds (first output token belongs to prefill). */
+function lastCompletedText(events){
+  let best = null, bestAt = -1;
+  for (const e of (events || [])){
+    if (!e || e.kind !== 'request_completed' || !e.details) continue;
+    const at = Number(e.timestamp_unix_ms) || 0;
+    if (at >= bestAt){ best = e; bestAt = at; }
+  }
+  if (!best) return '最近完成请求：—（尚无 request_completed 事件）';
+  const d = best.details;
+  const ps = Number(d.prefill_seconds), ds = Number(d.decode_seconds);
+  const pt = Number(d.computed_prefill_tokens), ct = Number(d.completion_tokens);
+  const pre = (isFinite(ps) && ps > 0 && isFinite(pt)) ? pt / ps : null;
+  const dec = (isFinite(ds) && ds > 0 && isFinite(ct)) ? Math.max(ct - 1, 0) / ds : null;
+  const tts = Number(d.ttft_seconds);
+  const ttft = (isFinite(tts) && tts >= 0) ? (tts >= 1 ? tts.toFixed(2) + ' s' : Math.round(tts * 1000) + ' ms') : '—';
+  const total = (isFinite(Number(d.total_seconds)) ? Number(d.total_seconds).toFixed(2) + ' s' : '—');
+  const int = v => (typeof v === 'number' && isFinite(v)) ? Math.round(v).toLocaleString('en-US') : '—';
+  return '最近完成 #' + (best.request_id != null ? best.request_id : '?') +
+    ' · prefill active ' + fmtRateNumber(pre, 0) + ' tok/s' +
+    ' · decode active ' + fmtRateNumber(dec, 1) + ' tok/s' +
+    ' · prompt ' + int(Number(d.prompt_tokens)) + ' → output ' + int(ct) + ' tok' +
+    ' · TTFT ' + ttft + ' · total ' + total;
 }
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
@@ -1250,7 +1315,8 @@ async function postControl(path, body){
 
 /* ---------- 引擎数据源：/monitor/info|snapshot|events（同源代理 tools\console.cmd） ----------
    数据口径（T009 / T130）：
-   - decode / prefill = 引擎累计计数的 1 Hz 差分（5 s 窗口对齐引擎自报的 throughput 行）；
+- decode / prefill = 引擎累计计数的 1 Hz 差分；主值 = 30 s service-interval wall avg（含 idle），
+  15 s/5 s/累计见卡片小字；5 s band = 窗口内逐秒最小–最大值（非置信区间）；
    - TTFT = 引擎 service.ttft 首个已提交 token 的观测（prepare + 提交后区间），单请求值来自事件流；
    - 引擎未发布的量（上传/覆盖/预取/发布/溢出/capt/miss）在这种情况下留空，由页面标“未上报”，不补 0；
    - 端点缺失 → 明确标注“演示数据”；曾连上又断 → 不再回落到模拟值，只标 gap 并断线。 */
@@ -1275,7 +1341,7 @@ function renderSrcBar(){
     bar.className = 'srcbar ' + (fresh ? 'live' : 'bad');
     dot.className = 'dot ' + (fresh ? '' : 'warn');
     $('srcTitle').textContent = '数据源：引擎 ' + (ENGINE.base || '') + (ENGINE.ready ? ' · 就绪' : ' · 未就绪');
-    $('srcDetail').textContent = 'decode / prefill / TTFT 为引擎自报计数的差分（1 Hz，5 s 窗口）· 控制台数字仅作观测，门禁与调优以引擎自报为准';
+$('srcDetail').textContent = 'decode / prefill 为 service-interval wall avg（1 Hz；主值 30 s，含 idle；15 s/5 s/累计见卡片）；last-completed 用请求 active-work 秒数；控制台数字仅作观测，门禁以引擎自报为准';
     $('srcGap').textContent = 'gap ' + (ENGINE.gaps || 0) + ' 段' +
       (ENGINE.health && ENGINE.health.event_ok === false ? ' · 事件流断开' : ' · 事件流在线') +
       (ENGINE.health && ENGINE.health.event_subscribers != null
@@ -1298,7 +1364,8 @@ function renderSrcBar(){
 function markDemoCards(){
   const live = ENGINE.ok || ENGINE.everOk;
   const ids = ['c-cover','c-miss','c-pub','c-spill','c-pfu','i-static','i-nomiss','i-cap','i-fail',
-               'f-spill','f-miss','f-pub','f-gate','f-static','f-nomiss','f-cap','f-fail','p-conc','p-freeze','p-pf','p-graph','p-sc'];
+               'f-spill','f-miss','f-pub','f-gate','f-static','f-nomiss','f-cap','f-fail','p-conc','p-freeze','p-pf','p-graph','p-sc',
+               'f-last-req','i-last-req'];
   // 引擎不在线：这些卡片没有数据源，读数清空为 "—"，角标从"演示"改成"未接入"
   if (!live){
     for (const id of ids){ const el = $(id); if (el) el.textContent = '—'; }
@@ -1434,8 +1501,15 @@ function sample(inst){
   for (const k of Object.keys(METRICS)) s[k] = [null, null, null];
   if (!inst.live) return s;
   const r = ENGINE.rate || {}, band = r.band || {};
-  s.decode = triple(r.decode_tps, band.decode);
-  s.prefill = triple(r.prefill_tps, band.prefill);
+  // Main decode/prefill series are the 30 s service-interval wall averages (fall back to 15 s,
+  // then the legacy 5 s window during the first seconds after attach). The 5 s series are kept
+  // explicitly so the chart can show both windows and their 1 s min–max band without ambiguity.
+  const r30 = r.rolling_30s || {}, r15 = r.rolling_15s || {};
+  const pick = k => (r30[k] != null) ? r30[k] : ((r15[k] != null) ? r15[k] : r[k]);
+  s.decode = triple(pick('decode_tps'));
+  s.prefill = triple(pick('prefill_tps'));
+  s.decode5 = triple(r.decode_tps, band.decode);
+  s.prefill5 = triple(r.prefill_tps, band.prefill);
   const tt = ENGINE.recentTtft || [];
   if (tt.length){
     const last = tt[tt.length - 1];
@@ -1753,7 +1827,7 @@ function drawFleet(){
       return 'T−' + tSec + 's · ' + (parts.join(' · ') || '—');
     }}
   });
-  $('fleetWinLbl').textContent = '近 ' + win + ' s · 1 Hz · ' + (stack==='sum'?'合计':'分实例');
+  $('fleetWinLbl').textContent = '近 ' + win + ' s · 1 Hz · ' + (stack==='sum'?'合计':'分实例') + ' · ' + M.label;
   const lg = $('fleetLegend');
   if (stack === 'sum'){
     lg.innerHTML = '<span class="chip" style="cursor:default"><i style="background:'+M.color+'"></i>全部实例合计 · '+M.label+' ('+M.unit+')</span>';
@@ -1850,9 +1924,10 @@ function renderFleetLive(){
   const p = inst ? latest(inst, 'prefill') : null;
 
   $('f-dec').innerHTML = fmtNum(d, 1) + '<small>tok/s</small>';
-  $('f-dec-sub').textContent = '引擎自报差分（5 s 窗口）· 累计 decode ' + fmtInt(rt.committed_decode_tokens) + ' tok · ' + fmtInt(rt.decode_rounds) + ' 轮';
+  $('f-dec-sub').textContent = rateBasisText('decode', 1) + ' · 累计 decode ' + fmtInt(rt.committed_decode_tokens) + ' tok · ' + fmtInt(rt.decode_rounds) + ' 轮';
   $('f-pre').innerHTML = fmtNum(p, 0) + '<small>tok/s</small>';
-  $('f-pre-sub').textContent = '累计 prefill ' + fmtInt(rt.computed_prefill_tokens) + ' tok · chunk ' + fmtInt(engModel().prefill_chunk);
+  $('f-pre-sub').textContent = rateBasisText('prefill', 0) + ' · 累计 prefill ' + fmtInt(rt.computed_prefill_tokens) + ' tok · chunk ' + fmtInt(engModel().prefill_chunk);
+  $('f-last-req').textContent = lastCompletedText(ENGINE.events);
 
   const pages = rt.device_main_kv_occupied_pages, cap = budget.kv_capacity_page_groups;
   const ratio = (pages != null && cap) ? Math.min(100, pages / cap * 100) : null;
@@ -2006,10 +2081,11 @@ function renderInstanceLive(){
   $('i-stop').classList.add('hidden');
 
   $('i-dec').innerHTML = fmtNum(d, 1) + '<small>tok/s</small>';
-  $('i-dec-sub').textContent = '引擎自报差分 · 累计 ' + fmtInt(rt.committed_decode_tokens) + ' tok · ' + fmtInt(rt.decode_rounds) + ' 轮';
+  $('i-dec-sub').textContent = rateBasisText('decode', 1) + ' · 累计 ' + fmtInt(rt.committed_decode_tokens) + ' tok · ' + fmtInt(rt.decode_rounds) + ' 轮';
   $('i-dec-bar').style.width = d == null ? '0%' : Math.min(100, d / 130 * 100).toFixed(0) + '%';
   $('i-pre').innerHTML = fmtNum(p, 0) + '<small>tok/s</small>';
-  $('i-pre-sub').textContent = '累计 prefill ' + fmtInt(rt.computed_prefill_tokens) + ' tok · chunk ' + fmtInt(m.prefill_chunk);
+  $('i-pre-sub').textContent = rateBasisText('prefill', 0) + ' · 累计 prefill ' + fmtInt(rt.computed_prefill_tokens) + ' tok · chunk ' + fmtInt(m.prefill_chunk);
+  $('i-last-req').textContent = lastCompletedText(ENGINE.events);
   $('i-pre-bar').style.width = p == null ? '0%' : Math.min(100, p / 620 * 100).toFixed(0) + '%';
   $('i-ttft').innerHTML = fmtNum(ttftShown, 0) + '<small>ms</small>';
   const q = inst.ttftBins;
@@ -2307,8 +2383,9 @@ function drawInst(){
       lo = lo.map(x => x==null?null:x/mx*100);
       hi = hi.map(x => x==null?null:x/mx*100);
     }
-    series.push({label:M.label, data:v, lo:lo, hi:hi, axis: k==='decode'||k==='prefill'||k==='ttft' ? 'L' : 'R',
-                 color:M.color, on:seriesOn.has(k), width: k==='decode'?2.1:1.6});
+    series.push({label:M.label, data:v, lo:lo, hi:hi,
+                 axis: ['decode','prefill','decode5','prefill5','ttft'].includes(k) ? 'L' : 'R',
+                 color:M.color, on:seriesOn.has(k), width: (k==='decode'||k==='decode5') ? 2.1 : 1.6});
   }
   const on = series.filter(s=>s.on);
   const leftVals = on.filter(s=>s.axis==='L').flatMap(s=>s.data).filter(v=>v!=null);
@@ -2328,7 +2405,7 @@ function drawInst(){
       return 'T−' + (n-1-idx) + 's · ' + (parts.join(' · ') || '—');
     }}
   });
-  $('instWinLbl').textContent = '近 ' + win + ' s · ' + inst.id + ' 独立缓冲 ' + inst.series.decode.length + '/' + HIST + ' 点';
+  $('instWinLbl').textContent = '近 ' + win + ' s · ' + inst.id + ' 独立缓冲 ' + inst.series.decode.length + '/' + HIST + ' 点 · 默认 30 s wall avg（5 s 可切换）';
   $('instLegend').innerHTML = on.length
     ? on.map(s => '<span class="chip"><i style="background:'+s.color+'"></i>'+s.label+'</span>').join('')
     : '<span class="sub">未选择序列</span>';

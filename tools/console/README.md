@@ -78,6 +78,25 @@ The card is rendered from `GET /api/control/state` (a verbatim proxy of the engi
   is active the effective mode can differ from the requested mode; the header buttons now follow
   `requested_mode` and the card shows both.
 
+### Throughput observability (task62 / task63)
+
+`/api/engine.json` rate fields are service-interval **wall** averages: idle, prefill wait and other
+requests are in the denominator. The console labels them explicitly and never mixes them with a
+single request's active-work speed.
+
+* Top aggregate decode / prefill cards show **30 s wall avg incl. idle** as the primary number;
+  the sub-line shows 15 s, the legacy 5 s window, **5 s band = 1 s min–max** (not a confidence
+  interval) and the cumulative wall average. Until the 30 s window fills, the 30 s series falls
+  back to 15 s then 5 s.
+* The chart has separate series and labels: **decode/prefill 30 s wall avg** (default) and
+  **decode/prefill 5 s wall avg** (selectable); the 5 s band shading is the 1 s min–max.
+  `rate.basis=service_interval_wall`, `rate.idle_included=true`, `rolling_15s`, `rolling_30s`
+  and `cumulative` are shown from the API payload.
+* The "最近完成请求" line uses `request_completed.details`: prefill active =
+  `computed_prefill_tokens / prefill_seconds`; decode active =
+  `max(completion_tokens - 1, 0) / decode_seconds` (the first output token belongs to prefill).
+  It shows prompt/output tokens, TTFT and total wall from the same event.
+
 ### Runtime hot-set controls (POST /api/control/hot_set)
 
 The state card has real runtime controls, proxied at `/api/control/hot_set` to the engine's
