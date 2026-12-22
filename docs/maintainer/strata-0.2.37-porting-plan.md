@@ -124,7 +124,7 @@
 | R7 PLE 8-way LRU | **●** | **●** | **●** | **●** | **●** | 共享 RowReader；**f3ee696e5 auto/no-env 默认完成**；24-id/PPL golden 80.229%；task-24 完成 |
 | R8 QSA AD102/NV8211 | ○（kernel 研究） | ◐（QSA kernel 研究） | ◐（QSA 共用） | ◐（12 QSA 层） | ◐ | 数据布局/selector 不同；无本机证据；P2 |
 | R9 VHEAD q5_g64 概念 | ○（head q5_g64，不直接） | ○ | ○ | ○ | ○ | 只可做算法 PoC；无 head profile 不动 |
-| R10 HC_BF16TC | ○（q5 HC） | ◐（仅若 BF16 HC，需核 artifact） | ○（q4/q5） | ○/未核 | ○/未核 | 仅 precision BF16 HC；非 P0 |
+| R10 HC_BF16TC | **NO-GO**（BF16 compact 适用但严格 golden 不允许；见 §3 R10） | **NO-GO**（同样 BF16 compact，非 q5_g64） | **NO-GO**（同样 BF16 compact） | ◐（text HC BF16 compact [324,10240] 但 rank320 不满足 Strata `LR%128` guard，需改写；当前不做） | ○（text HC 全 q5_g64；IQ3/native 的 MTP/final-MTP q5_g64） | **lead 2026-12-22 NO-GO（严格 golden）**：三件 35B HC 均 BF16 compact；Qwen4Exp text 见右列；q4native 4K C1 潜力 +3–6% / C8 +1–2%；非 bit-exact；仅 lead 以后批准新数值合同且 R5/R9 解决再议（`.temp/strata_r10/R10_REPORT.md`） |
 
 > **不要读错（task-18 关闭后）**：adaptive gate 已扩到六件（`e115eae24/ec78b9752/b84ad10a1`）；**Q4X IQ3/e2v5/native 与 q4 e2 的 4k learning→profiled `adaptive://dynamic-resident` 均已 GPU PASS**（task18 §279；具体 route_samples 见 §0 第9条）。**q4native 在 final3 有 host tier（task-16；见 §0 第3条/§1）**。**R4/R6 已关闭；R7 已完成 auto/no-env 默认。**
 
@@ -206,10 +206,12 @@
 - **Strata 源码**：`engine/include/strata/kernels/vhead_bitplane.hpp:1-33`（Q8_0/Q6_K/Q4_K/Q5_K、T≤16、精确 greedy argmax、hi4/lo + rho 上界）；`vhead_bitplane.cu`；`nv_defaults.cpp:209`（4090 默认开）。
 - **我们的等价/缺口**：**所有相关 head 是 q5_g64**（generic audit 核对），不是 Strata 支持的 ggml 类型；原 kernel 不可直接用。我们 Q5 head GEMV 已 ~770–870 GB/s（旧 timing），C1 decode 中约 0.5–0.8ms；可做的是“q5_g64 的 hi4+lo1+L2 残差上界”算法 PoC，但 5-bit 省字节少于 Q8，收益估算仅约 2–4% greedy decode（未测）。仅 greedy T≤16、非采样路径；PPL/logits 不变、需 tie/NaN/精确 argmax gate。**工作量 M–H，风险中**；**先做 head profile + 格式确认，P2**。
 
-### R10 — HC_BF16TC（仅 precision BF16 HC，研究）
+### R10 — HC_BF16TC（2026-12-22 task-32 核实：三件 35B 均 BF16 compact → 严格 golden 下 NO-GO）
 
-- **Strata 源码**：`engine/src/kernels/cuda/fused_gr.cu:6183-6311,6494`（原生 BF16 HC norm+down+inject/up，m16n8k16，少读 w_norm，part reduce 一次）；`nv_defaults.cpp:194`。
-- **我们的等价/缺口**：q4native/e2 的 HC 是 q5_g64（不适用）；precision 的 HC 是否为原生 BF16 需核 artifact/加载日志（不能假设）；我们 `src/ops/gated_residual/mix` 已有 BF16 split-K MMA + folded up，但 norm 与 down/part reduce 分离。若 precision 确实是 BF16 HC，可只对该情形做 fused norm+down+inject 的 A/B；会改变求和顺序，需 PPL/golden。**工作量 M，中风险；P2/研究**。Qwen4Exp 的 HC 形态未在本任务核实。
+- **Strata 源码**：`engine/src/kernels/cuda/fused_gr.cu:6183-6529`（原生 BF16 HC norm+down+inject/up，m16n8k16）；guard `N%512==0 / LR%128==0 / BF_KC/WARPS==64 / BF_NKC*(PR+1)<=D`；`nv_defaults.cpp:194`。
+- **核实（CPU-only，读 .ninfer directory JSON；`.temp/strata_r10/R10_REPORT.md`）**：**precision/q4native/e2 三个 35B 工件的 HC 全部是原生 BF16 compact**（`attention_hc`/`moe_hc` down+inject 同 parent `[260,8192]` bf16（down 256+inject 4），up `[8192,256]` bf16，norm `[8192]` bf16，final_hc 同；hidden=2048, hc_count=4, hc_lowrank=256；334 个 hc bindings 全 bf16）——**不是 “仅 precision BF16；q4native/e2 q5_g64”**（旧表述错误）。**Qwen4Exp**：IQ3 full / native full / v6 的 text HC 是 BF16 compact `[324,10240]`/`[10240,320]`（hidden=2560, rank=320），但 **rank320 不满足 Strata `LR%128==0` guard（320%128=64），原 kernel 不可直接用**；`v5_e2` text HC 全 q5_g64（不适用）；IQ3 full/native full 的 MTP/final-MTP HC q5_g64，v6 无 MTP。
+- **我们的现状/收益**：`src/ops/gated_residual/mix` 的 down/up **已经是 BF16 m16n8k16**（`bf16_a16_mma` split-K8 + `up_mma_mix`）；缺的是 Strata 式 combine+norm+down+inject 融合。q4native controlled 4k C8 nsys：HC 全链 **1.313ms/round**（up 0.542 + down 0.518 + reduce 0.085 + combine_norm 0.168 + final 0.006 = batch8 busy 8.5%）；HC 权重 686MB/token → roofline ~0.76–0.81ms；**fused norm+down+inject 现实省 ~0.15–0.30ms/token**（全 HC 理论 max 0.3–0.55）。整轮潜力：**q4native 4K C1 185 tok/s +3–6%（乐观 10%）**，precision 4K C1 94.6 tok/s +1.5–3%，**C8 batch8 +1–2%**。
+- **数值**：融合会改 RMS 归约顺序、归一化乘序（Strata 是 `bf16(R'*w_norm)` 后点积后乘 rsqrt；我们是 `bf16(R'*rs*w_norm)`）、split-K 合并顺序与 SiLU/sigmoid（expf vs `sigmoid_approx`）→ **非 bit-exact**；已有 P1 `NINFER_HC_FUSED=1`（1-CTA SIMT，慢 42 tok/s）实测 24-id 第 4 token 发散（normalized 个别 3.9e-3、block_input 1e-3~2e-3）。**lead 2026-12-22 决定：严格 golden 政策下 NO-GO，不实现 BF16TC 原型/不改 default/不跑 GPU**。仅当 lead 以后批准新数值合同（PPL/KL 容差）且更高优先 R5/R9 解决后再考虑（Phase A 可复用既有 `hc_fused_pair` 接线；Phase B 需 GPU GRANT）。
 
 ---
 
@@ -251,7 +253,7 @@
 | R7 PLE LRU | **task-24 完成**：`f3ee696e5` auto/no-env 默认 8-way LRU（64MiB→466,032 rows），小预算 fallback 4-way；env 仅 override/opt-out；no-env 24-id/PPL golden、auto 300k hit 80.229%；无 env A/B | hit-rate、decode、prefill、PPL | **已交付**；24-id/PPL 逐位；无需再 A/B/默认变更 |
 | R8 QSA | 先 nsys 262K decode/selector 占比；再只对 Qwen4/precision 的 selector A/B；PA_I8_TR 不做（数据格式） | selector ms、decode、QSA mask、candidate | 24-id/PPL/seed deterministic；selector 选出 ids 必须保持或另立数值合同；无占比即停 |
 | R9 VHEAD q5 | 先 head microprofile（C1/C8，0.5–0.8ms 假设）；只 greedy；A/B bit-plane 候选 vs Q5 GEMV；非 greedy 不碰 | argmax、candidate list、latency、PPL | T≤16 精确 argmax/tie/NaN；24-id/PPL；若 head <0.5ms 或无实质节省 → 停 |
-| R10 HC BF16 | 仅 precision 且确认 BF16 HC；旧 timing norm/down/up ~1.1ms/token；A/B fused norm+down | HC ms、precision decode、PPL | 24-id/PPL（求和顺序会变）；q4native/e2 不适用；不确认 BF16 不做 |
+| R10 HC BF16 | **NO-GO（lead 2026-12-22，严格 golden 政策）**；核实：三件 35B HC 均 BF16 compact（不是仅 precision/q5_g64）；Qwen4Exp IQ3/native/v6 text BF16 但 rank320 不满足 `LR%128` guard，v5_e2 q5_g64；旧 HC ~1.1–1.3ms/token；q4native 4K C1 潜力 +3–6%、C8 +1–2% | （若以后重启）HC ms、decode、PPL/KL | 非 bit-exact（RMS/SiLU/求和顺序）；严格 24-id/PPL 逐位即停；仅 lead 以后批准新数值合同且 R5/R9 解决再议；本轮不实现 |
 
 ### 4.4 对比（vs Strata 0.2.37）怎么写、不怎么写
 
@@ -309,7 +311,7 @@
 | **T7 PLE LRU（R7，task-24）— 已完成 auto/no-env** | `decode262`（done） | `strata-qwen4-audit`（review） | **`f3ee696e5` auto/no-env 默认 8-way LRU，小预算 fallback 4-way；`NINFER_PLE_ROW_LRU` 仅 override/opt-out；no-env 24-id/PPL golden、auto hit80.229%；task-24 完成** | 单文件 `src/models/common/text_arch/ple/row_reader.cpp`；env 只 override/debug |
 | **T8 QSA selector 研究（R8）** | 待 lead（建议 `prefill-kernel3` / `decode262`） | `strata-qwen4-audit`、`prefill262` | 先 nsys 证明 selector 占比；只有占比大才 A/B；PA_I8_TR 不做 | QSA kernels；单独评审；不与 T4 同文件 |
 | **T9 VHEAD q5 PoC（R9）** | 待 lead（建议 `decode-nonmoe` + `moe-decode-kernel`） | `c1-decode`（reference）、`strata-qwen4-audit` | 先 head microprofile；仅 greedy；无显著收益就停；A/B 可 env，**最终 controller auto（no env）** | head/shape kernel；与 decode 任务协调 |
-| **T10 HC BF16 precision（R10）** | 待 lead（建议 `decode-nonmoe`） | `strata-qwen4-audit` | 先确认 precision HC 是否 BF16；只该情形的 A/B | `gated_residual`；低优先；不碰 q4native/e2 |
+| **T10 HC BF16TC（R10）— NO-GO（task-32 完成）** | `decode-nonmoe`（完成） | `strata-qwen4-audit` review | **CPU-only 核实：三件 35B HC 全 BF16 compact；Qwen4Exp IQ3/native/v6 text BF16 但 rank320 不满足 LR%128；v5_e2 q5_g64；非 bit-exact；lead 决定严格 golden 下 NO-GO；不实现**（`.temp/strata_r10/R10_REPORT.md`） | 无代码/GPU；仅 lead 以后批准新数值合同且 R5/R9 解决再议 |
 | **T11 门禁/发布** | `c1-decode` + `release-final` | 各 workstream owner | 每个候选独立 gate；只有 lead 批准才默认开；更新 release notes/矩阵 | 不替候选省 gate；使用 bench_mutex |
 
 **当前动作**：task-21/T1a 完成=NO-GO、task-22/T1b 完成、task-24/R7 完成 auto/no-env；**R4/R6 关闭**。下一波：**T2=task-25（controller-wire）**、**T4=task-26（ffn-prefill）**、**T5a=task-27（prefill262）**均 in_progress。task-18 已完成（Q4X learning 全 PASS）；task-13/17/19/20 已关闭（e2v5 LMCache T2 未验证）。T3/T6 不再启动。
