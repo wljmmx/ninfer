@@ -11433,7 +11433,7 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 | Q4 precision | 否 | streamed（既有） | 1 / 1360 MiB（C1，slots32768，free_after 0.0） | task-16 `mx_qwen4_precision_262k_single.err` |
 | Q4 e2 | **是** | **streamed（本次）** | 1 / 1360 MiB（C1，slots32768，free 2107.2） | 本节 (2)-(6) |
 | Q4X IQ3 full | 否 | streamed（同修前） | 1 / 1632 MiB（C1） | 初次 500 是 task-18 governor shrink 冲突（§265 修 24c725aea）；controller-wire §266 guarded retest **PASS**：ready78.4s，dt7.28s，free_after 58.0，`expert_pool cannot shrink further ... floor=16208`，error null（min_free 12343.4 MiB）|
-| Q4X e2 v5 | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，slots32768，free 0.0，pageable） | 初测(09:05 build) ready132.9s，TTFT48.0s，error null；后续 guarded 尝试被 guard-kill（§266/267：min_free 11478.5 / 10272.8 < 12000，启动阶段未到请求）→ **当前未通过/未验证** |
+| Q4X e2 v5 | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，slots32768，free 0.0，pageable） | 初测(09:05 build = 4a8965+e115，无通用 governor) ready132.9s，TTFT48.0s，error null；24c725aea build 的 guarded 尝试只到启动阶段 guard-kill（§266/267：min_free 11478.5 / 10272.8 < 12000，未到请求）→ **当前未通过/未验证** |
 | Q4X native full | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，free_after 0.0） | c1-decode T2 **guard-kill @15.6s**（min_free 11860<12000，warmup 期）；`[qsa-stream] layers=12 ... host_tiered=1 host_total_mib=1632.0 streamed_device_mib=950.2 free_after_mib=0.0`；`[pivot] bank=78 refused: the tier holds 364 experts but the pool has 129 seats`（governor 受 24c725aea floor 保护未 shrink；未到 listening）→ **未通过** |
 
 边界/待办：
