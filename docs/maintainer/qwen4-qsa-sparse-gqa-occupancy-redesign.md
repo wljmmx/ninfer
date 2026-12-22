@@ -11663,3 +11663,47 @@ golden + 原 RR 轨迹。长文（150k/300k chars）实测 hit-rate 有正收益
   无 scan/burst pollution，而 SLRU 的 protected 4/8 上限会减少热点可用 associativity 并加每 request 记账。
   若要证据而非判断：给 `RowReader::request` 加 env-gated CPU row-id trace，在已授权长 prompt 下离线重放
   LRU/SLRU 即可（不阻塞默认）。更值得的后续：16-way / 更大 cache budget（预期收益 > SLRU）。
+
+## 278. 2026-12-22 08:27–11:59 stability-ttft：task-13/20 真实 LMCache T1/T2 store→fresh-process restore 六变体覆盖（T1 6/6 pass，T2 5/6 pass，e2v5 T2 unverified）
+
+**覆盖/结论**：六 artifact 的 LMCache **T1 全过 (6/6)**；**T2 五 pass**
+（q4native、precision、q4 e2、Qwen4Exp IQ3 full、Qwen4Exp native full），**Qwen4Exp e2 v5 T2 未验证**
+（4 次 guard-kill/失败，不宣称 pass）。每个通过 T1/T2 都是 store→**fresh server 进程 restore ×2**，
+两次 cached 一致；`optout` (`NINFER_TIER_PLE=0`) 和 `off`（不设 `NINFER_LMCACHE_RESTORE`）controls
+都 cached=0。prompt 12000 chars → Qwen4 3583 tok / Flash-Next 3571 tok；C1；kv rk4v4；max_tokens16。
+完整报告：`docs/maintainer/qwen4-lmcache-t1-t2-final3-2026-12-22.md`；JSON `.temp/stability_ttft/lmc/`；
+脚本 `.temp/stability_ttft/lmcache_task13.py`；全部 bench_mutex，后期 bench_guard `12000/16000`，一次一 server。
+**没有改默认值或源码**；LMCache L1=4GB（Qwen4 defaults 12GB 只用于 q4 三件；Flash 用4GB 因 IQ3 host pin
+allowance 失败）；e2 后两次用 L1=1 + upload turns2 test-only env。
+
+**通过结果摘要**（cached/TTFT；T1/T2 都是两个 fresh restore 一致）：
+- q4native：T1 store 1.14s，restore cached3576 TTFT4.22/4.29s；T2 store1.83s，restore cached3576 12.43/12.26s。
+- precision：T1 5.73 / cached3576 7.77/7.50s；T2 33.31 / cached3576 16.15/16.27s。
+- q4 e2：T1 3.15 / cached3576 4.33/4.51s；T2 12.02 / cached3576 12.20/12.29s。
+- Qwen4Exp IQ3 full：T1 4.73 / cached3562 7.97/8.66s；T2 51.30 / cached3562 59.77/59.56s；
+  T2 restore 各有1个 `[hang]`（request 仍200/cached3562，host0=0）。
+- Qwen4Exp native full（exe=**63E5**）：T1 5.14 / cached3562 7.70/7.35s；T2 8.65 / cached3562
+  54.17/52.63s；`t2_restore1/2` 各1个 `[hang]`，host0=0。guard initial43595 / min_free16060.4 / 307.2s / killedFalse。
+- Qwen4Exp e2 v5 **T1**：93F6，store cold45.22s；restore cached3562 TTFT10.51/10.73s；optout/off cached0。
+- **Qwen4Exp e2 v5 T2 = unverified**（四次 exact）：(1) 93F6/L1=4 standard：guard kill 11.2s，initial42593→min11155.8
+  （startup preheat）；(2) D93D (`d93da682…`)/L1=4：guard kill 54.7s，initial44252→min10757.6；pageable
+  `free39707 margin16384 cap23323 grant4963 payload58752`，static host-leg disabled/preheat skipped，
+  `listening11:45:00.610`，`prefill 712.4 tok/s (3,562 tok)` 后被杀；(3) 63E5/L1=1/upload2/**arena2048**：
+  guard safe min34492.4 (killedFalse 19.5s) 但 warmup 10s FATAL `text/layers/13 prefill columns=1190:
+  host expert arena: every slot is in flight`（server_not_ready，无 store）；(4) 63E5/L1=1/upload2/**arena8192**：
+  guard kill 66.2s，initial47176.8→min11586.4 (`free11987<12000`)；`listening11:57:48.849`，prefill715.4/decode1.0tok/s
+  (5tok)，LMCache publish covers3562 后被杀。**e2 T2 未通过，不掩盖**。
+- CPU-only knob 分析：`--host-context-mib 4096` 无效——budget 只是 charged/lazy，到 #2 kill 时 `[host-kv]
+  extents=1 pinned=64 MiB`；降 L1 (12→4GB vmmemWSL 12.8→8.9GB) 只省~1.5–3GB；upload turns 8→2
+  省~0.3–0.5GB in staging。没有安全确定的 e2 T2 配置；arena2048 内存可以但槽不够。
+
+**Provenance**：每 JSON exe_sha256：final3 **93F6D851…22378** = Qwen4三件 + IQ3 full + e2v5 T1；
+**63E5111A…3755**（11:41:24 cap snapshot，lead 接受的新于 D93D build）= native 全10 phase + e2 最后两次尝试；
+**D93D** (`d93da682…`) 只 e2 一次 kill 留档（`_cap.json`）。snapshot 路径 `.temp/controller_recipe/task18cd_bin/`
+在运行前被 controller-wire 从 D93D 更新为 63E5；按 JSON 实际 sha 记录。为防占 build-win lock，全部从 snapshot 启动。
+
+**重要 policy 缺口**：用户要求最终路径**不要求 env**，controller 要在 LMCache service 可用时 auto-detect/
+自动决定使用，env 只能 override/debug/opt-out。本 task 只做 env-gated A/B 验证（`NINFER_LMCACHE_RESTORE=1`、
+`NINFER_TIER_PLE=1`），**没有实现或宣称 controller auto-enable**；需 controller-wire 接 auto 探测/默认开/
+opt-out，再做 no-env acceptance。测试 env 都是 test-only，不是默认改动。最终状态：T1 6/6 pass；T2 5/6 pass
+（e2v5 T2 unverified）；GPU 已释放、LMCache server 已停、无 ninfer 进程。
