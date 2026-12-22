@@ -3690,6 +3690,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             return false;
             }
         }
+        const auto diag_install0 = std::chrono::steady_clock::now();
         bool installed = false;
         if (!use_static_seats) {
             installed = apply_dynamic_resident(next, held_by_bank);
@@ -3720,8 +3721,23 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             ninfer::expert_route_adaptive_reset();
             return false;
         }
+        const auto diag_install1 = std::chrono::steady_clock::now();
         refresh_streams();
+        const auto diag_install2 = std::chrono::steady_clock::now();
         preload_complement();
+        const auto diag_install3 = std::chrono::steady_clock::now();
+        if (state_diag) {
+            std::fprintf(stderr,
+                         "[q4x-learn] static-seat install_ms=%.3f refresh_ms=%.3f "
+                         "preload_ms=%.3f\n",
+                         std::chrono::duration<double, std::milli>(diag_install1 - diag_install0)
+                             .count(),
+                         std::chrono::duration<double, std::milli>(diag_install2 - diag_install1)
+                             .count(),
+                         std::chrono::duration<double, std::milli>(diag_install3 - diag_install2)
+                             .count());
+            std::fflush(stderr);
+        }
         adaptive_profile_rows_ = std::move(next);
         ninfer::expert_route_adaptive_reset();
         ninfer::note_expert_profile_runtime_seat(

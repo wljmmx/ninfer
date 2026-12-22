@@ -2712,13 +2712,16 @@ public:
             }
             return;
         }
-        // Prompt-warm changes only expert seat placement; KV/state prefix checkpoints do not
-        // depend on expert seats. Preserve retained contexts for this transition so the next
-        // same-prefix request can still hit its cache (otherwise R1-1b costs a full re-prefill).
-        // Normal decode-count learning/fallback and WDDM pressure still release all resources.
-        const bool prompt_warm_transition =
-            ninfer::expert_profile_selection().profile == "adaptive://prompt-warm";
-        if (!prompt_warm_transition) {
+        // Adaptive hot-set transitions (prompt-warm, route-counts, dynamic-resident) change
+        // only expert seat placement; KV/state prefix checkpoints do not depend on expert
+        // seats. Preserve retained contexts for these seat-only transitions so the next
+        // same-prefix request can still hit its cache (R1-1b/prompt-warm precedent; task43
+        // route-counts must not turn the following turn into a full re-prefill). Explicit
+        // fallback/dynamic://fallback and WDDM pressure still release all resources.
+        const std::string transition_profile = ninfer::expert_profile_selection().profile;
+        const bool seat_only_transition =
+            transition_profile.rfind("adaptive://", 0) == 0;
+        if (!seat_only_transition) {
             resources_.release_all(*instance_.program);
         }
         const auto idle_t2 = std::chrono::steady_clock::now();
@@ -2741,7 +2744,7 @@ public:
                          ms(idle_t0, idle_t1), ms(idle_t1, idle_t2), ms(idle_t2, idle_t3),
                          ms(idle_t3, idle_t4), ms(idle_t4, idle_t5), ms(idle_t0, idle_t5),
                          tokens, ninfer::expert_profile_selection().profile.c_str(),
-                         prompt_warm_transition ? "preserved" : "released");
+                         seat_only_transition ? "preserved" : "released");
             std::fflush(stderr);
         }
         std::fprintf(stderr,

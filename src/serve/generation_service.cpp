@@ -1216,6 +1216,37 @@ bool GenerationService::attach_checkpoint_cache() {
     }
   }
 
+    // L2: auto PLE sidecar is enabled only for a reachable auto-policy service. Explicit
+    // TIER_PLE=0 has basis=env and is never overridden; recipe/env PLE already on stays as is.
+    // This happens after the bounded probe and before backend configure (which reads TIER_PLE).
+    {
+        auto state = ninfer::lmcache_policy_state_get();
+        if (state.policy == "auto" && state.tier_ple_basis == "unset" &&
+            !state.tier_ple_requested) {
+#ifdef _WIN32
+            const int set = _putenv_s("NINFER_TIER_PLE", "1");
+#else
+            const int set = setenv("NINFER_TIER_PLE", "1", 1);
+#endif
+            if (set == 0) {
+                state.tier_ple_requested = true;
+                state.tier_ple_effective = "on";
+                state.tier_ple_basis = "auto-lmcache";
+                const char* loop_adapter = std::getenv("NINFER_LOOP_ADAPTER");
+                const bool loop_configured =
+                    loop_adapter != nullptr && *loop_adapter != '\0';
+                state.t2_supported = loop_configured;
+                state.t2_support = loop_configured ? "loop_adapter_ple_ready"
+                                                   : "requires_loop_adapter";
+                ninfer::lmcache_policy_state_update(state);
+                std::fprintf(stderr,
+                             "[lmcache] auto PLE sidecar enabled after reachable probe (%s)\n",
+                             state.endpoint.c_str());
+                std::fflush(stderr);
+            }
+        }
+    }
+
     const ninfer::CacheGeometry geometry = cache_geometry();
     int connections = 4;
     if (const char* value = std::getenv("NINFER_LMCACHE_CONNECTIONS")) {
@@ -1260,8 +1291,22 @@ bool GenerationService::attach_checkpoint_cache() {
   std::fprintf(stderr, "[lmcache] could not attach (%s); the cache stays off\n",
   first_error.c_str());
   checkpoint_cache_.reset();
-  {
+    {
     auto state = ninfer::lmcache_policy_state_get();
+    if (state.tier_ple_basis == "auto-lmcache") {
+        // Configure failed after a reachable probe: restore local PLE-off semantics instead
+        // of leaving the auto-enabled sidecar active on a local fallback path.
+#ifdef _WIN32
+        (void)_putenv_s("NINFER_TIER_PLE", "");
+#else
+        (void)unsetenv("NINFER_TIER_PLE");
+#endif
+        state.tier_ple_requested = false;
+        state.tier_ple_effective = "off";
+        state.tier_ple_basis = "unset";
+        state.t2_supported = false;
+        state.t2_support = "requires_ple_sidecar";
+    }
     state.available = false;
     state.attached = false;
     state.mode = "local";
@@ -1885,19 +1930,10 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
             ple_basis = "env";
         } else if (ple_on && ninfer::controller_recipe_enabled()) {
             ple_basis = "recipe";
-        } else if (!ple_on && state.compiled && state.policy != "off") {
-            #ifdef _WIN32
-            const int set = _putenv_s("NINFER_TIER_PLE", "1");
-            #else
-            const int set = setenv("NINFER_TIER_PLE", "1", 1);
-            #endif
-            if (set == 0) {
-                ple_on = true;
-                ple_basis = "auto-lmcache";
-            } else {
-                ple_basis = "unset";
-            }
         } else {
+            // Auto PLE for Qwen4Exp is decided only after the bounded service probe/attach
+            // succeeds (see attach_checkpoint_cache), never in the constructor. An absent or
+            // unreachable service must keep the local PLE-off behavior unchanged.
             ple_basis = ple_on ? "env" : "unset";
         }
         state.tier_ple_requested = ple_on;
