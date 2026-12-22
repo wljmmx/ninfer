@@ -67,6 +67,28 @@ std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks);
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks);
 using Clock = std::chrono::steady_clock;
 
+// task-57 P0 / task-60: an MTP model adds one draft block (3 expert banks) after the text stack,
+// while the shipped profile was dumped for the text layers only. Reuse the same last-complete-layer
+// same-role rule for both startup static seats and a vision-triggered static-seat replan.
+bool extend_profile_rows_for_mtp(std::vector<float>& rows, std::uint32_t experts,
+                                 std::size_t banks) {
+    if (experts == 0 || rows.empty() || rows.size() % experts != 0) { return false; }
+    const std::size_t profile_banks = rows.size() / experts;
+    if (!(profile_banks > 0 && profile_banks < banks && profile_banks % 3 == 0 &&
+          profile_banks + 3 == banks)) {
+        return false;
+    }
+    const std::size_t last_layer = profile_banks / 3 - 1;
+    std::vector<float> extended(banks * experts);
+    std::copy_n(rows.data(), profile_banks * experts, extended.data());
+    for (std::size_t b = profile_banks; b < banks; ++b) {
+        const std::size_t source_row = last_layer * 3 + (b % 3);
+        std::copy_n(rows.data() + source_row * experts, experts, extended.data() + b * experts);
+    }
+    rows.swap(extended);
+    return true;
+}
+
 // port (sm_89): a sentinel that asks the engine to size the expert pool from free device memory.
 constexpr std::size_t kExpertCacheAuto = std::numeric_limits<std::size_t>::max();
 
@@ -1671,17 +1693,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 // missing final block, copying the last complete layer's same-role rows: which
                 // experts are hot for the draft block is uncalibrated, but the partition itself
                 // only needs a valid ranking per bank.
-                if (profile_banks > 0 && profile_banks < descs.size() && experts != 0 &&
-                    profile_banks % 3 == 0 && profile_banks + 3 == descs.size()) {
-                    const std::size_t last_layer = profile_banks / 3 - 1;
-                    std::vector<float> extended(descs.size() * experts);
-                    std::copy_n(rows.data(), profile_banks * experts, extended.data());
-                    for (std::size_t b = profile_banks; b < descs.size(); ++b) {
-                        const std::size_t source_row = last_layer * 3 + (b % 3);
-                        std::copy_n(rows.data() + source_row * experts, experts,
-                                    extended.data() + b * experts);
-                    }
-                    rows.swap(extended);
+                if (extend_profile_rows_for_mtp(rows, experts, descs.size())) {
                     std::fprintf(stderr,
                                  "[host] static seat plan: profile %s has %zu banks, need %zu; "
                                  "extending the missing banks from the last complete layer's "
@@ -2882,6 +2894,14 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
             }
         }
     }
+    if (rows.size() != static_cast<std::size_t>(banks) * experts &&
+        extend_profile_rows_for_mtp(rows, experts, banks)) {
+        std::fprintf(stderr,
+                     "[vision-reclaim] extended MTP profile rows from %zu to %u banks using "
+                     "last complete layer same-role rows\n",
+                     rows.size() / experts, banks);
+        std::fflush(stderr);
+    }
     if (rows.size() != static_cast<std::size_t>(banks) * experts) {
         std::fprintf(stderr,
                      "[vision-reclaim] refused: static seat rows unavailable (%zu vs %u*%u)\n",
@@ -2924,19 +2944,19 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
             if (stream != nullptr) stream->refresh_host_static_mode();
         }
     }
-    bool graphed = false;
     if (program) {
         program->repivot_experts_for_pool_resize();
-        graphed = program->recapture_decode_graphs_for_memory();
     }
-    expert_pool_pinned = graphed;
+    // Recapture is intentionally deferred: this runs inside the request-binding path where other
+    // lanes can still be active, and prepare_graphs() resets PLE/KV/state tables that assume no
+    // request exists. The released graphs stay eager until EngineCore's real idle scheduling point.
+    expert_pool_pinned = false;
     std::fprintf(stderr,
                  "[vision-reclaim] expert pool %.1f -> %.1f MiB, static_host_seats=%s, "
-                 "graphs=%s, target=%.1f MiB\n",
+                 "graphs=eager (recapture deferred to idle), target=%.1f MiB\n",
                  static_cast<double>(before) / 1048576.0,
                  static_cast<double>(after) / 1048576.0,
                  replanned ? "replanned" : "dynamic-fallback",
-                 graphed ? "recaptured" : "eager",
                  static_cast<double>(target_bytes) / 1048576.0);
     std::fflush(stderr);
     return after;

@@ -3,6 +3,7 @@
 // Small fixed-capacity request execution for every backend.
 
 #include "core/device.h"
+#include "core/expert_cache.h"
 #include "core/expert_file.h"
 #include "core/nvtx.h"
 #include "core/controller_recipe.h"
@@ -150,7 +151,7 @@ public:
         const double min_free_mib = env_positive("NINFER_MIN_FREE_AFTER_MIB", 600.0);
         const double wddm_low_mib =
             wddm_governor_enabled_ ? wddm_low_mib_ : env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 0.0);
-        const double safety_mib = env_positive("NINFER_VISION_UPLOAD_SAFETY_MIB", 128.0);
+        const double safety_mib = env_positive("NINFER_VISION_UPLOAD_SAFETY_MIB", 256.0);
         const double desired_after_mib = std::max(min_free_mib, wddm_low_mib) + safety_mib;
         const double required_mib = need_mib + desired_after_mib;
         if (free_mib >= required_mib) {
@@ -166,6 +167,11 @@ public:
         const double step_mib = std::max(64.0, env_positive("NINFER_VISION_RECLAIM_STEP_MIB", 512.0));
         double pool_mib = static_cast<double>(instance_.expert_pool_capacity()) / 1048576.0;
         double free_now = free_mib;
+        if (instance_.expert_cache) {
+            // Drain async expert uploads before unmapping a pool the uploader may be writing into.
+            instance_.expert_cache->wait_for_progress(device.stream);
+        }
+        device.synchronize();
         for (int attempt = 0; attempt < 3 && free_now + 0.5 < required_mib; ++attempt) {
             const double deficit = required_mib - free_now;
             const double units = std::max(1.0, std::ceil(deficit / step_mib));
@@ -183,6 +189,7 @@ public:
                 throw std::runtime_error(
                     "[vision-reclaim] expert-pool reclaim refused/failed; refusing vision upload");
             }
+            vision_recapture_pending_.store(true, std::memory_order_release);
             pool_mib = static_cast<double>(after) / 1048576.0;
             if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
                 throw std::runtime_error("[vision-reclaim] cudaMemGetInfo after shrink failed");
@@ -190,7 +197,7 @@ public:
             free_now = static_cast<double>(free_bytes) / 1048576.0;
         }
         // Hard safety: vision allocation must not take the card below the configured free floor.
-        const double minimum_after_upload = std::max(min_free_mib, 64.0);
+        const double minimum_after_upload = std::max(min_free_mib, wddm_low_mib);
         if (free_now < need_mib + minimum_after_upload - 0.5) {
             throw std::runtime_error(
                 "[vision-reclaim] insufficient free VRAM after reclaim: free=" +
@@ -2734,6 +2741,30 @@ public:
         apply_pending_expert_pool_resize();
         apply_pending_kv_resize();
         apply_adaptive_hot_set_at_idle();
+        apply_pending_vision_recapture();
+    }
+
+    void apply_pending_vision_recapture() {
+        if (!vision_recapture_pending_.load(std::memory_order_acquire)) { return; }
+        try {
+            // Re-enter the normal idle pool-resize contract with the current target: this
+            // repivots and recaptures under execution+queue locks after proving outstanding==0.
+            // A target equal to the current capacity performs no size change.
+            (void)resize_expert_pool_checked(
+                instance_.expert_pool_capacity(), /*allow_graph_release=*/true,
+                /*drop_retained_context=*/false);
+            vision_recapture_pending_.store(false, std::memory_order_release);
+            std::fprintf(stderr,
+                         "[vision-reclaim] deferred graph recapture completed at idle window\n");
+            std::fflush(stderr);
+        } catch (const std::exception& error) {
+            // Busy window: keep the flag so the next idle scheduling point retries. Graphs stay
+            // released/eager until then.
+            std::fprintf(stderr,
+                         "[vision-reclaim] deferred graph recapture not idle (%s); retry later\n",
+                         error.what());
+            std::fflush(stderr);
+        }
     }
 
     // Task-11 adaptive hot set (docs section 238). Runs only from the worker's idle scheduling
@@ -4572,11 +4603,13 @@ private:
                                pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                                pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
+                               vision_recapture_pending_.load(std::memory_order_acquire) ||
                                control_pending_.load(std::memory_order_acquire) ||
                                ninfer::expert_profile_runtime_pending();
                     };
                     if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
-                        ninfer::expert_profile_runtime_pending()) {
+                        ninfer::expert_profile_runtime_pending() ||
+                        vision_recapture_pending_.load(std::memory_order_acquire)) {
                         // The idle engine still has to sample pressure and apply a parked shrink;
                         // a timed wait is the cheap wake-up. Without the governor the original
                         // untimed wait is unchanged.
@@ -4604,8 +4637,9 @@ private:
                     outstanding_ == 0 && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction() &&
                     (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
-                     pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
+                            pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
+                             vision_recapture_pending_.load(std::memory_order_acquire) ||
                              ninfer::expert_route_adaptive_enabled() ||
                              ninfer::expert_profile_runtime_pending());
             }
@@ -5277,6 +5311,10 @@ private:
     // already holds that lock (see outstanding_snapshot).
     std::atomic<std::size_t> outstanding_{0};
     std::atomic<std::uint64_t> resize_accepted_inflight_{0};
+    // Task-60: a vision-triggered pool shrink released whole-step graphs during binding; the
+    // actual recapture is deferred to the worker's real idle scheduling point (recapture resets
+    // PLE/KV/state tables that require no active request).
+    std::atomic<bool> vision_recapture_pending_{false};
     std::uint64_t next_request_id_        = 1;
     std::uint64_t next_publication_order_ = 1;
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};
