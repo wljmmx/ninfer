@@ -1,12 +1,13 @@
 # R9 VHEAD q5_g64 preflight (CPU-only) — 2026-12-22
 
 Lead task-31: R9 VHEAD q5_g64 head microprofile/algorithm preflight. CPU-only; no default, no GPU run.
-**结论：NO-GO（不建议做 GPU 实现/PoC）**。理由见第 6 节：当前 head 实测只有 0.36–0.50 ms，
+**结论：NO-GO（不建议做 GPU 实现/PoC）**。理由：当前 head 实测只有 0.36–0.50 ms，
 hi4+lo1 最多省 19% 字节 → 上限仅约 C1 round 的 1%（~0.07–0.1 ms/token）；而且 q5_g64 的
-Cauchy–Schwarz 残差上界实测偏松（随机 x 下 seed 后仍有 ~15% 行候选）→ 预计净收益 ~1% 的 head，
-约等于 0 或被额外 kernel 开销吃掉。另发现 head scale 平面有 6 行非有限 fp16 值（需 gate/核实）。
-Strata VHEAD 上游只接受 GGML Q8_0/Q6_K/Q4_K/Q5_K，**q5_g64 不在其中**（`vhead_bitplane.cu:945-949`
-`if (ggml_type != Q8_0 && != Q4_K && != Q5_K && != Q6_K) return nullptr`），无法直接复用。
+Cauchy–Schwarz 残差上界实测**完全失效**（task-39 修正读取偏移后：随机 x 下 seed 后仍有
+**~85% 行候选**）→ 预计比原路径更慢。Strata VHEAD 上游只接受 GGML Q8_0/Q6_K/Q4_K/Q5_K，
+**q5_g64 不在其中**（`vhead_bitplane.cu:945-949`），无法直接复用。
+**task-39 更正：§5 的“scale 异常”是我 preflight 读取偏移的 bug（漏了 payload 的 4096 对齐），
+artifact 没有损坏；随之 task-31 的 bound 模拟数字也作废，§4/§5 已按正确偏移重写。**
 
 ## 1. Head shapes / formats（读 artifact header JSON，CPU-only）
 
@@ -18,8 +19,13 @@ Strata VHEAD 上游只接受 GGML Q8_0/Q6_K/Q4_K/Q5_K，**q5_g64 不在其中**�
 | Qwen4Exp v5_e2 | `weight/000212` | [248320, 2560] | q5_g64_fp16 | 417,177,600 |
 
 - vocab_size=248320, hidden=2048（Qwen4Exp: 2560）, tie_word_embeddings=false。
-- `text.output.weight` 的 offset（q4native）= 20409423360（相对 payload 起点；文件里还要加
-  32B 头 + JSON 长度 462264 → 206...）。读取时 `seek(32 + jlen + offset)`。
+- **payload 起点 = align_up(32 + jlen, 4096)**（artifact-container.md:125-131
+  `entry_payload_start = align_up(metadata_end, 4096)`；也 == file_size − files[0].payload_bytes）。
+  q4native: jlen=462264 → 462848（`32+jlen`=462296，差 **552**）；precision: 461543 → 462848，
+  e2: 14139360 → 14139392（已对齐）。`text.output.weight` offset（相对 payload）q4native=20409423360。
+  读取必须 `seek(payload_base + offset)`；**不能**用 `32 + jlen + offset`（task-31 就是错在这里）。
+- q4native / precision / e2 三个 head 的字节**完全相同**：sha256
+  `0e1ad35e8a27570cb9f331b828748af1d4b1da950b26643b2f19145f466b0bb6`。
 - q5_g64 几何（storage-layouts.md §3 / weight_view.cpp）：G=64，K=2048 → 32 groups/row：
   codes 32 B/group，high 8 B/group，scale 2 B/group（fp16）。
   - row = 1024 (codes) + 256 (high) + 64 (scale) = **1344 B**。
@@ -64,26 +70,45 @@ head 占 round：C1 round ~7.4 ms（c1-decode report best 7.44）→ **0.36/7.4 
 - 残差 e_r = L_r − A_r = Σ_g d_g Σ_{i∈g} l_i x_i → 由 Cauchy–Schwarz：
   |e_r| ≤ Σ_g ρ_g ||x_g||₂, ρ_g = |d_g| sqrt(#l=1 in g)。
 - 区间 [A−B, A+B] 覆盖精确 L：**CPU 模拟验证 True**（所有 finite 行，x~N(0,1)^2048）。
-- **候选数（关键）**：先把所有行的 D=A−B 取 max 得 g_lo；seed pass（argmax A 的行算精确值
-  抬高 g_lo）后，候选 = U=A+B ≥ g_lo 的行：
-  - 剔除 9 个病态行（见 §5）：pre-seed 244,745 行；**seed 后 37,048 行（14.9% of 248320）**；
-    median|A|=0.95，median B64=4.51 → C-S 上界约 4.7×典型 logit 幅度，偏松。
-  - 含病态行时（max|L| ~ 3–6e6，被 9 行的大 scale 支配）seed 后只剩 1 行候选 —— 但不代表正常分布。
-- 结论：stage1 读 0.81 份字节 + stage2 exact 读 15% 行（每行 1344 B → 0.15×1.23≈0.18 份）≈ 0.99 →
-  **净省 ~1% of head（≈0.004 ms/token）**，再加 norm/seed/scan 几个小 kernel（µs 级）后可能为负。
-- 可试的改进（都不改变结论量级）：per-64-group rho（已用，比 Strata 的 8 组更紧）→ 若改 8 组候选更多；
-  或 hi3+lo2 省更多字节/更松；或对 top-N 近似行做二次修正——都不解决 C-S ~5× 的松。
+- **task-39 修正偏移后重跑**（`.temp/moekern/task39_bound_sim.py`，正确 payload base）：
+  q∈[−15,15]（无 −16 极值），d∈[0.000865, 0.025528]，median |d|=0.0030937，全部 finite。
+- **候选数（关键，正确数据）**：3 个 x~N(0,1)^2048：max|L|=4.001/3.766/3.941，
+  median|A|=0.645/0.481/0.536，median B64=**4.489/4.546/4.587**（B 比 max|L| 还大 → 无用）；
+  pre-seed g_lo = −0.50/−1.08/−0.85 → 候选 248320（全部）；seed（argmax A 行 87154/126699/164711
+  的 exact 值 4.00/3.77/3.91）后候选 = **218,378 / 205,217 / 210,929（83–88% of 248320）**。
+  （tok2 的 argmaxL=189581 ≠ seed 164711，seed 只是抬高 g_lo；候选集仍须含真 argmax。）
+- 结论：stage1 读 0.81 份字节 + stage2 exact 读 ~85% 行（每行 1344 B → 0.85×1.23≈1.05 份）≈ **1.86×**
+  → 比原路径**慢 ~86%**。即使 stage2 零开销也只有 0.81 的上限（19%），而界根本剪不掉。
+- 改进也不行：per-64-group rho（已用，比 Strata 8 组更紧）已是最细；hi3+lo2 省更多字节但残差更大
+  （B 更松）；C-S 对 lo1 的 ~3.5σ 松是本质。→ q5_g64 hi4+lo1 VHEAD **不可行**（NO-GO 更确定）。
 
-## 5. Preflight 发现的数据异常（NaN gate 必看）
+## 5. task-39 复核：task-31 的“scale 异常”是读取偏移 bug（假警报，artifact 无问题）
 
-读 q4native `text.output.weight` 的 scale 平面：median |d| 0.0034，99.9% ≤0.0066；但
-- **6 行有 NaN fp16 scale（共 8 个 group）**：行 1,2,4,6,7,8（组 (1,28),(2,14),(4,0),(4,18),(4,26),(6,25),(7,15),(8,13)），
-- **行 0..8 有超大 scale（最多 4.2e4；>0.1 的 163 个值全在这 9 行）**。
-随机 x 时这 9 行的 logits 达 1e6 量级（干净行 max|L|≈7），完全支配 argmax；NaN 行使 L=NaN。
-→ 任何一个“exact argmax”替换都必须正式处理非有限与非 normal 数据（fallback 或 reproduce 采样器语义）。
-也提示这 9 行可能是特殊 token 行或 artifact 数据问题，值得单独核实（不在本 preflight 范围）。
-（precision artifact 同位置 scale 读出来 NaN 比例 2.7% —— 怀疑 precision 的 offset 语义不同未对齐，
-未继续；shape/format 只从 metadata 核对。）
+- 根因：我读 head 时 `seek(32 + jlen + offset)`，漏了 artifact-container.md 的
+  `entry_payload_start = align_up(32 + jlen, 4096)`（`[metadata_end, entry_payload_start)` 是
+  4096 对齐区，writer 写零）。q4native: 462296 → 462848，早 **552 B**。
+- 因此“scale 平面”实际从 scale 起点前 552 B = **276 个 fp16 = 8.625 行** 开始读：
+  前 276 个“scale”其实是 high 平面尾部（随机字节 → 出现 NaN/巨大 fp16 值）→ 恰好落在
+  行 0..8（最后一行只到 20/32 个 group）。原报的 8 个 NaN 下标 r*32+g = 60,78,128,146,154,217,239,269
+  全部 < 276 ✓；>0.1 的 163 个值也全在行 0..8 ✓ —— 完全由这个边界解释，不是数据问题。
+- **正确 base 读（`task39_recheck_scales.py`）**：
+  - q4native / precision / e2：scale **NaN=0, Inf=0, 负=0**；median 0.00309372，q99 0.005329，
+    q999 0.006638，**max 0.025528**；行 0..8 的 rowmax 0.00536–0.00899（与其它行一致）。
+  - 三个 artifact 的 head 字节完全相同（sha256 0e1ad35e…，见 §1）。
+  - model 的现有输出（24-id golden / PPL / 4k64）正常，也与“无异常行”一致。
+- 语义/转换核对（排除“特殊 token 占位/转换特例”）：tokenizer.json（resource 在 part-0001 里；
+  `entry_payload_bytes` 之后是续卷：`seek(4096 + (off − entry_payload_bytes))`）的 vocab 里
+  **ids 0..8 = `! " # $ % & ' ( )`**（普通标点），**special/added tokens 从 248044 起**
+  （`<|endoftext|>` 248044 …）—— ids 1,2,4,6,7,8 没有任何特殊性。q5_g64 编码
+  `tools/qwen4exp/convert_gguf_to_ninfer.py:1664 quantize_q5_row_split`：`scale=absmax/15`
+  （正 fp16，「scale>0 否则 1」）→ 本 head d∈[0.000865,0.025528] ⇔ 组内 absmax 0.013–0.383，
+  与常规 q5 一致，无 special-token 分支；三个 artifact 的 head 字节相同（同一 head 复用）。
+  故无异常（之前“special-token placeholder / 转换 bug / 损坏”三假设均被否定）。
+- 结论：**不是 special-token placeholder、不是转换 bug、不是 artifact 损坏**。artifact 无需任何动作。
+  推荐动作：(1) 已在本文件更正 §1/§4/§5 与 task-31 的 bound 数字（task-31 的 7–9 候选/37,048 等
+  来自错位字节，已作废；§4 为正确重跑结果，NO-GO 结论不变且更强）；(2) 使用 `.ninfer` 的读取方
+  一律用 `align_up(32+jlen,4096)`（或 file_size − files[0].payload_bytes）核 payload 起点；
+  (3) 无需改 artifact/默认。
 
 ## 6. 如果要做的 PoC 设计（留作参考，不建议现在做）
 
@@ -100,7 +125,7 @@ head 占 round：C1 round ~7.4 ms（c1-decode report best 7.44）→ **0.36/7.4 
 - Stage2：对候选行做 exact dot → **必须与现 q5 投影的 fp32 结果一致，再按参考的 bf16 舍入**
   （logits 张量是 BF16！采样器比较的是 bf16 值）；用 (value, −row) 取最大；tie → 低 id。
   → 注意候选门限要给 bf16 舍入留 margin（半 ulp ≈ 2^-9 相对）。
-- 回退：x 非有限 / 出现非有限 bound（如那 6 行）/ T>16 / 非 greedy / penalty or mask / 候选数>cap
+- 回退：x 非有限 / 出现非有限 bound（数值溢出时）/ T>16 / 非 greedy / penalty or mask / 候选数>cap
   （例如 x=0 → 全部 248,320 行候选）→ 返回 false 走原路径。
 
 ### 精确 argmax / tie / NaN gate（验收）
@@ -108,7 +133,7 @@ head 占 round：C1 round ~7.4 ms（c1-decode report best 7.44）→ **0.36/7.4 
    24-id / 4k64 / PPL golden 逐位不变（若仅换 greedy 选择路径）；non-greedy 完全不碰。
 2. **tie**：构造重复行/全零 x：必须回最低 id（或 fallback 时同参考）；验证 bf16 舍入后的 tie 语义
    （两个 fp32 dot 只差 < 半 ulp → bf16 相等 → 低 id 胜）。
-3. **NaN/Inf**：x 含 NaN/Inf；行内非有限 scale（本机 head 有 6 行）；极端溢出 → 必须与参考一致
+3. **NaN/Inf**：x 含 NaN/Inf；极端溢出 → 必须与参考一致
    （或 fallback 到参考后一致），不得 crash/静默错；同时记录 traps（`sampling.cuh` 在 mask 模式下
    对非有限会 trap）。
 4. **性能**：C1/C8 head microprofile 实测，需显著 > 上界 19% 字节节省（否则按 R9 停规则停：head<0.5ms
@@ -117,8 +142,9 @@ head 占 round：C1 round ~7.4 ms（c1-decode report best 7.44）→ **0.36/7.4 
 ## 7. 复现 / 文件
 - `.temp/moekern/task31_artifact_head.py`、`task31_objects*.py`、`task31_allheads.py`（artifact metadata 解析）
 - `.temp/moekern/task31_head_trace.py`、`task31_q5names.py`（nsys sqlite 里取 head kernel 时间/grid/模板）
-- `.temp/moekern/task31_bound_sim.py`（hi4+lo1 bound + 候选数，含病态行）、`task31_bound_sim2.py`（剔 0..8 行）
-  - `task31_bound_sim.out` 输出：随机 x 3 组 + x=0；`bound-includes-exact=True`；seed 后 cand=7。
-  - 说明：`task31_bound_sim2.py` 的 `excl0-8` 行是剔除病态行后的候选数 = 37,048（15%）。
-- 读 head 的 payload 偏移要加 `32 + jlen`（jlen=462264 for q4native）。
+- `.temp/moekern/task39_bound_sim.py`（**正确偏移**的 hi4+lo1 bound 重跑；结果见 §4）
+- `.temp/moekern/task39_recheck_scales.py`（三变体 scale 复核 + 偏移断言）、`task39_hashes.py`（head sha256）
+- `.temp/moekern/task31_bound_sim*.py` 是**错位读取**的旧脚本（数字作废，保留只作取证）。
+- 读 head 的 payload 起点：`align_up(32 + jlen, 4096)`（= file_size − files[0].payload_bytes）——
+  不是 `32 + jlen`（q4native 差 552 B）。
 - 本轮无 GPU、无源码改动、无默认改动。
