@@ -3071,6 +3071,20 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const bool force_resident = resident_switch != nullptr && resident_switch[0] != '0';
     const bool resident = force_resident || !streaming || moe.stream->fully_resident() ||
                           moe.stream->host_leg_decode(columns);
+    if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
+        static std::atomic<int> entry_logs{0};
+        if (entry_logs.fetch_add(1) < 16) {
+            std::fprintf(stderr,
+                         "[split-entry] columns=%d bank=%u streaming=%d fully_res=%d host_leg=%d "
+                         "resident=%d adaptive_enabled=%d\n",
+                         columns, moe.stream ? moe.stream->bank_index() : 0U, streaming ? 1 : 0,
+                         moe.stream && moe.stream->fully_resident() ? 1 : 0,
+                         moe.stream && moe.stream->host_leg_decode(columns) ? 1 : 0,
+                         resident ? 1 : 0,
+                         ninfer::expert_route_adaptive_enabled() ? 1 : 0);
+            std::fflush(stderr);
+        }
+    }
     // P4.2c: the permanent-partition resident form (host_leg_decode) is the form the seat-preserve
     // recipe runs on decode. Its routed_swiglu call is a fixed device sequence for a fixed set of
     // buffer addresses, so it can ride the same per-bank LayerGraphs cache the split/fused forms
@@ -4384,9 +4398,17 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
 }
 
 void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& residual,
-                  WorkspaceArena& workspace, DeviceExecutionView execution,
-                  const Tensor* predictor_input, const RoutedMoeParameters* predict_next) {
-    const bool layer_timing = std::getenv("NINFER_SPLIT_TIMING") != nullptr;
+  WorkspaceArena& workspace, DeviceExecutionView execution,
+  const Tensor* predictor_input, const RoutedMoeParameters* predict_next) {
+  if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
+    static std::atomic<int> streamed_logs{0};
+    if (streamed_logs.fetch_add(1) < 16) {
+      std::fprintf(stderr, "[streamed-ffn] columns=%d adaptive_enabled=%d\n", hidden.ne[1],
+                   ninfer::expert_route_adaptive_enabled() ? 1 : 0);
+      std::fflush(stderr);
+    }
+  }
+  const bool layer_timing = std::getenv("NINFER_SPLIT_TIMING") != nullptr;
     // port (sm_89): the 19.4 GiB pool latches cudaErrorInvalidValue somewhere before this layer's
     // routing launch, and the routing check is only the first one that asks. This asks earlier: on
     // the FFN's own entry, before anything in it is queued. Off unless NINFER_DEBUG_LATCH is set.
@@ -5591,6 +5613,15 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         // port (sm_89): the gate/up/down form first. It carries `stream` too when the banks are not
         // resident, but its layer is not the fused one streamed_ffn() runs: three pool runs, a
         // separate routing call and the shared expert as its own projection pair.
+        if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
+            static std::atomic<int> dispatch_logs{0};
+            if (dispatch_logs.fetch_add(1) < 16) {
+                std::fprintf(stderr, "[ffn-dispatch] split=%d stream=%d columns=%d bank=%u\n",
+                             moe->split ? 1 : 0, moe->stream ? 1 : 0, columns,
+                             moe->stream ? moe->stream->bank_index() : 0U);
+                std::fflush(stderr);
+            }
+        }
         if (moe->split) {
             split_moe_ffn(hidden, *moe, residual, workspace, execution, predict_next, loop_pass,
                           loop_layer);

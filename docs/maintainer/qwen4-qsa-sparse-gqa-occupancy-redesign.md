@@ -11553,6 +11553,13 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
   - e2v5 debug `mx_task18_e2v5_4k_dbg`（debug build D93DA682；`NINFER_ROUTE_ADAPTIVE_DEBUG=1`）：result ok guard min_free33258.7 elapsed72.1s；err **没有任何 `[route-adaptive]` debug行** → split_moe_ffn的hook块（移到fetch后+enabled+columns<=8）**根本未到达**（不是fetch空）；route仍0。可能Q4X decode走另一条执行路径（`streamed_ffn`/另一layout/columns>8）或graph/分支跳过；需在split_moe_ffn入口/其他decode分支加debug定位，CPU-only。
 - **未验证**：q4native env_lock修复未在GPU测试（409路径仍需GPU验证）；Q4X learning仍0；token已交stability-ttft（LMCache），我们不启动GPU直到重新GRANT。commit记录见git log（b8b9ebbfc + 本轮ffn/docs提交）。不宣称task18 learning修复成功。
 
+## 276. 2026-12-22 11:4x controller-wire：CPU-only补充Q4X路径debug — split_moe_ffn入口/ffn dispatch/streamed_ffn入口日志（debug build E8479A82）；等stability释放后GRANT一次4k debug run定位
+- 15c965ac1后 e2v5 4k debug run err中**无 `[route-adaptive]`**，说明 split_moe_ffn 的 `if(!fully_resident)` 分支hook未到达；为区分是 `fully_resident()` true（resident分支）/ `streamed_ffn`（moe->split false）/ 其它，对 `ffn.cpp` 加env `NINFER_ROUTE_ADAPTIVE_DEBUG`下日志（默认无行为）：
+  - `ffn` dispatch入口：`[ffn-dispatch] split=%d stream=%d columns=%d bank=%u`
+  - `split_moe_ffn`入口（resident决策后）：`[split-entry] columns/%u bank/streaming/fully_res/host_leg/resident/adaptive_enabled`
+  - `streamed_ffn`入口：`[streamed-ffn] columns=%d adaptive_enabled=%d`
+- CPU compile：首次因并发cl ffn.obj Permission denied失败，等15s重试链接成功；serve **11:40:48** sha **E8479A82359571D51203E729F097FB79DD3C227377A04DE042B5455E7AE98C66**（含debug instrumentation；未GPU）。**stability-ttft持有GPU token，未启动任何ninfer**；等lead重新GRANT后只跑一次e2v5 4k C1 debug（guard12/16），看日志是resident分支还是streamed_ffn，再确定补计数位置。已CPU询问flashnext-perf路径洞察。q4native env_lock修复仍待GPU验证。未宣称学习修复。
+
 ## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
 
 结论：RowReader 的持久行缓存（`src/models/common/text_arch/ple/row_reader.cpp`）默认就是审计说的
