@@ -14,6 +14,12 @@ ninfer_add_test(ninfer_ple_disk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ple_disk.cpp"
   LIBRARIES ninfer_ple ninfer::json)
 
+# NINFER_PLE_ROW_LRU=1: the PLE row cache's 8-way true-LRU eviction order versus the historical
+# 4-way round-robin, plus the small-budget fallback and cached-vs-miss decoded words.
+ninfer_add_test(ninfer_qwen3_8_flash_ple_row_lru_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ple_row_lru.cpp"
+  LIBRARIES ninfer_ple ninfer::json)
+
 # port (sm_89): the q4_g64 table encoding the shipped artifact declares. The host row decoder is
 # checked word for word against the shipped q4 kernel (a one-hot linear) and against the artifact
 # codecs' independent logical decoder, then end to end through the disk table's two-row planes.

@@ -11542,3 +11542,74 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 - **q4native hot_set 409/env_locked根因**：`apply_family_decode_defaults`被调用两次；第一遍将默认`NINFER_EXPERT_PROFILE_ADAPTIVE=1`通过`set_env_default`写入进程env，第二遍 `adaptive_env_explicit=getenv()!=nullptr` 把它误当operator显式锁→`env_locked=true, env_lock_reason=NINFER_EXPERT_PROFILE_ADAPTIVE`，所有POST409。**这是默认实现bug，不是预期operator lock**；正常未显式设置env时API应可用。
 - **修复**：per-expert/普通selection均不再set env default；`selection.adaptive`直接由 `adaptive_env_explicit ? env值!=0 : (未显式named/policy off且hot_set_variant)` 决定。显式operator `NINFER_EXPERT_PROFILE_ADAPTIVE=0/1`仍锁并产生409环境锁；显式PROFILE/POLICY off仍锁。移除env污染后第二次defaults保持env_locked=false，API adaptive/relearn等应可应用。
 - **compile CPU-only**：`build_q4x_counts.log` rc0，serve **11:22:14** sha **979AE48F507A022E371AFB3C7655CBB6A9E7A89A0968B8B91EAEE73864D76AD3**；未GPU重测（当前GPU token归decode262 PLE A/B）。待token GRANT后验证：Q4X 4k C1 6请求route_samples>0→phase learning/profiled/dynamic-resident switches/gen；q4native maxctx8192 hot_set POST HTTP200（不再409）、显式env lock仍409；回归q4 e2 learning与六件API/gates。未宣称修复已验证通过。
+
+## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
+
+结论：RowReader 的持久行缓存（`src/models/common/text_arch/ple/row_reader.cpp`）默认就是审计说的
+4-way round-robin。新增 `NINFER_PLE_ROW_LRU=1`（严格只认 "1"；未设/其它值=原路径）把缓存换成
+**8-way set-assoc 真 LRU**（Strata `engine/src/ngram/ple_reader.cpp` RowCache 的 packed nibble 顺序：
+`uint32 order=0x76543210`，nibble0=MRU/nibble7=LRU，hit 时 touch，insert 取 LRU 端）；只改淘汰次序/容量，
+缓存的 raw encoded bytes 与 key（global row id）完全不变 → 行为 bit-exact（同 row 解出的 BF16 words
+与 miss 读一致；24-id/PPL 都 golden，长 prompt 两臂 generated ids 也相同）。默认未改：默认臂 24-id/PPL
+golden + 原 RR 轨迹。长文（150k/300k chars）实测 hit-rate 有正收益但很小（+486 / +2,149 hits，
++0.145 / +0.32pp）：64 MiB 下新 layout 的 set 更大，命中率主要由 working set 决定。**保持 env opt-in**，
+未接默认、未进 recipe。
+
+### (1) 实现（row_reader.cpp；只此文件 + 测试 + 本文档）
+
+- `CacheEntry` 140 B（row 4 + kPleMaxRowBytes 136）；`CacheSet`(4-way)+`next` = 564 → align128 **640**；
+  新 `CacheSet8`：8×140+4=1124 → align128 **1152**。三处 `static_assert` 卡住尺寸。
+- 同 `cache_bytes`（默认 64 MiB）容量：旧 64MiB/640=104,857 sets×4=**419,428** rows；新
+  64MiB/1152=58,254 sets×8=**466,032** rows（**+11.1%** rows；不是同容量）。
+- 构造：`NINFER_PLE_ROW_LRU=1` 且 `cache_bytes/sizeof(CacheSet8) != 0` → `cache8`；否则旧 `cache`
+  （含 `cache_bytes∈[640,1152)` 的 fallback：旧行为分配 1 个 4-way set，不能因为开 env 变成 throw；
+  `cache_bytes==0` 仍禁用）。`memory_bytes()` 计入 `cache8`。
+- `cached(row)` 改 non-const（cache8 分支 hit 时 touch）；`cache_row` 命中已存在则 touch 返回，否则
+  取 nibble7 victim 插入；旧 `cache` 分支逐字不变。环境变量在构造时读。
+- 新增单测 `tests/models/qwen3_8_flash/test_ple_row_lru.cpp`（ninfer_ple_disk 同款 32-row 磁盘 fixture，
+  同步驱动 RowReader）：8-way LRU 命中提升/淘汰顺序、默认 4-way RR 的 `next++` 淘汰、小预算 fallback、
+  cache_bytes=0、hit 与 cold-miss 解出的 words 相同；`tests/models/qwen3_8_flash/tests.cmake` 注册
+  `ninfer_qwen3_8_flash_ple_row_lru_test`。本地通过（exit 0）。
+- 未改 expert_stream/host_expert_residency、QSA、MoE、prepare 服务、任何默认行为。
+
+### (2) 门禁（snapshot exes，bench_mutex 外层 + bench_guard 内层 min-free12000/start16000）
+
+- 24-id（`ninfer.exe`，清空 NINFER_* env）：默认臂与 `NINFER_PLE_ROW_LRU=1` 臂都
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  = golden。
+- PPL（`ninfer-perplexity.exe`，context512/stride256/fp8）：两臂 `custom 1441 0.161607 1.175399`、
+  `overall 1441 0.161607 1.175399` = golden。
+- 长 prompt 两臂 generated ids 都是 `760 1156`（150k chars / max_context65536、300k chars /
+  max_context131072 rk4v4），也是行为不变的旁证。
+- 所有 guard run rc=0、min_free 46.8-48.5 GiB，无 kill。
+
+### (3) PLE hit-rate（`[ple-t]` 的 rows/hits/shared 累计；hit_rate=hits/(rows−shared)）
+
+| workload | arm | windows | rows | hits | shared | misses | hit_rate |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 24-id 400-char prompt | default | 30 | 4944 | 72 | 624 | 4248 | 1.67% |
+| 24-id 400-char prompt | LRU | 30 | 4944 | 72 | 624 | 4248 | 1.67% |
+| PPL 1441 tok (5 windows) | default | 5 | 40880 | 7616 | 31208 | 2056 | 78.74% |
+| PPL 1441 tok | LRU | 5 | 40880 | 7616 | 31208 | 2056 | 78.74% |
+| 150k-char prompt (~45k tok) | default | 23 | 716,944 | 237,350 | 379,878 | 99,716 | 70.416% |
+| 150k-char prompt | LRU | 23 | 716,944 | 237,836 | 379,878 | 99,230 | 70.561%（+486 hits, +0.145pp） |
+| 300k-char prompt (~90k tok) | default | 34 | 1,431,744 | 538,696 | 757,639 | 135,409 | 79.913% |
+| 300k-char prompt | LRU | 34 | 1,431,744 | 540,845 | 757,639 | 133,260 | 80.232%（+2,149 hits, +0.32pp） |
+
+解读：24-id/PPL 的 working set 少于 419k 行，两 layout 都不淘汰 → 命中数完全相同；只有长 prompt 超过
+约 419k 行后 LRU 才多命中（150k: 38% of rows 是共享；300k 更明显）。收益小于 0.5%，**不动默认**；
+是否在 recipe 里启用由 lead 定。无其它 kernel/GPU 改动。
+
+### (4) 复现 / 文件
+
+- 单测：`build-win\tests\ninfer_qwen3_8_flash_ple_row_lru_test.exe`（exit 0）。
+- gates：`python .temp\qsa_stream\bench_mutex.py python .temp\qsa_stream\bench_guard.py
+  --min-free-mb 12000 --start-min-free-mb 16000 --poll-ms 500 --log .temp\decode262\task24\guard_24_lru.json
+  -- python .temp\decode262\task24\gates24.py --gate 24 --arm lru [--timing]`（ppl 同）。日志
+  `.temp/decode262/task24/gate_24_{default,lru}[_timing].log`、`gate_ppl_*.log`。
+- hit-rate：`... -- python .temp\decode262\task24\hits24.py --arm lru --chars 300000 --max-context
+  131072 --kv-dtype rk4v4` → `hits_{default,lru}_{150000,300000}.log`。
+- snapshot exes 在 `.temp/decode262/task24/`（ninfer.exe/ninfer-serve.exe/ninfer-perplexity.exe）。
+
+本轮 commit 只含 `src/models/common/text_arch/ple/row_reader.cpp`、`tests/models/qwen3_8_flash/test_ple_row_lru.cpp`、
+`tests/models/qwen3_8_flash/tests.cmake` 与本文档 §275。

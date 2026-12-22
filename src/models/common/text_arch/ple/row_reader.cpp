@@ -50,6 +50,21 @@ std::uint32_t capacity(std::uint64_t value) {
     return static_cast<std::uint32_t>(value);
 }
 
+// NINFER_PLE_ROW_LRU=1 (default off; anything else keeps the historical path): replace the 4-way
+// round-robin row cache with an 8-way set-associative true-LRU cache - Strata's PleReader
+// RowCache shape (engine/src/ngram/ple_reader.cpp). The cache stores the same raw encoded row
+// bytes under the same global row ids; only which entry a set evicts changes, so every decoded
+// row and every downstream value stays byte-identical. The budget (`cache_bytes`) is unchanged:
+// a CacheSet8 is 8 * 140 + 4 = 1124 payload bytes, aligned to 128 -> 1152 (the 4-way set is
+// 4 * 140 + 4 = 564 -> 640), so the same budget holds ~11.1% more rows at 8 ways (those extra
+// rows are the only observable difference besides the eviction order). A budget too small for
+// even one 8-way set (cache_bytes in [640, 1152)) falls back to the 4-way cache instead of
+// failing the reader.
+bool row_cache_lru_enabled() {
+    const char* value = std::getenv("NINFER_PLE_ROW_LRU");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
 // Fixed index into separately owned records. Backshift deletion avoids accumulating tombstones.
 class Index {
 public:
@@ -103,6 +118,30 @@ struct alignas(128) CacheSet {
     std::uint32_t next = 0;
 };
 
+// Eight ways per set, true LRU replacement inside a set (Strata's RowCache): the recency order is
+// packed in eight 4-bit nibbles, nibble 0 = MRU and nibble 7 = LRU, initialised to 0x76543210 so
+// empty ways are filled from the LRU end of the order first.
+struct alignas(128) CacheSet8 {
+    std::array<CacheEntry, 8> ways;
+    std::uint32_t order = 0x76543210u;
+};
+
+static_assert(sizeof(CacheEntry) == 140, "CacheEntry is the row id plus one encoded row");
+static_assert(sizeof(CacheSet) == 640, "4-way set with 128-byte alignment");
+static_assert(sizeof(CacheSet8) == 1152, "8-way set with 128-byte alignment");
+
+void cache_touch(CacheSet8& set, std::uint32_t way) noexcept {
+    const std::uint32_t order = set.order;
+    if ((order & 0xFu) == way) return;
+    for (std::uint32_t pos = 1; pos < static_cast<std::uint32_t>(set.ways.size()); ++pos) {
+        if (((order >> (pos * 4)) & 0xFu) != way) continue;
+        const std::uint32_t low  = (1u << (pos * 4)) - 1u;
+        const std::uint32_t high = pos == 7 ? 0u : (~0u << ((pos + 1) * 4));
+        set.order                = (order & high) | ((order & low) << 4) | way;
+        return;
+    }
+}
+
 } // namespace
 
 struct RowReader::Impl {
@@ -153,6 +192,7 @@ struct RowReader::Impl {
     std::array<std::uint32_t, 2> queue_head{none, none}, queue_tail{none, none};
     Index row_index, page_index;
     std::vector<CacheSet> cache;
+    std::vector<CacheSet8> cache8;
     std::vector<artifact::ReadSegment> segments;
     AlignedSlab slab;
     std::vector<std::span<std::byte>> buffers;
@@ -197,12 +237,22 @@ struct RowReader::Impl {
           owners(count), targets(capacity(std::uint64_t(count) * per_owner)), rows(targets.size()),
           fragments(capacity(rows.size() * part_capacity)), pages(fragments.size()),
           inflight(depth, none), ready_rows(rows.size()), row_index(rows.size()),
-          page_index(pages.size()), cache(cache_bytes / sizeof(CacheSet)),
-          segments(table.max_row_segments()),
+          page_index(pages.size()), segments(table.max_row_segments()),
           // One extra read of staging: the queue reserves its last slot for keep-alive reads.
           slab(std::size_t(depth) * read_bytes + read_bytes, read_bytes),
           completions(std::size_t(depth) + 1) {
-        if (!depth || depth > 65535 || !table.file_count() || (cache_bytes && cache.empty()))
+        if (cache_bytes) {
+            const auto sets8 = cache_bytes / sizeof(CacheSet8);
+            if (row_cache_lru_enabled() && sets8 != 0) {
+                cache8.assign(sets8, CacheSet8{});
+            } else {
+                // The historical 4-way cache: also the fallback for a budget smaller than one
+                // 8-way set, which used to allocate a set and must keep doing so.
+                cache.assign(cache_bytes / sizeof(CacheSet), CacheSet{});
+            }
+        }
+        if (!depth || depth > 65535 || !table.file_count() ||
+            (cache_bytes && cache.empty() && cache8.empty()))
             throw std::invalid_argument("invalid PLE row reader resources");
         // Ledger 122: the mapping prefetcher. On by default; NINFER_PLE_PREFETCH=0 keeps every page
         // on the read queue (the ledger-121 behaviour), so the two can be A/B'd on one binary.
@@ -322,7 +372,16 @@ struct RowReader::Impl {
         return false;
     }
 
-    const CacheEntry* cached(std::uint32_t row) const {
+    const CacheEntry* cached(std::uint32_t row) {
+        if (!cache8.empty()) {
+            auto& set = cache8[mix(row) % cache8.size()];
+            for (std::uint32_t way = 0; way < set.ways.size(); ++way)
+                if (set.ways[way].row == row) {
+                    cache_touch(set, way);
+                    return &set.ways[way];
+                }
+            return nullptr;
+        }
         if (cache.empty()) return nullptr;
         for (const auto& entry : cache[mix(row) % cache.size()].ways)
             if (entry.row == row) return &entry;
@@ -330,6 +389,20 @@ struct RowReader::Impl {
     }
 
     void cache_row(const Row& row) {
+        if (!cache8.empty()) {
+            auto& set = cache8[mix(row.id) % cache8.size()];
+            for (std::uint32_t way = 0; way < set.ways.size(); ++way)
+                if (set.ways[way].row == row.id) {
+                    cache_touch(set, way);
+                    return;
+                }
+            const std::uint32_t victim = (set.order >> 28) & 0xFu;
+            set.order                  = (set.order << 4) | victim;
+            auto& entry                = set.ways[victim];
+            entry.row                  = row.id;
+            entry.bytes                = row.bytes;
+            return;
+        }
         if (cache.empty()) return;
         auto& set = cache[mix(row.id) % cache.size()];
         for (auto& entry : set.ways)
@@ -822,9 +895,9 @@ std::size_t RowReader::memory_bytes() const noexcept {
            p.fragments.size() * sizeof(Impl::Fragment) +
            p.pages.size() * (sizeof(Impl::Page) + sizeof(std::uint32_t)) + p.row_index.bytes() +
            p.page_index.bytes() + p.cache.size() * sizeof(CacheSet) +
+           p.cache8.size() * sizeof(CacheSet8) +
            p.segments.size() * sizeof(artifact::ReadSegment) + p.slab.size() +
            p.buffers.size() * (sizeof(std::span<std::byte>) + sizeof(ReadCompletion));
 }
 
 } // namespace ninfer::models::text_arch::ple_detail
-
