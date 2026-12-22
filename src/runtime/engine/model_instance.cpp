@@ -3271,26 +3271,15 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         held_by_bank[b] =
             std::min<std::uint32_t>(count, expert_cache->resident_capacity(cache_bank));
     }
-    // Task44 controller auto policy (no env required): Qwen4Exp IQ3 at the short 4k bucket uses
-    // the existing dynamic-resident adapter for route-counts transitions. Evidence: task43
-    // candidate1 4k C1 static total15.577s (preload4.30s+repivot2.54s) vs dynamic11.555s
-    // (~= A0 11.55s), cache preserved, coverage1.0. Long buckets (32k/262k) keep their static
-    // host-leg path until separately A/B-proven; env is override/debug/optout only:
-    // unset=auto short-bucket policy, 0=force static (optout dynamic), nonzero=force dynamic all
-    // buckets (debug/A-B). Static host seats are disabled first so the dynamic device set cannot
-    // violate the exact static partition.
+    // Task43 candidate ① test-only override (default reverted after review): for Qwen4Exp IQ3,
+    // nonzero env forces route-counts through the existing dynamic-resident adapter instead of
+    // static-seat replan/preload/repivot. unset/0 keeps the previous safe static default. Static
+    // host seats are disabled first so the dynamic device set cannot violate the exact static
+    // partition. No variant/bucket default policy is enabled here.
     const char* iq3_dynamic_env = std::getenv("NINFER_Q4X_IQ3_DYNAMIC_LEARN");
-    const bool iq3_dynamic_env_set =
-        iq3_dynamic_env != nullptr && *iq3_dynamic_env != '\0';
-    const bool iq3_dynamic_optout =
-        iq3_dynamic_env_set && std::strcmp(iq3_dynamic_env, "0") == 0;
-    const bool iq3_dynamic_forced =
-        iq3_dynamic_env_set && !iq3_dynamic_optout;
-    const bool iq3_dynamic_auto_short =
-        selection.variant == "qwen4exp-iq3" && bucket == "4k";
     const bool iq3_dynamic_override =
-        selection.variant == "qwen4exp-iq3" &&
-        (iq3_dynamic_forced || (!iq3_dynamic_optout && iq3_dynamic_auto_short));
+        selection.variant == "qwen4exp-iq3" && iq3_dynamic_env != nullptr &&
+        *iq3_dynamic_env != '\0' && std::strcmp(iq3_dynamic_env, "0") != 0;
     if (iq3_dynamic_override && host.static_seats()) {
         host.disable_static_seats_runtime();
         for (auto* stream : expert_streams) {
