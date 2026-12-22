@@ -844,15 +844,6 @@ _Q4NATIVE_C4_TUNED_ENV = (
 _Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT = 12
 
 
-def console_auto_no_cuda_graph(model: str, max_context: int) -> bool:
-    """Only the validated q4native 1M/c8 streamed-QSA case needs auto eager.
-
-    262k C4 keeps the tuned CUDA graph (docs §184); the earlier >=131072 rule was too broad.
-    """
-    return (max_context >= 1048576 and
-            Path(model).name.lower().endswith("_q4native.ninfer"))
-
-
 def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], list[str]]:
     """Fill the tuned q4native long-context DFlash2 draft default; never cap an explicit value.
 
@@ -1320,15 +1311,9 @@ class Launcher:
                         f"controller auto-spec: long-context streamed line (q4native 128k+/"
                         f"native e2/precision); dropped speculative flags --spec {spec_value} (verify batches "
                         "multiply host expert fills; no-spec gave the stable decode)")
-            if (console_auto_no_cuda_graph(model.name, max_context) and
-                    "--no-cuda-graph" not in extra):
-                # Only the long-context streamed-QSA c8/1m validation command was measured eager;
-                # with CUDA graph the 8-lane 1m launch did not reach listening in 80 s. The
-                # q4native 262k C4 scene keeps the tuned CUDA graph (docs §184).
-                extra.append("--no-cuda-graph")
-                auto_notes.append(
-                    "controller auto-graph: q4native 1M/c8 streamed-QSA validation runs eager; "
-                    "added --no-cuda-graph (262k C4 keeps CUDA graph)")
+            # Console never auto-adds --no-cuda-graph for any context/concurrency. An explicit
+            # operator --no-cuda-graph flag is passed through unchanged; otherwise graph viability
+            # (whole-layer/step graph, fallback if unsupported) belongs to the engine/controller.
             # The launch form remembers one option set across models, so switching from the
             # precision artifact to a text-only build used to hand it --spec dflash2 and fail in
             # the engine ("missing component dflash2"). Resolve the draft/vision flags against

@@ -130,9 +130,10 @@ if optin_profile.is_file():
         mod.gpu_free_mib = lambda: 23036.0
         if saved_kv is not None:
             os.environ["NINFER_KV_AUTO_LANE_TOKENS"] = saved_kv
-# Task51: eager auto-graph only for q4native 1M/c8; 262k C4 keeps CUDA graph.
-assert mod.console_auto_no_cuda_graph(qmodel, 262144) is False
-assert mod.console_auto_no_cuda_graph(qmodel, 1048576) is True
+# Task51 correction: console never auto-adds --no-cuda-graph; only explicit pass-through.
+_source = (here / "lmcache_console.py").read_text(encoding="utf-8")
+assert "console_auto_no_cuda_graph" not in _source
+assert 'extra.append("--no-cuda-graph")' not in _source
 # Task51: DFlash2 draft default for tuned long-context scene (task50 k12 fastest at262k); explicit
 # operator values (including 13..15) are never capped.
 tuned_flag = {"NINFER_TUNED_CONSOLE_PRESET": "q4native-262k-c4"}
