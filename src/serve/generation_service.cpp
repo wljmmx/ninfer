@@ -1868,22 +1868,49 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         }
         engine_options.prefill_chunk = options_.launch.engine.prefill_chunk;
     }
-    // Refresh PLE policy observability AFTER recipe defaults: q4native/precision/q4 e2 recipe
-    // defaults set NINFER_TIER_PLE=1 here, so the earlier constructor sample was stale. L1 only
-    // observes the effective env; auto PLE/T2 policy remains L2 pending (t2_supported=false).
+    // Refresh PLE policy observability AFTER recipe defaults and apply L2 automatic PLE policy:
+    // q4native/precision/q4 e2 recipe defaults set NINFER_TIER_PLE=1 here; Qwen4Exp has no recipe
+    // and needs the PLE/two-span state sidecar for LMCache restore. When LMCache is auto/forced
+    // and the operator did not explicitly set TIER_PLE, enable the sidecar automatically
+    // (tier_ple_basis=auto-lmcache). Explicit NINFER_TIER_PLE=0 remains opt-out and is never
+    // overridden. T2 readiness is recorded only when a loop adapter is configured and PLE is on;
+    // loading the loop adapter / loop_passes=2 request semantics are unchanged.
     {
         auto state = ninfer::lmcache_policy_state_get();
         const char* ple_env = std::getenv("NINFER_TIER_PLE");
-        const bool ple_on =
+        bool ple_on =
             ple_env != nullptr && *ple_env != '\0' && std::strcmp(ple_env, "0") != 0;
+        std::string ple_basis;
+        if (lmcache_ple_env_explicit) {
+            ple_basis = "env";
+        } else if (ple_on && ninfer::controller_recipe_enabled()) {
+            ple_basis = "recipe";
+        } else if (!ple_on && state.compiled && state.policy != "off") {
+            #ifdef _WIN32
+            const int set = _putenv_s("NINFER_TIER_PLE", "1");
+            #else
+            const int set = setenv("NINFER_TIER_PLE", "1", 1);
+            #endif
+            if (set == 0) {
+                ple_on = true;
+                ple_basis = "auto-lmcache";
+            } else {
+                ple_basis = "unset";
+            }
+        } else {
+            ple_basis = ple_on ? "env" : "unset";
+        }
         state.tier_ple_requested = ple_on;
         state.tier_ple_effective = ple_on ? "on" : "off";
-        state.tier_ple_basis = lmcache_ple_env_explicit
-                                   ? "env"
-                                   : (ple_on && ninfer::controller_recipe_enabled() ? "recipe"
-                                                                                     : "unset");
-        state.t2_supported = false;
-        state.t2_support = "unknown_l2_pending";
+        state.tier_ple_basis = ple_basis;
+        const char* loop_adapter = std::getenv("NINFER_LOOP_ADAPTER");
+        const bool loop_configured =
+            loop_adapter != nullptr && *loop_adapter != '\0';
+        state.t2_supported = ple_on && loop_configured;
+        state.t2_support = state.t2_supported
+                               ? "loop_adapter_ple_ready"
+                               : (loop_configured ? "requires_ple_sidecar"
+                                                  : "requires_loop_adapter");
         ninfer::lmcache_policy_state_update(state);
     }
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));
