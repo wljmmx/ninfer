@@ -3038,6 +3038,13 @@ bool ModelInstance::apply_expert_profile_runtime_request(
     const bool static_seat_variant =
         selection.variant == "q4native" || selection.variant == "precision" ||
         selection.variant == "qwen4exp-iq3";
+    // IQ3 static seats may be unavailable at this runtime geometry (prefill-host-full reservoir
+    // cannot match startup-static): keep learning by using the dynamic-resident adapter instead
+    // of refusing the transition. q4native/precision retain the strict static refusal path.
+    const bool iq3_dynamic_fallback =
+        selection.variant == "qwen4exp-iq3" && !host.static_seats() &&
+        !host.runtime_static_seats_supported();
+    const bool use_static_seats = static_seat_variant && !iq3_dynamic_fallback;
     // Dynamic-resident adapter for e2 and Flash-Next: no permanent host seats. The device pool
     // keeps the learned top-held set per bank; the remaining experts stay dynamic/host-streamed.
     auto apply_dynamic_resident = [&](const std::vector<float>& rows,
@@ -3447,6 +3454,10 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const bool static_seat_variant =
         selection.variant == "q4native" || selection.variant == "precision" ||
         selection.variant == "qwen4exp-iq3";
+    const bool iq3_dynamic_fallback =
+        selection.variant == "qwen4exp-iq3" && !host.static_seats() &&
+        !host.runtime_static_seats_supported();
+    const bool use_static_seats = static_seat_variant && !iq3_dynamic_fallback;
     auto apply_dynamic_resident = [&](const std::vector<float>& rows,
                                       const std::vector<std::uint32_t>& held) {
         bool any = false;
@@ -3484,15 +3495,19 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         }
         if (static_seat_variant && !host.static_seats() &&
             !host.runtime_static_seats_supported()) {
+            if (selection.variant == "qwen4exp-iq3") {
+                // fall through to dynamic-resident install below
+            } else {
             ninfer::note_expert_profile_metrics(
                 "fallback_dynamic", candidate_coverage, 0.0, candidate_coverage, 0,
                 "runtime static enable refused: prefill host-full reservoir cannot match "
                 "startup-static geometry; staying dynamic");
             ninfer::expert_route_adaptive_reset();
             return false;
+            }
         }
         bool installed = false;
-        if (!static_seat_variant) {
+        if (!use_static_seats) {
             installed = apply_dynamic_resident(next, held_by_bank);
             if (installed) {
                 adaptive_profile_rows_ = std::move(next);
@@ -3563,7 +3578,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     if (candidate_coverage >= min_coverage &&
         candidate_coverage >= current_coverage + required_gain) {
         bool rebuilt = false;
-        if (static_seat_variant) {
+        if (use_static_seats) {
             rebuilt = host.plan_static_seat_lists_from_scores(next, experts);
             if (rebuilt) {
                 refresh_streams();
@@ -3579,7 +3594,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         adaptive_profile_rows_ = std::move(next);
         ninfer::expert_route_adaptive_reset();
         ninfer::note_expert_profile_runtime_seat(
-            static_seat_variant ? "adaptive://route-counts" : "adaptive://dynamic-resident",
+            use_static_seats ? "adaptive://route-counts" : "adaptive://dynamic-resident",
             total, now_ms, bucket, "profiled",
             candidate_coverage, candidate_coverage, candidate_coverage);
         std::fprintf(stderr,
