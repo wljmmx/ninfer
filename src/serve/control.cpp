@@ -3,6 +3,7 @@
 #include "serve/control.h"
 #include "core/controller_recipe.h"
 #include "core/expert_profile_policy.h"
+#include "core/lmcache_policy_state.h"
 #include "models/common/text_arch/ple/row_reader.h"
 
 #include <algorithm>
@@ -60,6 +61,20 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     using namespace ninfer;
     Json out = Json::object();
     out["hot_set"] = hot_set_json();
+    // Task-35 L0/L1: observable LMCache controller auto policy and fallback reason. Present even
+    // when the recipe gate is off; LMCache is a serving accelerator, not recipe-gated.
+    {
+        const auto lmc = ninfer::lmcache_policy_state_get();
+        out["lmcache"] = Json{
+            {"compiled", lmc.compiled}, {"policy", lmc.policy},
+            {"auto_detect", lmc.auto_detect}, {"available", lmc.available},
+            {"attached", lmc.attached}, {"endpoint", lmc.endpoint},
+            {"mode", lmc.mode}, {"selection_reason", lmc.selection_reason},
+            {"last_error", lmc.last_error}, {"fallback", lmc.fallback},
+            {"tier_ple_requested", lmc.tier_ple_requested},
+            {"tier_ple_effective", lmc.tier_ple_effective},
+            {"t2_supported", lmc.t2_supported}, {"cache_salt", lmc.cache_salt}};
+    }
     // Controller auto selection of the PLE persistent row cache layout (task-24): the automatic
     // default is the 8-way true-LRU set (bit-exact; the same budget holds +11.1% rows); the env
     // NINFER_PLE_ROW_LRU is an explicit override/opt-out only and is reflected in `selection`.

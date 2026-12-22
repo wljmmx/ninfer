@@ -3342,6 +3342,11 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             return true;
         }
     }
+    const char* state_diag_env = std::getenv("NINFER_Q4X_LEARN_DIAG");
+    const bool state_diag =
+        state_diag_env != nullptr && *state_diag_env != '\0' &&
+        std::strcmp(state_diag_env, "0") != 0;
+    const auto diag_scan0 = std::chrono::steady_clock::now();
     auto snapshot = ninfer::expert_route_adaptive_snapshot();
     std::uint32_t layers = 0;
     for (std::uint32_t layer = 0; layer < snapshot.layers; ++layer) {
@@ -3359,6 +3364,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             total += snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert];
         }
     }
+    const auto diag_scan1 = std::chrono::steady_clock::now();
     // R1-1b independent prompt-prior gate. Separate from decode route_samples/min_samples and
     // from decode coverage/fallback statistics: with real prompt prefill routes, seed/replan
     // static seats at the idle boundary for bootstrap/learning or the first precision auto-seed
@@ -3541,7 +3547,18 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         }
         return counted != 0 ? covered / static_cast<double>(counted) : 0.0;
     };
+    const auto diag_cov0 = std::chrono::steady_clock::now();
     const double candidate_coverage = coverage_of(next);
+    const auto diag_cov1 = std::chrono::steady_clock::now();
+    if (state_diag) {
+        std::fprintf(stderr,
+                     "[q4x-learn] state-machine scan_ms=%.3f coverage_ms=%.3f banks=%u "
+                     "experts=%u decode_samples=%llu\n",
+                     std::chrono::duration<double, std::milli>(diag_scan1 - diag_scan0).count(),
+                     std::chrono::duration<double, std::milli>(diag_cov1 - diag_cov0).count(),
+                     banks, experts, static_cast<unsigned long long>(total));
+        std::fflush(stderr);
+    }
     // R1 prompt-warm usage prior (Strata seed_usage_from_prefill semantics): normalized per-layer
     // prefill usage, weight 0.5, add capped at 6. Decode counts/threshold/route_samples and
     // coverage/fallback statistics above are decode-only; the prior only adjusts candidate ranking
@@ -3604,6 +3621,12 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const bool use_static_seats = static_seat_variant && !iq3_dynamic_fallback;
     auto apply_dynamic_resident = [&](const std::vector<float>& rows,
                                       const std::vector<std::uint32_t>& held) {
+        const char* diag_env = std::getenv("NINFER_Q4X_LEARN_DIAG");
+        const bool diag =
+            diag_env != nullptr && *diag_env != '\0' && std::strcmp(diag_env, "0") != 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        double top_ms = 0.0, preset_ms = 0.0, set_ms = 0.0;
+        std::uint32_t touched = 0;
         bool any = false;
         std::vector<std::uint32_t> order;
         for (std::uint32_t b = 0; b < banks; ++b) {
@@ -3612,6 +3635,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             if (keep == 0 || keep >= count) continue;
             const auto cache_bank =
                 b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+            const auto tb0 = std::chrono::steady_clock::now();
             order.resize(count);
             std::iota(order.begin(), order.end(), 0U);
             const float* row = rows.data() + static_cast<std::size_t>(b) * experts;
@@ -3619,10 +3643,26 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
                               [row](std::uint32_t a, std::uint32_t c) {
                                   return row[a] > row[c];
                               });
+            const auto tb1 = std::chrono::steady_clock::now();
             std::vector<std::uint32_t> ids(order.begin(), order.begin() + keep);
             (void)expert_cache->preset_window(cache_bank, keep);
+            const auto tb2 = std::chrono::steady_clock::now();
             (void)expert_cache->set_resident_experts(cache_bank, ids, keep);
+            const auto tb3 = std::chrono::steady_clock::now();
+            top_ms += std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+            preset_ms += std::chrono::duration<double, std::milli>(tb2 - tb1).count();
+            set_ms += std::chrono::duration<double, std::milli>(tb3 - tb2).count();
+            ++touched;
             any = true;
+        }
+        if (diag) {
+            const double total_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr,
+                         "[q4x-learn] dynamic-resident banks=%u top_ms=%.3f preset_ms=%.3f "
+                         "set_resident_ms=%.3f total_ms=%.3f\n",
+                         touched, top_ms, preset_ms, set_ms, total_ms);
+            std::fflush(stderr);
         }
         return any;
     };

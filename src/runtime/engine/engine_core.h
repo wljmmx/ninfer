@@ -2656,6 +2656,10 @@ public:
     // changes first (same seat count), then retained contexts/prefixes and whole-step graphs are
     // invalidated, the tier is repivoted and (q4native) recaptured. No live request is touched.
     void apply_adaptive_hot_set_at_idle() {
+        const char* q4x_diag_env = std::getenv("NINFER_Q4X_LEARN_DIAG");
+        const bool q4x_diag =
+            q4x_diag_env != nullptr && *q4x_diag_env != '\0' &&
+            std::strcmp(q4x_diag_env, "0") != 0;
         const bool hot_pending = ninfer::expert_profile_runtime_pending();
         if (!ninfer::expert_route_adaptive_enabled() && !hot_pending) return;
         const auto adaptive_selection = ninfer::expert_profile_selection();
@@ -2667,10 +2671,23 @@ public:
         }
         std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
-        if (!execution.try_lock_for(std::chrono::milliseconds(80))) return;
+        if (!execution.try_lock_for(std::chrono::milliseconds(80))) {
+            if (q4x_diag) {
+                std::fprintf(stderr, "[q4x-learn] idle skip: execution_mutex_trylock_timeout\n");
+                std::fflush(stderr);
+            }
+            return;
+        }
         std::unique_lock queue(queue_mutex_);
         const IdleVerdict verdict = idle_state_held();
-        if (!verdict.idle || !instance_.program) return;
+        if (!verdict.idle || !instance_.program) {
+            if (q4x_diag) {
+                std::fprintf(stderr, "[q4x-learn] idle skip: %s\n",
+                             !instance_.program ? "no_program" : "not_idle");
+                std::fflush(stderr);
+            }
+            return;
+        }
         device_.synchronize();
         const auto tokens = adaptive_prompt_tokens_.load(std::memory_order_acquire);
         const std::string bucket =
@@ -2681,8 +2698,20 @@ public:
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
+        const auto idle_t0 = std::chrono::steady_clock::now();
         const bool changed = instance_.apply_adaptive_hot_set_state_machine(bucket, now_ms);
-        if (!changed) return;
+        const auto idle_t1 = std::chrono::steady_clock::now();
+        if (!changed) {
+            if (q4x_diag) {
+                std::fprintf(stderr,
+                             "[q4x-learn] idle nochange state_machine_ms=%.3f prompt_tokens=%u "
+                             "profile=%s\n",
+                             std::chrono::duration<double, std::milli>(idle_t1 - idle_t0).count(),
+                             tokens, ninfer::expert_profile_selection().profile.c_str());
+                std::fflush(stderr);
+            }
+            return;
+        }
         // Prompt-warm changes only expert seat placement; KV/state prefix checkpoints do not
         // depend on expert seats. Preserve retained contexts for this transition so the next
         // same-prefix request can still hit its cache (otherwise R1-1b costs a full re-prefill).
@@ -2692,11 +2721,29 @@ public:
         if (!prompt_warm_transition) {
             resources_.release_all(*instance_.program);
         }
+        const auto idle_t2 = std::chrono::steady_clock::now();
         instance_.program->release_decode_graphs_for_memory();
         models::text_arch::execution::discard_layer_graph_captures();
+        const auto idle_t3 = std::chrono::steady_clock::now();
         instance_.program->repivot_experts_for_pool_resize();
+        const auto idle_t4 = std::chrono::steady_clock::now();
         const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+        const auto idle_t5 = std::chrono::steady_clock::now();
         instance_.expert_pool_pinned = graphed;
+        if (q4x_diag) {
+            const auto ms = [](auto a, auto b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            std::fprintf(stderr,
+                         "[q4x-learn] idle apply state_machine_ms=%.3f resources_ms=%.3f "
+                         "graph_ms=%.3f repivot_ms=%.3f recapture_ms=%.3f total_ms=%.3f "
+                         "prompt_tokens=%u profile=%s prefix_cache=%s\n",
+                         ms(idle_t0, idle_t1), ms(idle_t1, idle_t2), ms(idle_t2, idle_t3),
+                         ms(idle_t3, idle_t4), ms(idle_t4, idle_t5), ms(idle_t0, idle_t5),
+                         tokens, ninfer::expert_profile_selection().profile.c_str(),
+                         prompt_warm_transition ? "preserved" : "released");
+            std::fflush(stderr);
+        }
         std::fprintf(stderr,
                      "[hot-set] idle state transition applied: prompt_tokens=%u bucket=%s "
                      "phase=%s profile=%s graphs=%s prefix_cache=%s\n",

@@ -5,6 +5,7 @@
 #include "runtime/engine/model_instance.h"
 #include "core/controller_recipe.h"
 #include "core/expert_route_adaptive.h"
+#include "core/lmcache_policy_state.h"
 #include "serve/translate.h"
 #include "serve/request_validation.h"
 #include "ops/loop/loop_adapter.hpp"
@@ -1160,12 +1161,33 @@ void GenerationService::stop_checkpoint_cache() {
 }
 
 bool GenerationService::attach_checkpoint_cache() {
-#if !NINFER_HAVE_LMCACHE
-    return false;
-#else
+  #if !NINFER_HAVE_LMCACHE
+  {
+    auto state = ninfer::lmcache_policy_state_get();
+    state.compiled = false;
+    state.available = false;
+    state.attached = false;
+    state.mode = "local";
+    state.selection_reason = "not_built";
+    ninfer::lmcache_policy_state_update(state);
+  }
+  return false;
+  #else
     // The switch was read at construction, where the backend had to exist so the engine could take
     // it in its options. No holder means it was off then.
-    if (!checkpoint_cache_ || !checkpoint_cache_->backend) { return false; }
+  if (!checkpoint_cache_ || !checkpoint_cache_->backend) {
+    auto state = ninfer::lmcache_policy_state_get();
+    state.available = false;
+    state.attached = false;
+    state.mode = "local";
+    if (state.policy == "off") {
+      state.selection_reason = "off:explicit opt-out";
+    } else {
+      state.selection_reason = "local:no_backend";
+    }
+    ninfer::lmcache_policy_state_update(state);
+    return false;
+  }
 
     const ninfer::CacheGeometry geometry = cache_geometry();
     int connections = 4;
@@ -1207,17 +1229,27 @@ bool GenerationService::attach_checkpoint_cache() {
                                  split, connections);
                 }
             }
-        } else {
-            std::fprintf(stderr, "[lmcache] could not attach (%s); the cache stays off\n",
-                         first_error.c_str());
-            checkpoint_cache_.reset();
-            return false;
-        }
+  } else {
+  std::fprintf(stderr, "[lmcache] could not attach (%s); the cache stays off\n",
+  first_error.c_str());
+  checkpoint_cache_.reset();
+  {
+    auto state = ninfer::lmcache_policy_state_get();
+    state.available = false;
+    state.attached = false;
+    state.mode = "local";
+    state.last_error = first_error;
+    state.selection_reason = state.policy == "forced" ? "forced:attach_failed"
+                                                       : "auto:unavailable";
+    ninfer::lmcache_policy_state_update(state);
+  }
+  return false;
+  }
     }
     const std::size_t chunk = checkpoint_cache_->backend->chunk_tokens();
     const std::size_t chunk_pages = chunk / static_cast<std::size_t>(geometry.page_tokens);
     const std::size_t chunk_bytes = chunk_pages * geometry.page_bytes;
-    std::fprintf(stderr,
+  std::fprintf(stderr,
                  "[lmcache] attached | page %zu B, %lld token(s), chunk %zu token(s) "
                  "(= %zu page(s)) -- the server must run --chunk-size %zu;\n"
                  "          kv %s (tag %u, %u plane(s)), state %zu B "
@@ -1229,7 +1261,18 @@ bool GenerationService::attach_checkpoint_cache() {
             ninfer::core::lmcache::state_object_bytes(geometry.state_image_bytes, chunk_bytes),
             geometry.state_image_bytes, ninfer::core::lmcache::kStateLengthBytes, chunk_bytes,
             connections);
-    return true;
+  {
+    auto state = ninfer::lmcache_policy_state_get();
+    state.available = true;
+    state.attached = true;
+    state.mode = "attached";
+    state.last_error.clear();
+    // L0 state leaves salt empty until an observable backend accessor is added; auto-attach only.
+    state.cache_salt.clear();
+    state.selection_reason = state.policy == "forced" ? "forced:attached" : "auto:attached";
+    ninfer::lmcache_policy_state_update(state);
+  }
+  return true;
 #endif
 }
 
@@ -1728,14 +1771,48 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     // Two-step handoff. The engine takes the backend through its options, so it has to exist before
     // the engine is built; but it cannot be configured until the pools exist, because it needs the
     // page size and the image size. Hand over an empty one now, fill it in at attach time.
-    if (const char* enabled = std::getenv("NINFER_LMCACHE_RESTORE");
-        enabled != nullptr && *enabled != '\0' && std::strcmp(enabled, "0") != 0) {
+    // Task-35 L1: build the backend holder automatically when LMCache was compiled in, even
+    // without NINFER_LMCACHE_RESTORE. Availability/probe outcome is recorded in the observable
+    // policy state; absent/unreachable service falls back to local serving. Explicit =0 opts out,
+    // explicit nonzero forces the attempt. L1 auto is T1-compatible only (no implicit PLE sidecar;
+    // L2 auto T2 policy remains gated).
+    {
+        ninfer::LmcachePolicyState lmcache_state = ninfer::lmcache_policy_state_get();
+        const char* enabled = std::getenv("NINFER_LMCACHE_RESTORE");
+        const bool restore_set = enabled != nullptr && *enabled != '\0';
+        const bool explicit_off = restore_set && std::strcmp(enabled, "0") == 0;
+        if (const char* endpoint = std::getenv("NINFER_LMCACHE_ENDPOINT");
+            endpoint != nullptr && *endpoint != '\0') {
+            lmcache_state.endpoint = endpoint;
+        }
+        const char* ple_env = std::getenv("NINFER_TIER_PLE");
+        const bool ple_requested =
+            ple_env != nullptr && *ple_env != '\0' && std::strcmp(ple_env, "0") != 0;
+        lmcache_state.tier_ple_requested = ple_requested;
+        lmcache_state.tier_ple_effective = ple_requested ? "on" : "off";
+        lmcache_state.t2_supported = ple_requested;
 #if NINFER_HAVE_LMCACHE
-        auto backend                   = std::make_shared<LmcacheBackend>();
-        checkpoint_cache_              = std::make_unique<CheckpointCache>();
-        checkpoint_cache_->backend     = backend;
-        engine_options.checkpoint_cache = backend;
+        lmcache_state.compiled = true;
+        if (!explicit_off) {
+            auto backend                   = std::make_shared<LmcacheBackend>();
+            checkpoint_cache_              = std::make_unique<CheckpointCache>();
+            checkpoint_cache_->backend     = backend;
+            engine_options.checkpoint_cache = backend;
+            lmcache_state.policy = restore_set ? "forced" : "auto";
+            lmcache_state.auto_detect = !restore_set;
+            lmcache_state.selection_reason = restore_set ? "forced:starting" : "auto:starting";
+        } else {
+            lmcache_state.policy = "off";
+            lmcache_state.auto_detect = false;
+            lmcache_state.selection_reason = "off:explicit NINFER_LMCACHE_RESTORE=0";
+        }
+#else
+        lmcache_state.compiled = false;
+        lmcache_state.policy = restore_set ? "forced" : "off";
+        lmcache_state.auto_detect = false;
+        lmcache_state.selection_reason = "not_built";
 #endif
+        ninfer::lmcache_policy_state_update(lmcache_state);
     }
     // v8 section 12, first phase: apply the deployment mode as the controller's INITIAL value.
     // This must run before the engine exists - no worker thread may have read the mode yet - and
