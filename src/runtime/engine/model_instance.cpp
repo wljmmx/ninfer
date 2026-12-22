@@ -3551,6 +3551,126 @@ bool artifact_has_ggml_expert_banks(const artifact::Reader& reader,
     return false;
 }
 
+// Streamed-QSA automatic profile for both the default 262k ceiling and the opt-in 1m ceiling
+// (NINFER_QSA_VISIBLE_TOKENS). The controller decides whether the scene uses streamed storage
+// (auto: from 128k, stable: from 262k, performance: from 64k; NINFER_QSA_STREAMED overrides),
+// then the proven combination becomes the default instead of requiring six more flags:
+//   int8 index keys + coarse superblock screen + host tier; leaf keys on mapped host for
+//   multi-concurrency (>=4 lanes) where the device index plane does not fit; the existing
+//   4-image auto default plus 8192 slots at 8 lanes leave room for prefix reuse.
+//   Any explicit NINFER_QSA_* value still wins.
+// This is shared by the fused-expert families and the per-expert native artifacts (e2/e2v5/native
+// full): the per-expert family skips the resident-expert defaults, but the streamed-QSA host tier
+// is a KV capability (VRAM -> host RAM with page-in), not a resident-expert tuning, and every
+// artifact must get it at long context. Explicit env still wins on all paths.
+void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
+    // Loop adapter (T>=2): every extra pass rebinds its own QSA table row (pass * max_concurrency),
+    // which the legacy paged layout has no table for (load exits with "QSA table row count is not
+    // divisible by the pass count"). A configured loop adapter therefore turns the streamed-QSA
+    // scene on below the usual context thresholds, so a small-context loop run works without a
+    // second env switch. Only NINFER_LOOP_ADAPTER arms this; stock scenes are untouched, and an
+    // explicit NINFER_QSA_STREAMED=0/1 still wins.
+    if (const char* loop_adapter_env = std::getenv("NINFER_LOOP_ADAPTER");
+        loop_adapter_env != nullptr && *loop_adapter_env != '\0' &&
+        qsa_streamed_env_override() < 0) {
+        set_env_default("NINFER_QSA_STREAMED", "1");
+    }
+    const bool qsa_stream_profile =
+        qsa_streamed_enabled(controller_mode(), options.max_context);
+    if (!qsa_stream_profile) { return; }
+    // Leave KvCapacityMode::Automatic intact. The old override set an explicit
+    // max_concurrency*max_context here, which bypassed the automatic planner and its
+    // kv_sizing_headroom_mib (default 1 GiB). At the vision+mtp console config that produced
+    // [kv-tier] REFUSED on the honest budget, free_after_mib=0.0, and a request stuck in
+    // materializing for minutes. Automatic lets plan_context_capacity subtract the headroom
+    // and choose the largest capacity that fits, so loading keeps ~1 GiB of device headroom.
+    // A max_context above the 262k default is exactly the opt-in 1m scene: let the compiled
+    // visible-token envelope follow it automatically instead of requiring another env flag.
+    if (options.max_context > 262144U &&
+        std::getenv("NINFER_QSA_VISIBLE_TOKENS") == nullptr) {
+        const std::uint32_t ceiling =
+            std::min<std::uint32_t>(options.max_context, 1048576U);
+        set_env_default("NINFER_QSA_VISIBLE_TOKENS", std::to_string(ceiling).c_str());
+    }
+    set_env_default("NINFER_QSA_HOST_TIER", "1");
+    bool q8 = std::getenv("NINFER_QSA_INDEX_Q8") != nullptr;
+    const bool q4 = std::getenv("NINFER_QSA_INDEX_Q4") != nullptr;
+    const bool fp8 = std::getenv("NINFER_QSA_INDEX_FP8") != nullptr;
+    if (!q8 && !q4 && !fp8) {
+        set_env_default("NINFER_QSA_INDEX_Q8", "1");
+        q8 = true;
+    }
+    if (q8 && !q4 && !fp8) set_env_default("NINFER_QSA_INDEX_COARSE", "1");
+    if (q8 && !q4 && !fp8 && options.max_concurrency >= 4)
+        set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
+    // 1m geometry (2026-12-17): the coarse superblock index plane is ~660 MiB of Device memory
+    // at max_context > 262144. Measured on the 8-lane, 1M scene: startup free_after = 0.0 and
+    // the streamed sparse-GQA kernel flips into a 10-100x slow state (one pass 2.9 ms on one
+    // layer, 160 ms on the next; power 102 W vs 290 W); 512k/262k (free 347/646) stay fast,
+    // and holding 300 MiB from another process at 512k reproduces the slow state (free -> 0),
+    // releasing it restores the fast window. Moving the coarse plane to mapped pinned host
+    // memory raises free_after to ~458 MiB (no vision) and removes the slow state (8/8 runs);
+    // under vision it leaves ~252 MiB, so the 1m vision scene also drops Device StateImages
+    // to 2 (~386 MiB free, 6/6 runs fast). Explicit env still wins.
+    if (options.max_context > 262144U && q8 && !q4 && !fp8)
+        set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
+    // 8-lane 1m: 32768 slots left the card at ~0 free bytes (WDDM slow regime), and 16384
+    // still ran out during prefix-reuse sessions (prefix contexts hold extra Device memory).
+    // 8192 slots + 4 state images leave ~715 MiB free and passed 40 waves with prefix reuse
+    // on (320 requests) and 20 waves with it off, so prefer them unless the operator named
+    // either count.
+    // c4 262k vision (console default, measured 2026-12-17 16:05): without this the runtime
+    // default n_slots = min(n_blocks, 32768) = 32768 at 262k = 680 MiB of slot storage;
+    // together with 4 StateImages the process started at free_after 0.0 and ran in the
+    // 10-100x slow window (prefill 409 tok/s, 102 W, hang lines). The c>=8 scenes already
+    // used these caps; apply them to every streamed auto profile (c1/c2 keep the large
+    // pool default below four lanes).
+    // 2026-12-17 16:34: vision + c4 with 4096 slots made a 100k-context decode verify
+    // (13 columns) overflow the resolver ("QSA demand resolver overflow even at a 64-query
+    // group", HTTP 500 after ~2 min of generation; 13 queries x 512 selected blocks can be
+    // up to 6656 > 4096). c4..7 get 8192; c>=8 vision keeps the 4096 profile that was
+    // validated for the 1m silhouette (free_after 446 MiB there).
+    if (options.max_concurrency >= 4) {
+        const bool vision_large_team = options.enable_vision && options.max_concurrency >= 8;
+        set_env_default("NINFER_QSA_STREAM_SLOTS", vision_large_team ? "4096" : "8192");
+    }
+    // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
+    // (borderline: 2 fast runs, 1 slow). Two Device StateImages raise it to ~386 MiB but
+    // 1 of 4 runs still showed an 88 ms gqa; one Device StateImage leaves ~447 MiB and
+    // 4/4 runs stayed fast (max gqa 4.6-4.8 ms).
+    //
+    // 2026-12-17 22:xx (after a reboot): the console scene MAX_CONTEXT=262144,
+    // max_concurrency=4, vision also needs the single-image profile. With the auto default
+    // 4 images (state_images=299565056) it timed out 5/5 at 95,594 prompt tokens: the
+    // sparse_gqa_mma_kernel pass at visible=47104 jumped from 58.7 ms (fast run) to
+    // 680.7 ms odd avg 155 ms and stayed 310-326 ms, then throughput 409 tok/s.
+    // With STATE_IMAGE_DEVICE_SLOTS=1 (state_images=74891264) 4/4 runs finished in
+    // 35.5-48.8 s; SI=1 alone (no coarse-host) was fast 35.5 s, while coarse-host alone
+    // with the default 4 images was slow (60 s timeout) -> the image count is the cause.
+    // Keep 4 below the streamed/262k scene; use 1 for vision at >=262144 and c>=4.
+    // The user's console now starts without --vision (config lost on reboot): the
+    // 262k/c4 no-vision scene also benefits from the same 1-image profile (measured
+    // 49.1 s vs 50.5 s with 4; the slow state was observed after reboot at 4).
+    // Apply 1 to every streamed >=262144 c>=4 profile, vision or not.
+    if (options.max_concurrency >= 4 && options.max_context >= 262144U)
+        set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+    else if (options.enable_vision && options.max_concurrency >= 8)
+        set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
+    if (options.enable_vision) {
+        // At the 1m ceiling the vision encode workspace is planned for 16k merged tokens
+        // (~430 MiB more than the text plan). Cap the planned item to 4096 merged tokens in
+        // the streamed scene so vision stays enabled while the c8 footprint keeps headroom;
+        // larger image items are rejected by request planning.
+        set_env_default("NINFER_VISION_MAX_MERGED_TOKENS", "4096");
+        if (options.max_concurrency > 4) {
+            // c is the configured maximum (buffers/state images sized for it); a memory-tight
+            // vision scene runs at four active lanes through the controller's admission gate.
+            // Excess requests stay queued in pending until a lane below the limit is free.
+            set_env_default("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4");
+        }
+    }
+}
+
 void apply_family_decode_defaults(EngineOptions& options,
                                   const models::text_arch::TextConfig& text,
                                   const std::filesystem::path& artifact,
@@ -3584,6 +3704,12 @@ void apply_family_decode_defaults(EngineOptions& options,
                      "[defaults] family=Qwen4ExpForCausalLM: per-expert native experts (e2); "
                      "resident-expert family defaults skipped (native e2 streams the complement).\n");
         std::fflush(stderr);
+        // The resident-expert defaults stay skipped, but the streamed-QSA host tier is a KV
+        // overflow capability and must be there for per-expert artifacts too: apply the same
+        // auto profile (host tier, Q8 + coarse index, slot/state-image caps) the fused artifacts
+        // get. The controller-mode/max_context policy and an explicit NINFER_QSA_STREAMED=0/1
+        // (and every other explicit NINFER_QSA_*) still win.
+        apply_qsa_streamed_profile_defaults(options);
         return;
     }
 
@@ -3748,120 +3874,7 @@ void apply_family_decode_defaults(EngineOptions& options,
     if (options.max_concurrency > 1 && !ggml_expert_banks) {
         set_env_default("NINFER_KV_RESIDENCY_SLACK_MB", "512");
     }
-    // Streamed-QSA automatic profile for both the default 262k ceiling and the opt-in 1m ceiling
-    // (NINFER_QSA_VISIBLE_TOKENS). The controller decides whether the scene uses streamed storage
-    // (auto: from 128k, stable: from 262k, performance: from 64k; NINFER_QSA_STREAMED overrides),
-    // then the proven combination becomes the default instead of requiring six more flags:
-    //   int8 index keys + coarse superblock screen + host tier; leaf keys on mapped host for
-    //   multi-concurrency (>=4 lanes) where the device index plane does not fit; the existing
-    //   4-image auto default plus 8192 slots at 8 lanes leave room for prefix reuse.
-    //   Any explicit NINFER_QSA_* value still wins.
-    // Loop adapter (T>=2): every extra pass rebinds its own QSA table row (pass * max_concurrency),
-    // which the legacy paged layout has no table for (load exits with "QSA table row count is not
-    // divisible by the pass count"). A configured loop adapter therefore turns the streamed-QSA
-    // scene on below the usual context thresholds, so a small-context loop run works without a
-    // second env switch. Only NINFER_LOOP_ADAPTER arms this; stock scenes are untouched, and an
-    // explicit NINFER_QSA_STREAMED=0/1 still wins.
-    if (const char* loop_adapter_env = std::getenv("NINFER_LOOP_ADAPTER");
-        loop_adapter_env != nullptr && *loop_adapter_env != '\0' &&
-        qsa_streamed_env_override() < 0) {
-        set_env_default("NINFER_QSA_STREAMED", "1");
-    }
-    const bool qsa_stream_profile =
-        qsa_streamed_enabled(controller_mode(), options.max_context);
-    if (qsa_stream_profile) {
-        // Leave KvCapacityMode::Automatic intact. The old override set an explicit
-        // max_concurrency*max_context here, which bypassed the automatic planner and its
-        // kv_sizing_headroom_mib (default 1 GiB). At the vision+mtp console config that produced
-        // [kv-tier] REFUSED on the honest budget, free_after_mib=0.0, and a request stuck in
-        // materializing for minutes. Automatic lets plan_context_capacity subtract the headroom
-        // and choose the largest capacity that fits, so loading keeps ~1 GiB of device headroom.
-        // A max_context above the 262k default is exactly the opt-in 1m scene: let the compiled
-        // visible-token envelope follow it automatically instead of requiring another env flag.
-        if (options.max_context > 262144U &&
-            std::getenv("NINFER_QSA_VISIBLE_TOKENS") == nullptr) {
-            const std::uint32_t ceiling =
-                std::min<std::uint32_t>(options.max_context, 1048576U);
-            set_env_default("NINFER_QSA_VISIBLE_TOKENS", std::to_string(ceiling).c_str());
-        }
-        set_env_default("NINFER_QSA_HOST_TIER", "1");
-        bool q8 = std::getenv("NINFER_QSA_INDEX_Q8") != nullptr;
-        const bool q4 = std::getenv("NINFER_QSA_INDEX_Q4") != nullptr;
-        const bool fp8 = std::getenv("NINFER_QSA_INDEX_FP8") != nullptr;
-        if (!q8 && !q4 && !fp8) {
-            set_env_default("NINFER_QSA_INDEX_Q8", "1");
-            q8 = true;
-        }
-        if (q8 && !q4 && !fp8) set_env_default("NINFER_QSA_INDEX_COARSE", "1");
-        if (q8 && !q4 && !fp8 && options.max_concurrency >= 4)
-            set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
-        // 1m geometry (2026-12-17): the coarse superblock index plane is ~660 MiB of Device memory
-        // at max_context > 262144. Measured on the 8-lane, 1M scene: startup free_after = 0.0 and
-        // the streamed sparse-GQA kernel flips into a 10-100x slow state (one pass 2.9 ms on one
-        // layer, 160 ms on the next; power 102 W vs 290 W); 512k/262k (free 347/646) stay fast,
-        // and holding 300 MiB from another process at 512k reproduces the slow state (free -> 0),
-        // releasing it restores the fast window. Moving the coarse plane to mapped pinned host
-        // memory raises free_after to ~458 MiB (no vision) and removes the slow state (8/8 runs);
-        // under vision it leaves ~252 MiB, so the 1m vision scene also drops Device StateImages
-        // to 2 (~386 MiB free, 6/6 runs fast). Explicit env still wins.
-        if (options.max_context > 262144U && q8 && !q4 && !fp8)
-            set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
-        // 8-lane 1m: 32768 slots left the card at ~0 free bytes (WDDM slow regime), and 16384
-        // still ran out during prefix-reuse sessions (prefix contexts hold extra Device memory).
-        // 8192 slots + 4 state images leave ~715 MiB free and passed 40 waves with prefix reuse
-        // on (320 requests) and 20 waves with it off, so prefer them unless the operator named
-        // either count.
-        // c4 262k vision (console default, measured 2026-12-17 16:05): without this the runtime
-        // default n_slots = min(n_blocks, 32768) = 32768 at 262k = 680 MiB of slot storage;
-        // together with 4 StateImages the process started at free_after 0.0 and ran in the
-        // 10-100x slow window (prefill 409 tok/s, 102 W, hang lines). The c>=8 scenes already
-        // used these caps; apply them to every streamed auto profile (c1/c2 keep the large
-        // pool default below four lanes).
-        // 2026-12-17 16:34: vision + c4 with 4096 slots made a 100k-context decode verify
-        // (13 columns) overflow the resolver ("QSA demand resolver overflow even at a 64-query
-        // group", HTTP 500 after ~2 min of generation; 13 queries x 512 selected blocks can be
-        // up to 6656 > 4096). c4..7 get 8192; c>=8 vision keeps the 4096 profile that was
-        // validated for the 1m silhouette (free_after 446 MiB there).
-        if (options.max_concurrency >= 4) {
-            const bool vision_large_team = options.enable_vision && options.max_concurrency >= 8;
-            set_env_default("NINFER_QSA_STREAM_SLOTS", vision_large_team ? "4096" : "8192");
-        }
-        // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
-        // (borderline: 2 fast runs, 1 slow). Two Device StateImages raise it to ~386 MiB but
-        // 1 of 4 runs still showed an 88 ms gqa; one Device StateImage leaves ~447 MiB and
-        // 4/4 runs stayed fast (max gqa 4.6-4.8 ms).
-        //
-        // 2026-12-17 22:xx (after a reboot): the console scene MAX_CONTEXT=262144,
-        // max_concurrency=4, vision also needs the single-image profile. With the auto default
-        // 4 images (state_images=299565056) it timed out 5/5 at 95,594 prompt tokens: the
-        // sparse_gqa_mma_kernel pass at visible=47104 jumped from 58.7 ms (fast run) to
-        // 680.7 ms odd avg 155 ms and stayed 310-326 ms, then throughput 409 tok/s.
-        // With STATE_IMAGE_DEVICE_SLOTS=1 (state_images=74891264) 4/4 runs finished in
-        // 35.5-48.8 s; SI=1 alone (no coarse-host) was fast 35.5 s, while coarse-host alone
-        // with the default 4 images was slow (60 s timeout) -> the image count is the cause.
-        // Keep 4 below the streamed/262k scene; use 1 for vision at >=262144 and c>=4.
-        // The user's console now starts without --vision (config lost on reboot): the
-        // 262k/c4 no-vision scene also benefits from the same 1-image profile (measured
-        // 49.1 s vs 50.5 s with 4; the slow state was observed after reboot at 4).
-        // Apply 1 to every streamed >=262144 c>=4 profile, vision or not.
-        if (options.max_concurrency >= 4 && options.max_context >= 262144U)
-            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
-        else if (options.enable_vision && options.max_concurrency >= 8)
-            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
-        if (options.enable_vision) {
-            // At the 1m ceiling the vision encode workspace is planned for 16k merged tokens
-            // (~430 MiB more than the text plan). Cap the planned item to 4096 merged tokens in
-            // the streamed scene so vision stays enabled while the c8 footprint keeps headroom;
-            // larger image items are rejected by request planning.
-            set_env_default("NINFER_VISION_MAX_MERGED_TOKENS", "4096");
-            if (options.max_concurrency > 4) {
-                // c is the configured maximum (buffers/state images sized for it); a memory-tight
-                // vision scene runs at four active lanes through the controller's admission gate.
-                // Excess requests stay queued in pending until a lane below the limit is free.
-                set_env_default("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4");
-            }
-        }
-    }
+    apply_qsa_streamed_profile_defaults(options);
     // Same overcommit guard for the auto policy's eight physical StateImages: on this artifact
     // the four extra images cost ~300 MiB that the 262k/c=4 plan does not have (measured: 8
     // images/599 MB vs 4/300 MB on a card already paging). Auto keeps its 3:1 decode quota, its
@@ -4153,12 +4166,13 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             break;
         }
     }
-    // Native per-expert e2 artefacts skip the QSA streamed profile defaults (the family block
-    // returns early for them). Streaming QSA without that profile fails startup on e2
-    // ("kv stream host pool: cudaHostAllocMapped failed" / "kv stream device state: cudaMalloc
-    // slots failed"), so the e2 scene keeps the legacy paged QSA default. An explicit
-    // NINFER_QSA_STREAMED=1 still overrides this scene default for experiments.
-    if (per_expert_objects) set_env_default("NINFER_QSA_STREAMED", "0");
+    // Native per-expert e2 artefacts used to force NINFER_QSA_STREAMED=0 here because their
+    // early-returned family block also skipped the streamed-QSA profile, so a streamed scene
+    // allocated a whole pinned KvStreamHostPool (and default slots) and failed startup on a
+    // memory-tight card ("kv stream host pool: cudaHostAllocMapped failed" / "kv stream device
+    // state: cudaMalloc slots failed"). The per-expert block now applies the same streamed-QSA
+    // profile as the fused artifacts, so the default follows the ordinary controller-mode /
+    // max_context policy; an explicit NINFER_QSA_STREAMED=0/1 still wins.
     apply_family_decode_defaults(options, plan.config().text, options.artifact_path,
                                  ggml_expert_banks, per_expert_objects);
     // The user's graph intent is read AFTER the family defaults: those defaults turn the whole-step
