@@ -1,5 +1,157 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-22 — final4 release: generic adaptive-seat auto default, six-artifact state switching, LMCache T1/T2 6/6 + auto T1, Q4X learning fixes, PLE LRU
+
+Runtime build: HEAD **`b51bfc7f5`** (`b51bfc7f533129404590a79c63811f6adcff6491`, branch
+`qsa-host-tier-batch-pager`; clean tree). Executable source is identical to `3606c53b5`;
+`b51bfc7f5` changes only `tests/test_controller_recipe.cpp` (universal-governor expectation). Final rebuild of all four programs from this tree was run at
+2026-12-22 17:03:07–17:03:22 +08:00 and the follow-up build check reported `ninja: no work to do`.
+Release folder: **`R:\infer-a3b-release-20261222-final4`** (new; `...-20261222-final3`,
+`...-20261221-final2`, `...-20261221`, `...-20261217` and `...-UNPUBLISHED-TEST` are kept unchanged).
+Contents (same 28-file shape as final3): four programs, 13 runtime DLLs, `console/`,
+`docs/`, `profiles\q4_expert_profile.bin`, `manifest.json`, `SHA256SUMS.txt`.
+
+The fresh link from the 3606c53b5 executable source has new PE link timestamps relative to controller-wire's
+16:54 gate binaries (`74DA7C93…` serve / `E9EBAE8D…` CLI / `FD913514…` ppl); the source is identical.
+All required gates below were re-run on these freshly rebuilt final4 binaries.
+
+| program | SHA-256 |
+|---|---|
+| `ninfer.exe` | `c11517728d4e5557a9413e2bc404eb5bc522fbf79ab7a58231731f7cd8839160` |
+| `ninfer-serve.exe` | `9cc7258dcb7a98ff8e1c62f08efa2e94f9492d0059012ba5b6fbf9b9eaccf1d3` |
+| `ninfer-perplexity.exe` | `e8e94c51ef44c92bf45a2719159395ffa247827d14ef43ac59a053faace3b87f` |
+| `ninfer_bench.exe` | `e2a214302fa43ff31d7de023abcdd5b8e3c026fa0c4377bfc636dc6de3291ea2` |
+
+### What changed since final3
+
+- **Generic adaptive-seat auto default (task44–49, the headline change).** `NINFER_ADAPTIVE_SEAT_POLICY`
+  now means **auto when unset/empty**; the runtime cost model uses only runtime capabilities/measurements,
+  with no variant-name or bucket constants. Rules: dynamic unsupported → static; no static seats and
+  dynamic supported → dynamic-resident; static seats already installed but static-vs-dynamic benefit is
+  unknown → **keep static**; known-benefit comparisons only when the benefit signal exists; errors → static
+  fallback. Observed no-env defaults (4K C1, guard floor 8 GiB): **precision keeps static** (auto
+  `10.91 s`, `adaptive://route-counts`, no 139 s regression), **v6 IQ3 no-static → dynamic-resident**
+  (`11.365 s`; prior auto-static path was ~15.4 s), **q4native → dynamic-resident** (`5.559 s`, static
+  6.164/dynamic 5.456 controls), **v6 IQ3 32K → dynamic** (`19.183 s`; 262K auto policy was not
+  separately tested). Explicit `NINFER_ADAPTIVE_SEAT_POLICY=static|dynamic|cost|log` override/debug/opt-out
+  remains; the legacy `NINFER_Q4X_IQ3_DYNAMIC_LEARN` compatibility override is test-only. This supersedes
+  the intermediate task44/45/46 state (default static) and the task46 **139.063 s** precision forced-dynamic
+  regression: task48 fixed evaluation before prompt evidence (`deferred pre-prompt, samples=0`), kept
+  existing static when benefit is unknown, and corrected `applied=actual`; task49 enabled the default.
+  `applied=actual` logging now reflects the effective choice (including e2v5 static-available=0).
+- **Six-artifact runtime state switching is complete (task18, docs §261–279).** All six variants
+  (`q4native`, `precision`, `e2`, `qwen4exp-iq3`, `qwen4exp-e2`, `qwen4exp-native`) have controller
+  recipes, WDDM governor enabled by default (safe pool floor; precision's adaptive geometry floor
+  ~17807 MiB), startup auto-safe on the six artifacts, adaptive learning and the **six-artifact
+  `/control/hot_set` runtime API**. Q4 e2 / Q4X use the dynamic-resident adapter where static seats are
+  unavailable/infeasible; all six 24-id/PPL gates passed and GPU learning path checks are recorded.
+- **Runtime hot-set API + console (task12/15).** `GET /control/state.recipe.hot_set` adds
+  `pending`, `pending_action`, `applied`, `profiles`, `env_locked`, `env_lock_reason`; `POST
+  /control/hot_set` accepts optional `adaptive`, `policy:"auto"|"off"`, `action:"relearn"|"reprofile"|"fallback"`,
+  `profile` (from `profiles`, `""` clears) and returns `ok/accepted/applied/queued/detail/hot_set`
+  (200 applied / 202 queued / 400 invalid / 409 env-locked). The HTML console now has real runtime
+  controls (adaptive on/off, policy auto/off, relearn/reprofile/fallback dynamic, profile set/clear),
+  shows pending/applied/lock/generation/switches, disables controls on env lock, and proxies via
+  `/api/control/hot_set`; startup env controls remain as advanced opt-out. Live HTTP passed.
+- **LMCache coverage complete: T1 6/6 and T2 6/6 (task13/20/34/40).** The final missing arm,
+  **Qwen4Exp e2v5 T2**, passes with **L1=4**, arena8192, upload2, full 3571-token prompt and lead-authorized
+  guard floor 8000 (min_free 8836.0 MiB, 500.2 s): restore1/2 cached 3562, optout/off cached 0; T1 6/6.
+  L1=1 could store but fresh restore missed; L1=4 was the capacity fix. Covers q4native/precision/e2 +
+  Qwen4Exp IQ3/e2v5/native; all passed arms used fresh processes ×2.
+- **LMCache auto/no-env wiring (task35 limited → task41 complete).** Bounded TCP probe (250 ms default)
+  before attach, auto only after successful probe+configure, safe local fallback if absent/unreachable,
+  auto PLE sidecar for Qwen4Exp only after successful probe/attach (state reports
+  `tier_ple_effective/basis/requested`); explicit `NINFER_TIER_PLE=0`/`RESTORE=0` opt-outs verified.
+  **Healthy-service auto T1 is 4/4 PASS**: q4native recipe (cached 1249), Qwen4Exp e2v5 (1030),
+  native full (1030), IQ3 full with **L1=1** (1030; L1=2 still pin-denied, guard-safe). **T2 no-env
+  paired remains unverified**: healthy state reports `t2_supported=false`,
+  `t2_support=requires_loop_adapter`; it needs an explicit loop adapter env (no auto loop selection);
+  task40's e2v5 T2 PASS is an env/L1=4 result, not an auto no-env T2 validation. Fake TCP listener /
+  forced-absent with wrong protocol still costs the configure timeout (~30 s, server ready ~43–45 s)
+  then falls back local with PLE off; `task35` is closed **limited** (L0/L1 + unit probe only; L2 auto
+  PLE was delivered under task41, L2/L3 full no-env policies not claimed).
+- **Q4X learning path fixed and measured (task42/43).** Prefix-cache preservation across adaptive
+  seat-only transitions is effective (next-request hits retained). Static Q4X IQ3 learning cost was
+  preload ~4.25 s + repivot ~2.55 s, total 15.58 s vs 11.55 s dynamic; the test-only dynamic-resident
+  candidate (`NINFER_Q4X_IQ3_DYNAMIC_LEARN=1`) removed that and gave **11.56 s ≈ baseline 11.55 s**
+  (`adaptive://dynamic-resident`, coverage 1.0, cache preserved, no static install/preload lines).
+  The generic cost policy later **auto-selects dynamic for no-static v6 IQ3** and **keeps static for
+  precision** (see first bullet); task44/45/46 remain recorded as limited historical arms (hard-coded
+  IQ3 4k default was rejected/reverted; no default before task49). Remaining Q4X limits: route samples
+  are about 2× counted, `reason` may still show the collecting wording after `profiled`, and learning
+  performance at 262K / other variants was not separately gate-judged.
+- **PLE RowReader auto 8-way true LRU (task24).** With no env, budget ≥1152 B selects 8-way LRU
+  (64 MiB: 466,032 rows vs 419,428 at 4-way; 300k-char hit 80.229%, +0.15–0.32 pp), small budgets
+  auto-fall back to 4-way; `NINFER_PLE_ROW_LRU` is override/opt-out only. No-env 24-id/PPL goldens
+  unchanged; `/control/state.recipe.ple_row_cache` exposes mode/selection/reasons.
+- **KV host tier is universal across the six artifacts (task17/19).** Q4-35B q4native/precision and
+  q4 e2 (per-expert default streamed-QSA path fixed), Qwen4Exp IQ3/e2v5/native all have 262k-config
+  host-tier evidence; pageable dynamic-window placement for e2v5/native avoids impossible static
+  geometry and uses the 16 GiB margin cap; 262K configuration evidence is not the same as a
+  full-262K-token prompt (see limits).
+- **Other retained wins/fixes:** final3's Qwen4Exp 4K prefill +25% defaults, precision seed prior,
+  all-variant WDDM floor and console state card remain. Final3→final4 also contains the full Strata
+  0.2.37 audit/porting plan and no-go records (below), plus `task-24` LRU and the six-variant
+  controller/console work.
+
+### Final gates on the final4 rebuilt binaries
+
+- **24-id golden + PPL — all PASS** (clean env, `bench_mutex` + guard floor 8000; guard
+  min_free=14472.0 MiB, elapsed 86.1 s):
+  - q4native 24-id: `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`;
+    PPL `overall 1441 0.161607 1.175399`.
+  - precision 24-id: `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`;
+    PPL `overall 1441 0.163670 1.177825`.
+  - e2 24-id: `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18`;
+    PPL `overall 1441 0.161579 1.175366`.
+- **Canonical clean benchmark** (`ninfer_bench --weights <q4native> -p 4096 -n 128 --kv-dtype fp8
+  --max-ctx 8192 -r 3 --warmup 1`, clean env, guard/mutex): run1 pp4096 **12389.59 ± 7.92** /
+  tg128 **185.23 ± 0.17**; run2 pp4096 **12309.46 ± 142.53** / tg128 **185.49 ± 0.26**. Decode is
+  restored to the clean ~185 level (final2 had regressed to 145; §246/§250/§253 fix chain).
+- **Console smoke:** `test_console_loop.mjs` → `console loop dropdown: ok`;
+  `test_console_control_state.mjs` → `console recipe/hot_set state: ok`; `test_console_env.py` →
+  `console startup env: ok`; inline scripts syntax ok (2). Coverage includes the final runtime
+  hot-set controls, pending/applied/env_lock, proxy route, and generic auto state fields.
+- **Unit gate:** `controller_recipe` unit → `controller recipe: ok` (exit 0);
+  `kv_checkpoint` unit → `ALL OK`. The earlier stale assertion `no recipe gate means no runtime
+  governor` was a pre-task-18 expectation (task-18 made the governor universal, docs §261); lead
+  updated it in **`b51bfc7f5`** (test-only commit, no executable source change) and the rebuilt unit
+  passes. `ninja: no work to do` after the test rebuild; all four exe hashes are unchanged.
+- Evidence: `.temp/release_final/final4_variant_gates.out` / `final4_variant_gates_guard.json`,
+  `final4_bench_run1.log` / `final4_bench_run2.log` (+ guard JSON), `final4_unit_*`; task49 default
+  no-env gates `.temp/controller_recipe/variant_gates_task49_default.json` (exact same goldens).
+
+### Limits, closed directions and no-go records
+
+- **LMCache:** T1 6/6 and T2 6/6 is coverage, not a claim of every-auto default: T2 **no-env paired**
+  remains unverified (needs loop adapter env + loop_passes2 + PLE; auto does not load loop adapters);
+  `t2_supported=false / requires_loop_adapter` in the healthy auto state. Fake/forced absent service
+  has ~30 s configure timeout before local fallback. IQ3 auto T1 requires L1=1; e2v5 T2 requires
+  L1=4 + guard floor 8000 (not the old 12000). task35 limited (L0/L1 only); L2 auto PLE is the task41
+  addition, L2/L3 full no-env policy not claimed.
+- **Adaptive auto:** 262K auto seat policy was **not separately tested**; auto rules are conservative
+  (static benefit unknown with static installed → keep static; no static + dynamic supported → dynamic;
+  unsupported/errors → static). Precision **forced** `dynamic` remains severely slow (139 s vs 7.4 s
+  static) — that is a known cost-model boundary, the no-env **auto** path now keeps precision static
+  and is healthy. Q4X dynamic-resident learning's long-context/other-variant performance is not
+  gate-judged; route counts ~2×.
+- **No-go / closed (recorded, no code/default):** **R4** CPU-miss (T1a: 16.35/15.97/15.93 tok/s, no
+  win); **R5** layer-major (HC four-stream state 1.56 GiB > available, non-bitwise); **R6** auto-KV
+  (host ceiling arithmetic; device headroom 0–58 MiB, no safe auto); **R8** QSA selector (no-go, no
+  implementation); **R9** VHEAD q5_g64 (head only 0.36–0.50 ms, bound fails, ≤~1% round, q5_g64 not
+  supported upstream; task-39 offset bug corrected, artifact is intact); **R10** HC BF16TC (strict
+  golden prohibits non-bit-exact; rank/geometry guard); **T4** W8A8 dense prefill (ceiling ~3–4%,
+  cache doesn't fit 24 GB, needs new lossy contract). **R1/R2 prompt-warm** (cache preserved but
+  ~0.76 s idle transition makes 2-turn net-negative; default OFF), **T1a/R4**, **T4** and the earlier
+  **T2/R1-1b** records stay closed; task33 (Q4X learning diag) is **limited/no-go**; task44/45/46 were
+  limited historical arms before task48/49 resolved the precision 139 s bug and enabled generic auto.
+- **Carried forward:** 262K auto policy not measured; full-262K-token prompts only tested for
+  Q4native/precision in prior matrices (Qwen4Exp and q4 e2 full-262K not claimed); 24-id/PPL are the
+  new Qwen4Exp baselines, not old goldens; WDDM pool shrink is one-way until restart; loop T>8 rejected
+  and earlier loop/adaptive limits in the final3 notes below still apply. The baseline status report
+  `status-report-2026-12-22.md` predates tasks 29–49; see `final-report-2026-12-22.md` for the
+  authoritative final task/evidence summary.
+
 ## 2026-12-22 — final3 release: controller-owned adaptive hot-set, precision seed-prior recovery, all-variant WDDM floor, Qwen4Exp prefill, console state panel
 
 Runtime build: commit **`ad35a24eb`** (`ad35a24eb1b5e930fa94aeae80c8ebb2087a6097`). The final gate

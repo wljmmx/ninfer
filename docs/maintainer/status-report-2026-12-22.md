@@ -1,5 +1,15 @@
 # Qwen4 / Qwen4Exp 状态与结果报告（截至 2026-12-22）
 
+> **FINAL ADDENDUM — final4 (2026-12-22):** this file is the baseline snapshot at
+> `acbc13eb7` (before tasks 29–49); its LMCache 5/6, “final3 still current / no final4”
+> and task-number statements below are stale. The authoritative final status and final4
+> release facts are in **`final-report-2026-12-22.md`** and the final4 section of
+> `qwen4-a3b-release-notes.md` (HEAD `b51bfc7f5`; release
+> `R:\infer-a3b-release-20261222-final4`). In particular: LMCache T1 6/6 + T2 6/6;
+> generic adaptive-seat auto default enabled/validated (task49); task35 limited,
+> task41 complete (T2-auto no-env still unverified); task44/45/46 limited historical
+> arms; task18 six-artifact runtime switching complete.
+
 - 仓库：`H:/TeleAgentWorks/ninfer-4090-port/ninfer`（`H:/TeleAgentWorks/infer-4090-port/infer` junction）
 - 分支：`qsa-host-tier-batch-pager`
 - 报告基线：`acbc13eb787d401d77d1328892f96f860cabb734`，worktree clean（仅本报告为新增 docs）
