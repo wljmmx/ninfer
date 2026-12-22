@@ -2754,7 +2754,7 @@ public:
                      ninfer::expert_profile_selection().phase.c_str(),
                      ninfer::expert_profile_selection().profile.c_str(),
                      graphed ? "recaptured" : "eager",
-                     prompt_warm_transition ? "preserved" : "released");
+                     seat_only_transition ? "preserved" : "released");
         std::fflush(stderr);
     }
 
