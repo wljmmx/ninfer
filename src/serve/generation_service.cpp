@@ -4,6 +4,7 @@
 #include "product/media_acquire/acquire.h"
 #include "runtime/engine/model_instance.h"
 #include "core/controller_recipe.h"
+#include "core/expert_route_adaptive.h"
 #include "serve/translate.h"
 #include "serve/request_validation.h"
 #include "ops/loop/loop_adapter.hpp"
@@ -2078,6 +2079,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
 }
 
 void GenerationService::warmup() {
+    // Exclude both startup prefills (short "hi" and 4096-token prompt-shaped warmup) from the R1
+    // prompt-warm prior; clearing happens on scope exit before the server starts listening.
+    ninfer::ExpertPromptWarmWarmupScope prompt_warm_warmup_scope;
     GenerationRequest request;
     ChatTurn turn;
     turn.role = ChatRole::User;

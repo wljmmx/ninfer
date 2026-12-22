@@ -3374,7 +3374,8 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         const bool prompt_variant =
             selection.variant == "q4native" || selection.variant == "precision";
         if (prompt_phase && prompt_variant && prefill.total != 0 &&
-            ninfer::expert_prompt_warm_enabled()) {
+            ninfer::expert_prompt_warm_enabled() &&
+            !ninfer::expert_prompt_warm_warmup_active()) {
             std::uint32_t prompt_layers = 0;
             for (std::uint32_t layer = 0; layer < prefill.layers; ++layer) {
                 for (std::uint32_t expert = 0; expert < experts; ++expert) {
@@ -3548,7 +3549,8 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     // independent prompt-prior gate, planned as R1-1b before Turn-1 claims).
     {
         const auto prefill = ninfer::expert_route_prefill_snapshot();
-        if (prefill.total != 0 && ninfer::expert_prompt_warm_enabled()) {
+        if (prefill.total != 0 && ninfer::expert_prompt_warm_enabled() &&
+            !ninfer::expert_prompt_warm_warmup_active()) {
             for (std::uint32_t b = 0; b < banks; ++b) {
                 const std::uint32_t layer = replica ? b / replica : b % layers;
                 if (layer >= layers) continue;

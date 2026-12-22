@@ -4822,7 +4822,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // route_samples inflation. This is the single authoritative prefill route loop.
     const bool prefill_count =
         !decode_step_ && ninfer::expert_route_adaptive_enabled() &&
-        ninfer::expert_prompt_warm_enabled();
+        ninfer::expert_prompt_warm_enabled() &&
+        !ninfer::expert_prompt_warm_warmup_active();
     const std::uint32_t adaptive_layer = static_cast<std::uint32_t>(
         split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size()));
     for (std::size_t i = 0; i < values; ++i) {

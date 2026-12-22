@@ -54,6 +54,38 @@ inline bool expert_prompt_warm_enabled() noexcept {
     return value == nullptr || *value == '\0' || value[0] != '0';
 }
 
+// Startup warmup (short + 4096-token prefill) runs through the same ensure_split route loop as a
+// real prompt. Mark the whole warmup scope so no warmup routes can seed the prompt-warm prior:
+// idle apply skips while the scope is active, and leaving the scope clears warmup counts before
+// the server starts listening. This does not touch decode route counts or adaptive learning.
+inline std::atomic<bool>& expert_prompt_warm_warmup_flag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+
+inline bool expert_prompt_warm_warmup_active() noexcept {
+    return expert_prompt_warm_warmup_flag().load(std::memory_order_acquire);
+}
+
+inline void expert_route_prefill_reset() noexcept;
+
+inline void expert_prompt_warm_begin_warmup() noexcept {
+    expert_prompt_warm_warmup_flag().store(true, std::memory_order_release);
+    expert_route_prefill_reset();
+}
+
+inline void expert_prompt_warm_end_warmup() noexcept {
+    expert_route_prefill_reset();
+    expert_prompt_warm_warmup_flag().store(false, std::memory_order_release);
+}
+
+struct ExpertPromptWarmWarmupScope {
+    ExpertPromptWarmWarmupScope() noexcept { expert_prompt_warm_begin_warmup(); }
+    ~ExpertPromptWarmWarmupScope() { expert_prompt_warm_end_warmup(); }
+    ExpertPromptWarmWarmupScope(const ExpertPromptWarmWarmupScope&) = delete;
+    ExpertPromptWarmWarmupScope& operator=(const ExpertPromptWarmWarmupScope&) = delete;
+};
+
 // Runtime state-machine flag (set by the model loader from the profile policy state). It is not
 // tied to NINFER_CONTROLLER_RECIPE: bootstrap dynamic placement always collects when policy auto.
 inline void expert_route_adaptive_enable(bool enabled) noexcept {

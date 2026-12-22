@@ -11608,6 +11608,11 @@ min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
 - **R1-2 CPU评估（建议暂park/no-go）**：真正pre-decode Turn1需在engine worker的prefill turn结束、decode turn前插入seat replan/repivot/recapture；现有`apply_adaptive_hot_set_at_idle`要`idle_state_held` queue-empty + execution_mutex try_lock80ms，而请求在飞/可能有其它lane（C8/interleaved prefill-decode turns），不满足idle契约；必须新增C1-only seam+fence(`device_.synchronize`)、无其它in-flight、安全释放/重装seat/KV/state/prefix/graph生命周期、独立cooldown与失败回滚，且改变active request seat布局可能破坏图/prefix/数值门。R1-1b carryover已能通过下一请求受益；在重复A/B未确认收益/安全证明前，**R1-2不实施**，只保留设计；若需Turn1另开高风险研究，不承诺。
 - **下一步**：等c1 2 repeats+24-id/PPL gates（CLI已rebuild）；确认R1-1b收益/无TTFT回归后，再R2-0/R2-1 idle-boundary smoothing（precision/q4native）；precision prompt-warm标注现有限制/不声称覆盖。
 
+## 284. 2026-12-22 12:5x controller-wire：task25 R1-1b warmup污染修复（CPU源码已改；未build/未GPU）— warmup scope排除short+4096 prefill，结束后reset before listening；首real-admission reset过晚已移除
+- **c1发现**：auto prompt-warm prior在req#1前apply（prefill1473280），来自startup 4096 warmup prompt（prompt_tokens4583/real4034）；首次真实request admission的reset太晚（idle apply已在listen后消费）；之后phase profiled/gen2使real prompt不再触发。Turn2 +32.7% decode/−21.8% wall（3/3）来自warmup prior，**不作为真prompt-warm证据**；req1 TTFT auto2.817s vs off0.943s（+1.87s，3/3）为真实成本。gates q4native/precision/e2 PASS但R1证据需修后重测。
+- **修复源码（未compile/build，等prefill262离开build-win）**：`expert_route_adaptive.h`增warmup active atomic + `ExpertPromptWarmWarmupScope`（进入begin清零+禁计数；离开end先清warmup counts再清flag）；`GenerationService::warmup()`顶部RAII覆盖short+4096 warmup两次prefill，scope退出在server listening前；ensure_split prefill_count在warmup active时skip；state machine R1-1a/R1-1b prior gates也require !warmup_active；engine_core首real-admission reset移除（避免race/清real prompt counts）；真实prompt在scope结束后计数由R1-1b消费。decode计数/adaptive gates不变。R1-2保持park/no-go；precision限制不变。
+- **待办**：等lead告知build-win空闲→compile serve（记录hash）；GRANT后q4native A/B重测：auto first apply应在req#1之后（真实prompt），prime TTFT/req1应无warmup-derived cost；3 repeats+24-id/PPL；precision安全配置inert确认。未宣称修复GPU验证。
+
 ## 275. 2026-12-22 11:3x task-24: env-gated PLE RowReader 8-way LRU 原型（`NINFER_PLE_ROW_LRU=1`）— 默认 4-way round-robin 不变；24-id/PPL 双 golden、长文 hit-rate +0.15~0.32pp
 
 结论：RowReader 的持久行缓存（`src/models/common/text_arch/ple/row_reader.cpp`）默认就是审计说的
