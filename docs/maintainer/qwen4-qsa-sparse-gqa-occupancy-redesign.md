@@ -11335,6 +11335,11 @@ applied（没有 queued 介入）：
 - **Qwen4Exp e2v5 262k C1 尝试被guard否决**：`guard_task18_e2v5_262k.json` returncode1 killed=true **reason free11978MiB<kill floor12000**, min_free11478.5MiB elapsed10.6s；wrapper rc=124；server启动阶段被杀，无请求/结果（`task18_e2v5_262k_floor_run.log`）。进程已清（无ninfer，GPU732MiB，RAM恢复54.8GB）。按lead规则**guard-kill后停止后续GPU测试**：未跑 native262k、q4native/precision floor regression、24-id/PPL。e2v5 262k内存需求可能超过本机guard安全边界（启动即掉约42GB RAM），不能据本次判代码失败，仅记未通过/未验证。
 - **结论**：IQ3 critical regression 已修复并GPU验证PASS；e2v5/native仍需更低内存窗口或优化后验证；governor safe-floor对e2v5可能仍生效但未到pivot阶段。release未动。
 
+## 267. 2026-12-22 10:5x controller-wire：e2v5 262k C1 + `--host-context-mib 4096` guarded retry — guard再次在启动阶段kill，按规则停止；native/floors未跑
+- 按 lead GRANT 单次重试 e2v5 262k C1，加 `--host-context-mib 4096`（验证smoke --arg传递：err配置 `host_context_mib 4294967296 [argv:32]`；`[kv-plan] ... host_kv_budget=3371139072`，说明参数已生效）。
+- **结果**：`guard_task18_e2v5_262k_hc4096.json` returncode1 **killed=true**, reason `free 10801 MiB < kill floor 12000 MiB`, **min_free=10272.8 MiB**, elapsed10.6s；wrapper rc=124；启动阶段杀，无请求结果（`task18_e2v5_262k_c1_hc4096.err` 末尾 budget/pinned split阶段）。guard后无ninfer、GPU735MiB、RAM恢复54.8GB。按lead规则**停止后续GPU测试**：未跑 native 262k、q4native/precision floor regression、24-id/PPL、LMCache、c1 T2。
+- 结论：e2v5 262k 在host-context-mib4096下启动仍掉~44GB RAM（可能expert host arena/pinned预算导致），未到pivot/请求阶段；不是HTTP500代码失败，但当前24GB/54GB主机+12GB guard安全边界下无法验证，需更小host expert arena/预算策略或更大内存窗口；native同理未测。IQ3 PASS结论保持；docs更新，release未动。
+
 ## 266. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
 
 **状态**：代码 `4a8965d4a`（仅 `src/runtime/engine/model_instance.cpp` 4 hunks，已在 HEAD）；本节是其验证。
