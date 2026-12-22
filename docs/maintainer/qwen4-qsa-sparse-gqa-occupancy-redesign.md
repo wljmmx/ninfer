@@ -11798,3 +11798,21 @@ time, 4 separate guarded runs all rc=0 (min_free 21.8–44.7 GiB), no rebuild mi
 Conclusion: auto/no-env default (f3ee696e5) passes 24-id and PPL golden, selects LRU8 via controller
 state with the documented reason, and shows the LRU8 hit-rate on the long prompt. No env required for
 the default; NINFER_PLE_ROW_LRU remains override/opt-out only. GPU released after these runs.
+
+## 278 addendum. 2026-12-22 14:1x–14:2x task-34：e2v5 T2 第五次 attempt（63E5 arena6144）guard-kill；slot 下限分析
+
+- **CPU slot 下限**：arena2048→`host tier slots=2033`（14.1/bank）在 e2v5 warmup `columns=1190` layer13
+  报 `host expert arena: every slot is in flight`。可查到**最小成功** = task18 e2v5 4k C1 的 slots **4882**
+  (`mx_task18_e2v5_4k_learn2.err`, prompt4022，同样走过 1190-col prefill chunk) → exact min ∈ (2033,4882]。
+  arena≈0.9927×MiB：4096→~4066 (<4882，不建议)；6144→6099 (>4882 +25%)；8192→8132（已过 prefill）。
+- **Granted attempt #5（唯一，已停）**：63E5 snapshot（task18cd_bin 已被更新为01A6，改从
+  `.temp/decode262/task24/ninfer-serve.exe` 复制 63E5 到 `.temp/stability_ttft/task13_63e5_bin/`；JSON
+  exe=`63e5111a…`）+ **L3_L1_GB=1** + **NINFER_UPLOAD_TURNS=2** + **NINFER_EXPERT_HOST_ARENA_MB=6144**。
+  `host tier slots=6099`；`warmup complete 25.0s`；`listening 14:20:04.485`；`req#1 14:20:05.189` 后
+  `running 0 | materializing 1 | host 0%` 约70s，**无 prefill/decode 进展、无 slot FATAL/ERROR**；
+  guard `initial_free 45081.5 → min_free 11133.0 MiB`, killed elapsed **106.3s** (`free11133<12000`)。
+  `_cap4_guard.json`，`qwen4exp_e2_cap4.json` phases=[]（未写成功）。
+- **e2 v5 T2 仍 UNVERIFIED（五次：93F6 min11155.8 / D93D 10757.6 / 63E5 arena2048 slot FATAL guard-safe34492.4 /
+  63E5 arena8192 11586.4 / 63E5 arena6144 11133.0）；不重试同配置**。T1 六件全过不变；T2 五件过。
+  report `docs/maintainer/qwen4-lmcache-t1-t2-final3-2026-12-22.md` §2.2 已增 #5 与 slot 下限/五次结论。
+  无 ninfer；LMCache stopped；GPU532MiB/free44.4GB（token released）。

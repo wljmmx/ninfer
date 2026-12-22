@@ -5,7 +5,7 @@
 > 时间：2026-12-22 08:27–11:59（Asia/Hong_Kong；期间经历两次 host reboot，所有残缺均已重测/记录）。
 > GPU: RTX 4090 24 GB；host 63.7 GB；Windows + WSL LMCache 6555（chunk 128）。所有 GPU 启动/请求都经
 > `.temp/qsa_stream/bench_mutex.py`；中后期加 `bench_guard.py --min-free-mb 12000 --start-min-free-mb 16000`，
-> 一次一个 server。**e2v5 T2 四次失败/guard-kill 的 exact 数值见 §2.2。**
+> 一次一个 server。**e2v5 T2 五次失败/guard-kill 的 exact 数值见 §2.2。**
 > **User-facing final path policy：最终用户路径不能要求用户设 env 才启用 LMCache；controller 应在 LMCache
 > service 可用时 auto-detect/自动决定使用，env 只作 override/debug/opt-out。本报告全部是 env-gated
 > A/B 验证（`NINFER_LMCACHE_RESTORE=1`, `NINFER_TIER_PLE=1` 等），不是 auto-enable 的实现/验收；该
@@ -67,7 +67,7 @@
 | Qwen4Exp IQ3 full | T1 | 3571 | 4.73 (5.33) | 3562 / 7.97 / 8.56 | 3562 / 8.66 / 9.26 | 0 / 3.32 | 0 / 3.44 |
 | Qwen4Exp IQ3 full | T2 | 3571 | 51.30 (53.43) | 3562 / 59.77 / 60.56 | 3562 / 59.56 / 60.33 | 0 / 39.41 | 0 / 38.65 |
 | Qwen4Exp e2 v5 | T1 | 3571 | 45.22 (50.35) | 3562 / 10.51 / 14.14 | 3562 / 10.73 / 13.29 | 0 / 40.12 | 0 / 48.28 |
-| Qwen4Exp e2 v5 | T2 | 3571 | **未验证（§2.2：四次 guard-kill/失败；无成功 store→restore）** | — | — | — | — |
+| Qwen4Exp e2 v5 | T2 | 3571 | **未验证（§2.2：五次 guard-kill/失败；无成功 store→restore）** | — | — | — | — |
 | Qwen4Exp native full | T1 | 3571 | 5.14 (6.34) | 3562 / 7.70 / 8.76 | 3562 / 7.35 / 8.36 | 0 / 3.89 | 0 / 3.85 |
 | Qwen4Exp native full | T2 | 3571 | 8.65 (11.67) | 3562 / 54.17 / 56.95 | 3562 / 52.63 / 55.34 | 0 / 19.01 | 0 / 11.30 |
 
@@ -78,7 +78,7 @@
   log 各有 1 个 `[hang]`（host0=0，request 仍 200/cached3562）；其它 phase hang0。T2 store TTFT 51.3s
   （loop2），T2 restore TTFT ~59.6s。
 - **Qwen4Exp e2 v5 T1 五个 phase 全过**（exe=93F6；cold store TTFT 45.22s，restore cached3562
-  TTFT10.51/10.73s，optout/off cached0；`result=ok` 全 5 phase）。**T2 未验证**（不是 pass）：四次
+  TTFT10.51/10.73s，optout/off cached0；`result=ok` 全 5 phase）。**T2 未验证**（不是 pass）：五次
   guard-kill/失败、没有成功的 T2 store→restore；exact 数字/日志见 §2.2。10:07 早期 93F6 T2 store
   还曾 `ok=0 receive failed`（后 10:20 reboot），未被计入成功。
 - **Qwen4Exp native full 十个 phase 全部 result=ok**（exe=**63E5**，mtime11:41:24；guard initial43595 /
@@ -117,9 +117,9 @@ host 内存/pin allowance 预算问题，不是 LMCache 路径不支持；测试
 不是源码默认）。重跑时的 host free 约 35–49GB。**建议**：LMCache 服务与 Flash-Next 同机时，L1 不宜
 占满 12GB；或用 pageable cap/更严格的 guard。
 
-### 2.2 Qwen4Exp e2 v5 T2 = **未验证**（四次 guard-kill/失败，无成功 T2 store→restore）
+### 2.2 Qwen4Exp e2 v5 T2 = **未验证**（五次 guard-kill/失败，无成功 T2 store→restore）
 
-四次 exact attempts（都是 12000 chars→3571 tok、max_context 8192、loop T2；guard `min-free12000/start16000`；
+五次 exact attempts（都是 12000 chars→3571 tok、max_context 8192、loop T2；guard `min-free12000/start16000`；
 LMCache 每次 fresh restart）：
 
 | # | exe / L1 / 额外 knob | guard result | 失败点 / exact evidence |
@@ -128,19 +128,26 @@ LMCache 每次 fresh restart）：
 | 2 | **D93D** (`d93da682…`) / L1=4GB / 标准 | killed=True; initial44252.0, **min10757.6**, elapsed **54.7s**, `free11424 < 12000` | pageable cap 生效：`[host] pageable dynamic window: free=39707 margin=16384 cap=23323 grant=4963 payload=58752`；`static host-leg disabled ... preheat skipped`；`listening 11:45:00.610`；req#1 11:45:01，throughput 11:45:25 `prefill 712.4 tok/s (3,562 tok)`；prefill 期间 free 掉到 <12 → kill。`_cap_guard.json` |
 | 3 | **63E5** (`63e5111a…`) / L1=1GB / `NINFER_UPLOAD_TURNS=2` / **`NINFER_EXPERT_HOST_ARENA_MB=2048`** | killed=False; initial46340.2, **min34492.4**, elapsed 19.5s | memory 够但 arena 太小：server **warmup 10.0s FATAL** `text/layers/13 prefill columns=1190: host expert arena: every slot is in flight`；server_not_ready，无 store。`_cap2_guard.json` |
 | 4 | **63E5** / L1=1GB / upload_turns2 / **`NINFER_EXPERT_HOST_ARENA_MB=8192`** | killed=True; initial47176.8, **min11586.4**, elapsed **66.2s**, `free11987 < 12000` | `host tier mode=pageable ... grant=8192 MiB plan=8192 [NINFER_EXPERT_HOST_ARENA_MB named]`；`listening 11:57:48.849`；`prefill 715.4 tok/s (3,571 tok) | decode 1.0 tok/s (5 tok)` 11:58:28；`[lmcache] publish covers 3562/3571 ... part0` 后被杀。`_cap3_guard.json` |
+| 5 | **63E5** / L1=1GB / upload_turns2 / **`NINFER_EXPERT_HOST_ARENA_MB=6144`** | killed=True; initial45081.5, **min11133.0**, elapsed **106.3s**, `free11133 < 12000` | `host tier slots=6099`（slot 足够；warmup complete **25.0s**）；`listening 14:20:04.485`；req#1 14:20:05.189 后 **`running 0 | materializing 1 | host 0%` ~70s 无 prefill/decode 进展**；guard 杀。`_cap4_guard.json` |
 
 - 另有 10:07（第一次 host reboot 前，93F6）e2 T2 store 的 `publish failed ... receive failed:
   Resource temporarily unavailable` / `store(async) 110.3 MiB in 38.876 s ... ok=0` 历史记录；不在上述
-  四次 guard 计数内、同样不是 pass。
+  五次 attempt 计数内、同样不是 pass。
 - **结论：e2 v5 T2 unverified，不宣称通过**。T1 五 phase 全过（cached3562）记录有效。原因区分：
-  #1/#2/#4 是 host free < 12GB guard 阈值（#2 已进 pageable-cap/prefill）；#3 是 2048MiB 专家 arena
-  槽不足（内存安全但功能失败）。没有把 e2 T2 当作已通过。
+  #1/#2/#4/#5 是 host free < 12GB guard 阈值（#2 已进 pageable-cap/prefill；#4 已过 prefill 到 decode5tok；
+  #5 已过 warmup/listening 但请求长期 `materializing`/host0%）；#3 是 2048MiB 专家 arena 槽不足
+  （内存安全但功能失败）。没有把 e2 T2 当作已通过。
+- **slot 下限与 arena 选择（CPU-only）**：arena2048→slots2033（14.1/bank）在 `columns=1190` layer13
+  slot失败；已知**最小成功配置**是 task18 e2v5 4k C1 的 slots**4882**（`mx_task18_e2v5_4k_learn2.err`，
+  prompt4022，走过 1190-col chunk）→ exact min ∈ (2033,4882] slots。arena≈0.9927×MiB：4096→~4066
+  （<4882，不建议）；6144→6099（>4882 25%，slot 足够；#5 实测 warmup通过）但 host memory不足；
+  8192→8132（prefill通过但 guard kill）。即 slot 和 memory 之间没有同时满足 guard12/16 的确认配置。
 - **CPU-only knob 分析**：`--host-context-mib 4096` **无效**——22,024MiB 只是 `charged, lazily pinned
   in 64MiB extents`；到 #2 被杀时 `[host-kv] extents=1 pinned=64 MiB`，实际只占 64MiB。降低 L1
   (12→4GB 时 vmmemWSL≈12.8→8.9GB) 只能省 ~1.5–3GB；`NINFER_UPLOAD_TURNS=8→2` 省 ~0.3–0.5GB staging；
-  e2 arena 2048/8192 是 slot 数 vs host 内存的权衡。没有发现能在 guard12/16 + 无默认改动下安全通过
-  e2v5 T2 的确定配置；不再重试。所有这些都是 test-only env，非默认改动；**最终 no-env auto path 仍需
-  controller-wire 实现/验收**（见 §5）。
+  e2 arena 2048/6144/8192 是 slot 数 vs host 内存的权衡。没有发现能在 guard12/16 + 无默认改动下安全
+  通过 e2v5 T2 的确定配置；不再重试。所有这些都是 test-only env，非默认改动；**最终 no-env auto path
+  仍需 controller-wire 实现/验收**（见 §5）。
 
 
 ## 3. 证据/复现
@@ -170,7 +177,7 @@ e2 尝试命令（exact）：
 - `optout`/`off` 只证明本机不取回（cached0）；不等于 LMCache 服务端清理。
 - 未测 DFlash2/MTP speculative、vision、多并发、多轮对话增长；未测 DiskKvTier（§207）与 runtime spill。
 - Qwen4Exp（IQ3 full）在默认 LMCache L1=12GB 启动会触发 host-pin allowance 拒绝（精确错误见 §2.1）；
-  4GB L1 是操作参数，不是源码默认改动。**Qwen4Exp e2 v5 T2 unverified**（§2.2 四次 exact 失败）；
+  4GB L1 是操作参数，不是源码默认改动。**Qwen4Exp e2 v5 T2 unverified**（§2.2 五次 exact 失败）；
   e2v5 T1 通过。Qwen4Exp native 的 T1/T2 在 63E5（非93F6/D93D）上通过。
 - build provenance 不统一（每 JSON 自带 exe_sha256）：93F6=Qwen4三件+IQ3+e2 T1；63E5=native 十phase
   与 e2 最后两次尝试；D93D 仅 e2 一次 kill 留档。这是 host reboot/构建迭代期间的真实运行；不假称全同 build。
