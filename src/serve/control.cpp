@@ -73,7 +73,9 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
             {"last_error", lmc.last_error}, {"fallback", lmc.fallback},
             {"tier_ple_requested", lmc.tier_ple_requested},
             {"tier_ple_effective", lmc.tier_ple_effective},
-            {"t2_supported", lmc.t2_supported}, {"cache_salt", lmc.cache_salt}};
+            {"tier_ple_basis", lmc.tier_ple_basis},
+            {"t2_supported", lmc.t2_supported}, {"t2_support", lmc.t2_support},
+            {"cache_salt", lmc.cache_salt}};
     }
     // Controller auto selection of the PLE persistent row cache layout (task-24): the automatic
     // default is the 8-way true-LRU set (bit-exact; the same budget holds +11.1% rows); the env

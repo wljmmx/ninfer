@@ -12,6 +12,8 @@ namespace ninfer {
 struct LmcachePolicyState {
     bool compiled = false;
     std::string policy = "auto";            // auto | forced | off
+    // auto_detect means the policy is the automatic mode (not a forced env attach); observed
+    // outcome is available/attached/selection_reason.
     bool auto_detect = true;
     bool available = false;
     bool attached = false;
@@ -22,7 +24,9 @@ struct LmcachePolicyState {
     std::string fallback = "local";
     bool tier_ple_requested = false;
     std::string tier_ple_effective = "off"; // off | on | unsupported (L2 auto policy later)
+    std::string tier_ple_basis = "unset";   // recipe | env | unset
     bool t2_supported = false;
+    std::string t2_support = "unknown_l2_pending";
     std::string cache_salt;
 };
 

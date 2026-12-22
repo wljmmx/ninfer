@@ -1781,6 +1781,7 @@ EffectiveLoopRequest make_effective_loop_request(const GenerationRequest& reques
 GenerationService::GenerationService(ServeOptions options, StartupObserver startup_observer)
     : options_(std::move(options)) {
     const bool expert_env_was_set = std::getenv("NINFER_EXPERT_CACHE_MB") != nullptr;
+    const bool lmcache_ple_env_explicit = std::getenv("NINFER_TIER_PLE") != nullptr;
     // The unified startup configuration already built the engine options; serving only adds the
     // pieces it owns (the startup observer, and the optional external checkpoint cache below).
     ninfer::EngineOptions engine_options = options_.launch.engine;
@@ -1817,7 +1818,9 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
             ple_env != nullptr && *ple_env != '\0' && std::strcmp(ple_env, "0") != 0;
         lmcache_state.tier_ple_requested = ple_requested;
         lmcache_state.tier_ple_effective = ple_requested ? "on" : "off";
-        lmcache_state.t2_supported = ple_requested;
+        lmcache_state.tier_ple_basis = lmcache_ple_env_explicit ? "env" : "unset";
+        lmcache_state.t2_supported = false;
+        lmcache_state.t2_support = "unknown_l2_pending";
 #if NINFER_HAVE_LMCACHE
         lmcache_state.compiled = true;
         if (!explicit_off) {
@@ -1864,6 +1867,24 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
             options_.launch.engine.pending_timeout_ms *= options_.launch.engine.max_concurrency;
         }
         engine_options.prefill_chunk = options_.launch.engine.prefill_chunk;
+    }
+    // Refresh PLE policy observability AFTER recipe defaults: q4native/precision/q4 e2 recipe
+    // defaults set NINFER_TIER_PLE=1 here, so the earlier constructor sample was stale. L1 only
+    // observes the effective env; auto PLE/T2 policy remains L2 pending (t2_supported=false).
+    {
+        auto state = ninfer::lmcache_policy_state_get();
+        const char* ple_env = std::getenv("NINFER_TIER_PLE");
+        const bool ple_on =
+            ple_env != nullptr && *ple_env != '\0' && std::strcmp(ple_env, "0") != 0;
+        state.tier_ple_requested = ple_on;
+        state.tier_ple_effective = ple_on ? "on" : "off";
+        state.tier_ple_basis = lmcache_ple_env_explicit
+                                   ? "env"
+                                   : (ple_on && ninfer::controller_recipe_enabled() ? "recipe"
+                                                                                     : "unset");
+        state.t2_supported = false;
+        state.t2_support = "unknown_l2_pending";
+        ninfer::lmcache_policy_state_update(state);
     }
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));
     request_capacity_ = std::make_shared<RequestCapacity>(
