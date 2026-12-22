@@ -2376,8 +2376,13 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     ninfer::controller_recipe_note_variant(variant);
     auto profile =
         ninfer::controller_recipe_profile_for(variant, mode, options.max_concurrency);
+    const bool qwen4exp_variant =
+        variant == ninfer::ControllerRecipeVariant::Qwen4ExpPrecision ||
+        variant == ninfer::ControllerRecipeVariant::Qwen4ExpE2 ||
+        variant == ninfer::ControllerRecipeVariant::Qwen4ExpNative;
     const bool eligible =
-        options.purpose == EnginePurpose::Generation && options.max_context == 262144U &&
+        options.purpose == EnginePurpose::Generation &&
+        (qwen4exp_variant ? options.max_context >= 4096U : options.max_context == 262144U) &&
         profile.supported && variant != ninfer::ControllerRecipeVariant::Unknown &&
         (std::getenv("NINFER_FAMILY_DEFAULTS") == nullptr ||
          std::strcmp(std::getenv("NINFER_FAMILY_DEFAULTS"), "0") != 0);
@@ -2406,7 +2411,7 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
         value != nullptr && *value != '\0' && std::strcmp(value, "0") == 0) {
         auto_safe = false;
     }
-    if (auto_safe && variant == ninfer::ControllerRecipeVariant::Q4Native) {
+    if (auto_safe && variant != ninfer::ControllerRecipeVariant::Unknown) {
         const auto mib_env = [](const char* name, double fallback) {
             const char* text = std::getenv(name);
             if (text == nullptr || *text == '\0') return fallback;
@@ -2467,7 +2472,9 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     // The tuned chunk is part of the profile, not an operator env. The gate is explicit, so the
     // profile owns prefill_chunk for this eligible scene (use another launch without the gate to
     // A/B a different chunk). This also bypasses the family clamp for the measured 4096 arms.
-    options.prefill_chunk = profile.prefill_chunk;
+    if (profile.prefill_chunk != 0) {
+        options.prefill_chunk = profile.prefill_chunk;
+    }
     ninfer::controller_recipe_mark_applied(mode, options.max_concurrency, options.max_context,
                                            &profile);
 

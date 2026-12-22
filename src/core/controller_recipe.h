@@ -43,6 +43,9 @@ enum class ControllerRecipeVariant {
     Q4Native,
     Precision,
     NativeE2,
+    Qwen4ExpPrecision,
+    Qwen4ExpE2,
+    Qwen4ExpNative,
 };
 
 [[nodiscard]] inline const char* controller_recipe_variant_name(
@@ -51,6 +54,9 @@ enum class ControllerRecipeVariant {
     case ControllerRecipeVariant::Q4Native: return "q4native";
     case ControllerRecipeVariant::Precision: return "precision";
     case ControllerRecipeVariant::NativeE2: return "e2";
+    case ControllerRecipeVariant::Qwen4ExpPrecision: return "qwen4exp-iq3";
+    case ControllerRecipeVariant::Qwen4ExpE2: return "qwen4exp-e2";
+    case ControllerRecipeVariant::Qwen4ExpNative: return "qwen4exp-native";
     default: return "unknown";
     }
 }
@@ -62,7 +68,16 @@ enum class ControllerRecipeVariant {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
     }
     if (lower.find("qwen4_35b_a3b") == std::string::npos) {
-        return ControllerRecipeVariant::Unknown;
+        if (lower.find("qwen3_8_flash_next") == std::string::npos) {
+            return ControllerRecipeVariant::Unknown;
+        }
+        if (lower.find("native") != std::string::npos) {
+            return ControllerRecipeVariant::Qwen4ExpNative;
+        }
+        if (lower.find("_e2") != std::string::npos || lower.find("_v5") != std::string::npos) {
+            return ControllerRecipeVariant::Qwen4ExpE2;
+        }
+        return ControllerRecipeVariant::Qwen4ExpPrecision;
     }
     if (lower.find("q4native") != std::string::npos) {
         return ControllerRecipeVariant::Q4Native;
@@ -82,7 +97,6 @@ enum class ControllerRecipeVariant {
 // opt-out so a recipe launch can keep the startup-only auto-safe behavior without runtime policy.
 // Without the recipe gate nothing changes: this is false even if the opt-out is unset.
 [[nodiscard]] inline bool controller_wddm_governor_enabled() noexcept {
-    if (!controller_recipe_enabled()) return false;
     const char* value = std::getenv("NINFER_WDDM_GOVERNOR");
     return !(value != nullptr && std::strcmp(value, "0") == 0);
 }
@@ -123,6 +137,25 @@ struct ControllerRecipeProfile {
     ControllerRecipeVariant variant, std::uint32_t concurrency) noexcept {
     if (variant == ControllerRecipeVariant::Q4Native) {
         return controller_recipe_name(concurrency);
+    }
+    if (variant == ControllerRecipeVariant::Qwen4ExpPrecision ||
+        variant == ControllerRecipeVariant::Qwen4ExpE2 ||
+        variant == ControllerRecipeVariant::Qwen4ExpNative) {
+        switch (concurrency) {
+        case 1: return variant == ControllerRecipeVariant::Qwen4ExpPrecision ? "qwen4exp-iq3-c1"
+                      : variant == ControllerRecipeVariant::Qwen4ExpE2 ? "qwen4exp-e2-c1"
+                                                                       : "qwen4exp-native-c1";
+        case 2: return variant == ControllerRecipeVariant::Qwen4ExpPrecision ? "qwen4exp-iq3-c2"
+                      : variant == ControllerRecipeVariant::Qwen4ExpE2 ? "qwen4exp-e2-c2"
+                                                                       : "qwen4exp-native-c2";
+        case 4: return variant == ControllerRecipeVariant::Qwen4ExpPrecision ? "qwen4exp-iq3-c4"
+                      : variant == ControllerRecipeVariant::Qwen4ExpE2 ? "qwen4exp-e2-c4"
+                                                                       : "qwen4exp-native-c4";
+        case 8: return variant == ControllerRecipeVariant::Qwen4ExpPrecision ? "qwen4exp-iq3-c8"
+                      : variant == ControllerRecipeVariant::Qwen4ExpE2 ? "qwen4exp-e2-c8"
+                                                                       : "qwen4exp-native-c8";
+        default: return "qwen4exp-unsupported";
+        }
     }
     switch (concurrency) {
     case 1:
@@ -187,11 +220,22 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
         return profile;
     }
     if (variant == ControllerRecipeVariant::Precision ||
-        variant == ControllerRecipeVariant::NativeE2) {
+        variant == ControllerRecipeVariant::NativeE2 ||
+        variant == ControllerRecipeVariant::Qwen4ExpPrecision ||
+        variant == ControllerRecipeVariant::Qwen4ExpE2 ||
+        variant == ControllerRecipeVariant::Qwen4ExpNative) {
         profile.supported = true;
-        profile.family_policy = variant == ControllerRecipeVariant::Precision
-                                    ? "precision-kquant-ggml-host-leg"
-                                    : "native-e2-per-expert-streamed";
+        if (variant == ControllerRecipeVariant::Precision) {
+            profile.family_policy = "precision-kquant-ggml-host-leg";
+        } else if (variant == ControllerRecipeVariant::NativeE2) {
+            profile.family_policy = "native-e2-per-expert-streamed";
+        } else {
+            profile.family_policy = variant == ControllerRecipeVariant::Qwen4ExpPrecision
+                                        ? "qwen4exp-iq3-streamed"
+                                        : variant == ControllerRecipeVariant::Qwen4ExpE2
+                                              ? "qwen4exp-e2-dynamic"
+                                              : "qwen4exp-native-dynamic";
+        }
         profile.token_fast = false;
         profile.allow_big_prefill_chunk = false;
         profile.qsa_stream_slots = 0; // family default: precision host-leg / e2 legacy paged QSA
@@ -214,6 +258,13 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
             profile.lane_quantum = concurrency >= 2 ? 8U : 1U;
             profile.keep_tail_capture = true;
             break;
+        }
+        if (variant == ControllerRecipeVariant::Qwen4ExpPrecision ||
+            variant == ControllerRecipeVariant::Qwen4ExpE2 ||
+            variant == ControllerRecipeVariant::Qwen4ExpNative) {
+            // Flash-Next family defaults own chunk/memory geometry; the recipe owns only the
+            // controller's live scheduling/capture policy for these three artifacts.
+            profile.prefill_chunk = 0;
         }
         return profile;
     }
@@ -297,12 +348,22 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     };
 
     if (profile.variant == ControllerRecipeVariant::Precision ||
-        profile.variant == ControllerRecipeVariant::NativeE2) {
+        profile.variant == ControllerRecipeVariant::NativeE2 ||
+        profile.variant == ControllerRecipeVariant::Qwen4ExpPrecision ||
+        profile.variant == ControllerRecipeVariant::Qwen4ExpE2 ||
+        profile.variant == ControllerRecipeVariant::Qwen4ExpNative) {
         // Do NOT emit q4native tuning here: precision's GGML host-leg resident defaults and e2's
         // per-expert streaming/legacy-paged-QSA family defaults own their own memory geometry.
         // Only the controller-owned admission cap and capture policy travel with the recipe.
-        add("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", c);
+        const bool q4x = profile.variant == ControllerRecipeVariant::Qwen4ExpPrecision ||
+                         profile.variant == ControllerRecipeVariant::Qwen4ExpE2 ||
+                         profile.variant == ControllerRecipeVariant::Qwen4ExpNative;
+        add("NINFER_CONTROLLER_ACTIVE_CONCURRENCY",
+            q4x && profile.auto_safe ? std::string("1") : c);
         add("NINFER_PREFILL_KEEP_TAIL_CAPTURE", profile.keep_tail_capture ? "1" : "0");
+        if (q4x && profile.auto_safe) {
+            add("NINFER_QSA_STREAM_SLOTS", "32768");
+        }
         return out;
     }
 
