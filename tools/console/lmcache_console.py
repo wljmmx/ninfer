@@ -810,6 +810,7 @@ _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4"),
     ("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4"),
     ("NINFER_QSA_STREAM_SLOTS", "49152"),
+    ("NINFER_KV_AUTO_LANE_TOKENS", "262144"),
     ("NINFER_QSA_HOST_TIER_WINDOW", "524288"),
     ("NINFER_QSA_TIER_DIRECT_GUARD", "1"),
     ("NINFER_QSA_SAFE_HOST_FALLBACK", "1"),
@@ -835,14 +836,12 @@ _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1"),
 )
 
-# Task51 memory evidence (docs §51 / live auto-safe run): the full-lane KV setting
-# NINFER_KV_AUTO_LANE_TOKENS=262144 produced capacity 1,198,400 tokens / 18,725 pages /
-# kv_pages_mb≈1264; leaving KV on the automatic-shared default (first lane 262k, extra lanes
-# 32,768 tokens) yields ≈6,437 pages / ≈277 MiB, saving ≈987 MiB. Use a conservative 900 MiB
-# credit when comparing free VRAM to the auto-safe thresholds that were calibrated with the
-# full-lane KV recipe. The preset no longer requests the full-lane setting.
-_Q4NATIVE_KV_AUTO_SHARED_CREDIT_MIB = 900.0
-_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP = 6
+# Task51 live validation disproved the shared-KV saving hypothesis: removing the full-lane
+# setting gave 6,437 pages but kv_pages_mb≈1448 vs the full-lane 18,725 pages / kv_pages≈1264
+# (the capacity planner reallocates the freed budget; net device memory was worse). Keep the
+# full-lane KV setting and the original conservative auto-safe geometry threshold until a
+# measured intermediate geometry is available.
+_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP = 12
 
 
 def console_auto_no_cuda_graph(model: str, max_context: int) -> bool:
@@ -855,11 +854,13 @@ def console_auto_no_cuda_graph(model: str, max_context: int) -> bool:
 
 
 def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], list[str]]:
-    """Cap remembered DFlash2 draft length to k6 for the tuned q4native long-context scene.
+    """Cap remembered DFlash2 draft length for the tuned q4native long-context scene.
 
-    Task50 documents k6 acceptance/decode far above k12 (62.8%/301 at4k, 33.3%/212 at78k vs
-    21.9% at k12). The launch form remembers --draft-tokens 12 across runs; cap only the
-    tuned q4native DFlash2 scene (draft lengths <=6 remain the operator's choice).
+    Task50 (262k console context) measured k12 fastest (C4 mean67.2 tok/s, C1 69.1; acceptance
+    16.4/16.8); k6 acceptance28.5/26.9 but decode39.7/30.3 was slower. The docs' k6 numbers were
+    short-context 4k/64-out, not this scene. Keep the current k12 ceiling until the full-geometry
+    graph A/B shows a better length; the launch form remembered draft12 and must not be reduced
+    based on the old short-context result. Values <=12 remain the operator's explicit choice.
     """
     if not tuned:
         return extra, []
@@ -877,7 +878,7 @@ def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], 
         out.extend(["--draft-tokens", str(_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP)])
         notes.append(
             f"console tuned draft cap: DFlash2 q4native long-context draft length -> "
-            f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (docs k6)")
+            f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (task50 k12 fastest at 262k)")
         return out, notes
     try:
         current = int(out[draft_index + 1])
@@ -887,7 +888,7 @@ def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], 
         out[draft_index + 1] = str(_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP)
         notes.append(
             f"console tuned draft cap: DFlash2 q4native long-context draft length "
-            f"{current} -> k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (docs k6)")
+            f"{current} -> k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (task50 k12 fastest at 262k)")
     return out, notes
 
 
@@ -916,7 +917,8 @@ def gpu_free_mib() -> float | None:
 
 
 def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: int,
-                                enable: bool | None = None) -> dict:
+                                enable: bool | None = None,
+                                extra_args: list[str] | None = None) -> dict:
     """Opt-in env defaults for the measured q4native 262k C4 console scene (empty otherwise).
 
     ``enable=None`` reads the operator env (only ``NINFER_CONSOLE_TUNED=1`` opts in). The page
@@ -943,20 +945,35 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
     env = {"NINFER_EXPERT_PROFILE": str(profile)}
     env.update(dict(_Q4NATIVE_C4_TUNED_ENV))
     env["NINFER_TUNED_CONSOLE_PRESET"] = "q4native-262k-c4"
-    # Auto-safe mirror of the controller recipe: thresholds were measured with the old full-lane
-    # KV setting. The preset now leaves KV on the automatic-shared default (see task51 evidence
-    # above), so credit the measured savings before deciding whether the geometry must shrink.
-    # Only env defaults: values the caller already set in the environment still win.
+    # Auto-safe memory tiers measured on this scene (task51, guard6000, request-level):
+    #  * full EC16000/slots49152/state4 + vision+DFlash2 at free≈22.2-22.8 GiB left
+    #    free_after≈110-182 MiB -> WDDM governor entered stable/throttled; not safe;
+    #  * EC15500 gave free_after819 but the governor still measured <700 during a request;
+    #  * EC14900/slots49152/state1 kept governor inactive/free≈1167 and performance mode after
+    #    a 3583-token request (TTFT1.26/wall1.53s); EC15000/15200 still triggered stable.
+    # Vision+DFlash2 need a large reserve; only use full geometry when the start has ample
+    # headroom (24 GiB card normally cannot reach it), otherwise the measured EC14900 near tier;
+    # very low free keeps the conservative EC14000 low tier. Operator env still wins.
+    args = list(extra_args or [])
+    spec = None
+    for i, token in enumerate(args):
+        if token == "--spec" and i + 1 < len(args):
+            spec = args[i + 1]
+            break
+    heavy_extra = ("--vision" in args) or (spec == "dflash2")
+    full_below = 24300.0 if heavy_extra else 22750.0
     free_mib = gpu_free_mib()
-    kv_credit_mib = 0.0
-    if "NINFER_KV_AUTO_LANE_TOKENS" not in os.environ:
-        kv_credit_mib = _Q4NATIVE_KV_AUTO_SHARED_CREDIT_MIB
-    budget_mib = None if free_mib is None else free_mib + kv_credit_mib
-    if budget_mib is not None and budget_mib < 22500.0:
-        env["NINFER_EXPERT_CACHE_MB"] = "14000"
-        env["NINFER_QSA_STREAM_SLOTS"] = "32768"
-        env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
-        env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
+    if free_mib is not None and free_mib < full_below:
+        if free_mib >= 22000.0:
+            env["NINFER_EXPERT_CACHE_MB"] = "14900"
+            env["NINFER_QSA_STREAM_SLOTS"] = "49152"
+            env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
+            env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
+        else:
+            env["NINFER_EXPERT_CACHE_MB"] = "14000"
+            env["NINFER_QSA_STREAM_SLOTS"] = "32768"
+            env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
+            env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
     return env
 
 
@@ -1407,7 +1424,8 @@ class Launcher:
             tuned_opt_in = console_env.get("NINFER_CONSOLE_TUNED")
             tuned = q4native_console_tuned_env(
                 model.name, max_context, concurrency,
-                enable=(tuned_opt_in == "1") if tuned_opt_in is not None else None)
+                enable=(tuned_opt_in == "1") if tuned_opt_in is not None else None,
+                extra_args=extra)
             extra, draft_notes = cap_console_draft_tokens(extra, tuned)
             if draft_notes:
                 notes.extend(draft_notes)

@@ -92,24 +92,40 @@ try:
         assert packaged["NINFER_EXPERT_PROFILE"] == str(profile_dir / "q4_expert_profile.bin")
 finally:
     mod.__file__ = _saved_file
-# Task51: auto-shared KV/default does not force the low-memory geometry at the live
-# free=22165 MiB, but the conservative credit must still downgrade genuine low-free starts.
+# Task51: live validation showed full geometry+vision+DFlash2 needs very high headroom;
+# near EC14900/slots49152/state1 is the measured safe tier at free=22165, low below 22000.
 if optin_profile.is_file():
     saved_kv = os.environ.pop("NINFER_KV_AUTO_LANE_TOKENS", None)
+    heavy = ["--vision", "--spec", "dflash2", "--draft-tokens", "12"]
     try:
         mod.gpu_free_mib = lambda: 22165.0
-        live = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
-        assert live["NINFER_EXPERT_CACHE_MB"] == "16000"
+        live = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True, extra_args=heavy)
+        assert live["NINFER_EXPERT_CACHE_MB"] == "14900"
         assert live["NINFER_QSA_STREAM_SLOTS"] == "49152"
-        assert live["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "4"
-        assert "NINFER_KV_AUTO_LANE_TOKENS" not in live
-        assert "NINFER_CONSOLE_AUTO_SAFE" not in live
+        assert live["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "1"
+        assert live["NINFER_KV_AUTO_LANE_TOKENS"] == "262144"
+        assert live["NINFER_CONSOLE_AUTO_SAFE"] == "1"
+        mod.gpu_free_mib = lambda: 23000.0
+        heavy23000 = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True, extra_args=heavy)
+        assert heavy23000["NINFER_EXPERT_CACHE_MB"] == "14900"
+        healthy = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
+        assert healthy["NINFER_EXPERT_CACHE_MB"] == "16000"
+        assert healthy["NINFER_QSA_STREAM_SLOTS"] == "49152"
+        assert healthy["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "4"
+        assert "NINFER_CONSOLE_AUTO_SAFE" not in healthy
+        mod.gpu_free_mib = lambda: 24500.0
+        full_heavy = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True, extra_args=heavy)
+        assert full_heavy["NINFER_EXPERT_CACHE_MB"] == "16000"
+        assert full_heavy["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "4"
         mod.gpu_free_mib = lambda: 21000.0
-        low = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
+        low = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True, extra_args=heavy)
         assert low["NINFER_EXPERT_CACHE_MB"] == "14000"
         assert low["NINFER_QSA_STREAM_SLOTS"] == "32768"
         assert low["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "1"
         assert low.get("NINFER_CONSOLE_AUTO_SAFE") == "1"
+        mod.gpu_free_mib = lambda: 21900.0
+        low2 = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True, extra_args=heavy)
+        assert low2["NINFER_EXPERT_CACHE_MB"] == "14000"
     finally:
         mod.gpu_free_mib = lambda: 23036.0
         if saved_kv is not None:
@@ -117,13 +133,15 @@ if optin_profile.is_file():
 # Task51: eager auto-graph only for q4native 1M/c8; 262k C4 keeps CUDA graph.
 assert mod.console_auto_no_cuda_graph(qmodel, 262144) is False
 assert mod.console_auto_no_cuda_graph(qmodel, 1048576) is True
-# Task51: DFlash2 draft cap for tuned long-context scene (k6), explicit <=6 preserved.
+# Task51: DFlash2 draft cap for tuned long-context scene (task50 k12 fastest at262k); <=12 kept.
 tuned_flag = {"NINFER_TUNED_CONSOLE_PRESET": "q4native-262k-c4"}
 out, notes = mod.cap_console_draft_tokens(
     ["--spec", "dflash2", "--draft-tokens", "12", "--vision"], tuned_flag)
-assert out[-3:] == ["--draft-tokens", "6", "--vision"] and notes
+assert out[-3:] == ["--draft-tokens", "12", "--vision"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], tuned_flag)
-assert out == ["--spec", "dflash2", "--draft-tokens", "6"] and notes
+assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
+out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "15"], tuned_flag)
+assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "4"], tuned_flag)
 assert out == ["--spec", "dflash2", "--draft-tokens", "4"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "12"], {})
