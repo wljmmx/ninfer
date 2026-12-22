@@ -3,6 +3,17 @@
 Owner: ffn-prefill. Date: 2026-12-22 (Asia/HK). Scope: CPU/read-only only, no build, no GPU run.
 Repo: H:/TeleAgentWorks/ninfer-4090-port/ninfer (HEAD 94a7b0813 at start). Task-21/R4 = NO-GO, not touched.
 
+## VERDICT — lead decision 2026-12-22: **NO-GO, close task-26 (low value)**
+
+- Dense Q8/Q5 = **58.6% of GEMM FLOPs but only ~12–13% of chunk time** (≈41 ms of 325–345 ms)
+  and **~7.6–14.1% of whole-prompt prefill** (precision ~1.1–4.7%).
+- Realistic ceiling only **~3–4%** of prefill (best case ~−4% at 4K / ~−7% at 32K); precision
+  negligible.
+- A 1.3 GiB INT8 weight cache **does not fit**: existing free_after ~1.4 GB (q4native),
+  0.0 (precision); would need new g32-scaled int8 MMA **plus** a lossy numeric contract.
+- **No nsys / kernel / GPU work was run.** No default/env/source change. Revisit only if dense
+  timing evidence changes and higher-priority wins are exhausted.
+
 Inputs: artifact metadata dumps (read-only, `python -m tools.artifact.inspect --json --objects`):
 `.temp/strata_t4/q4native_objects.json`, `precision_objects.json`; docs §157/§179/§182 and
 `qwen4-variant-stability-matrix-2026-12-21.md`; source `src/ops/w4a8/w4a8_gemm.cu`,
