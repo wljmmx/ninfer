@@ -11714,3 +11714,32 @@ allowance 失败）；e2 后两次用 L1=1 + upload turns2 test-only env。
 `NINFER_TIER_PLE=1`），**没有实现或宣称 controller auto-enable**；需 controller-wire 接 auto 探测/默认开/
 opt-out，再做 no-env acceptance。测试 env 都是 test-only，不是默认改动。最终状态：T1 6/6 pass；T2 5/6 pass
 （e2v5 T2 unverified）；GPU 已释放、LMCache server 已停、无 ninfer 进程。
+
+### §275 addendum 2 — 2026-12-22 12:0x auto/no-env GPU re-gate (task-24, commit f3ee696e5)
+
+Granted GPU, snapshot exes `.temp/decode262/task24/` (`ninfer.exe` sha256 36BB8DC5…, `ninfer-serve.exe`
+63E5111A…; `ninfer-perplexity.exe` rebuilt at HEAD 6AC9E21E… since f3ee696e5's auto code changed
+ninfer_ple), all via bench_mutex outer + bench_guard inner min-free 12000/start 16000, one server at a
+time, 4 separate guarded runs all rc=0 (min_free 21.8–44.7 GiB), no rebuild mid-run:
+
+- **NINFER_* env cleared (no env at all) 24-id** (`gates24.py --gate 24 --arm default`):
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  = golden (`gate_24_default.log`).
+- **no-env PPL** (`gates24.py --gate ppl --arm default`): `custom 1441 0.161607 1.175399` /
+  `overall 1441 0.161607 1.175399` = golden (`gate_ppl_default.log`).
+- **`/control/state` auto state** (`probe_state.py`, ninfer-serve no env, 8k ctx 1 lane): before and after
+  one 8-token request, `recipe.ple_row_cache` =
+  `{"mode":"lru8","selection":"auto","constructed":true,"ways":8,"sets":58254,"rows_capacity":466032,
+  "cache_bytes":67108864,"reason":"auto: 8-way set-associative LRU (bit-exact with round-robin; the
+  same budget holds +11.1% rows)"}` — the automatic (unset-env) path really selects LRU8.
+- **auto default long-prompt hit-rate** (300,079 chars, ctx 131072, rk4v4, PLE_TIMING diagnostic only —
+  no LRU env): rows 1,431,744, hits 540,765, shared 757,719, misses 133,260 → hit_rate **80.229%**
+  (explicit-LRU arm earlier 80.232% / 540,845 hits; old RR 79.913%), generated ids `760 1156` same as
+  both LRU/RR arms. Within run-to-run noise of the explicit-LRU arm ⇒ auto default behaves as LRU8.
+- state probe's request endpoint initially returned 404 because the script posted model id "default"
+  instead of the served id; fixed after reading /v1/models (transient script-only issue, state call
+  already succeeded on both attempts).
+
+Conclusion: auto/no-env default (f3ee696e5) passes 24-id and PPL golden, selects LRU8 via controller
+state with the documented reason, and shows the LRU8 hit-rate on the long prompt. No env required for
+the default; NINFER_PLE_ROW_LRU remains override/opt-out only. GPU released after these runs.
