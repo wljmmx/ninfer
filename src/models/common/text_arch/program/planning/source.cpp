@@ -14,15 +14,19 @@ bool ProgramImpl::checkpoint_matches(CheckpointHandle handle, const RequestBaseP
         return false;
     }
     const auto& record = checkpoint(handle);
-    // Task-64: a checkpoint that ends after the first vision token has been observed to return
-    // another request's state when a later text request ran between the two image requests (also
-    // without concurrency, even with several StateImage slots; final4 baseline). The checkpoint's
-    // token/media identity is correct, so this is a state-lifetime problem rather than a digest
-    // collision. Until that stale-state lifetime is fixed, never resume a media-bearing prefix:
-    // only the text-only prefix before the first vision token is eligible for reuse. This keeps
-    // same-image answers correct (the image is prefilled cold) and prevents different images from
-    // ever matching a checkpoint that includes image tokens.
-    if (base.impl_->prompt->has_media()) {
+    // Task-65: media-span checkpoints used to resume another request's state because local
+    // streamed-QSA rows were snapshotted only when the loop adapter was loaded. capture_local_stream
+    // now copies the row blocks for every enabled streamed-QSA mode, so the same media-prefix
+    // checkpoint restores its exact state and can be reused (verified White/cache96 after an
+    // intervening text request). Keep the old task-64 rejection as an explicit opt-out for a
+    // conservative deployment or a fast A/B: NINFER_VISION_PREFIX_REUSE=0 refuses checkpoints
+    // whose frontier includes vision tokens (text-only prefixes remain reusable).
+    bool reject_vision_span = false;
+    if (const char* value = std::getenv("NINFER_VISION_PREFIX_REUSE");
+        value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) == 0) {
+        reject_vision_span = true;
+    }
+    if (base.impl_->prompt->has_media() && reject_vision_span) {
         for (const auto& item : base.impl_->prompt->vision_items) {
             if (item.token_spans.empty() ||
                 record.frontier > item.token_spans.front().begin) {
@@ -40,6 +44,12 @@ bool ProgramImpl::checkpoint_matches(CheckpointHandle handle, const RequestBaseP
                 return false;
             }
         }
+    } else if (base.impl_->prompt->has_media() &&
+               std::getenv("NINFER_PREFIX_MATCH_DEBUG") != nullptr) {
+        std::fprintf(stderr,
+                     "[prefix-match] vision-span checkpoint reuse enabled frontier=%u prompt=%zu\n",
+                     record.frontier, base.impl_->prompt->token_ids.size());
+        std::fflush(stderr);
     }
     if (record.frontier > base.summary().prompt_tokens ||
         record.key.identity_tag != base.impl_->prefix_identity_tag || !record.identity ||

@@ -55,7 +55,7 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
         state.state = {.read = source, .write = source};
     }
     std::shared_ptr<const LocalQsaStreamSidecar> local_qsa_stream;
-    if (ninfer::loop::loop_adapter().loaded() && decoder != nullptr) {
+    if (decoder != nullptr) {
         auto* stream = decoder->text_kv.qsa_stream_runtime();
         if (stream != nullptr && stream->enabled() && frontier != 0) {
             const std::uint32_t blocks = (frontier + 3U) / 4U;

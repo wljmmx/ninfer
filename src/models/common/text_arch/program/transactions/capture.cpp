@@ -554,7 +554,7 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
     const auto capture_local_stream =
         [&](std::uint32_t frontier,
             const std::shared_ptr<KVHistory>& history) -> std::shared_ptr<const LocalQsaStreamSidecar> {
-        if (!ninfer::loop::loop_adapter().loaded() || decoder == nullptr || !history) {
+        if (decoder == nullptr || !history) {
             return nullptr;
         }
         auto* stream = decoder->text_kv.qsa_stream_runtime();
