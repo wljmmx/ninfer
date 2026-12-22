@@ -1,9 +1,9 @@
 # Strata 0.2.37 源码核实：ninfer 移植与对比计划
 
-- 日期：2026-12-22；状态：**计划/研究，不是代码移植，不含默认变更**。
+- 日期：2026-12-22；状态：**计划/研究，不是代码移植，不含默认变更**。当前复核 HEAD **`8234deeb5`**（含 task-17/18/24c725aea/06ff9ab30）；初版基于 final3 `308b8ce64`。
 - Strata latest snapshot：`H:\TeleAgentWorks\.temp\strata-latest-7c98495a\Strata-7c98495a367b22cd968bb46f0a474058dbaf377b`（`7c98495a`，2026-12-21）；previous `strata-official` HEAD `1503ce9f3`。
-- ninfer：`H:\TeleAgentWorks\ninfer-4090-port\ninfer`，HEAD **`308b8ce64`（final3）**。
-- 输入证据：`.temp/strata_audit_qwen4.md`、`.temp/strata_audit_generic_flashnext.md`、`.temp/strata_generic_task14_review_notes.md`、`strata-release-0.2.37.md`、`strata-pr10502.md`、`strata-0.2.37-overhaul.patch`，以及 `docs/maintainer/qwen4-a3b-release-notes.md`、`qwen4-qsa-sparse-gqa-occupancy-redesign.md`、`fp8-coverage.md`。
+- ninfer：`H:\TeleAgentWorks\ninfer-4090-port\ninfer`，HEAD **`8234deeb5`**；final3 runtime 基线 `308b8ce64` / `ad35a24eb`。
+- 输入证据：`.temp/strata_audit_qwen4.md`、`.temp/strata_audit_generic_flashnext.md`、`.temp/strata_generic_task14_review_notes.md`、`strata-release-0.2.37.md`、`strata-pr10502.md`、`strata-0.2.37-overhaul.patch`，以及 `docs/maintainer/qwen4-a3b-release-notes.md`、`qwen4-qsa-sparse-gqa-occupancy-redesign.md`（§260–272）、`runtime-spill-state-capability-2026-12-22.md`、`fp8-coverage.md`。
 - 本计划由 `strata-qwen4-audit` 主笔；`strata-generic-audit` 已做交叉核对，下文已纳入其对 q4native/e2/Flash-Next 适用面的更正。**本任务只写 docs，没有 GPU/build/runtime 改动。**
 - 口径：“源码核实”只确认路径、调用点、默认/opt-in 条件和数据面；“收益”凡未在本机测过，都是 Strata 自述或假设，不是我们的结果。**外部 Strata 数字只做假设来源，不作为我们的验收目标或 gate。**
 
@@ -13,14 +13,66 @@
 
 1. **0.2.37 的 4090 头牌数字不是我们的目标数字。** 4090 `Compact-v3` 的 2.24×/1.92× 是 `.strata` Q4S、Linux、`--kv int8`、DF2 的整栈成绩；不是 `.ninfer`，不是 GGUF。大增量主要来自 Q4S/q4_lite、Qwen4-35B 的 512 几何（`n_ff=512`）、QSA/GEMM 内核；不能外推到 q4native/precision/e2 或 Qwen4Exp。
 2. **真正 shared-core、默认开、且能碰到我们 host-tier 的只有五类**：`CpuMoeMissPool`+PCIe share、自动 KV-spill/host pin ceiling、layer-major pp-pool 自动（重 spill+multi-chunk）、prompt-warm+零阻塞晋升、PLE 4-way→8-way LRU。它们都不是 4K 单 chunk 的端到端银弹；我们自己的 4K 瓶颈仍是 upload wait/拷贝背压与 kernel 本身。
-3. **q4native 在 final3 有 host expert tier（task-16 更正，之前“无一般 host tier”的判断作废）。** 干净、无 recipe/无 profile 运行 `.temp/bench-regress/continuous/final3b_clean4k.err:62,78,83,89` 显示：family default 19000 MiB expert budget；`[ctl] host tier: mode=pinned payload=5440 MiB`；`[experts] pool=16986MiB host=0 arena=5440MiB`；`[experts] host tier slots=8160`；recipe 矩阵 `mx_qwen4_q4native_4k_c1.err:97,110,114,122` 有 pool=15977、pinned 19000 MiB、host slots=31447。源码：`NINFER_BUDGET_EXPERT_MB` 默认 19000（`model_instance.cpp:3871`），host tier 在 `short_pool` 时建（`:996-1008,1392`）。`[experts] host=0` 只表示没有 `HostExpertReader`，不是没有 host tier；`HostExpertReader` 由 `NINFER_EXPERT_HOST`/`expert_host_copy` 单独决定（`:2498-2500,313-318,574`）。**因此 q4native 可以用 host-tier 通用项（auto-KV、prompt-warm/adaptive、CpuMoeMissPool）；不要再说“无 host tier/全驻留”。** WDDM 仍可缩 pool，pool_frac/非驻留比例必须量；q4native 的 kernel 收益仍是单独一条线。详见 task-16 文档（`docs/maintainer/runtime-spill-state-capability-2026-12-22.md`，由 task-16 落盘；落盘前以本节与日志/source refs 为准）。
-4. **e2 不是 GGML K-quant。** e2 是 native per-expert `q4_g64/q5_g64` stream：30,720 个 per-expert 对象，host complement **10,800/30,720 = 35%**（release notes `:1034-1053,1074`；`model_instance.cpp:3369-3377` 明写）。因此：
-   - `CpuMoeMissPool`/CPU split **相关**（e2 已有 CPU split 半路径）；
-   - prompt-warm/zero-stall **不适用**（e2 = adaptive false/no static seats，release notes `:44-46,248-249`）；
-   - layer-major **不自动触发**（35% < 55% 门槛；只能显式开启/另议）；
+3. **q4native 在 final3 有 host expert tier（task-16 更正，之前“无一般 host tier”的判断作废）。** 干净、无 recipe/无 profile 运行 `.temp/bench-regress/continuous/final3b_clean4k.err:62,78,83,89` 显示：family default 19000 MiB expert budget；`[ctl] host tier: mode=pinned payload=5440 MiB`；`[experts] pool=16986MiB host=0 arena=5440MiB`；`[experts] host tier slots=8160`；recipe 矩阵 `mx_qwen4_q4native_4k_c1.err:97,110,114,122` 有 pool=15977、pinned 19000 MiB、host slots=31447。源码：`NINFER_BUDGET_EXPERT_MB` 默认 19000（`model_instance.cpp:3871`），host tier 在 `short_pool` 时建（`:996-1008,1392`）。`[experts] host=0` 只表示没有 `HostExpertReader`，不是没有 host tier；`HostExpertReader` 由 `NINFER_EXPERT_HOST`/`expert_host_copy` 单独决定（`:2498-2500,313-318,574`）。**因此 q4native 可以用 host-tier 通用项（auto-KV、prompt-warm/adaptive、CpuMoeMissPool）；不要再说“无 host tier/全驻留”。** WDDM 仍可缩 pool，pool_frac/非驻留比例必须量；q4native 的 kernel 收益仍是单独一条线。详见 task-16 文档 `runtime-spill-state-capability-2026-12-22.md`。
+4. **e2 不是 GGML K-quant。** e2 是 native per-expert `q4_g64/q5_g64` stream：30,720 个 per-expert 对象，host complement **10,800/30,720 = 35%**（release notes `:1034-1053,1074`；`model_instance.cpp:3369-3377`）。task-17/18 后：
+   - **QSA streamed 默认开**（`4a8965d4a`）：262k C1 `host_tiered=1 host_total_mib=1360`、`streamed_device=791.9`、31,113-token prompt TTFT 18.0s / decode 41.7 tok/s；24-id/PPL 与 legacy 等价（主机 QSA host tier，仅要求显式 `NINFER_QSA_STREAMED=0` 回退）；
+   - **adaptive 现在代码默认开**（task-18 Phase C：per-expert e2 初始化 identity + 动态 resident hot-set）；4k C1 recipe smoke：`state0 adaptive=true/bootstrap` → `state1 phase=profiled, profile=adaptive://dynamic-resident, switches=1, generation=2, coverage=1.0, route_samples=76160`；**无 static seats**，走 dynamic-resident adapter；QSA streamed 与 static 无依赖；性能是否有增益未 A/B（smoke 部分请求 wall 3.4–5.1s，不能宣称性能通过）；
+   - `CpuMoeMissPool`/CPU split **相关**（32k complement 与 CPU split 半路径）；
+   - **layer-major 不自动触发**（35% < 55% 门槛；只能显式开启/另议）；
    - PLE LRU 对 e2 适用（共享 RowReader）。
-5. **Flash-Next（Qwen4Exp）**：v6 IQ3_XXS 约 70.59GiB、48 层（36 linear+12 QSA）、512 experts/top-10、PLE 27.5GB iq4_nl host tier；v5_e2 约 115.4GiB native q4/q5/q8，带 vision+MTP+DFlash2。**当前 adaptive gate 只允许 q4native/precision**（`model_instance.cpp:2856-2858`），所以 prompt-warm/zero-stall 对 Flash-Next 还吃不到；layer-major 只在 32K+ 多 chunk 且重 spill 触发；4K 当前实测 4052 token = 4050+2 chunk（`<2*chunk`，不会 layer-major）。**4K 的 2.5k tok/s 没有可套用的 shared-core 直接加速项。**
-6. **下一步顺序（详见 §3–§5）**：先做零代码/无 GPU 验证（`T1`：已有 CPU-leg env A/B、layer-major union-vs-sum 字节模拟、q4native/Flash-Next 适用面、auto-KV 算术），不要先写 runtime。通过后的第一批代码候选是 **prompt-warm+zero-stall（precision 先行，q4native 并行 A/B）**、**PLE 8-way LRU（全 PLE、最小改动）**、**W8A8 dense prefill（独立、需数值合同）**；CPU-miss 与 layer-major 按各自验证门决定是否进入。
+5. **Flash-Next（Qwen4Exp）**：v6 IQ3_XXS 约 70.59GiB、48 层（36 linear+12 QSA）、512 experts/top-10、PLE 27.5GB iq4_nl host tier；v5_e2 约 115.4GiB native q4/q5/q8，带 vision+MTP+DFlash2。**task-18 已把 adaptive gate 打开到六变体**（`4a8965d4a` 之后的 `e115eae24/ec78b9752/b84ad10a1`，六 variant 均 adaptive default）；但 GPU 证据尚不完整：q4 e2 4k 已 `adaptive://dynamic-resident` profiled；Qwen4Exp IQ3 4k identity/recipe/governor 可见但单请求 `route_samples=0`，e2v5/native 的 262k 请求已 PASS 但 learning transition 未验证。**4K 当前实测 4052 token = 4050+2 chunk（`<2*chunk`，不会 layer-major）**。**4K 的 2.5k tok/s 没有可套用的 shared-core 直接加速项。** task-18 后：WDDM governor 六件 enabled（非 precision safe-floor=当前 pool 不缩）；Qwen4Exp native/e2v5 262k 走 **pageable dynamic window + 16GiB margin cap** 并 PASS；IQ3 262k static/pinned PASS（`free_after=58MiB`）；e2v5/native cap `free_after=0`、`host_total 1632`；完整 262k 真实长 prompt 仍未测。
+6. **task-23 的 T1c/T1d 结论**：**T1c** = 上述任务 17/18 后的状态；先前“e2/Flash adaptive 不适用、QSA streamed 关闭、Qwen4Exp 262k 未测”作废；**T1d** = Qwen4Exp 262k 的 host pin ceiling 足够容纳 1,632 MiB QSA host tier，瓶颈在 **device free 0–58 MiB**；把 QSA 32768 slots 降到 8192/4096 仅理论回收 **612/714 MiB**，且 8192 后仍低于 WDDM 700MiB 低水位、4096 的 full-262k prompt resolver 未验证。**R6 auto-KV 暂不进入实现，只保留条件实验**（详见 §0.2）。下一步是 task-21/T1a（CPU A/B）、task-22/T1b（layer-major 字节模拟）、task-24/R7（PLE LRU）继续；R1/R2 等 T1 结论和 task-18 验收后再排。
+
+---
+
+### 0.2 task-23：T1c 当前状态与 T1d auto-KV 算术（只读，2026-12-22）
+
+**T1c（当前适用面，HEAD 8234deeb5）**
+
+| 变体 | 当前 host tier / QSA / adaptive（任务 17/18 后） | 仍缺的证据 |
+|---|---|---|
+| q4native | host tier 存在（clean pinned 5440MiB / slots 8160；recipe 19000 / 31447）；adaptive QSA streamed 既有 | 4K 全量 golden 回归（task-18 已过 q4native/precision static 24-id/PPL：`760 1156 682…` / PPL 0.161607/1.175399；precision 0.163670/1.177825）；host-tier 新 A/B 未做 |
+| precision | host tier pinned 26973MiB；QSA streamed 既有（host_total 1360）；static seats/adaptive 既有；governor 唯一实际 shrink（18280→17807） | 无新；仍 262K cold 206.88s 基线 |
+| q4 e2 | **QSA streamed 默认开**（task17 `4a8965d4a`；262k host_total 1360、streamed_device791.9、free2107.2）；**adaptive 代码默认开**、4k C1 recipe 已 profiled `adaptive://dynamic-resident`（route_samples 76160，switches1/gen2）；无 static seats；host tier pinned（4k 6320MiB/9480 slots，矩阵口径） | 性能 A/B 未做（部分请求 wall 3.4–5.1s）；262k 真 262k prompt 未验（当前 31k prompt）；full 6-artifact gates/API six live 未全 |
+| Qwen4Exp IQ3 | QSA streamed ≥128k 默认开（262k：host_total1632、streamed_device950.2、**free_after58.0**、host pinned28395）；task18 IQ3 262k C1 `PASS`（governor enabled、safe-floor=16208、无 shrink）；4k identity/recipe/governor 可见 | Q4X adaptive 的 **route learning / profiled dynamic-resident** 单请求 route_samples=0；4K/262K 全套 gates、24-id/PPL 待补；真 262k prompt 未测 |
+| Qwen4Exp e2v5 | QSA streamed 默认开（262k：host_total1632、streamed950.2、**free_after0.0**）；task18 pageable dynamic + **16GiB margin cap**：free48440、cap32056、grant6055、payload56892、host_slots6002：262k C1 `PASS`（min_free34407.8，ready72.8s，dt14.6s） | learning transition/route profiling 未验证；full gates未做；真 262k prompt 未测；pageable/慢边界 |
+| Qwen4Exp native | QSA streamed 默认开（262k：host_total1632、streamed950.2、**free_after0.0**）；pageable dynamic + 16GiB margin cap：free48581、cap32197、grant6072、payload54420、host_slots6309；262k C1 `PASS`（min_free40204.2，ready30.3s，dt6.89s） | 同上；static exact partition 不可行 → generic feasibility gate + pageable dynamic；learning transition 未验证 |
+
+补充（task-18 后，HEAD 8234deeb5）：WDDM governor 六件 enabled；**非 precision** 的 `adaptive_pool_floor_mib()` 返回 current pool 作为安全 floor，故 q4native/e2/Flash 不会 unsafe shrink（precision 仍 18280→17807）；Qwen4Exp native/e2v5 262k 的 pageable init 16GiB margin 来自 `06ff9ab30`（`NINFER_HOST_DYNAMIC_MARGIN_MIB` 默认 16384，clamp 8192..16384）；`task17` 的 QSA streamed 修复只影响 q4 e2，Qwen4Exp 三件原本就非 `per_expert_objects`。**adaptive 当前 code gate `model_instance.cpp:3234-3240` 已含六件、default adaptive 六件**；WDDM auto-safe 也扩到六件；Q4X recipe 在 `max_context>=4096` 被识别（只写 concurrency+keep_tail env，无 memory env）；`/control/hot_set` API 在 HEAD 六件可用（final3 无）。task-24 PLE LRU 尚在进行、`row_reader.cpp` 仍是 4-way round-robin（未落代码）。
+
+**262k 证据不对称（重要）**：q4native/precision 有约 262k-token 的真实 prompt；**q4 e2 在 task17 后只有 max_context=262144 + 31,113 / 1,264-token prompt（streamed；修前 full262k 是 legacy paged、streamed off，不能算新默认）**；**Qwen4Exp 三件全部只测 1,293-token prompt + max_context262144**。所以文中所有“262k PASS”= **262k 配置**，不是 full 262k-token prompt 已通过。
+
+**T1d（Qwen4Exp 262k auto-KV ceiling 算术；只用现有日志/常量，未新跑 GPU）**
+
+当前 Qwen4Exp 262k 的 QSA 几何：12 layers、`n_blocks=65536`、`block_bytes=2176`、`n_slots=32768`（C1 默认 `min(n_blocks,32768)`，`qsa_stream_runtime.cpp:245-247`）：
+
+| 项 | IQ3 262k 日志 | e2v5 262k cap | native 262k cap |
+|---|---:|---:|---:|
+| `host_total_mib` | 1632.0 | 1632.0 | 1632.0 |
+| `slots_total_mib` | 816.0 | 816.0 | 816.0 |
+| `index_total_mib`（含 coarse 24.8） | 99.0（coarse24.8） | 99.0 | 99.0 |
+| `streamed_device_mib` | **950.2** | **950.2** | **950.2** |
+| `free_after_mib` | floor run **58.0**（10:37）；cap_check run **50.3**（11:05） | **0.0** | **0.0** |
+| host tier 形态/专家载荷 | pinned 28395MiB；free 47094，reserve8192 | pageable dynamic，grant6055，payload56892；free48440，margin16384 | pageable dynamic，grant6072，payload54420；free48581，margin16384 |
+| host KV budget（legacy，非 pin ceiling） | 25,928,927,232 B | 26,725,675,008 B | 26,753,138,688 B |
+
+1. **host pin ceiling（决定 auto-KV 的 host 侧是否够）**：
+   - IQ3：floor run（10:37，`free=47094`，free_after58.0）`47094 − expert payload 28395 − reserve 8192 = 10507 MiB` 可供 KV/state；QSA host 1632 占用后余 **8875 MiB**。cap_check run（11:05，`free=48496`，free_after50.3）为 `48496−28395−8192=11909 MiB`，扣 1632 后余 **10277 MiB**。按 Strata `compute_host_kv_pin_ceiling` 的 OS-only 口径（host total 64GB >34GB，`os_reserve=6144`）：floor run `47094 − (28395+6144)=12555`，扣 1632 后余 10923MiB；cap run 约 `13957−1632=12325MiB`。→ **1632MiB QSA host 足够**。
+   - e2v5 / native：pageable dynamic 的 `grant` 只有 6055/6072MiB（不是 full payload），`free` 48440/48581，16GiB margin 下 cap 32056/32197。Strata OS-only ceiling（full payload 超过 avail 时 `ram_cap = avail − (os_reserve+2GiB)`，再取 40% share cap）约 **16918 / 16975 MiB**；QSA 1632 后余约 **15286 / 15343 MiB**。→ host 侧也不紧。
+   - **WDDM/DXGI shared budget/usage 这些运行没有日志**（只看到 `host memory guard free/commit/allowance`，没有 DXGI 数字）；Strata 公式额外会取 `shared_budget − usage − 3GiB`，**不能声称已验证该上限**。但实证 QSA host 1632 在这些 run 已成功。**T1d 结论：host pin ceiling 不是 Qwen4Exp 262k 的瓶颈（OS-avail 口径 PASS）；WDDM 具体 cap 待读 DXGI 才能确认。**
+   - **注意 residual 不是我们当前 declared host KV budget**：floor run `[ctl] host split` 的 `kv-host=25608 MiB` / `combined=54004 OVERCOMMITS FREE RAM`，cap_check run `kv-host=26306MiB` / `combined=54701 OVERCOMMITS FREE RAM`（cap_check `host_kv_budget=26,660,435,968 B`）。Strata-style ceiling 会把 host KV/state 限制在约 **10.5–11.9GiB**（含 QSA host 1,632，剩约 8.9–10.3GiB 给 host KV/state 等）。这是**安全上限/降低 overcommit**，不是“更多 VRAM/更多 KV”；不应把它当作当前 declared 25.6–26.3GiB 的额外预算。
+2. **device headroom（真正瓶颈）**：`free_after` 58.0（IQ3）/0.0（e2v5/native），而 WDDM low=700MiB。`streamed_device 950.2 = slots816 + index/coarse/其他≈134.2`。
+   - 每 32768→8192 slots：slots 816→204MiB，**理论回收 ≈612MiB** → `streamed_device≈338`，IQ3 `free_after≈662–670`（仍<700），e2v5/native≈612（<700）。
+   - 32768→4096：slots 102MiB，**理论回收 ≈714MiB** → `streamed_device≈236`，IQ3 `free_after≈764–772`（刚过700），e2v5/native≈714（刚过700）。以上为按 slot 线性估算，未计其它固定 alloc。
+   - **这不是安全实现**：Qwen4Exp 262k 目前只跑了 prompt≈1293 tokens；真 262k prompt 的 visible blocks=65536。q4 e2 task17 已明确警告 C1 `n_slots=32768` 对 visible=65536 有 resolver union 超 slots 风险（`q4...:11457-11461`，需 65536 slots 或 direct-guard/SAFE_HOST_FALLBACK）；**q4native recipe 使用 65536 slots**。把 slots 再降 8192/4096 更未验证。
+3. **verdict/flags（R6）**：
+   - **`HOST_PIN_OK`**：QSA host 1632MiB 在 IQ3/e2v5/native 的 OS-avail host ceiling 内（余 8.9–15.3GiB）；host 不是限制。
+   - **`DEVICE_HEADROOM_FAIL`**：free_after 0–58MiB ≪ 700MiB；WDDM governor 会进 stable，但 safe-floor 阻止非 precision 缩专家 pool。
+   - **`SLOT_SHRINK_THEORETICAL`**：若只从 32768 缩到 8192/4096，理论回收 612/714MiB；8192 不足以清 700 低水位，4096 也只是勉强，且有 full-prompt resolver 风险。
+   - **`WDDM_CEILING_UNMEASURED`**：DXGI shared budget/usage 未在日志，Strata 的 WDDM term 不能算成已验证。
+   - **`FULL_262K_PROMPT_UNVERIFIED`**：当前 Qwen4Exp 用例为 1293-token prompt + max_context262144；不是实际 262k prompt。
+   - **裁定**：**R6 auto-KV 现在不做 M 原型/不默认；保留为条件实验**。如果以后试，先用显式 `NINFER_QSA_STREAM_SLOTS=8192`（+ `NINFER_QSA_TIER_DIRECT_GUARD=1`/`NINFER_QSA_SAFE_HOST_FALLBACK=1` 若存在）做 A/B 和 full-262k prompt gate；仅当该 A/B 证明能稳定腾出并保住 >700MiB 且无 resolver overflow 才考虑 policy 化。Strata 的候选 W/host ceiling 公式在这里不会自动带来更大收益；我们的 QSA stream 已把 KV 放 host（仅 device slots 950MiB）。
+   - **R6 在 §2/§4 的标记**：从“有 free 收益机会”改成“host OK、device tight、先不做”；其他变体（q4native/precision/q4 e2）自由 headroom 较大，优先级低于本条。
 
 ---
 
@@ -30,19 +82,20 @@
 |---|---|---|---|
 | **q4native** | fused resident-expert 基础（native groupwise int8 + QSA streaming）+ **final3 有 host expert tier**（task-16 更正）：clean 19000MiB budget、pinned payload 5440MiB、pool 16986MiB、host slots 8160（`.temp/bench-regress/continuous/final3b_clean4k.err:62,78,83,89`）；recipe pool 15977、pinned 19000MiB、host slots 31447（`mx_qwen4_q4native_4k_c1.err:97,110,114,122`）。`model_instance.cpp:3871` 默认 `NINFER_BUDGET_EXPERT_MB=19000`，`:996-1008,1392` 在 `short_pool` 时建 host tier；`[experts] host=0` 仅表示无 `HostExpertReader`（`expert_host_copy`/`NINFER_EXPERT_HOST` 另由 `:2498-2500,313-318,574` 控制）。adaptive gate 含 q4native；pool_frac/非驻留比例需量；WDDM 可缩 pool | 4K C1 serve pp 4140 / dec 52.6；canonical clean pp 12380 / tg185；32K pp 7450 / dec 54.1；262K pp 7690 / dec 52.1，cold 34.08 s；20.1 GiB resident-expert 基础 | 24-id `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`；PPL 0.161607/1.175399 |
 | **precision** | GGML K-quant experts + host tier；static seats + GGML host-leg；adaptive default（启动 seed prior，`ad35a24eb`）；WDDM 下 free 仅 ~228–248 MiB（262K） | 4K pp 1030 / dec 94.6；32K pp 3200 / dec 89.6；262K pp 1280 / dec 80.1，cold 206.88 s；host ~12.6 GiB free | 24-id `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`；PPL 0.163670/1.177825 |
-| **e2** | **native per-expert q4_g64/q5_g64** stream（30,720 对象）；host complement 10,800/30,720 = **35%**；CPU split 已有；no static seats/adaptive（`model_instance.cpp:3369-3377`；release notes `:44-46,248-249`）；QSA streamed 默认关 | 4K pp 1190 / dec 56.5；32K pp 1810 / dec 54.3；262K 矩阵未完成；startup ~35–38 s | 24-id `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18`；PPL 0.161579/1.175366 |
-| **Qwen4Exp / Flash-Next v6 IQ3_XXS** | 70.59GiB；48 层（36 linear+12 QSA）；512 experts/top-10；host tier；PLE 27.5GB iq4_nl；无 MTP/DFlash2；adaptive 被 `model_instance.cpp:2856-2858` 排除 | 4K ≈2.5k（249 默认化后；4K 4052 token = 4050+2 chunk）；32K 210.5 tok/s（249 前，未复测）；262K free ~96.3 MiB；4K pass 约 23–32GB H2D，upload wait 仍 ~11–19 ms/layer | **无 24-id golden**（既有 limit）；用 canonical/PPL/确定性重复 + 既有回归；不能编造 gate |
-| **Qwen4Exp / Flash-Next v5_e2** | 115.4GiB native q4/q5/q8；含 vision+MTP+DFlash2；host tier；既有 DF2P 自有实现 | 见前；4K prefill 瓶颈相同；262K 容量紧 | 同上；DFlash2 参考项不影响数值合同 |
+| **e2** | **native per-expert q4_g64/q5_g64** stream（30,720 对象）；host complement **35%**；CPU split 已有；**task17 QSA streamed default on**（`4a8965d4a`）；**task18 adaptive default on**（dynamic-resident；无 static seats；4k C1 recipe `adaptive://dynamic-resident` profiled，route_samples76160）；host tier pinned（4k 6320MiB/9480 slots 口径）；WDDM governor enabled/safe-floor | task17 262k：host_tiered=1 host_total1360、streamed_device791.9、free2107.2；31,113 prompt TTFT18.0s/dec41.7；24-id/PPL与legacy等价；4K pp1190/dec56.5，32K pp1810/dec54.3；startup~35–38s | 24-id `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18`；PPL 0.161579/1.175366 |
+| **Qwen4Exp / Flash-Next v6 IQ3_XXS** | 70.59GiB；48 层（36 linear+12 QSA）；512 experts/top-10；host tier；PLE 27.5GB iq4_nl；无 MTP/DFlash2；**task18 adaptive code enabled（六件）**，但 route learning/profiled 未验证；WDDM governor enabled/safe-floor=16208；262k static/pinned PASS | 4K ≈2.5k（249 后；4K 4052=4050+2 chunk）；32K 210.5 tok/s（249 前，未复测）；262k C1 PASS：host_total1632、streamed_device950.2、**free_after58.0**、host pinned28395、pool16208、ready78.4/dt7.28（旧build；cap build参考）；4K pass 约 23–32GB H2D | **无 24-id golden**；用 canonical/PPL/确定性重复 + 既有回归；不能编造 gate；262k 仅 1293-token prompt，非真 262k prompt |
+| **Qwen4Exp / Flash-Next v5_e2** | 115.4GiB native q4/q5/q8；含 vision+MTP+DFlash2；task18 pageable dynamic + **16GiB margin cap**；262k QSA streamed host_tiered1 host_total1632；adaptive code enabled 但 learning transition 未验证；既有 DF2P 自有实现 | 262k cap：free48440、cap32056、grant6055、payload56892、host_slots6002、**free_after0.0**；C1 PASS（min_free34407.8、ready72.8/dt14.6）；4K prefill 瓶颈同 v6；262K 容量紧 | 同上；DFlash2 参考项不影响数值合同；无 24-id golden |
+| **Qwen4Exp / Flash-Next native full** | native per-expert q4/q5/q8；task18 **static exact partition 不可行** → generic feasibility gate + pageable dynamic；16GiB margin cap；262k PASS；adaptive code enabled 但 learning transition 未验证 | 262k cap：free48581、cap32197、grant6072、payload54420、host_slots6309、**free_after0.0**；C1 PASS（min_free40204.2、ready30.3/dt6.89）；无 static pivot/preheat | 无 24-id golden；4K/32K gates未跑；不是 per_expert_objects（generic family defaults） |
 
-**结论**：precision 是 prompt-warm/zero-stall/auto-KV 的第一对象；**q4native 在 final3 也有 host tier，应该与 precision 一起纳入 prompt-warm/zero-stall/auto-KV/CPU-miss 的候选**（其 4K/kernel 收益仍另算）；e2 是 CPU-miss/PLE 的对象；Flash-Next v6 是 CPU-miss/layer-major/auto-KV/PLE 的对象；q4native 的 kernel 研究表（QSA/GEMM/HC/DFlash2）仍保留。
+**结论**：precision 是 prompt-warm/zero-stall 的第一对象；**q4native 在 final3 也有 host tier，应该与 precision 一起纳入 prompt-warm/zero-stall/CPU-miss 的候选**（其 4K/kernel 收益仍另算）；**e2 在 task-17/18 后也已 QSA streamed 默认开 + adaptive default（dynamic-resident），4k 有 profiled 证据，是 CPU-miss/PLE 以及（learning gate 通过后）prompt-warm/zero-stall 的候选**；**Qwen4Exp adaptive code 已开但 learning 证据待补，是 CPU-miss/layer-major/PLE 的对象；其 auto-KV 在 T1d 暂不做**；q4native 的 kernel 研究表（QSA/GEMM/HC/DFlash2）仍保留。
 
 ### 1.1 已核实的关键门槛（直接决定是否适用）
 
 - **CPU-miss（Strata）**：`pool_frac<0.99` 触发；100% resident 时 0 线程；只用于 decode/verify/batch，不作用于 4K prefill（`cpu_moe_pool.hpp:9-11,21-34`；`generate.cpp:19606-19645,19757-19824`）。**q4native 在 final3 有 host tier（task-16；见 §0 第3条），因此也可作为 CPU-miss 候选**；precision/e2/Flash-Next 同样有 host tier（e2 是 native per-expert stream；Flash v6/v5_e2）→ 适用。
 - **CPU-miss（我们已有）**：默认 off；必须同时 `NINFER_CPU_PATH_POLICY=on`（`cpu_path_policy.h:106`，仅 `on/1`）与 `NINFER_CPU_LEG_ACT=on`（`expert_stream.cpp:5336-5340`，仅精确 `on`）才 actuate。**已有负 A/B：6.38 → 5.75（policy on/actuator off）→ 2.48 tok/s（both on），1389/~1550 层答“half”**（`expert_stream.cpp:5329-5335`）。这是红线：不得把 Strata 的 4.9× 当作我们的预期，必须先 env-only 验证现有 leg。
 - **layer-major 自动（Strata）**：`prefill.cpp:13643-13667`；需 `n >= 2*chunk`（:13646）、单 stage、未显式设 env、`non_res*100 >= total*55` 且 `spilled >= 4000 MiB`（:13666）；auto-enable 在 :13674-13690，super-chunk 32768。**prefill only，不是 decode**。我们 4K 实测 4052<2*4050 → 不触发；e2 35% <55% → 不自动；**q4native final3 有 host tier，clean host slots=8160（按 30,720 个矩阵口径约 26.6%）<55% → clean 不自动；recipe host slots=31447 的口径需 task-16 核对**；precision/Flash-Next 重 spill 的 32K+ 才是对象。
-- **auto KV-spill（Strata）**：默认 ON（`STRATA_KV_AUTO_RESIDENT=0` 才关），候选 resident 环 65536/32768/16384/8192/min，host pin ceiling 计入 cgroup/WDDM commit/DXGI shared budget/AMDGPU TTM；单卡、auto cache、有 QSA；不是 UVA 带宽魔法（`kv_auto_spill.hpp:36-39,44-117,176-378`；`generate.cpp:9361-9617`）。我们的 KV 是自有 host tier/stream/controller，不是 UVA `--kv-resident` 环，不能照搬；增量是 ceiling 算术 + 联合候选评估。
-- **prompt-warm（Strata）**：`seed_usage_from_prefill`（`async_promo.hpp:81-96`）归一化、weight=.5、单专家 cap +6；在 prompt 后 window 0 前调用（`generate.cpp:21338-21361`），`STRATA_ADAPT_PROMPT_WARM=0` 关。**e2 无 adaptive；Flash-Next 被 gate 排除；q4native 在 adaptive gate 内且有 host tier（task-16）→ 与 precision 一起作为候选**；先 precision，再 q4native A/B，e2/FlashNext 不动 gate。
+- **auto KV-spill（Strata）**：默认 ON（`STRATA_KV_AUTO_RESIDENT=0` 才关），候选 resident 环 65536/32768/16384/8192/min，host pin ceiling 计入 cgroup/WDDM commit/DXGI shared budget/AMDGPU TTM；单卡、auto cache、有 QSA；不是 UVA 带宽魔法（`kv_auto_spill.hpp:36-39,44-117,176-378`；`generate.cpp:9361-9617`）。我们的 KV 是自有 host tier/stream/controller，不是 UVA `--kv-resident` 环，不能照搬；增量是 ceiling 算术 + 联合候选评估。**task-17/18 后六件 262k 都可用 QSA streamed host tier**（q4native/precision 既有；q4 e2 task17；Q4X IQ3/e2v5/native task18 PASS）；但 **T1d 显示 Qwen4Exp 262k 的 host ceiling 足够、device free 0–58MiB；auto-KV 只理论回收 612–714MiB，暂不做 R6 实现（§0.2）**。
+- **prompt-warm（Strata）**：`seed_usage_from_prefill`（`async_promo.hpp:81-96`）归一化、weight=.5、单专家 cap +6；在 prompt 后 window 0 前调用（`generate.cpp:21338-21361`），`STRATA_ADAPT_PROMPT_WARM=0` 关。**task-18 后 adaptive gate 开放六件**：q4native/precision 既有；q4 e2 4k profiled `adaptive://dynamic-resident`；Qwen4Exp 三件 code-enabled 但 route learning/profiled 尚未验证（IQ3 单请求 route_samples0；e2v5/native 仅 262k request PASS）。**prompt-warm 可对六件的 code path 评估，但先 precision/q4native（有 host-tier adaptive 证据），e2/Q4X 等其 learning gate；不能再说“e2/Flash 被排除”。**
 - **zero-stall 晋升（Strata）**：`async_promo.hpp:34-135`（heat-density、1.25 滞回、min_heat=2、2 轮 cooldown、smooth swap 192→96/64/32）；`generate.cpp:20170-20182,20293-20438`（`STRATA_ADAPT_ZERO_STALL` 默认 on，仅 adaptive on + pinned source + 非 adapt_async/overlap + 非 deterministic）。我们 adaptive 只在 idle 边界做 static seat；无 window 级 async 预算/cooldown；需要结构改造。
 - **PLE**：Strata `src/ngram/ple_reader.cpp:34-90,499`（8-way 真 LRU、`kMaxPrefetch` 32、软件预取、n≥2048 并行）；共享 `kernels/ngram.cpp:52-68,252-303,975-1130`。我们 `src/models/common/text_arch/ple/row_reader.cpp:101-104` 是 `CacheSet{array<CacheEntry,4>; uint32_t next}`，`:325-330` lookup 不 touch，`:332-339` `next++ % ways` 是 round-robin/FIFO；**所有 PLE 用户（含 q4native/e2）共享此 reader**，可做独立小改，不改算术。
 - **W8A8 dense prefill（Strata）**：`src/prefill/gemm.cu:107,2414-2590`，per-row symmetric INT8，`run_w8a8_f16`/cuBLASLt；T≥16、beta=0、需 scratch；INT8 权重缓存默认上限 3GiB，但每个矩阵要求 `free_vram > entry + 3GiB`（:2455-2458）；非 bit-exact。它操作的是 Strata `W_blocks`（ggml 类型），不是我们的 native dense；我们 35B dense Q8 目前 A16，`fp8-coverage.md` 明说 47.9% FLOPs 无 A8 入口；已有 W4A8 为 Q4/Q5/27B 形状提供 int8 MMA。
@@ -57,18 +110,18 @@
 
 | 候选（§3 ID） | q4native | precision | e2 | Qwen4Exp v6 | Qwen4Exp v5_e2 | 说明 |
 |---|---:|---:|---:|---:|---:|---|
-| R1 prompt-warm usage | **●**（final3 host tier + adaptive gate） | **●** | ○ | ○（adaptive gate 未开） | ○ | precision/q4native 都是现成 host-tier adaptive 对象；e2/FlashNext 需先改 gate |
-| R2 zero-stall 晋升 | **●**（host tier） | **●** | ○ | ○（gate） | ○ | 同上；需 window 级自适应改造 |
+| R1 prompt-warm usage | **●**（final3 host tier + adaptive gate） | **●** | ◐（task18 adaptive code + 4k profiled；性能/A-B 未验） | ◐（task18 gate 已开；route learning 未验） | ◐（同上；learning transition 未验） | precision/q4native 现成；e2/Q4X 已不再被 gate 排除，但只部分 GPU 验证；先 precision/q4native，等 learning gate |
+| R2 zero-stall 晋升 | **●**（host tier） | **●** | ◐（同上；dynamic-resident adapter） | ◐（adaptive code；learning 未验） | ◐（同上） | 同上；需 window 级自适应改造；all six now code path |
 | R3 W8A8 dense prefill | ◐（native dense；需新路径） | ◐ | ◐ | ◐（4K 目前 upload-bound，优先度低） | ◐ | 只 prefill T≥16；非 bit-exact；需 headroom/数值合同 |
 | R4 CPU-miss + PCIe 校准 | **●**（final3 host tier；需实测） | **●** | **●**（35% host complement，已有 CPU split） | **●**（host tier；先 env A/B） | **●** | decode/verify/batch；不是 prefill；已有负 A/B 红线 |
 | R5 layer-major pp-pool | ◐（host tier 存在；是否≥55% 需量） | ◐（非驻留% 需量，需≥55%） | ○ 自动（35%<55%；显式另议） | ◐（32K+ 重 spill 才触发） | ◐ | 4K 不触发；huge effort |
-| R6 auto KV-spill + host ceiling | **●**（长上下文/WDDM；host tier 存在；4K 无收益） | **●**（我们已有 host KV 增量） | ◐（e2 的 QSA streamed 默认关，见 `model_instance.cpp:3920-3922,3948-3953`；仅条件性） | **●**（262K free 96MiB；最有对象） | **●** | 我们的 KV 不是 UVA 环；只借预算/候选/ceiling |
+| R6 auto KV-spill + host ceiling | **●**（长上下文/WDDM；host tier 存在；4K 无收益） | **●**（我们已有 host KV 增量） | **●**（task17 QSA streamed 默认开；262k host_total1360/free2107） | ◐（T1d：host OK、device free 58MiB、仅理论 612–714MiB；**暂不做** §0.2） | ◐（T1d：device free0、host grant6055；暂不做） | 我们的 KV 不是 UVA 环；只借预算/候选/ceiling；Qwen4Exp T1d = 暂不做 |
 | R7 PLE 8-way LRU | **●** | **●** | **●** | **●** | **●** | 共享 RowReader；runtime-state，bit-identical |
 | R8 QSA AD102/NV8211 | ○（kernel 研究） | ◐（QSA kernel 研究） | ◐（QSA 共用） | ◐（12 QSA 层） | ◐ | 数据布局/selector 不同；无本机证据；P2 |
 | R9 VHEAD q5_g64 概念 | ○（head q5_g64，不直接） | ○ | ○ | ○ | ○ | 只可做算法 PoC；无 head profile 不动 |
 | R10 HC_BF16TC | ○（q5 HC） | ◐（仅若 BF16 HC，需核 artifact） | ○（q4/q5） | ○/未核 | ○/未核 | 仅 precision BF16 HC；非 P0 |
 
-> **不要读错**：Qwen4Exp 的 adaptive gate 是 `selection.variant == "q4native" || "precision"`（`model_instance.cpp:2856-2858`，另有 `:2682`）；e2 的 no-adaptive 是 release notes `:44-46,248-249` 的口径，不是我们推断。**q4native 在 final3 有 host tier（task-16；见 §0 第3条/§1）**，此前 `host=0` 只说明没有 `HostExpertReader`，不能据此当作无 host tier；其 host-tier 通用项必须按本表重新纳入 A/B。
+> **不要读错（task-18 后）**：adaptive gate 已扩到六件（`e115eae24/ec78b9752/b84ad10a1`，原 `model_instance.cpp:2856-2858` 的 q4native/precision 条件不再代表现状）；e2/Qwen4Exp 是 code-enabled，但 GPU 学习/profiled 仅 q4 e2 4k 有明确证据，Qwen4Exp 仍待补。**q4native 在 final3 有 host tier（task-16；见 §0 第3条/§1）**，此前 `host=0` 只说明没有 `HostExpertReader`，不能据此当作无 host tier。**Qwen4Exp 262k 的 auto-KV 在 T1d 暂不做（§0.2）。**
 
 ---
 
@@ -79,17 +132,17 @@
 ### R1 — prompt-warm 路由→adaptive usage（precision 先行）
 
 - **Strata 源码**：`engine/include/strata/core/async_promo.hpp:49-53,81-96`（`seed_usage_from_prefill`: uniform 归一、weight=.5、max_add=6）；`engine/src/program/generate.cpp:20179-20181`（`STRATA_ADAPT_PROMPT_WARM` 默认 on）、`:21338-21361`（prompt 后、window 0 前调用）、`:31941-31951`（CLI 对应路径）。
-- **我们的等价/缺口**：已有 `ModelInstance::apply_adaptive_hot_set_from_counts`（`src/runtime/engine/model_instance.cpp:2677`）和 route count（`expert_stream.cpp:4826,7238`；`ffn.cpp:3362,3675,4883`）；adaptive gate 在 `model_instance.cpp:2682,2856-2858`；我们目前只有 decode 期计数，缺“prefill 每层 count → usage/seat prior”。普通 precision 已有 profile seed prior（`ad35a24eb`），但那是 profile 文件，不是本轮 prompt 的路由。
-- **变体**：precision **●**；**q4native ●**（final3 有 host tier 且在 adaptive gate 内，task-16）；e2/FlashNext ○（先 gate）。
+- **我们的等价/缺口**：已有 `ModelInstance::apply_adaptive_hot_set_from_counts`（`src/runtime/engine/model_instance.cpp:2677`）和 route count（`expert_stream.cpp:4826,7238`；`ffn.cpp:3362,3675,4883`）；原 adaptive gate 在 `model_instance.cpp:2682,2856-2858`，**task-18 已扩到六件**（`e115eae24/ec78b9752/b84ad10a1`；q4 e2 4k 已 profiled `adaptive://dynamic-resident`；Qwen4Exp code-enabled 但 learning transition 未验证）；我们目前只有 decode 期计数，缺“prefill 每层 count → usage/seat prior”。普通 precision 已有 profile seed prior（`ad35a24eb`），但那是 profile 文件，不是本轮 prompt 的路由。
+- **变体**：precision **●**；**q4native ●**（final3 有 host tier 且在 adaptive gate 内，task-16）；**e2/Qwen4Exp ◐**（task-18 adaptive code/dynamic-resident 已开；q4 e2 4k profiled 有证据，Qwen4Exp learning/profiled 仍待验；性能未 A/B）。
 - **预期收益**：Strata 自述 Turn-1 decode +18–33%；我们只可当作**假设**，目标是把 precision 在“新 prompt 后首个 decode / dynamic bootstrap”的延迟缩短。**不是 prefill/TTFT 提速**；不会自动修 precision 262K 的 206s cold TTFT。
 - **工作量/风险**：S–M；低–中（只改放置/计数；但 GPU/CPU 放置会改变 FP 顺序，必须跑 24-id/PPL，不能宣称 bit-exact 自动成立）。
-- **前置**：per-layer prefill route 计数（现成 route union/split ensure 处可读，不能新增每 token D2H）；adaptive 已开启（precision）；先确认是否已有等价“profile seed”可复用，避免重复计数。**e2/FlashNext 之前不要动 gate**；若将来扩 gate，另立任务。
+- **前置**：per-layer prefill route 计数（现成 route union/split ensure 处可读，不能新增每 token D2H）；adaptive 已开启（六件 code path 已有；precision/q4native 证据最全）；先确认是否已有等价“profile seed”可复用，避免重复计数。**T1d 的 auto-KV 不阻塞 R1；但 Qwen4Exp 的 learning gate 未过前不做性能承诺。**
 
 ### R2 — zero-stall 异步 hot-expert 晋升（precision 先行）
 
 - **Strata 源码**：`engine/include/strata/core/async_promo.hpp:34-135`（`zero_stall_eligible`、`smooth_swap_budget`、`beats_victim`、`CooldownTracker`）；`engine/src/program/generate.cpp:20170-20182`（配置/资格）、`:20293-20438`（预算、candidate/victim、event fence + `apply_pending(false)`）。
-- **我们的等价/缺口**：precision 的 host-tier 目前靠 static seats + idle 边界 reprioritize/rebuild（`model_instance.cpp:2848` 起 state machine、`:2677` from counts）；没有 window 级 heat-density 候选/受害者、cooldown、按 active lanes 的平滑 copy 预算；也没有在 compute-fence 后非阻塞落地的现成策略。**q4native 在 final3 有 host tier（task-16），同样存在这套缺口，应纳入 R1/R2 的 precision+q4native A/B**；e2/FlashNext 仍无 adaptive/gate。
-- **变体**：precision **●**；**q4native ●**（final3 有 host tier 且 adaptive 在 gate 内，task-16）；e2/FlashNext ○（无 adaptive/gate）。
+- **我们的等价/缺口**：precision 的 host-tier 目前靠 static seats + idle 边界 reprioritize/rebuild（`model_instance.cpp:2848` 起 state machine、`:2677` from counts）；q4native 有 host tier；e2/Qwen4Exp 在 task-18 后是 **dynamic-resident**（每 bank 取 top held，`preset_window/set_resident_experts`；q4 e2 4k profiled，Qwen4Exp learning 待验）。都没有 window 级 heat-density 候选/受害者、cooldown、按 active lanes 的平滑 copy 预算；也没有在 compute-fence 后非阻塞落地的现成策略。
+- **变体**：precision **●**；**q4native ●**（final3 host tier+adaptive，task-16）；**e2/Qwen4Exp ◐**（task-18 adaptive/dynamic-resident code 已开；仅 q4 e2 4k profiled 有 GPU 证据；Qwen4Exp learning/profiled 仍待验）。
 - **预期收益**：Strata 自述 −40.5% adapt stalls、Turn-1 +18–33%（只作假设）。对我们可能是 spill decode 的较大改善（precision 80–95 tok/s 区间尤其 32K/262K）；不能预设数量。
 - **工作量/风险**：M–L；中（adapt stream/fence/拷贝生命周期、WDDM 激进取舍、并发 C8）；**前置**：R1 计数链路 + 现有 host-tier 异步接口测量；对齐 task-12 的 runtime API（不要并发改同一批文件）。
 
@@ -120,10 +173,10 @@
 ### R6 — 自动 KV-spill 联合预算 + host pin ceiling（long context）
 
 - **Strata 源码**：`engine/include/strata/program/kv_auto_spill.hpp:36-39,44-117,176-378`（默认 on、候选 W、lazy pin、host ceiling）；`engine/include/strata/program/kve3_auto.hpp:57-73`（另一个 opt-in）；`engine/src/program/generate.cpp:9361-9617`（call site、预算、WDDM/cgroup/TTM）。
-- **我们的等价/缺口**：我们有 QSA `kv_stream` host-tier/分页/controller（`src/ops/softmax_attention/qsa/kv_stream*.cu,h`、`src/models/common/text_arch/state/qsa_stream_runtime.cpp`、`paged_kv_cache.cpp`）；不是 UVA `--kv-resident` 环，不能照搬候选 W。缺口是：统一的 host pin ceiling helper（cgroup/WDDM commit/DXGI/ttm）、KV-vs-experts 联合候选与 stream_opt 最小窗口守卫。Flash-Next 262K free ~96MiB 是最相关对象。
-- **变体**：FlashNext **●**；precision **●**（我们已有 host tier/controller，增量主要是预算/自动选择）；e2 **◐**（e2 的 QSA streamed 默认关，`model_instance.cpp:3920-3922,3948-3953`，仅条件性相关）；**q4native ●**（final3 host tier，长上下文/WDDM；4K 无收益）。
+- **我们的等价/缺口**：我们有 QSA `kv_stream` host-tier/分页/controller（`src/ops/softmax_attention/qsa/kv_stream*.cu,h`、`src/models/common/text_arch/state/qsa_stream_runtime.cpp`、`paged_kv_cache.cpp`）；不是 UVA `--kv-resident` 环，不能照搬候选 W。task-17/18 后六件 262k 都有 QSA streamed host tier（q4 e2 默认；Q4X 三件 PASS）。**T1d（§0.2）已算：Qwen4Exp 262k host ceiling 足够 1632MiB，device free 0–58MiB；把 slots 32768→8192/4096 仅理论回收 612/714MiB，且 8192 后仍<700、4096 的 full-262k prompt 未验；当前不实现 R6。**
+- **变体**：precision **●**（已有 host KV/controller 增量）；**q4native ●**（host tier；长上下文/WDDM；4K 无收益）；**e2 ●**（task17 QSA streamed default、262k host_total1360/free2107）；**Qwen4Exp v6/v5_e2/native ◐**（T1d=暂不做；free58/0，host OK、device tight）。
 - **预期收益**：容量/稳定性，避免全 KV 挤压 experts；Strata 3.78×/12.3× 是他机/他基线，不是我们的。**工作量 M，风险 M**（预算算错会 OOM/WDDM 换页；必须 fail-closed）。
-- **前置**：T1d 算术对照；FlashNext 262K C1/32K/128K 基线；不要替换我们 KV 分页；不要启用 opt-in 的 `STRATA_KV_EXPERT_BALANCE` 等价物。
+- **前置**：**T1d 已完成，结论=不做/只留条件实验**；如未来再做，需 `NINFER_QSA_STREAM_SLOTS` 显式 A/B + `NINFER_QSA_TIER_DIRECT_GUARD=1`/`NINFER_QSA_SAFE_HOST_FALLBACK=1` + full-262k prompt gate；不要替换我们 KV 分页；不要启用 opt-in 的 `STRATA_KV_EXPERT_BALANCE` 等价物。
 
 ### R7 — PLE RowReader 4-way round-robin → 8-way true LRU（最小 code candidate）
 
@@ -179,12 +232,12 @@
 
 | 项 | 首批 A/B（变体/条件） | 关键指标 | 正确性/停止条件 |
 |---|---|---|---|
-| R1 prompt-warm | **先 precision**，**q4native 并行 A/B**（task-16 host tier）；4K prompt（非 cached）后首个 decode 的 16/64 tokens；对比无 seed；再 32K/262K 长 prompt；e2/FlashNext 不开（gate） | host hit/coverage、host swap、Turn-1 decode、冷 TTFT（应不变）、WDDM | 24-id/PPL；若 placement 改数且不能逐位 → 不默认；若只有预热收益但很快衰减，记录 no win；不改 gate 到 e2/FlashNext |
-| R2 zero-stall | precision 和 q4native 的 32K/262K spill decode（task-16 host tier）；C1（可选 C4）；measure adapt stalls/window、host/expert share、decode tok/s；与 R1 分开 A/B | adapt stall ms、host0、decode、free | 24-id/PPL；失败/回滚安全；e2/FlashNext 需先 gate |
+| R1 prompt-warm | **先 precision**，**q4native 并行 A/B**（task-16 host tier）；4K prompt（非 cached）后首个 decode 的 16/64 tokens；对比无 seed；再 32K/262K 长 prompt；**e2/Qwen4Exp 仅在 learning gate 通过后加入**（task18 code-enabled；q4 e2 4k profiled 有证据、Q4X learning 未验） | host hit/coverage、host swap、Turn-1 decode、冷 TTFT（应不变）、WDDM | 24-id/PPL；若 placement 改数且不能逐位 → 不默认；若只有预热收益但很快衰减，记录 no win；不改 gate；Q4X 等 learning gate 通过再承诺 |
+| R2 zero-stall | precision 和 q4native 的 32K/262K spill decode（task-16 host tier）；C1（可选 C4）；measure adapt stalls/window、host/expert share、decode tok/s；与 R1 分开 A/B；e2/Q4X 等 dynamic-resident learning 验证 | adapt stall ms、host0、decode、free | 24-id/PPL；失败/回滚安全；e2/Q4X 仍需 learning/gate 证据 |
 | R3 W8A8 | q4native 4K/32K canonical prefill（首选，无 host 干扰）、precision 32K；e2 后续；**Qwen4Exp 不列首批**；T≥16、N/K 对齐、`entry+3GiB` headroom 记录 | prefill tok/s、dense 占比、VRAM/free、是否缩专家池、PPL | 有损：opt-in + PPL/golden 门槛；24GB 无 headroom 或 PPL 超预算 → 不复；decode 不变 |
 | R4 CPU-miss | **零代码先做**：现有 env `NINFER_CPU_PATH_POLICY=on` + `NINFER_CPU_LEG_ACT=on` 对 Flash-Next 4K C1 decode/C8；precision/e2 次之；再 per-IQ CPU µs；通过才写 policy | CPU leg share、CPU µs/expert、upload µs、wall、C8、host0 | 旧 A/B 6.38→2.48 必须解释；无 wall 改善即关闭；不能把 4.9× 当 gate；需要 24-id/PPL/确定性 |
 | R5 layer-major | **先离线**：32K/95K route histogram，per-layer union 字节 vs 每 chunk 的 sum；若降幅 <2× 停止。原型只 FlashNext v6/precision 32K 单流；4K 必须不变；e2 不自动（35%）；q4native clean host 8160/30,720≈26.6% 大概率不自动（recipe 待核，task-16） | union/sum bytes、TTFT、prefill tok/s、workspace/free、first-token、4K unchanged | **非 bitwise**：PPL/first-token KL 容差（新数值合同，lead 批准）；4K 不回退；无 ≥2× 字节降不做；显式 env、默认 on 暂不；高风险需 lead 批准 |
-| R6 auto KV | FlashNext 262K C1、32K/128K；记录 free VRAM（现 ~96MiB）、TTFT、decode、OOM；precision/e2/q4native（final3 host tier）次之；4K 不变；先做 ceiling 算术对照 | free、TTFT、decode、OOM/WDDM、命中 | 只借预算/候选/ceiling；4K 不变；不替换我们的 host-tier；失败 fail-closed；无 free 改善/无 perf 即记录 no win |
+| R6 auto KV | **T1d 已做，结论=暂不实现**。若未来显式实验：FlashNext IQ3/e2v5/native 262K C1，`NINFER_QSA_STREAM_SLOTS=8192`（或 4096）+ `NINFER_QSA_TIER_DIRECT_GUARD=1`/`NINFER_QSA_SAFE_HOST_FALLBACK=1`；记录 free（T1d：IQ3 58MiB、e2v5/native 0MiB）、TTFT、decode；4K不变 | free、TTFT、decode、OOM/WDDM、resolver overflow、host pin | **host pin OK、device tight**；在 full-262k prompt 与 >700MiB 稳定余量未验前**不写 R6 代码**；保持 QSA host stream 现状；fail-closed；不替换 host-tier |
 | R7 PLE LRU | 全 PLE 变体；4K decode/prefill；对比 4-way→8-way LRU 的 cache hit-rate/耗时 | hit-rate、decode、prefill、PPL | **24-id/PPL 逐位一致**；纯 runtime-state；命中率升但耗时不变记 no win；先只 LRU，不同时改预取/并行 |
 | R8 QSA | 先 nsys 262K decode/selector 占比；再只对 Qwen4/precision 的 selector A/B；PA_I8_TR 不做（数据格式） | selector ms、decode、QSA mask、candidate | 24-id/PPL/seed deterministic；selector 选出 ids 必须保持或另立数值合同；无占比即停 |
 | R9 VHEAD q5 | 先 head microprofile（C1/C8，0.5–0.8ms 假设）；只 greedy；A/B bit-plane 候选 vs Q5 GEMV；非 greedy 不碰 | argmax、candidate list、latency、PPL | T≤16 精确 argmax/tie/NaN；24-id/PPL；若 head <0.5ms 或无实质节省 → 停 |
@@ -197,8 +250,8 @@
 | 4090 Compact-v3 4K/16K pp 5265/5591；dec 197.3/205.5/396.8 | 仅作为“他机/他格式”的上下文；我们的目标仍是 final3 基线 + 本机 A/B | 不能把 2.24×/1.92×/23.5% 写成 q4native/GGUF/.ninfer 的预测；不能直接拿 185 vs 197 做同口径 |
 | CpuMoeMissPool C1 4.9×、C16 2.26× | 假设来源；先解释我们已有 CPU-leg 的 2.48 tok/s 负 A/B，再按本机 CPU µs/上传 µs | 不能把 4.9× 作为 layer-major/CPU 工作的验收或默认 |
 | layer-major 2.05× 32K PP（spilled RX 7900 XT） | 离线 union bytes 若 ≥2×，才做 32K 原型；期望以本机 TTFT 为准 | 不能用于 4K、q4native、e2 自动（35%）、或未 spill 的 Flash-Next |
-| auto-KV 3.78×（32GB CUDA 512K）、12.3× R9700 | 只借 ceiling 算术/候选评估；FlashNext 262K 是最相关 | 不能套到我们已有 KV host tier/controller 的基线 |
-| prompt-warm +18–33% Turn-1；zero-stall −40.5% | precision 先行、q4native 并行 A/B（final3 host tier，task-16）；看 host hit/Turn-1 decode 与 adapt stall | 不能对 e2（no adaptive）、FlashNext（gate）直接承诺；q4native 也必须以本机 A/B 为准 |
+| auto-KV 3.78×（32GB CUDA 512K）、12.3× R9700 | T1d：host ceiling 足够但不能自由增加；Qwen4Exp 262k free 58/0MiB、slots 收缩仅理论 612–714MiB；**暂不做** | 不能套到我们已有 KV host tier/controller 的基线；不能把 host OK 写成 device OK |
+| prompt-warm +18–33% Turn-1；zero-stall −40.5% | precision 先行、q4native 并行 A/B；task-18 后 e2/Q4X adaptive code 已开但 learning 证据未全；看 host hit/Turn-1 decode 与 adapt stall | 不能对 e2/Q4X 的 learning gate 未通过前直接承诺；q4native 也必须以本机 A/B 为准 |
 | Q4S/Q4_lite、KQP/AD102_OPT/VHEAD/PA_I8_TR 等 Ada 默认 | 见 §5；只做 kernel 研究或不做 | 不能把“默认开”当成“我们的数据面可用” |
 
 ---
@@ -229,35 +282,36 @@
 
 ## 6. 团队分工建议（lead 最终指派；当前不改 runtime）
 
-> 这些是建议 owner/协作者，**不是本计划擅自指派**；lead 需按 task-12/13 占用与 bench_mutex 协调。task-14 只完成本 docs 计划；以下为后续工作包。写 scope 有重叠的（`model_instance.cpp`/`expert_stream.cpp`）必须与 task-12（controller-wire）串行，不能同时改。
+> 这些是建议 owner/协作者，**不是本计划擅自指派**；lead 需按 task-12/13 占用与 bench_mutex 协调。**当前 task 板（2026-12-22 11:12）**：task-21/T1a（c1-decode）in_progress；task-22/T1b（prefill262）in_progress；**task-23/T1c+T1d（本文件）**；task-24/R7（decode262）in_progress；task-17/18 的代码与 GPU 证据已在 HEAD（task 板状态由 lead 收口）。task-14 初版已完成，task-23 只刷新 docs；不跑 GPU/build、不改 runtime。
 
 | 阶段/工作包 | 建议 owner | 协作者/输入 | 交付/验收 | 前置/写入边界 |
 |---|---|---|---|---|
 | **T1a CPU-leg 先验（零代码）**：现有 env A/B、per-IQ CPU µs、解释 6.38→2.48 | `c1-decode` | `strata-generic-audit`（设计/复核），`decode262`（C8 读数） | A/B 表 + CPU µs/expert；通过/停止决定；不写 runtime | 先用 final3；`NINFER_CPU_PATH_POLICY=on` + `NINFER_CPU_LEG_ACT=on`；无代码 |
 | **T1b layer-major 免费模拟**：32K/95K route union vs chunk-sum | `prefill262` | `prefill-prof`、`strata-generic-audit`（脚本/口径） | 每层字节比、<2× 即停的结论；不写 runtime | 现有 route histogram/文档；不需要 GPU |
-| **T1c 适用面/样本确认**：**q4native final3 host tier（task-16：19000MiB/payload 5440/slots 8160 clean，recipe 31447）**、FlashNext gate、e2 35%、pool_frac/WDDM 观测 | `strata-qwen4-audit` | `strata-generic-audit`、`c1-decode`（读日志） | 简短 addendum/结论，更新本文档（若需要）；以 task-16 文档为准 | 只读；task-14 后续 docs |
-| **T1d auto-KV ceiling 算术**：cgroup/WDDM commit/DXGI/ttm 对照我们的 host tier | `c8kv` | `controller-wire`、`stability-ttft`（task-13 后） | 算式/边界表；FlashNext 262K free 96MiB 场景是否值得 M 工作 | 只读；不替换 KV |
-| **T2 host-tier adaptive 第一波（R1+R2）** | `controller-wire`（task-12 完成后） | `c1-decode`（A/B）、`decode262`（long decode）、`strata-generic-audit`（复核） | precision 的 prompt-warm / zero-stall 原型 + 24-id/PPL/A-B；仅 opt-in；e2/FlashNext 不动 gate | 写 `model_instance.cpp`/`expert_stream.cpp` 需与 task-12 串行；先 precision |
-| **T3 CPU-miss 策略（R4）** | 待 lead（建议 `decode262` + `c1-decode`） | `strata-generic-audit`、`controller-wire`（若需 env 接线） | T1a 通过后才做；仅 policy/calibration 原型；gates | 写 cpu_path_policy/expert_stream/model_instance；与 task-12 串行；不先改内核 |
+| **T1c 适用面/样本确认（task-23，已完成本刷新）**：q4native/e2 host tier；e2/Flash adaptive code-enabled（learning 证据 partial）；QSA streamed 六件；static feasibility/pageable margin cap；262k 证据不对称 | `strata-qwen4-audit` | `strata-generic-audit`（review）、`c1-decode`/`controller-wire`（读日志） | **结论见 §0.2**；后续只读更新；事实以 task-17/18 qsa 文档为准 | 只读；docs only |
+| **T1d auto-KV ceiling 算术（task-23，已完成）** | `strata-qwen4-audit` | `strata-generic-audit`（review）、`c8kv`（auto-KV 原 owner） | **§0.2**：host OK（OS-only，含 dual-run numbers）/WDDM cap 未测；device free 0–58MiB；slot shrink 612/714MiB 只是理论；**verdict=R6 不做，仅条件实验** | 只读；不替换 KV；不写 runtime |
+| **T2 host-tier adaptive 第一波（R1+R2）** | `controller-wire`（task-18 验收后；原 task-12 已完成） | `c1-decode`（A/B）、`decode262`（long decode）、`strata-generic-audit`（复核） | precedence：precision/q4native 先 A/B；e2/Q4X 等 task-18 learning gate 证据；写 env-gated 原型；仅 opt-in；不再改 adaptive gate（已六件） | 写 `model_instance.cpp`/`expert_stream.cpp` 需与 task-18 当前收口/其他 agent 串行；先 precision/q4native |
+| **T3 CPU-miss 策略（R4）** | 待 lead（建议 `decode262` + `c1-decode`） | `strata-generic-audit`、`controller-wire`（若需 env 接线） | **等 task-21/T1a**：T1a 未出结果前不做 policy；仅 env-only A/B/CPU µs | 写 cpu_path_policy/expert_stream/model_instance；不先改内核 |
 | **T4 W8A8 dense prefill（R3）** | 待 lead（建议 `ffn-prefill` + `prefill-kernel3`） | `prefill262`、`strata-qwen4-audit`（数据格式）、`c1-decode`（gates） | 4K/32K prefill A/B + PPL/显存头寸；仅 opt-in | 写 `src/ops/w4a8`/linear 等；先 profile dense；不与 T2/T3 同文件 |
-| **T5 layer-major pp-pool（R5）** | 待 lead（建议 `prefill262` + `prefill-prof`） | `ffn-prefill`、`c8-sched`、`strata-generic-audit` | T1b ≥2× 后才 L/XL 原型；32K 单流 FlashNext/precision；4K unchanged；显式 env | 大范围 prefill/program；高风险；不要先默认 |
-| **T6 auto-KV / host ceiling（R6）** | `c8kv` | `controller-wire`、`stability-ttft`（task-13 后） | T1d 结论后 M 原型；FlashNext 262K C1/32K/128K；只借 ceiling/候选 | 写 qsa/kv stream + model_instance；与 task-12/13 协调；不要替换 host tier |
-| **T7 PLE LRU（R7）** | 待 lead（最小任务，建议 `decode262` 或空闲者） | `strata-qwen4-audit`（review） | 仅 RowReader 8-way LRU + hit stats；24-id/PPL 逐位；4K decode/prefill A/B | 单文件 `src/models/common/text_arch/ple/row_reader.cpp`，无冲突；可最先 code |
+| **T5 layer-major pp-pool（R5）** | 待 lead（建议 `prefill262` + `prefill-prof`） | `ffn-prefill`、`c8-sched`、`strata-generic-audit` | **等 task-22/T1b**（union≥2× 才继续）；32K 单流 FlashNext/precision；4K unchanged；显式 env；非 bitwise 合同 | 大范围 prefill/program；高风险；不要先默认 |
+| **T6 auto-KV / host ceiling（R6）** | **T1d 已裁定暂不做**；如 lead 另有指示，`c8kv` | `strata-generic-audit`、`controller-wire` | **不进入 M 原型**；仅保留 §0.2 ceiling 记录与条件实验设计（待 full-262k prompt gate） | 不要写 qsa/kv stream/model_instance；不替换 host tier |
+| **T7 PLE LRU（R7，task-24）** | `decode262`（in_progress） | `strata-qwen4-audit`（review） | 仅 RowReader 8-way LRU + hit stats；24-id/PPL 逐位；4K decode/prefill A/B；当前 `row_reader.cpp` 仍 4-way round-robin | 单文件 `src/models/common/text_arch/ple/row_reader.cpp`，无冲突；可最先 code |
 | **T8 QSA selector 研究（R8）** | 待 lead（建议 `prefill-kernel3` / `decode262`） | `strata-qwen4-audit`、`prefill262` | 先 nsys 证明 selector 占比；只有占比大才 A/B；PA_I8_TR 不做 | QSA kernels；单独评审；不与 T4 同文件 |
 | **T9 VHEAD q5 PoC（R9）** | 待 lead（建议 `decode-nonmoe` + `moe-decode-kernel`） | `c1-decode`（reference）、`strata-qwen4-audit` | 先 head microprofile；仅 greedy；无显著收益就停；原型 opt-in | head/shape kernel；与 decode 任务协调 |
 | **T10 HC BF16 precision（R10）** | 待 lead（建议 `decode-nonmoe`） | `strata-qwen4-audit` | 先确认 precision HC 是否 BF16；只该情形的 A/B | `gated_residual`；低优先；不碰 q4native/e2 |
 | **T11 门禁/发布** | `c1-decode` + `release-final` | 各 workstream owner | 每个候选独立 gate；只有 lead 批准才默认开；更新 release notes/矩阵 | 不替候选省 gate；使用 bench_mutex |
 
-**T1 为当前第一动作**：它不需要写代码，能直接决定 R1/R4/R5/R6 是否值得做；先做 T1a/T1b 比先写 runtime 便宜得多。
+**当前动作**：task-21/T1a、task-22/T1b、task-24/R7 均已在跑；**T1d=R6 不实现**；task-18 的 adaptive/static/pageable 证据尚在收口（尤其 Q4X learning transition、full 262k prompt、六件 gates）。T2/T3/T5 不要抢跑。
 
 ---
 
 ## 7. 结论与下一步（不实现）
 
-- **已做**：源码核实（新/旧 snapshot、PR #10502、最新快照）、两条审计（Qwen4 CUDA 与 generic/FlashNext）、交叉核对（generic-audit 的 q4native/e2/FlashNext 更正已纳入，**含 task-16 的 q4native final3 host-tier 更正**）、计划（本文件）。
-- **未做**：任何 runtime/code 改动、build、GPU 测试。未测的收益不能当事实。
-- **下一步只有 T1a/T1b/T1c/T1d 的读-only 验证**（都由 lead 指派）。如果 T1a 不能解释旧 CPU-leg 负 A/B，R4 关闭；如果 T1b union 降幅 <2×，R5 停止；如果 T1d 显示 auto-KV 算术不能改善 FlashNext 262K free 96MiB，R6 仅保留 ceiling 记录不写代码。R1/R2 的 precision 先行原型由 lead 放入 task-12 之后，不与 controller-wire 当前写入重叠。
-- **Q4native** 现在按 task-16 证据**同时**纳入 host-tier 通用候选（prompt-warm/zero-stall/auto-KV/CPU-miss 的 A/B）与 kernel/QSA/DFlash2 共享研究；它的 host-tier 通用收益不能预设，需以 final3/后续 A/B 为准。
+- **已做（本任务）**：源码核实（新/旧 snapshot、PR #10502、最新快照）、两条审计（Qwen4 CUDA 与 generic/FlashNext）、交叉核对（generic-audit；含 task-16 q4native host-tier、task-23 T1d correction）、**本次刷新到 HEAD 8234deeb5（task-17/18/24c725aea/06ff）**。本任务未运行 GPU/build；**task-17/18 的 runtime 代码/GPU 证据由其他 agent 落盘，已作为现状引用**。
+- **T1c verdict**：六件 host tier + QSA streamed host tier（262k 配置）成立；adaptive code gate 六件（learning 证据 partial：q4 e2 4k profiled；Q4X 未全）；WDDM governor 六件 enabled，**仅 precision 缩 pool**，非 precision safe-floor=current；Qwen4Exp native/e2v5 262k pageable dynamic + 16GiB margin cap PASS；IQ3 262k static pinned PASS；**262k 证据不对称，只有 q4native/precision 有约 full 262k-token prompt；e2 post-task17 只 31k/1264，Q4X 只 1293-token prompt**；task-24 PLE 未落代码。
+- **T1d verdict/flags**：`HOST_PIN_OK`（QSA host 1632MiB 在 OS-only host ceiling 内；floor/cap residual 8.9–10.3GiB；WDDM DXGI cap 未测）/ `DEVICE_HEADROOM_FAIL`（free 0–58MiB << 700）/ `SLOT_SHRINK_THEORETICAL`（612–714MiB；8192 后仍<700；4096 仅勉强且 full-prompt 未验）/ `FULL_262K_PROMPT_UNVERIFIED` / `WDDM_CEILING_UNMEASURED` → **R6 暂不做，仅条件实验**。
+- **下一步**：task-21/T1a、task-22/T1b、task-24/R7 继续；T2 R1/R2 在 task-18 验收（Q4X learning/full gates）后由 lead 排；R6 不做；task-13/17/18/19/20 的六件 full gates/API live/LMCache 仍在其他 owner。**不再写“e2/Flash adaptive 不适用”或“QSA streamed 默认关”。**
+- **Q4native** 按 task-16 证据**同时**纳入 host-tier 通用候选（prompt-warm/zero-stall/auto-KV/CPU-miss 的 A/B；QSA host tier 默认）与 kernel/QSA/DFlash2 共享研究；host-tier 通用收益不能预设，需以 final3/后续 A/B 为准。
 - **文档后续**：若 T1 结论改变候选排序，更新本文件对应条目的“状态/结论”；实现后的实测数字另写 `qwen4-qsa-sparse-gqa-occupancy-redesign.md` 或新的 §，不要回填本计划的“预期”为实测。
 
 ---
@@ -265,5 +319,5 @@
 ### 参考索引（最短）
 
 - Strata：`engine/include/strata/core/{cpu_moe_pool,async_promo,wide_lfuse_16,sh_q8_reuse,qsa_topk_policy,device_hits_plan,host_graph_launch,pf_alias,pcie_fetch_overlap}.hpp`；`engine/include/strata/program/{kv_auto_spill,kve3_auto}.hpp`；`engine/src/prefill/prefill.cpp:13643-13690,12291-12410`；`engine/src/prefill/gemm.cu:107,2414-2590`；`engine/src/program/generate.cpp:9361-9617,19606-19824,20170-20438,21338-21361`；`engine/src/ngram/ple_reader.cpp:34-90`；`engine/src/kernels/cuda/{qsa_select.cu,qsa_prompt_attn.cu,vhead_bitplane.cu,fused_gr.cu}`；`engine/src/kernels/ngram.cpp`；`engine/src/core/nv_defaults.cpp:171-209`。
-- ninfer：`src/runtime/engine/model_instance.cpp:313-318,574,2498-2500,2677,2682,2856-2858,3369-3377,3415-3421`；`src/models/common/text_arch/execution/{cpu_path_policy.h,expert_stream.cpp}`；`src/models/common/text_arch/ple/row_reader.cpp:101-104,325-339`；`src/models/common/text_arch/program/prefill.cpp:96-147`；`src/ops/softmax_attention/qsa/{indexer_score.cuh,indexer_select.cuh}`；`src/ops/w4a8/w4a8_gemm.cu`；`src/ops/gated_residual/mix`；`docs/maintainer/qwen4-a3b-release-notes.md`、`qwen4-qsa-sparse-gqa-occupancy-redesign.md`、`fp8-coverage.md`。
+- ninfer：`src/runtime/engine/model_instance.cpp:313-318,574,996-1008,1392,2498-2500,2677,2682,3234-3240,3369-3377,3415-3421,3871`；`src/models/common/text_arch/execution/{cpu_path_policy.h,expert_stream.cpp}`；`src/models/common/text_arch/ple/row_reader.cpp:101-104,325-339`；`src/models/common/text_arch/program/prefill.cpp:96-147`；`src/ops/softmax_attention/qsa/{indexer_score.cuh,indexer_select.cuh}`；`src/ops/w4a8/w4a8_gemm.cu`；`src/ops/gated_residual/mix`；`docs/maintainer/qwen4-a3b-release-notes.md`、`qwen4-qsa-sparse-gqa-occupancy-redesign.md`（§260-272）、`runtime-spill-state-capability-2026-12-22.md`、`fp8-coverage.md`。
 - 审计/交叉核对：`.temp/strata_audit_qwen4.md`；`.temp/strata_audit_generic_flashnext.md`；`.temp/strata_generic_task14_review_notes.md`。
