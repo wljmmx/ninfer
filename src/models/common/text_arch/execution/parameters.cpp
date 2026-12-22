@@ -1123,6 +1123,11 @@ Parameters::Parameters(const Model& source, PleTableBinding ple) : model(source)
     }
 }
 
+void Parameters::set_vision_upload_guard(VisionUploadGuard guard) const {
+    std::lock_guard<std::mutex> guard_lock(vision_device_mutex_);
+    vision_upload_guard_ = std::move(guard);
+}
+
 void Parameters::ensure_vision_device(DeviceContext& device) const {
     if (!vision) { return; }
     // Singleflight: two first-image requests may reach the binding path before either has uploaded.
@@ -1130,6 +1135,28 @@ void Parameters::ensure_vision_device(DeviceContext& device) const {
     // the same device parents. Text-only requests never call this function.
     std::lock_guard<std::mutex> guard(vision_device_mutex_);
     if (vision_device_ready_) { return; }
+    // Same unique host-parent set as Model::ensure_vision_weights_device promotes. Count the raw
+    // weight bytes here so the engine reclaim hook can make room before the DeviceArena is created.
+    std::size_t need_bytes = 0;
+    std::vector<const WeightParent*> seen;
+    for (const auto& weight : model.weight_data()) {
+        if (weight.name.rfind("vision/", 0) != 0) { continue; }
+        for (const auto& part : weight.view.parts) {
+            if (!part.parent || part.parent->device.type() != DeviceType::CPU) { continue; }
+            bool known = false;
+            for (const auto* parent : seen) {
+                if (parent == part.parent) { known = true; break; }
+            }
+            if (known) { continue; }
+            seen.push_back(part.parent);
+            const auto bytes = part.parent->geometry.bytes;
+            if (bytes > std::numeric_limits<std::size_t>::max() - need_bytes) {
+                throw std::overflow_error("vision host weight bytes exceed size_t");
+            }
+            need_bytes += static_cast<std::size_t>(bytes);
+        }
+    }
+    if (vision_upload_guard_) { vision_upload_guard_(device, need_bytes); }
     model.ensure_vision_weights_device(device);
     if (const auto& vision_weights = model.weights().vision) {
         // Rebuild the linear/norm/direct views now that model.input() names the promoted device

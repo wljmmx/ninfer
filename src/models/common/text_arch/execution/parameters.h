@@ -7,6 +7,7 @@
 #include "ninfer/ops/weight_input.h"
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <limits>
 #include <mutex>
@@ -350,6 +351,12 @@ public:
     // upload and then reuse the resident device weights. Text-only requests never call this.
     void ensure_vision_device(DeviceContext& device) const;
 
+    // Task-60: engine-owned reclaim hook called exactly once by the first-image uploader, before
+    // the promotion allocates device memory. It must make `need_bytes` plus its safety headroom
+    // available (typically by shrinking/evicting the MoE device pool) or throw before allocation.
+    using VisionUploadGuard = std::function<void(DeviceContext&, std::size_t)>;
+    void set_vision_upload_guard(VisionUploadGuard guard) const;
+
     const Model& model;
     TextParameters text;
     std::optional<MtpParameters> mtp;
@@ -360,6 +367,7 @@ public:
 private:
     mutable std::mutex vision_device_mutex_;
     mutable bool vision_device_ready_ = false;
+    mutable VisionUploadGuard vision_upload_guard_;
 };
 
 } // namespace ninfer::models::text_arch::execution
