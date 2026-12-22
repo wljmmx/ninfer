@@ -153,8 +153,8 @@ startup env is the advanced opt-out. Live HTTP on the task12 build passed all co
 - `manifest.json` SHA-256 **`de427d27a49bdfb0eafd3979c7619377558e5eb502015e46c21d0516a2f7d99c`**;
   `SHA256SUMS.txt` as originally packaged SHA-256 **`5de43db29a75f8e999cae414aaa0a95430da9f23c09c0771be4454a22eb115c3`**
   (27 checksummed files + itself; all 27 verified, 0 bad).
-  After the 19:50 final4 console hotfix (same executables/manifest), `SHA256SUMS.txt` is
-  **`abe3b3888371c6215008eeabcef462de834861612f347a5fa675fdcff28636d7`**; see
+  After the final4 console hotfix (same executables/manifest), `SHA256SUMS.txt` is
+  **`691e0363e80afe92bc5fe1b27433cf137e0a84974824980f84942047cf295326`**; see
   `final4-console-hotfix-2026-12-22.md`. The original value above is the pre-hotfix package record.
 - Packaged-exe re-verification: 24-id/PPL q4native/precision/e2 all exact (guard min_free 14603.4 MiB,
   88.1 s); packaged `ninfer_bench.exe` canonical clean run pp4096 **12405.63 ± 17.88** /

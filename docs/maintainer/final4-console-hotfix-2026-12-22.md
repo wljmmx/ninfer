@@ -32,16 +32,19 @@
 ## Deployment
 
 - Console file in `R:\infer-a3b-release-20261222-final4\console\lmcache_console.py` hotpatched from
-  repo HEAD (`0d74e761c`); original backed up at
+  repo HEAD (`236d1a318`; includes 0d74e761c plus the explicit-draft pass-through change);
+  original backed up at
   `H:\TeleAgentWorks\infer-4090-port\ninfer\.temp\final4_console_backup_20261222_1949.py`.
 - Executables, manifest.json, profile, docs, etc. unchanged. Only SHA256SUMS line for
   `console\lmcache_console.py` updated to
-  `dac9158eeb7d4916bbc715feee26576b8a14578bde4105d85bbb974c14113d1e`;
+  `32d5e93ff4183bcd23c20ca51527e91643c8be255e776e9c3c4aaadd6b7df98d`;
   new SHA256SUMS SHA-256
-  `abe3b3888371c6215008eeabcef462de834861612f347a5fa675fdcff28636d7`.
+  `691e0363e80afe92bc5fe1b27433cf137e0a84974824980f84942047cf295326`.
 - Console restarted with `NINFER_CONSOLE_TUNED=1`, q4native262k C4 vision dflash2 draft12,
   LMCache attached, `NINFER_TIER_PLE=0`; actual launch: chunk4096, no `--no-cuda-graph`, tuned preset
   40 env, near tier; `free_after_mib=1471.8`, WDDM inactive, mode auto; short smoke request
   19 tokens decode79.5 tok/s.
 - The console's saved Speculative option remains DFlash2 k12. Task52 shows no-spec+CUDA graph is
   the faster route at 262k C4/long prompts; switching that default requires user confirmation.
+- DFlash2 draft semantics fixed after user review: `--draft-tokens` is **not capped**; k12 is only
+  the default when the flag is absent. Explicit operator values 1..15 pass through untouched.
