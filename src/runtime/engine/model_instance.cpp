@@ -3372,12 +3372,20 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     std::string policy_reason = "default-static";
     bool policy_active = false;
     const char* policy_env = std::getenv("NINFER_ADAPTIVE_SEAT_POLICY");
-    const std::string policy_mode =
-        policy_env != nullptr && *policy_env != '\0' ? std::string(policy_env) : std::string();
+    const bool policy_env_set = policy_env != nullptr && *policy_env != '\0';
     const char* legacy_dynamic_env = std::getenv("NINFER_Q4X_IQ3_DYNAMIC_LEARN");
+    const bool legacy_env_set =
+        legacy_dynamic_env != nullptr && *legacy_dynamic_env != '\0';
     const bool legacy_dynamic_force =
-        legacy_dynamic_env != nullptr && *legacy_dynamic_env != '\0' &&
-        std::strcmp(legacy_dynamic_env, "0") != 0;
+        legacy_env_set && std::strcmp(legacy_dynamic_env, "0") != 0;
+    // Task49: unset/empty NINFER_ADAPTIVE_SEAT_POLICY = generic auto default (runtime cost
+    // policy). Explicit static/dynamic remain override/opt-out/debug; legacy IQ3 env is kept as
+    // a compatibility explicit override (0=static, nonzero=dynamic). Invalid values fall back
+    // to static below.
+    std::string policy_mode = policy_env_set ? std::string(policy_env) : std::string("auto");
+    if (!policy_env_set && legacy_env_set) {
+        policy_mode = std::strcmp(legacy_dynamic_env, "0") == 0 ? "static" : "dynamic";
+    }
     // Do not apply a seat-policy decision before any prompt/route evidence exists. Seeded
     // profiles (e.g. precision) have static seats installed at startup and warmup calls the
     // state machine with zero route samples; flipping them to dynamic there loses the seeded
