@@ -1813,3 +1813,14 @@ draft0,
   (2946, 2957) - all tagged now; so the hole is elsewhere (e.g. a slot reassigned in set_resident
   without upload keeps its old owner tag == the expert, or a non-upload path sets bytes).
 - Fix reverted; containment intact; tree clean.
+
+## P2bm: owner cleared on set_resident/restore_seat_state slot reassignments — C4 run drifted 4059 -> still incomplete, reverted
+
+- Patch `wip_slot_owner_fix3.patch` (on top of wip2): whenever set_resident releases/assigns a slot
+  (both release branches + the free-list assignment) or restore_seat_state changes a row, clear
+  slot_expert_owner[old slot] and slot_expert_owner[new slot] to kAbsentSlot.
+- `t70_ownerfix5_c4_graph` (C4 graph ABC, escape): **drift 4059 508b0f6c** (ctok 256);
+  4034 f3b6713c, 4089 efd884a1, 4076 847685d7 exact. wall 31 s.
+  => clearing owner on every reassignment still leaves a stale-seat path; fix reverted, tree clean,
+  containment intact.
+- Same-run all-slot validate to find the remaining invalid seat was not run in this pass.
