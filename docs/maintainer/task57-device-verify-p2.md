@@ -1594,3 +1594,27 @@ draft0,
   - S1 not confirmed.
 - Next: confirm the seat service is active (NINFER_POOL_UPLOAD_TRACE), or add an explicit drain of the
   service at graph round end / a generation handshake, then re-test.
+
+## P2ay: S2 host_flags device table equals host mirror (mism 0) at layer 0; seat upload service active (29600 poolupload-t lines)
+
+- Probe `probe_l0_hosttbl.patch` (env NINFER_L0_HOSTTBL_PROBE; temp accessor split_host_flags_host):
+  after layer-0 ensure for the big chunk, D2H view.host_flags and host_offsets, compare host_flags
+  with the host run.host_flags mirror (mism, nonzero counts, devNonzeroHostZero, ptr null flags).
+- `t70_l0ht1_c4_graph` (C4 graph ABC + NINFER_POOL_UPLOAD_TRACE=1; order 4089,4076,4034,4059;
+  drift 4076 `35b2ef01`): 15 rows (5 chunks x 3 roles): hostNZ == devNZ (4096 48/48/72; 4082
+  26/26/40; 4069 30/30/44; 4027 58/58/58; ...), **mism=0, devNonzeroHostZero=0**, flagsNull=0,
+  offsNull=0 (host_leg true). The nonzero counts differ graph vs eager legitimately (host-leg
+  placement set differs with seat churn).
+- `NINFER_POOL_UPLOAD_TRACE=1` gives 29600 `[poolupload-t]` lines -> the seat-upload service is
+  active (uploads happen). P2ax busy probe (busy==0 at prefill publish) still 0 hits in a drifting
+  run.
+
+## P2az: S2 all-layer check — device host_flags == host mirror for all 40 layers (mism 0), host_leg=1 everywhere
+
+- Probe `probe_all_hosttbl.patch` (env NINFER_ALL_HT_PROBE; temp accessors split_host_leg /
+  split_host_flags_host): after ensure for every big-chunk layer, per role: D2H device host_flags
+  vs host run.host_flags -> mism / hostNZ / devNZ / dNZhZ / host_leg / flagsNull.
+- `t70_allht1_c4_graph` (C4 graph ABC; drift 4059 `f446d6af`, ctok 256): 600 rows (5 chunks x 40
+  layers x 3 roles): **mism=0, dNZhZ=0, host_leg=0 rows: 0 (host_leg=1 everywhere), flagsNull=0**.
+- => no stale host_flags in any layer of the drifting request; the "host_leg false with leftover
+  device host_flags" state does not occur in this configuration. S2 not confirmed.
