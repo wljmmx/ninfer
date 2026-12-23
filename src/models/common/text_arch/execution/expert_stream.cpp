@@ -975,7 +975,7 @@ std::size_t ExpertStream::split_seat_host_upload_layer(
     const std::int32_t* const new_slots[3], const std::uint32_t* const new_free_slots[3],
     const std::size_t new_free_count[3], std::vector<std::int32_t>* const previous_slots[3],
     cudaStream_t side_stream, const std::int32_t* const routed_ids[3],
-    const int routed_values[3]) {
+    const int routed_values[3], void* done_device, std::uint32_t done_generation) {
     if (!split_banks_ || cache_ == nullptr) { return 0; }
     const std::size_t count = static_cast<std::size_t>(count_);
     static const bool upload_probe = std::getenv("NINFER_POOL_UPLOAD_TIMING") != nullptr;
@@ -1027,11 +1027,16 @@ std::size_t ExpertStream::split_seat_host_upload_layer(
         cache_->wait_for_progress(side_stream);
         t_wait = std::chrono::steady_clock::now();
     }
-    // The host side raises the captured wait's done word once the copies have landed: sync the
-    // consumer stream first. A side-stream completion kernel was tried (twice, with a system-scope
-    // acquire load in the wait kernel the second time) and the copies never landed without this
-    // sync; keep the blocking form, which is what makes the wait work.
-    (void)cudaStreamSynchronize(side_stream);
+    // task-57 P2c: with a completion word the side stream raises it after the copies (opt-in
+    // NINFER_POOL_DONE_DEVICE). The raise is a stream memory write (cuStreamWriteValue32): a tiny
+    // kernel writing the mapped-pinned word was never observed by the captured wait kernel even
+    // with a system-scope / cache-volatile load, while the stream write is. The default stays the
+    // host sync + host write, which measured slightly faster.
+    if (done_device != nullptr) {
+        ops::moe_doorbell_stream_write(done_device, done_generation, side_stream);
+    } else {
+        (void)cudaStreamSynchronize(side_stream);
+    }
     const auto t_sync = std::chrono::steady_clock::now();
     const std::uint32_t actually_uploaded = cache_->last_uploaded();
     if (upload_probe) {

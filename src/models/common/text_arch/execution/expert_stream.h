@@ -415,7 +415,9 @@ public:
                                              std::vector<std::int32_t>* const previous_slots[3],
                                              cudaStream_t side_stream,
                                              const std::int32_t* const routed_ids[3],
-                                             const int routed_values[3]);
+                                             const int routed_values[3],
+                                             void* done_device = nullptr,
+                                             std::uint32_t done_generation = 0);
     [[nodiscard]] const void* split_offsets_device(ExpertMatrixRole role) const {
         const auto& bank = split_[split_index(role)];
         return bank.offsets_device ? bank.offsets_device->p : nullptr;

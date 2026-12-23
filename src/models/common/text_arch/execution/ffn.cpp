@@ -2340,6 +2340,11 @@ private:
                     }
                     continue;
                 }
+                static const bool done_device_env = [] {
+                    const char* v = std::getenv("NINFER_POOL_DONE_DEVICE");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                bool async_done = false;
                 try {
                     const std::int32_t* slots[3];
                     const std::uint32_t* free_slots[3];
@@ -2357,12 +2362,20 @@ private:
                             static_cast<int>(ms[r][kSeatMirrorValuesWord] & 0x3fffffffU);
                     }
                     // task-57 P2b: one prepare/wait/sync for all three runs, then the host raises
-                    // the layer's done words. A side-stream completion kernel (the device writing
-                    // the mapped done word) was tried twice and the copies did not land without the
-                    // host sync; keep it.
+                    // the layer's done words. P2c (opt-in NINFER_POOL_DONE_DEVICE): instead the
+                    // seat stream raises the gate run's done word with cuStreamWriteValue32 after
+                    // the copies; measured correct but slightly slower than the host write, so the
+                    // default stays host sync.
+                    void* const done_device =
+                        done_device_env
+                            ? static_cast<std::uint8_t*>(seat_mirror_.dev) +
+                                  ((layer_slot * 3) * kSeatMirrorWords + kSeatMirrorDoneWord) *
+                                      sizeof(std::uint32_t)
+                            : nullptr;
                     const std::size_t uploaded = es->split_seat_host_upload_layer(
                         slots, free_slots, free_count, previous, seat_upload_side_stream_, ids,
-                        values);
+                        values, done_device, gen);
+                    async_done = done_device != nullptr;
                     if (upload_trace) {
                         std::fprintf(stderr,
                                      "[poolupload-t] layer_slot=%zu gen=%u uploaded=%zu mvalues=%d\n",
@@ -2379,10 +2392,12 @@ private:
                 } catch (...) {
                     record_failure("pool upload service: unknown failure");
                 }
-                for (int r = 0; r < 3; ++r) {
-                    std::atomic_thread_fence(std::memory_order_release);
-                    ms[r][kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!async_done) {
+                    for (int r = 0; r < 3; ++r) {
+                        std::atomic_thread_fence(std::memory_order_release);
+                        ms[r][kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                    }
                 }
             }
             if (!worked) {

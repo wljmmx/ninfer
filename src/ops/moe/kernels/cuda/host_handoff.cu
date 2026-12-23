@@ -11,10 +11,13 @@
 // bit for bit - which is what lets it replace the D2H join, the host merge and the write-back.
 #include "ninfer/ops/moe.h"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 namespace ninfer::ops {
 namespace {
@@ -164,6 +167,16 @@ void moe_merge_host_term(const void* host_term, const void* gpu_term, void* resi
 void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream) {
     doorbell_signal_kernel<<<1, 1, 0, stream>>>(static_cast<std::uint32_t*>(flag_device),
                                                 generation);
+}
+
+void moe_doorbell_stream_write(void* flag_device, std::uint32_t generation, cudaStream_t stream) {
+    const CUresult rc = cuStreamWriteValue32(
+        reinterpret_cast<CUstream>(stream), reinterpret_cast<CUdeviceptr>(flag_device), generation,
+        CU_STREAM_WRITE_VALUE_DEFAULT);
+    if (rc != CUDA_SUCCESS) {
+        throw std::runtime_error(std::string("moe_doorbell_stream_write failed: ") +
+                                 std::to_string(static_cast<int>(rc)));
+    }
 }
 
 void moe_doorbell_graph_signal(void* in_gen_device, void* ring_tail_device,

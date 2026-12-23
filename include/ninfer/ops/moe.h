@@ -271,6 +271,10 @@ void moe_merge_host_term(const void* host_term, const void* gpu_term, void* resi
 // Stream-ordered system-scope signal for the mapped-pinned CPU doorbell. Launched as a tiny
 // kernel so the publish kernel before it has completed, not merely a stream memory operation.
 void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream);
+// task-57 P2c: a stream memory write (cuStreamWriteValue32) of the generation into a mapped-pinned
+// completion word. Used when a kernel is not allowed to write the word the captured wait kernel
+// polls (GPU->GPU through mapped host memory did not become visible on this driver).
+void moe_doorbell_stream_write(void* flag_device, std::uint32_t generation, cudaStream_t stream);
 
 // Captured CPU doorbell. The signal kernel advances the per-slot generation stored in mapped
 // memory, appends {layer, slot, generation, 0} to the mapped work ring and publishes the ring

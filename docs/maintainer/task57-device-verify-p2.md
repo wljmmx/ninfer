@@ -287,3 +287,85 @@ C4 (same build):
   `.temp/task57/guard_p2b_*.json`; gate JSON `.temp/task54/gates_p2b.json`; summary
   `.temp/task57/p2b_summary.json`. All runs under bench_mutex + guard(6000/16000); no concurrent
   build/GPU.
+
+## P2c (2026-12-23): smaller draft widths make the speculative graph a win; device completion found
+
+No default changed. Same build/harness/context (EC14900, slots49152, state1, 13500 chars / 256
+new). Speculative graph stays opt-in (`NINFER_SPEC_GRAPH=1` + the doorbell/admit/seat/upload env).
+
+### DFlash2 k3 / k6 graph arms
+
+C1:
+
+| arm | decode tok/s | TTFT s | wall s | accepted | sha16 |
+|---|---|---|---|---|---|
+| A no-spec + CUDA graph | 70.4 | 1.176 | 4.84 | n/a | a8bbefed690109cf |
+| B DFlash2 k12 EAGER | 78.8 | 1.382 | 4.66 | 168/1002 (16.8%) | aeaae1a5e66a10e6 |
+| C DFlash2 k12 GRAPH | 71.7 | 1.269 | 4.89 | 168/1002 (16.8%) | aeaae1a5e66a10e6 |
+| B DFlash2 k3 EAGER | 49.4 | 1.256 | 6.47 | 151/311 (48.6%) | 98e931a7f28774ed |
+| C DFlash2 k3 GRAPH | **93.4** | 1.417 | 4.21 | 151/311 (48.6%) | 98e931a7f28774ed |
+| B DFlash2 k6 EAGER | 38.1 | 1.287 | 8.02 | 157/584 (26.9%) | f039c95befba5a50 |
+| C DFlash2 k6 GRAPH | **80.2** | 1.227 | 4.45 | 157/584 (26.9%) | f039c95befba5a50 |
+| D MTP k3 EAGER | 51.7 (P2) | 2.527 | 7.50 | 158/290 (54.5%) | f3b6713c263e4b9e |
+| E MTP k3 GRAPH | not ready | | | | |
+
+C4 (4 concurrent prompts):
+
+| arm | wall s | per-request decode tok/s | captured batch profiles |
+|---|---|---|---|
+| A no-spec + graph | 15.66 | 62.8, 117.5, 106.4, 70.2 | n/a |
+| B DFlash2 k12 EAGER | 17.96 | 75.6, 78.4, 78.5, 72.2 | n/a |
+| C DFlash2 k12 GRAPH | 20.34 | 60.8, 67.5, 67.9, 70.6 | 1 only (batches 2-4 refused) |
+| B DFlash2 k3 EAGER | 19.08 | 49.2, 88.2, 49.4, 82.5 | n/a |
+| C DFlash2 k3 GRAPH | **14.17** | 91.9, 82.6, 95.0, 95.6 | all 4 (`batch_profiles=4 profiles=24`) |
+| B DFlash2 k6 EAGER | 23.19 | 75.5, 62.7, 37.8, 38.2 | n/a |
+| C DFlash2 k6 GRAPH | **15.01** | 79.8, 100.6, 75.4, 87.4 | 4 profiles; batches 3/4 refused |
+| D MTP k3 EAGER | 25.22 (P2) | 50.9, 71.5, 72.0, 46.4 | n/a |
+| E MTP k3 GRAPH | not ready | | |
+
+- Correctness: graph hashes equal eager's exactly in every arm (C1 k3 `98e931a7f28774ed`; C4 k3
+  `98e931a7f28774ed, f5d75d149cadeb30, 7895439d1785561c, 0ba54aaffe51e769`; C1 k6
+  `f039c95befba5a50`; C4 k6 `f039c95befba5a50, dfe704b6c65c812d, 3493d040b8a8347b, 9658a48d02daa41f`)
+  and the per-prompt acceptance counts are identical.
+- The graph pays roughly one fixed per-verify-round cost independent of the draft width; eager's
+  per-round host cost dominates when the round is short, so the smaller widths are where the graph
+  wins: **k3 C1 93.4 vs no-spec 70.4 = +32.7%** (vs eager +89%); **k6 C1 80.2 vs no-spec 70.4 =
+  +13.9%** (vs eager +110%). C4: **k3 graph 14.17 s vs no-spec 15.66 s = 9.5% less wall** (vs eager
+  −25.7%); **k6 graph 15.01 s vs no-spec 15.66 s = 4.1% less wall** (vs eager −35.3%). k12 stays
+  +1.8% over no-spec C1 / −9% vs eager C1 and −28% wall vs no-spec C4.
+- k3 C4 fits the device seat capacity (batch 4 verify width 16 columns → 128 values ≤ 164 seats),
+  hence all four batch profiles capture. k6 batch 3 (width 21 → 168 values) and batch 4 (28 → 224)
+  are refused by `spec_verify_device_columns_covered` and run eagerly; k12 batches 2-4 refuse.
+
+### Device completion (no host sync) — found, correct, but not faster
+
+- `NINFER_POOL_DONE_DEVICE=1` (opt-in, default off): the captured wait's done word is raised by
+  `cuStreamWriteValue32` on the seat-upload stream after the copies (`moe_doorbell_stream_write`),
+  the service thread no longer calls `cudaStreamSynchronize` and the host does not write the word.
+  Verified exact on k12 C1: accepted 168/1002, sha `aeaae1a5e66a10e6`, served.
+- A **kernel** writing the mapped-pinned done word is NOT observable by the captured wait kernel
+  (tried volatile, `ld.acquire.sys`, `ld.global.cv`; even with a host sync before the kernel), so
+  the P2 hang was the device write visibility, not the copy pipeline. The stream memory write is
+  the primitive that works. The cache-volatile load was much slower for the host-write path
+  (67.0 vs 69.8-71.7 tok/s), so the wait kernel is back to its plain volatile load.
+- Speed with device completion: 68.2 (async staging on) / 66.3 / 68.0 tok/s vs 69.8-71.7 with the
+  host sync. **No gain (slightly worse)** → the host sync was not what limits the k12 graph; the
+  copies themselves stay on the critical path. The skip-wait ablation (91.5) remains the ceiling.
+  Default stays host sync + host write; the device path is env-gated.
+
+### C4 capacity 256: bound
+
+- pool seats: EC14900 → 19680 (164/bank, complement 92); EC16000 → 21240 (177/bank);
+  EC16800 → 22200 (185/bank) and the WDDM governor fires (TTFT 2.6 s, 62.1 tok/s). total ids are
+  30720 (120 banks × 256).
+- 256/bank needs all 30720 seats ≈ 23.1 GiB pool (slot stride ≈ 0.752 MiB) against 24.5 GiB total
+  VRAM with weights + KV + staging already resident → **impossible**. The max usable pool observed
+  is EC16000 (177 seats/bank), far short of 256, so the k6/k12 batch-3/4 capture refusal cannot be
+  lifted by the seat layout within this budget. (k3 does not need it: 128 ≤ 164.)
+- Files: `.temp/task54/t57_p2c_*.json/.err/.out`, guards `.temp/task57/guard_p2c_*.json`.
+- Re-verified on the final P2c build (`infer-serve.exe` sha256 `7672733a7adbe68a…`): k3 graph C1
+  93.6 tok/s (hash `98e931a7f28774ed`), C4 wall 14.31 s (same four hashes); default (host-sync)
+  k12 C1 ~69.8-71.7 tok/s. k3/k6/k12 eager runs and no-spec runs were all on the P2b build, whose
+  default path is unchanged by P2c (only the opt-in device-completion branch was added).
+- Gates on the final P2c build (clean env, `ninfer.exe` + rebuilt `ninfer-perplexity.exe`):
+  24-id ids match golden; PPL 0.161607 / 1.175399 match (`gates_p2c.json`, pass).
