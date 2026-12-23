@@ -1182,3 +1182,35 @@ draft0,
   descriptor/epoch/occupancy pattern**, so there is no graph-specific StateImageStore handle or
   epoch anomaly at this granularity. (StateImageStore handle identity is therefore not the cause.)
 - Graph stays env-only EXPERIMENTAL; candidates remain default-OFF env-gated; no R/final5 change.
+
+## P2ai: per-round MTP hidden-frame hashes (graph vs eager) — drift run reproduced the prefill-draft flavour; when prefill is right the hidden frames match round for round
+
+- New probe (env `NINFER_SPEC_HIDDEN_PROBE`, reverted): per MTP round, row-0 D2H FNV hashes of
+  `target_hidden` (th, 65536 B), `target_continuation_hidden` (tch, 16384 B), `next_hidden` (nh),
+  `ar_hidden` (ah), `ar_conditioning` (ac) - printed `pre-draft` (after VerifyAccept+sync) and
+  `post-draft` (after the eager Draft pass).
+- C4 graph + A+B+C run `t70_z1_c4_ABC_hidden` (order 4034, 4076, 4089, 4059): drift on the
+  2nd-in-time **4076** (132 tok, acc 72/180 vs eager 165 tok, 97/204; hash not compared). Its round-in
+  rel 0 is `anchor=40 drafts=1459,914,498` vs eager `1459,248046,2`: **draft0 correct, drafts 1-2
+  wrong** (the wrong draft2 `498` equals the previous request 4034's draft2 = its chain's last
+  draft). So this run again is a **prefill-draft contamination** (round-in differs from rel 0); all
+  hidden hashes differ from rel 0 as a consequence. It is a *partial* overwrite of the previous
+  request's `io.mtp->draft_tokens`, not the whole previous chain.
+- Exact requests: 4034 (1st) had all 97 rounds identical graph vs eager in round-in/out and all five
+  hashes. 4089 and 4059 (3rd/4th in time): round-ins/outs and all hashes equal every round except
+  `pre-draft` at rel 0, where only the leftover scratch fields (nh/ah/ac from the previous request's
+  Draft; overwritten by this request's Draft, post equals eager) differ; th/tch match. So when the
+  prefill drafts are right, the verify hidden frames are bit-identical per round - no hidden-level
+  divergence was observed in a matched-input round, so the y1 "decode Draft-proposal divergence"
+  flavour (round-ins equal rel 0-1, drafts differ at rel 2) did not reproduce in this run.
+- Draft-block stream state at round start (`[spec-mtp] state ... mtp bank=120 set=106
+  h=c29efb49d4201212 cap=106 resident=106`) is **identical in graph and eager every round**; text0
+  state hashes differ only after the drafts/routing differ (expected). No draft-block stream set
+  difference at round granularity. (SPLIT_LAYER_TRACE host/pool address comparison not run.)
+- Probe overhead changed which flavour reproduces (z1 with the hidden syncs: prefill-draft
+  contamination; y1 with the state-probe syncs: decode Draft divergence) -> timing sensitive.
+- Conclusion: no fix isolated. Remaining leak is the shared per-program MTP scratch
+  (`io.mtp->draft_tokens` / `ar_conditioning` / `ar_hidden` / `next_hidden`) being read by the next
+  request while it still holds (a possibly partial mix of) the previous request's values; the fix
+  direction is a proper per-request reset/ownership of that scratch at prefill start (or a
+  request-boundary sync that drains before the next prefill finalize), not the verify graph hidden.
