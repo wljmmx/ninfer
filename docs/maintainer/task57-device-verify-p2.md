@@ -1824,3 +1824,17 @@ draft0,
   => clearing owner on every reassignment still leaves a stale-seat path; fix reverted, tree clean,
   containment intact.
 - Same-run all-slot validate to find the remaining invalid seat was not run in this pass.
+
+## P2bn: owner-v3 same-run validate — remaining invalid seat has owner==expert (e244 gate slot 7203 valid=0 owner=244 ready=1)
+
+- Applied owner-tag v3 (wip3: owner at upload publish, adopt_slot, cleared on set_resident/restore
+  reassignments) + all-slot validate/owner probe after layer-0 ensure for the big chunk.
+- `t70_ownerfix6_c4_graph` (C4 graph ABC, escape): drift 4059 **e8753e98** (4059 ctok 256);
+  4089 efd884a1, 4076 847685d7, 4034 f3b6713c exact.
+- Exactly one `[valowner]` line: columns=4052 role=0 e=244 slot=7203 valid=0 **owner=244** ready=1
+  queued=0 off=5720899584.
+  => the remaining invalid seat carries owner == the expected expert: the owner tag was set to 244
+  although the slot bytes are not 244's image (or bytes were overwritten after the tag was set).
+  Owner-tag invalidation cannot catch this: bytes and owner disagree.
+- Next: find what writes slot 7203 bytes without the owner stamp (upload source corruption, a
+  non-upload path, or stamp before copy completes).
