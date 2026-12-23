@@ -70,8 +70,12 @@ Local CPU verification:
 
 - `python terminal/tests/terminal/test_dsv41_family.py` — **10 tests, OK** (catalog sizes/shard names,
   Engram/DSpark/vision sidecars, fit rules, CLI path).
-- `python terminal/serve/test_dsv41_1214.py` could not import in the system Python because
-  `jinja2` is absent; this is an environment gap, not a test failure.
+- `python terminal/serve/test_dsv41_1214.py` — **8 tests, OK** when run with `H:\Anaconda3\python.exe`
+  (which has `jinja2`) and `PYTHONPATH=...\terminal\tools` for `strata_tokenizer`. The system
+  Python 3.14 lacks `jinja2`, so the same file fails to import there; that was an environment gap.
+- `H:\Anaconda3\envs\openWebUI\python.exe` imports the fork's `tools.convert.deepseek_v41`
+  successfully with torch 2.7.1+cpu and safetensors; it is a candidate converter interpreter.
+  System Python lacks torch. No conversion has been run.
 - `dsv41_fit.recommend(24, 64)` returns `GSQ-RCO-IQ1_S`; the family constants are 40 layers,
   384 routed experts, 6 active, Engram layers `(1, 14)`, default context 131072, max 1048576.
 
@@ -332,14 +336,14 @@ To collect next:
 1. Complete both downloads; verify every file SHA-256; record final R: free space and elapsed.
 2. Hard-link shared companions once verified (lead-approved) and re-check hashes.
 3. Convert official IQ2_XXS with the fork source; record the exact command, version, interpreter
-   and any missing Python dependencies (system Python currently lacks `torch`; conversion needs
-   it). Do not substitute an untrusted prebuilt binary.
+   and any missing Python dependencies. `H:\Anaconda3\envs\openWebUI\python.exe` (torch 2.7.1+cpu,
+   safetensors) can import the recipe; the system Python cannot. Do not substitute an untrusted
+   prebuilt binary.
 4. With a GPU token, run a minimal Strata DSV41 start and a fork baseline, then compare outputs
    and throughput. Only then fill in measured tok/s, memory and hit rates.
 5. `q1-0-port` adds Q1_0 → IQ1_S can be tried; otherwise IQ1_S stays a Strata-only / later option.
 6. Remaining open issues: stale `docs/DEEPSEEK41.md`; NInfer-all fork's official ISTA 5-shard
-   conversion unexecuted; `jinja2` missing for one Strata serve test; whether a second conversion
-   fits on R:.
+   conversion unexecuted; whether a second conversion fits on R:.
 
 ## References
 
