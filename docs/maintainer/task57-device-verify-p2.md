@@ -1421,3 +1421,27 @@ draft0,
 - Probe state: probe_layer_hash_stage.patch (+ stage hashes) saved in .temp/task70; all patches
   reverted, tree clean, exes rebuilt (serve 2f14bbe3f87e4372…, ninfer 4868536f1646a361…,
   ninfer-perplexity 43ccc125ecfe193c…), containment message present.
+
+## P2ar: GDN state probe — initial state zero/same; first wrong value is layer-1 recurrent (SSM) state after the big chunk's gated_delta_net; conv state same
+
+- Probe `probe_gdn_state.patch` (temp; env NINFER_GST_PROBE): `[gst-start] base_i len T` before the
+  layer stack for EVERY chunk (no <=8 filter); `[gst-in]` right before layer 1's mixer: hashes
+  `state_.conv_slot` / `recurrent_slot(gidx=compact 1, linear_state_source_slot_)` plus layer 0's
+  (compact 0) state for reference; `[gst-out]` after gdn_mix: hashes the destination slot conv +
+  recurrent for layer 1.
+- Runs: `t70_gst1_c4_graph` (C4 graph ABC + probe + escape; order 4076,4034,4089,4059; drift 4034
+  `2fbca443`), `t70_gst2_c4_eager` (same probe, eager, order 4059,4089,4034,4076).
+- Grouped by prompt (chunk lens): every prompt except the drifting 4034 has identical in/out hash
+  for every chunk. For 4034 (chunks 4027,5,2):
+  - chunk 4027: gst-in conv1=b1c3695b6c660383 rec1=16369f44951d0383 which are EXACTLY the FNV of
+    zeros (state reset is correct; same as eager); conv0/rec0 also same as eager.
+    gst-out: conv1=aba049069464ff00 SAME as eager; **rec1 G=3ff215bc397133c7 vs E=727be02c6646ef8f DIFF**.
+  - chunks 5 and 2 inherit the rec1 difference (conv1 still equal: bef8b431…, 626120a7…).
+  - src=dst=0 in both runs (same slot binding); base_i/len/frontier same.
+- => state image content is NOT stale and NOT mis-addressed (initial state zero in both, same
+  selectors). The first wrong result is the **recurrent (SSM) state write of layer 1 inside the
+  big chunk's gated_delta_net**, while its conv state and layer 0's state are equal. That bad
+  state is what makes the layer-1 mixer output differ in the following chunks.
+- Next discriminator: hash q/k/v/g/beta before gated_delta_net for layer 1 of the big chunk (control
+  projection + conv outputs) graph vs eager; if all equal -> inside gated_delta_net chunked path /
+  workspace; else projection/conv. Also check the other 29 GDN layers' state after the big chunk.
