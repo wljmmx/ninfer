@@ -728,3 +728,25 @@ Gates on the P2p scoped-default build: 24-id + PPL pass (`gates_p0w.json`; `ninf
   so the admit kernel / masked GEMM / captured table state after pivot is the suspect, not the
   upload service.
 Gates on the P2q build (`ninfer.exe` + rebuilt `ninfer-perplexity.exe`): 24-id + PPL pass (`gates_p2q.json`).
+
+## P2r: the MTP post-prefill crash is in the PREFILL path (warmup), not the captured verify graph
+
+Temporary traces (reverted after the runs; all gated experiments kept in the log below):
+`serve warmup enter` (GenerationService::warmup), `advance_prefill_raw enter/done`,
+`advance_prefill_batch`, `decode`/`decode_raw`/`decode_mtp_batch` entry, and
+`ensure host_leg_decode tokens=N`. MTP k3 C1 graph run (`NINFER_SPEC_GRAPH` + doorbell/pool envs):
+
+- `serve warmup enter` -> `advance_prefill_raw enter lane=0` -> **400 x `ensure host_leg_decode
+  tokens=1`** -> `[pivot] ... uploads=1624` installed at ensure #362 -> `[layer-graph] enabled=1`
+  -> crash. **`decode_raw` / `decode_mtp_batch` / `resolve_pending_raw` / `advance_prefill_batch`
+  never ran.**
+- So the warmup "hi" request dies inside `advance_prefill` (after the 40-layer pass that follows
+  the mid-prefill pivot), before any decode round. The captured verify body is not executed.
+- This re-reads P2f-P2q: seat/upload-layer bisects, bias probe, verify+accept-only graph and
+  skip-draft all left the outcome unchanged because the crash happens before decode. The earlier
+  "post-prefill re-pivot crash in the captured target-verify half" conclusion is wrong.
+- Eager run: same prefill flow, same pivot position (uploads=1357 vs 1624 -> state differs after
+  capture), then continues OK -> the difference is state left behind by graph capture (seat
+  state/admit seed) at the mid-prefill pivot. Next: trace inside the prefill tail
+  (`mtp_bridge_and_propose` / sample path after the chunk) to find the exact statement, and
+  compare the eagre-vs-graph state at the pivot (1632 vs 1357 uploads).
