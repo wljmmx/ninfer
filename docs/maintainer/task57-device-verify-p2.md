@@ -1445,3 +1445,32 @@ draft0,
 - Next discriminator: hash q/k/v/g/beta before gated_delta_net for layer 1 of the big chunk (control
   projection + conv outputs) graph vs eager; if all equal -> inside gated_delta_net chunked path /
   workspace; else projection/conv. Also check the other 29 GDN layers' state after the big chunk.
+
+## P2as: GDN input probe — q/k/v/g/beta AND h already differ at layer 1 of the big chunk (so not the chunked recurrence); all GDN layers except layer 0 differ after big chunk
+
+- Probe `probe_gdn_input_state.patch` (temp; env NINFER_GDN_IN_PROBE + NINFER_GDN_ST_PROBE on top of the
+  gst probe): [gdn-in] just before `ops::gated_delta_net` for gidx==1 hashes the full-T operands
+  `h, q_recurrent, k_recurrent, vv, g, beta`; [gdn-st] after every linear layer for tokens>8 hashes
+  conv+recurrent state (destination slot) of that layer.
+- Runs: `t70_gdnin1_c4_graph` (C4 graph ABC; order 4034,4059,4076,4089; drift 4059 `eccdac71`,
+  ctok 111) and `t70_gdnin2_c4_eager` (order 4059,4089,4076,4034).
+- Every prompt except the drifting 4059: [gdn-in] equal and [gdn-st] equal for all chunks.
+- Drifting 4059, big chunk (len 4052):
+  - gst-in state same zeros (conv1=b1c3695b… rec1=16369f44…) and conv0/rec0 equal;
+  - **[gdn-in] ALL of h,q,k,v,g,beta DIFFER** (not only q/k/v tails; h differs too);
+  - gst-out conv1 equal, rec1 differs; [gdn-st] after the big chunk differs for all 30 linear
+    layers EXCEPT layer 0 (layer0 conv/rec state equal) -> layer 1 is NOT unique; the diff
+    cascades.
+- Because the operands differ (h included), the gated_delta_net chunked kernel is not the cause
+  in this run: the divergence is upstream of layer 1's gdn_mix. layer0's GDN state equal but
+  layer1's input h (= hc_.input after layer0's post-mixer combine/FFN + hc_mix_into) differs,
+  so the difference arose between layer0's GDN mixer state write and layer1's mixer input
+  (layer0 hc_combine / FFN / post-attention hc mix).
+- Contrast P2aq (same prompt 4059 drift, another run): layer0 fully equal, layer1 mixer `in`
+  equal but product differed -> first difference at layer1 mixer. So the first-difference
+  location varies run to run (layer0 post-mixer here, layer1 mixer there) - a nondeterministic /
+  race corruption in the prefill forward (FFN/MoE or hc combine path), not a deterministic GDN
+  defect. GDN chunk-width env arms (16/64) not run: inputs already differ, so chunking is moot.
+- Next: probe layer0 after its mixer (product/residual after hc_combine, after FFN, post-attn hc
+  mix / normalized) for the big chunk to see whether the divergence is layer0's FFN product
+  (expert path) or the combine.
