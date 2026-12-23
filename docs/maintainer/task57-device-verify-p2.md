@@ -358,8 +358,18 @@ C4 (4 concurrent prompts):
 - pool seats: EC14900 → 19680 (164/bank, complement 92); EC16000 → 21240 (177/bank);
   EC16800 → 22200 (185/bank) and the WDDM governor fires (TTFT 2.6 s, 62.1 tok/s). total ids are
   30720 (120 banks × 256).
-- 256/bank needs all 30720 seats ≈ 23.1 GiB pool (slot stride ≈ 0.752 MiB) against 24.5 GiB total
-  VRAM with weights + KV + staging already resident → **impossible**. The max usable pool observed
+- **Corrected pool math (P2d).** The earlier 23.1 GiB figure multiplied an average slot cost by
+  all 30720 ids. The engine's own numbers: DFlash (120 banks) has a uniform 768 KiB slot
+  (`[budget] ... slot 768 KiB`, `[pool]` not printed because the layout is homogeneous) → all
+  30720 seats = 30720 × 768 KiB = **22.5 GiB** (`[experts] slot=786432`). The MTP geometry (123
+  banks, heterogeneous strides 655360..1179648, `[pool] per-bank layout ... widest stride 1152.0
+  KiB`) prints its real sum: `[pool] SUM entry=18.0 GB slots=20.8 GB ratio=1.16` → all 31488 ids
+  = **20.8 GiB** (the ~19-20 GiB recollection). Both still exceed what fits: in the C4 run the
+  fixed resident memory is weights 2.62 GiB + QSA-streamed 1.42 GiB (1458.1 MiB) + KV pages 1.66
+  GiB (C1 1.48) + staging 0.75 GiB + per-bank pool 14.45 GiB (14800 MiB) + workspace; full-fit
+  pool 22.5 GiB + ~6.5 GiB fixed ≈ 29 GiB > 24.5 GiB total VRAM → **impossible** for DFlash;
+  MTP 20.8 GiB + ~5.8 GiB fixed ≈ 26.6 GiB > 24.5 GiB → also impossible. The max usable pool
+  observed
   is EC16000 (177 seats/bank), far short of 256, so the k6/k12 batch-3/4 capture refusal cannot be
   lifted by the seat layout within this budget. (k3 does not need it: 128 ≤ 164.)
 - Files: `.temp/task54/t57_p2c_*.json/.err/.out`, guards `.temp/task57/guard_p2c_*.json`.
@@ -369,3 +379,67 @@ C4 (4 concurrent prompts):
   default path is unchanged by P2c (only the opt-in device-completion branch was added).
 - Gates on the final P2c build (clean env, `ninfer.exe` + rebuilt `ninfer-perplexity.exe`):
   24-id ids match golden; PPL 0.161607 / 1.175399 match (`gates_p2c.json`, pass).
+
+## P2d (2026-12-23): MTP k3 graph — batch>1 `hc_mix` shape fixed; C4 reaches post-repivot crash
+
+No default changed; MTP graph still opt-in (same env set).
+
+### Fixed
+
+1. **MTP C4 startup `hc_mix: invalid tensor shape or dtype`** — the alignment draft block's final
+   mixer was handed `alignment_hidden` with shape `[hidden, width, batch]` (decode-batch frame) where
+   `hc_mix` requires `[hidden, T, 1]`, T = width × batch. Only batch == 1 made the two shapes
+   numerically equal (`[2048,4,1]` vs `[2048,4,1]`), which is why the C1 capture worked. The hc path
+   of `mtp_forward_core` now passes `mtp_hidden.view({hidden, T})` into `mtp_hc_tail`; the hc_mix
+   operand errors also print got/want shapes now. After the fix the MTP round family captures for
+   batch 1..3 (`profiles=24` = 3 × 8): **batch 4 is refused** by the coverage guard — draft banks
+   120-122 have **106 seats** (`[pool] ... total=31488 pool=21958` = 120 text + 3×106; alignment
+   width 16 × top_k 8 = 128 > 106), so batch 4's round runs eagerly by design.
+2. **MTP C4 startup `cpu doorbell service failed: routed_swiglu CPU: no A8 kernel for this gate/up
+   format`** — the *eager* warm round that `graphs.cpp` runs before capture (batch 1..max_concurrency,
+   `run(Round, ..., nullptr)`) ran without `SpecVerifyGraphScope`. The draft block then took the
+   ordinary eager split path; a route outside its 106-seat set fell to the CPU half, which has no
+   kernel for this format (banks=120,121,122 tokens=1 top_k=8). The MTP eager warm `run` is now
+   wrapped in `SpecVerifyGraphScope` (same device-placement branch the capture bakes). No pre-stage
+   is needed for that dry run. C1 completes its warm loop either way (fewer draft steps = no miss).
+3. Diagnostics: `[cpu-doorbell-fail] cols/tokens/top_k/banks` on the service exception;
+   `NINFER_SEAT_DEBUG=1` prints `[admit-seed] layer/run host_set/capacity/seat_count`.
+
+### Still blocked: post-prefill re-pivot launch failure (C1 and, after the warm fix, C4)
+
+- C1: capture + graph warm replays succeed (`backend=mtp mode=round batch_profiles=1 profiles=8`);
+  after the request's prefill the first decode round calls `spec_verify_device_prepare` → the
+  re-pivot (`[pivot] streams=40 pool=21640 host=9080 uploads=1624`) and the following sync dies:
+  `CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorLaunchFailure` (device.cu:201).
+  Unchanged by P2d; reproduced with `NINFER_SEAT_DEBUG=1`: after the re-pivot `admit-seed` for the
+  draft block shows `host_set=106 capacity=106 seat_count=106` (so no >capacity set), and the
+  text layers seed normally.
+- C4 (after fixes 1+2): capture reports the family, engine becomes ready, then the same post-pivot
+  point dies — with `CUDA_LAUNCH_BLOCKING=1` the process fast-fails (0xC0000409) right after
+  `[layer-graph] enabled=1` with no CUDA message; both C1 and C4 fail on the first decode round
+  after the re-pivot. The last upload trace before the crash is draft-block layer_slot 40
+  (gen 1..3, mvalues 32 then 8), the same shape as C1's P2 trace.
+- Not fixed. Next minimal step: bisect which captured node fails after the re-pivot (e.g.
+  `compute-sanitizer` on a single C1 round, or re-capture after the re-pivot then replay to see
+  whether the failure is the captured body's baked state or the post-pivot device tables).
+
+### Actual per-bank distinct union (measured, not worst case)
+
+From the eager k12 C4 and k6 C4 runs with `NINFER_SPLIT_LAYER_TRACE=1` (same hashes/acceptance as
+graph: the routes are identical), each `[ensure-layer] ... distinct` is the per-bank distinct
+union of that step's route ids:
+
+- k12 C4: the verify steps that actually ran were `tokens=13` (13-column, batch 1) — **no 52-column
+  (batch 4) verify step occurred in this harness run**, so the guard's 208/256 worst case was not
+  exercised. n=13320 bank-steps: min 13, p50 40, p95 56, p99 65, **max 82**, mean 40.1 (values=104).
+- k6 C4: verify steps ran `tokens=7`: n=12120, min 11, p50 28, p95 39, p99 45, **max 53**, mean
+  28.7 (values=56). (tokens=22 is the 22-token "hi" warmup PLE window, not verify; prefill chunks
+  tokens>4000 reach distinct 241.)
+- So the observed verify union is far below the worst-case guard (max 82 vs capacity 164 for k12
+  batch 1), but the guard is used at capture for widths the runtime did not exercise. **Not
+  relaxed**: a device-side runtime check that the admit kernel's set fits/nothing was dropped
+  would be needed for safety; the current guard stands.
+- Files: `.temp/task54/t57_p2d_*` (incl. `t57_p2d_distinct_eager_k12_c4`, `..._k6_c4`),
+  `.temp/task54/t57_p2c_*`, guards `.temp/task57/guard_p2d_*.json`.
+- Gates on the P2d build (`ninfer.exe` + rebuilt `ninfer-perplexity.exe`, clean env): 24-id + PPL pass
+  (`gates_p2d.json`).

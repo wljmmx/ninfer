@@ -1814,6 +1814,14 @@ public:
         for (int r = 0; r < 3; ++r) {
             const auto host_set = stream.split_set_host(kRoles[r]);
             const std::uint32_t capacity = stream.split_resident_capacity(kRoles[r]);
+            static const bool seat_debug = std::getenv("NINFER_SEAT_DEBUG") != nullptr;
+            if (seat_debug &&
+                (host_set.size() > capacity || layer == 120)) {
+                std::fprintf(stderr,
+                             "[admit-seed] layer=%u run=%d host_set=%zu capacity=%u seat_count=%u\n",
+                             layer, r, host_set.size(), capacity, stream.split_resident(kRoles[r]));
+                std::fflush(stderr);
+            }
             entry->runs[r].capacity = capacity;
             if (host_set.empty() || capacity == 0) { valid = false; }
             std::fill(staging.begin(), staging.end(), std::uint8_t{0});
@@ -2507,6 +2515,11 @@ private:
             try {
                 process(job);
             } catch (const std::exception& error) {
+                std::fprintf(stderr,
+                             "[cpu-doorbell-fail] cols=%d tokens=%d top_k=%d banks=%u,%u,%u | %s\n",
+                             job.cols, job.tokens, job.top_k, job.banks[0], job.banks[1],
+                             job.banks[2], error.what());
+                std::fflush(stderr);
                 record_failure(error.what());
             } catch (...) {
                 record_failure("unknown failure in the CPU doorbell service");

@@ -684,6 +684,13 @@ void ProgramImpl::prepare_graphs() {
             prepare_representative(code_warm.min, batch);
             device.synchronize();
             if (mtp) {
+                // task-57 P2d: the eager warm round runs the same body the captured Round records.
+                // Without the verify scope the draft block takes the ordinary eager split path; a
+                // routed expert outside its 106-seat set then falls to the CPU half, which has no
+                // kernel for this gate/up format (the batch>1 warmup failure). The scope selects the
+                // device-placement branch the capture bakes; no pre-stage is needed for this dry
+                // run (it only shapes scratch; the admit mirror is seeded by the capture loop).
+                ::SpecVerifyGraphScope verify_scope;
                 run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max, nullptr);
             } else {
                 run(SpeculativePhase::Forward, static_cast<std::int32_t>(batch), code_warm.max,

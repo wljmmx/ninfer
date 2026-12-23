@@ -29,8 +29,15 @@ void describe_matrix(const Weight& w, int rows, int columns) {
 }
 
 operand::Range tensor(const Tensor& t, DType dtype, int a, int b, int c) {
-    require(t.dtype == dtype && t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == 1,
-            "invalid tensor shape or dtype");
+    if (!(t.dtype == dtype && t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == 1)) {
+        throw std::invalid_argument(
+            std::string(kOp) + ": invalid tensor shape or dtype (got dtype=" +
+            std::to_string(static_cast<int>(t.dtype)) + " ne=[" + std::to_string(t.ne[0]) + "," +
+            std::to_string(t.ne[1]) + "," + std::to_string(t.ne[2]) + "," +
+            std::to_string(t.ne[3]) + "]; want dtype=" + std::to_string(static_cast<int>(dtype)) +
+            " ne=[" + std::to_string(a) + "," + std::to_string(b) + "," + std::to_string(c) +
+            ",1])");
+    }
     require(t.is_contiguous() && operand::aligned(t.data, 16),
             "tensors require contiguous, 16-byte-aligned backing");
     return operand::range(t.data, t.bytes(), kOp);

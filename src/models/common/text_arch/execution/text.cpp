@@ -1318,9 +1318,17 @@ void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, cons
                                     static_cast<std::uint64_t>(ids.numel()));
     auto scratch_scope = work_.scope();
     if (mtp_hc()) {
-        auto roots = workspace::mtp_hc_roots(work_, config_, ids.ne[0] * ids.ne[1]);
+        const std::int32_t tokens = ids.ne[0] * ids.ne[1];
+        auto roots = workspace::mtp_hc_roots(work_, config_, tokens);
         mtp_hc_stem(ids, hidden, input_embeddings, roots);
-        mtp_hc_tail(roots, positions, rope_positions, envelope, mtp_hidden, conditioning);
+        // task-57 P2d: the hc mixers take a [hidden, T] matrix view, but a decode-batch caller hands
+        // a [hidden, width, batch] frame (the decode-batch entry point requires that shape). They
+        // are the same bytes in the same order for a contiguous frame - and only batch == 1 makes
+        // the two shapes literally equal, which is why the MTP batch=1 capture worked and the
+        // alignment draft block's final hc_mix rejected batch >= 2 ("got ne=[2048,4,2], want
+        // [2048,8,1]", T = width * batch). Flatten the view for the tail.
+        Tensor hidden_flat = mtp_hidden.view({dimension(config_.hidden_size), tokens});
+        mtp_hc_tail(roots, positions, rope_positions, envelope, hidden_flat, conditioning);
         return;
     }
     Tensor x;
