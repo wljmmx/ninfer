@@ -1861,3 +1861,16 @@ draft0,
   arena verify only ran 3 checks (first 40 hits, banks 120) all "match", 0 MISMATCH -> not conclusive
   for e233 down (probe caps at 40 hits).
 - Next: per-key arena source hash for the exact (bank 2, expert 233) upload.
+
+## P2br: per-key bank2 expert233 upload trace — 45 uploads, arena source hash mostly != e233 image (2/45 same233=1), 13 with arena_bytes=0
+
+- Patch `probe_trace233.patch` (env NINFER_TRACE_233): in upload_one, for key (bank==2, expert==233)
+  hash the arena_image source, compare memcmp to artifact image of 233 and 231, print slot.
+- `t70_trace233a_c4_graph` (C4 graph ABC + escape): order 4076,4034,4059,4089; **drift 4034
+  c983e741**; 45 [trace233] upload lines for bank2/e233: only 2 have same233=1 (slot 506 and 460,
+  arenaH ab66d83b30e6caa0), 43 have same233=0 (13 of them arena_bytes=0 -> artifact fallback), with
+  several distinct arena source hashes (bb87dde8..., 0fde787108cdfca0, ...) that are neither 233's
+  nor 231's image by memcmp (could also be size mismatch: same233 only computed when
+  arena_bytes == image_bytes).
+- => the pinned arena source handed to upload_one for expert233 looked different from the artifact
+  in most uploads; candidate root: arena_image returns wrong/stale bytes for some experts.
