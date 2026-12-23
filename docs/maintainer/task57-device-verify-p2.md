@@ -1618,3 +1618,17 @@ draft0,
   layers x 3 roles): **mism=0, dNZhZ=0, host_leg=0 rows: 0 (host_leg=1 everywhere), flagsNull=0**.
 - => no stale host_flags in any layer of the drifting request; the "host_leg false with leftover
   device host_flags" state does not occur in this configuration. S2 not confirmed.
+
+## P2ba: S1 seat-upload drain at initialize_prefill — pending=0 already (drain no-op), drift persists
+
+- Patch `probe_seat_drain.patch` (temp): global g_t70_seat_pending_slots updated at each
+  seat_upload_loop pass = number of layer slots whose mirror gen != last processed gen;
+  CpuDoorbellRuntime::seat_upload_drain() spins until pending == 0;
+  execution::seat_upload_drain()/seat_upload_pending_count() exported; called at the top of
+  ProgramImpl::initialize_prefill when NINFER_SEAT_DRAIN=1 (before the prefill ensure), printing
+  pending before and after.
+- `t70_drain1_c4_graph` (C4 graph ABC + escape + NINFER_SEAT_DRAIN=1): all 6 initialize_prefill
+  calls print **pending=0** before and after -> there were no unprocessed seat-mirror generations
+  at prefill start (drain was a no-op). The run still drifted: 4059 `a25ca373`, ctok 256.
+- => explicit drain of seat-upload generations before prefill changes nothing; S1 (late mirror
+  application) not confirmed. (Service active per 29600 poolupload-t lines; busy 0 at publish.)
