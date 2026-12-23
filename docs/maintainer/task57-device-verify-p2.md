@@ -1662,3 +1662,24 @@ draft0,
   => a full device synchronize at prefill start does not remove the drift; a device-wide sync would
   have drained every side stream, so M4 (pending side-stream write at request boundary) is not
   supported by this arm.
+
+## P2bd: numeric magnitude of the routed-product difference — 10 of 4027 tokens differ (all 2048 rows), maxabs 0.0188; other 4 chunks bitwise equal
+
+- Probe `probe_ffn_dump.patch` (env NINFER_FFN_DUMP=<prefix>): D2H layer-0 big-chunk `residual`
+  right before the shared-expert section (routed device GEMM + CPU half product; pre-state zero) to
+  <prefix>.<columns>.bin (BF16, rows=2048) and print columns/rows/dtype/bytes/host-slot count.
+- Runs: `t70_ffnd1_c4_graph` (order 4089,4034,4059,4076; drift 4034 `149/317` -> dump 4027) vs
+  `t70_ffnd3_c4_eager` (all exact; first eager attempt `t70_ffnd2_c4_eager` crashed with the
+  pre-existing flaky cudaErrorLaunchFailure).
+- Compare (BF16 bit-exact via numpy):
+  - cols 4096/4052/4082/4069: diff_bits=0.
+  - cols 4027: diff_bits=20210 of 8247296 (0.245%), confined to **10 token columns** (tok
+    1065..3924); all 2048 rows of these columns differ; the other 4017 tokens are bitwise equal.
+    maxabs 0.0188, mean abs diff 0.00288 (mean |x| 0.0219, rms 0.0316); rms(diff) 1.81e-4 (~0.57%
+    of rms); |diff|>0.01: 203 elements; >0.1: 0; maxrel ~1067 (near-zero denominators).
+  - hostslots (host placements Gate) 157/221/219/236/256 across the graph chunks.
+- => not a uniform tiny rounding difference (4017/4027 tokens bit-identical): a localized wrong
+  contribution for 10 specific tokens (all 2048 rows), magnitude ~0.003 mean abs / 0.019 max —
+  consistent with one wrong expert contribution hitting exactly the tokens routed to it.
+- Dispatch: missing==0 (addr=values) -> the single `ops::routed_swiglu(... AddResidual, residual)`
+  resident-form call (not segmented, ring off); host_leg=1 with differing host placements (seat churn).
