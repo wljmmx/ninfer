@@ -1302,3 +1302,34 @@ draft0,
   - Gates `t70_containment`: 24-id exact; PPL 0.161607/1.175399 (1441 scored) pass.
 - Conclusion: C2/C4 concurrent with graph env now run the eager round and are exact; graph still
   exact for single-request admission (C1, C1 seq2). Graph stays env-only EXPERIMENTAL.
+
+## P2an (CPU-only): root-cause audit after D — invariant/ownership table, ranked candidates, targeted tests
+
+- Full table + sources in `.temp/task70/rootcause_audit.md`.
+- Key audit facts: prefill layer graphs are inactive here (`layer_stack_capturable()` comes from
+  `expert_cache->all_experts_resident()`, model_instance.cpp:5756 -> false for the host-tier runs).
+  The only graph-only state consists of: the captured verify+accept family (speculative_round_graphs),
+  the device admission/seat kernels + CpuDoorbellRuntime mirrors seeded by
+  `spec_verify_device_prepare` (ffn.cpp:5789-5869), and the graph-captured pointers into the
+  RoundState/MtpDecodeState.
+- CF1 (top): `spec_verify_device_prepare` calls `resync_split_set_from_seats()` on EVERY graph
+  round (ffn.cpp:5814/5832) which overwrites `static_set_` for all streams incl. the draft block
+  (expert_stream.cpp:968-982). P2ad clears it at note_request_begin and in ensure_split when
+  !decode_step_, so a small (<=8 col) Draft/prefill-tail step (decode_step_==true) can still use
+  the graph-churned static set. T1: print draft-block split_set hash + decode_step_ at Draft entry
+  in a decode-flavour run (round-start state line was identical graph vs eager in z1, but z1 was
+  the prefill flavour; Draft entry was never printed).
+- CF2: candidate C only holds the backfill window across publish snapshot->hold; graph rounds run
+  no ensure_split, so device_held_/begin_layer generations do not rotate and the seat snapshot
+  used for placements is the graph-churned one. T2: snapshots of seats/device_held at request1
+  end, request2 start, first Draft vs eager.
+- CF3: MTP KV residue (not reset by D): AR/prefill appends write positions P..P+2 with envelope
+  visible=base_i+T+i; any position not rewritten shows the previous request's KV; draft0 always
+  correct (mtp_prefill_chunk on the prompt columns) and the error starts at AR step 1/2. T3 = hash
+  MTP KV at P-2..P+2 around the AR loop + env-gated zero of the request's MTP KV row at
+  initialize_prefill.
+- CF4 state-image content/host replica (labels matched eager), CF5 RoundState members outside D's
+  reset list (io.token/pos/rope_delta/logits, prefill_hidden, work_, host arrays) - lower priority;
+  T = P2ah finalize hash extended to xf/mtp_ids/positions in a prefill-flavour run.
+- Rule out list: lane/state-slot, handle epochs, hidden hashes, scratch reset alone, prefill layer
+  graph cache, draft-block round-start state line. Recommended next slot: T1 + T3 in one build.
