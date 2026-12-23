@@ -1543,3 +1543,27 @@ draft0,
   analysed; superseded by the validate probe above.)
 - Next: task84 T2 (in-flight arena upload source / uploads_settled window), device offset table
   generation / expand changed-only, and other seat/upload ordering arms.
+
+## P2aw: task84-T2 env arms all drift; T4 device offsets/mask probe shows device==host (mism 0) after ensure in drifting graph runs; FORCE_EXPAND does not fix
+
+- T2 arms (C4 graph ABC + escape):
+  - `t70_t2_tailwait_graph` (NINFER_UPLOAD_TAIL_WAIT=1): drift 4089 `59440f42` (151/310).
+  - `t70_t2_stagingsync_graph` (NINFER_STAGING_SYNC=1): drift 4059 `d9c71154` (131/261).
+  - `t70_t2_singlesubmit0_graph` (NINFER_UPLOAD_SINGLE_SUBMIT=0): drift 4089 `0b8d4b76`.
+  -> no upload-ordering arm removes the drift (T2 not confirmed).
+- T4 probe `probe_t4_offtbl_forceexpand.patch` (env NINFER_L0_OFFTBL_PROBE): after layer-0 ensure
+  for the big chunk, D2H `view.offsets` (device) and `mask_device` and compare with host
+  `split_offsets_host` / `split_mask_host` per role; print mismatch counts + bias/stride/codes ptr.
+  - `t70_l0off1_c4_graph`: no drift (all exact); 15 rows mism=0 maskMism=0.
+  - `t70_l0off2_c4_graph`: drift 4059 `0113217f`; still mism=0 maskMism=0 (15 rows).
+  - `t70_l0off3_c4_graph`: drift 4034 `8d4cb6ef`; mism=0 maskMism=0.
+  - `t70_l0offE_c4_eager`: exact; mism=0.
+  => the device offsets/mask tables equal host after ensure even in drifting graph runs; the
+  "stale verify table" T4 state is not observed for layer 0 (changed/placement_published flags
+  were not printed).
+- FORCE_EXPAND: temp env at the `if (changed)` gate in publish_split_run (changed=true
+  unconditionally): `t70_forceexp1_c4_graph` still drifts (4059 `5f6120c9`, 65/159).
+  => T4 not confirmed by the force-expand arm either.
+- T2 and T4 both negative on their direct probes; next suspects: host_flags/host_offsets device
+  tables (host=0 -> should be all zero), routed_swiglu device-side `routes.coefficients` buffer,
+  or the seat/offset device table at non-zero layers.
