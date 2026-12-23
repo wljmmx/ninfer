@@ -1367,3 +1367,29 @@ draft0,
   to see if pending slots are actually named in the drifting request; (b) cover the pivot
   snapshot->hold class (audit 2.1/2.3) the same way C covers publish; (c) implement the readiness
   bitmap as correctness hardening and retest.
+
+## P2ap: escape hatch removed + clean rebuild; layer-level hash probe prepared (CPU-only, compile-checked)
+
+- Reverted the temporary `NINFER_GRAPH_MULTI_PROBE` escape hatch from decode.cpp; tree is clean at
+  `7f5e302e8`; rebuilt all three exes clean (no probe/escape strings; containment message present):
+  ninfer-serve 08ca5d3a7c92f06d…, ninfer 791725e7bb25576b…, ninfer-perplexity 90b67b60646c1457…
+- Next probe prepared: `.temp/task70/probe_layer_hash.patch` (text.cpp +48, compile-checked then
+  reverted; `git apply --check` OK), env `NINFER_LAYER_HASH_PROBE=1`, only for small prefill chunks
+  (`x.ne[1] <= 8`, the final chunk):
+  - `[layerhash-start] base_i=.. len=.. T=..` before the layer stack in prefill_impl;
+  - `[layerhash-seed] tokens=.. x=.. res=.. norm=.. in=.. out=.. inj=..` right after `hc_stem`
+    (hashes the embedding x and hc_ roots before layer 0);
+  - `[layerhash] layer=.. tokens=.. res=.. norm=.. in=.. out=.. inj=..` after each `run_one_layer`
+    in `run_layers`; FNV over tensor bytes (D2H+sync). First differing layer/field vs eager names
+    the operator (mixer/FFN/hc combine) that first corrupts the residual.
+- hc seeding audit notes: hc_stem (qwen3_8_flash/execution/hc.cpp:33) -> workspace::text_hc_roots(
+  work_, config_, tokens); hc_=roots; hc_fused_pending_=false; verify_dump_step()=0;
+  ops::hc_expand_norm(embedding, weight, eps, residual, normed) writes residual+normalized.
+  text_hc_roots allocates residual/normalized [width*streams,tokens] BF16, input/output [width,
+  tokens] BF16, injection [count=4,tokens] FP32 from the work_ bump arena; input/output/injection
+  are NOT zeroed at seed (hc_mix_into writes input+injection; mixer/FFN write product; hc_combine
+  reads injection+product). hc_ is re-seeded by every run_layers call (per chunk/pass).
+- To run the probe under C4 graph, bypass the containment gate temporarily with
+  `.temp/task70/graph_multi_escape.patch` (same `NINFER_GRAPH_MULTI_PROBE` override, NOT for commit).
+  Plan: apply both patches, build serve; C4 graph ABC + layer probe + SPEC_TRACE, and an eager run
+  with the same probe; compare seed + per-layer hashes for the drifting 2nd-in-time request.
