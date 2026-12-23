@@ -3,6 +3,7 @@
 #include "models/load_rules.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace ninfer::models::text_arch::loading {
@@ -15,11 +16,36 @@ std::uint64_t norm_width(const TextConfig& config) {
                      : std::uint64_t(config.hidden_size);
 }
 
+struct BindingResidencyGuard {
+    Bindings& bindings;
+    bool stream_experts;
+    bool expert_host_copy;
+
+    ~BindingResidencyGuard() {
+        bindings.stream_experts = stream_experts;
+        bindings.expert_host_copy = expert_host_copy;
+    }
+};
+
 } // namespace
+
+bool mtp_q8_experts_resident() {
+    const char* value = std::getenv("NINFER_MTP_RESIDENT_EXPERTS");
+    return value != nullptr && value[0] != '\0' && std::strtol(value, nullptr, 10) != 0;
+}
 
 MtpWeights bind_mtp(Bindings& b, const TextConfig& config, const TextWeights& target) {
     const auto h = config.hidden_size;
     MtpWeights out;
+    // Task-72 experimental path. This only changes how MTP's routed experts are declared; every
+    // non-expert draft tensor keeps the normal residency. Loading promotes the retained Host
+    // bytes into a resident q8_g32 bank and rewrites these references to Device before the model
+    // is constructed. Default is the original streamed/shared-pool bind.
+    BindingResidencyGuard residency{b, b.stream_experts, b.expert_host_copy};
+    if (mtp_q8_experts_resident()) {
+        b.stream_experts = true;
+        b.expert_host_copy = true;
+    }
     // The artifact states which stem it carries: the split pair keeps `fc_embedding` and `fc_hidden`
     // apart (the fused [h,2h] geometry has no registered kernel route at h=2560), while the
     // single-matrix form ships one projection.

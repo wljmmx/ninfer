@@ -4,6 +4,7 @@
 #include "artifact/framing.h"
 #include "artifact/reader.h"
 #include "core/device_scope.h"
+#include "core/q8_0_transcode.h"
 #include "core/startup.h"
 #include "core/transfer.h"
 
@@ -466,5 +467,77 @@ void MaterializedArtifact::promote_host_objects_to_device(
     std::fflush(stderr);
 }
 
-} // namespace ninfer::artifact
+void MaterializedArtifact::promote_q8_0_host_objects_to_device(
+    DeviceContext& device, std::span<const ObjectHandle> handles) {
+    DeviceScope device_scope(Device::cuda(device.device));
+    std::vector<std::uint8_t> seen(objects_.size(), 0);
+    std::vector<ObjectHandle> unique;
+    for (const auto handle : handles) {
+        if (handle.index >= objects_.size()) {
+            throw ArtifactError("q8_g32 promotion handle is outside the materialized artifact");
+        }
+        if (seen[handle.index]) { continue; }
+        seen[handle.index] = 1;
+        const auto& storage = objects_[handle.index];
+        if (storage.device) {
+            if (storage.device->geometry.format != QType::Q8_G32_FP16 ||
+                storage.device->geometry.layout != QuantLayout::RowSplit) {
+                throw ArtifactError("q8_g32 promotion found an incompatible device parent");
+            }
+            continue;
+        }
+        if (!storage.host || storage.host_data.empty()) {
+            throw ArtifactError("q8_g32 promotion requires a retained Host weight object");
+        }
+        if (!is_q8_0_bank(storage.host->geometry)) {
+            throw ArtifactError("q8_g32 promotion source is not a GGML Q8_0 bank");
+        }
+        unique.push_back(handle);
+    }
+    if (unique.empty()) { return; }
+    if (!arena_) { throw ArtifactError("q8_g32 promotion requires a device arena"); }
+    std::uint64_t needed = 0;
+    std::vector<WeightGeometry> targets;
+    targets.reserve(unique.size());
+    for (const auto handle : unique) {
+        const auto target = q8_g32_geometry_from_q8_0(objects_[handle.index].host->geometry);
+        const auto alignment = std::max<std::uint64_t>(1, target.alignment);
+        if (needed > std::numeric_limits<std::uint64_t>::max() - alignment) {
+            throw ArtifactError("q8_g32 promotion capacity overflow");
+        }
+        needed = ((needed + alignment - 1) / alignment) * alignment;
+        if (needed > std::numeric_limits<std::uint64_t>::max() - target.bytes) {
+            throw ArtifactError("q8_g32 promotion capacity overflow");
+        }
+        needed += target.bytes;
+        targets.push_back(target);
+    }
+    if (needed > arena_->capacity() - arena_->used()) {
+        throw ArtifactError("q8_g32 promotion exceeds the reserved device arena capacity");
+    }
+    const cudaStream_t stream = device.stream;
+    for (std::size_t i = 0; i < unique.size(); ++i) {
+        auto& storage = objects_[unique[i].index];
+        const auto& target = targets[i];
+        auto destination = arena_->alloc_bytes(static_cast<std::size_t>(target.bytes),
+                                               static_cast<std::size_t>(target.alignment));
+        std::vector<std::byte> transcoded(static_cast<std::size_t>(target.bytes));
+        transcode_q8_0_to_q8_g32(storage.host_data, transcoded, storage.host->geometry);
+        core::copy_bytes(destination.data, transcoded.data(), transcoded.size(),
+                         core::TransferDirection::HostToDevice, stream);
+        check_cuda(cudaStreamSynchronize(stream), "q8_g32 promotion upload sync");
+        storage.device = WeightParent{target, static_cast<const std::byte*>(destination.data),
+                                      storage.host->weight_scale_divisor,
+                                      Device::cuda(device.device), {}, unique[i].index};
+        stats_.h2d_bytes += target.bytes;
+        ++stats_.device_object_count;
+    }
+    std::fprintf(stderr,
+                 "[mtp] promoted %zu retained Q8_0 expert bank(s) to resident q8_g32 (%llu bytes, "
+                 "%.1f MiB)\n",
+                 unique.size(), static_cast<unsigned long long>(needed),
+                 static_cast<double>(needed) / (1024.0 * 1024.0));
+    std::fflush(stderr);
+}
 
+} // namespace ninfer::artifact

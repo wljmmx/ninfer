@@ -3,7 +3,9 @@
 #include "models/common/text_arch/load/ple.h"
 #include "models/common/text_arch/expert_priority_source.h"
 #include "models/common/text_arch/load/bindings.h"
+#include "core/q8_0_transcode.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
@@ -24,6 +26,43 @@ struct LoadPlan::Impl {
     ExpertPriorityTable expert_priority;
     std::optional<artifact::ObjectHandle> dflash2_pack;
 };
+
+namespace {
+
+std::vector<artifact::ObjectHandle> mtp_q8_host_objects(
+    const std::vector<loading::PendingWeight>& pending, const artifact::Reader& reader) {
+    std::vector<artifact::ObjectHandle> handles;
+    if (!loading::mtp_q8_experts_resident()) { return handles; }
+    for (const auto& item : pending) {
+        if (item.reference.name.rfind("mtp/", 0) != 0 ||
+            item.reference.residency != artifact::Residency::Host) {
+            continue;
+        }
+        for (const auto& part : item.reference.binding.parts) {
+            if (!is_q8_0_bank(reader.geometry(part.object))) { continue; }
+            if (std::find(handles.begin(), handles.end(), part.object) == handles.end()) {
+                handles.push_back(part.object);
+            }
+        }
+    }
+    std::sort(handles.begin(), handles.end(),
+              [](artifact::ObjectHandle a, artifact::ObjectHandle b) { return a.index < b.index; });
+    return handles;
+}
+
+std::uint64_t mtp_q8_promotion_bytes(std::span<const artifact::ObjectHandle> handles,
+                                     const artifact::Reader& reader) {
+    std::uint64_t total = 0;
+    for (const auto handle : handles) {
+        const auto target = q8_g32_geometry_from_q8_0(reader.geometry(handle));
+        const auto alignment = std::max<std::uint64_t>(1, target.alignment);
+        total = (total + alignment - 1) / alignment * alignment;
+        total += target.bytes;
+    }
+    return total;
+}
+
+} // namespace
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
@@ -216,6 +255,19 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->ple_eos   = text_arch::loading::ple_eos_token(reader.directory());
     }
     out->materialization = std::move(binder).finish();
+    const auto mtp_q8_handles =
+        mtp_q8_host_objects(out->pending, *out->materialization.source);
+    if (!mtp_q8_handles.empty()) {
+        const auto extra =
+            mtp_q8_promotion_bytes(mtp_q8_handles, *out->materialization.source);
+        out->materialization.device_capacity_bytes += extra;
+        std::fprintf(stderr,
+                     "[mtp] NINFER_MTP_RESIDENT_EXPERTS: reserved %llu bytes (%.1f MiB) to "
+                     "transcode %zu Q8_0 bank(s) into resident q8_g32\n",
+                     static_cast<unsigned long long>(extra),
+                     static_cast<double>(extra) / (1024.0 * 1024.0), mtp_q8_handles.size());
+        std::fflush(stderr);
+    }
     out->info.name       = reader.directory().metadata.value(
         "name", std::string(architecture_name(text.architecture)));
     out->info.metadata_json   = reader.directory().metadata.dump();
@@ -228,8 +280,27 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                          const StartupObserver* observer) {
     if (!plan.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
     auto data    = std::move(plan.impl_);
+    const auto mtp_q8_handles =
+        mtp_q8_host_objects(data->pending, *data->materialization.source);
     auto backing = artifact::materialize(*data->materialization.source,
                                          std::move(data->materialization), device, observer);
+    if (!mtp_q8_handles.empty()) {
+        backing.promote_q8_0_host_objects_to_device(device, mtp_q8_handles);
+        for (auto& item : data->pending) {
+            if (item.reference.name.rfind("mtp/", 0) != 0 ||
+                item.reference.residency != artifact::Residency::Host) {
+                continue;
+            }
+            const bool promoted =
+                std::any_of(item.reference.binding.parts.begin(),
+                            item.reference.binding.parts.end(),
+                            [&](const artifact::Part& part) {
+                                return std::find(mtp_q8_handles.begin(), mtp_q8_handles.end(),
+                                                 part.object) != mtp_q8_handles.end();
+                            });
+            if (promoted) { item.reference.residency = artifact::Residency::Device; }
+        }
+    }
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);
     auto model = std::unique_ptr<Model>(new Model(
         std::move(data->config), data->options, std::move(data->weights), std::move(bound),

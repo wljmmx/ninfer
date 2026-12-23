@@ -119,6 +119,9 @@ void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig& 
 [[nodiscard]] ProposalWeights bind_proposal(Bindings& bindings, const artifact::Proposal& proposal,
                                             const TextConfig& target, const LoadOptions& options,
                                             std::uint32_t public_tokens);
+// Task-72 experimental opt-in: bind the draft expert banks as Host so load can transcode them to
+// native q8_g32 and publish them as resident parents. Text experts remain on the normal plan.
+[[nodiscard]] bool mtp_q8_experts_resident();
 [[nodiscard]] std::vector<BoundWeight>
 resolve_weights(std::vector<PendingWeight>&& pending,
                 const artifact::MaterializedArtifact& materialized);

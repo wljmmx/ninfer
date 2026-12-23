@@ -31,6 +31,7 @@ weight_bank.cpp
   layout.cpp
   tensor.cpp
   weight_view.cpp
+  q8_0_transcode.cpp
   decode_graph.cpp
 )
 ninfer_internal_includes(ninfer_core)
@@ -45,4 +46,3 @@ target_link_libraries(ninfer_core PUBLIC CUDA::cuda_driver)
 # The dependency belongs to the header's owner, so propagate it like cudart: any exe
 # that links core - directly or transitively - gets ws2_32 on Windows.
 target_link_libraries(ninfer_core PUBLIC $<$<PLATFORM_ID:Windows>:ws2_32>)
-

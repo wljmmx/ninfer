@@ -85,6 +85,11 @@ public:
     // device parents. The Host bytes stay owned, so an already-promoted object is left untouched.
     void promote_host_objects_to_device(DeviceContext& device,
                                        std::span<const ObjectHandle> handles);
+    // Task-72, experimental: transcode retained Host GGML Q8_0 expert banks to native
+    // Q8_G32_FP16 row-split in the existing device arena. The caller must have reserved their
+    // promoted payload in MaterializationPlan::device_capacity_bytes before materialize().
+    void promote_q8_0_host_objects_to_device(DeviceContext& device,
+                                            std::span<const ObjectHandle> handles);
 
     [[nodiscard]] const MaterializationStats& stats() const noexcept { return stats_; }
 
@@ -117,4 +122,3 @@ private:
                                                const StartupObserver* startup_observer = nullptr);
 
 } // namespace ninfer::artifact
-

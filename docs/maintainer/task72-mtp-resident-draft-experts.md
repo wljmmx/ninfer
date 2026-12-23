@@ -1,6 +1,7 @@
 # task-72 — MTP draft experts: private resident store, CPU sizing and design
 
-Status: **CPU-only design/prototype complete; runtime change not started or built**.
+Status: **CPU sizing/design complete; env-gated runtime implementation WIP, not built or
+validated.**
 Chosen item: **private resident MTP draft experts**, before QSA draft attention.
 No default, release or `R:` content changed. No graph selection/lifecycle file was edited.
 
@@ -212,3 +213,34 @@ MTP shape; graph selection/lifecycle remains owned by task-70.
 - No change to `graphs.cpp`, `decode.cpp`, graph selection/lifecycle, ExpertStream admission,
   defaults, release binaries, or `R:`.
 - No QSA sparse indexer/attention code.
+
+## 6. Env-gated implementation WIP (not built)
+
+The first CPU-only implementation pass is in the working tree, behind
+`NINFER_MTP_RESIDENT_EXPERTS=1`; unset/0 is the original shared-stream bind. It has **not** been
+compiled. The flow is:
+
+1. `bind_mtp` temporarily binds only the MTP expert block as Host-retained when the env is on,
+   restoring the shared `Bindings` state with an RAII guard. Text remains on its original plan.
+2. `plan_load` finds the unique MTP Host objects whose artifact geometry is `GGML_Q8_0`, computes
+   their `Q8_G32_FP16` row-split geometry and adds that exact promoted size to the existing
+   `MaterializationPlan::device_capacity_bytes` reservation. This makes the normal startup budget
+   include the resident store without touching graph or expert-pool planning.
+3. `materialize_model` transcodes those retained Host banks into the reserved tail of the
+   existing device arena and publishes device parents. It changes only those pending MTP
+   references from Host to Device before binding views, so `routed_moe` sees device parents and
+   takes its existing resident branch with no `ExpertStream`.
+4. The core transcode is `src/core/q8_0_transcode.{h,cpp}`. It copies every 32-value group's two
+   scale bytes and 32 code bytes to the native planes, zeros padding, and never changes values.
+   `tests/core/test_q8_0_transcode.cpp` is the independent layout oracle for a future builder.
+
+Expected observable log lines when enabled: the `[mtp] NINFER_MTP_RESIDENT_EXPERTS: reserved ...`
+plan line and the `[mtp] promoted ... Q8_0 expert bank(s) to resident q8_g32 ...` materialization
+line. Expected memory accounting is the 816 MiB promoted bank bytes reserved, while the MTP
+`RoutedMoeParameters` has no stream and therefore contributes no banks 120–122 to the expert pool.
+The subsequent pool sees the same text capacity target; actual free-headroom and text-seat
+behavior remain to be measured under the builder/GPU gate.
+
+Static review only so far: no compiler, test executable, or GPU run. The next token needed is a
+clean builder slot for the new core source/test registration and the load/materializer paths,
+then the GPU gate in §4. Do not enable the env for release/default before that evidence exists.
