@@ -971,112 +971,98 @@ void ExpertStream::resync_split_set_from_seats() {
     }
 }
 
-std::size_t ExpertStream::split_seat_host_upload(ExpertMatrixRole role,
-                                                 const std::int32_t* new_slots,
-                                                 const std::uint32_t* new_free_slots,
-                                                 std::size_t new_free_count,
-                                                 std::vector<std::int32_t>& previous_slots,
-                                                 cudaStream_t side_stream,
-                                                 const std::int32_t* routed_ids,
-                                                 int routed_values, void* done_device,
-                                                 std::uint32_t done_generation) {
+std::size_t ExpertStream::split_seat_host_upload_layer(
+    const std::int32_t* const new_slots[3], const std::uint32_t* const new_free_slots[3],
+    const std::size_t new_free_count[3], std::vector<std::int32_t>* const previous_slots[3],
+    cudaStream_t side_stream, const std::int32_t* const routed_ids[3],
+    const int routed_values[3]) {
     if (!split_banks_ || cache_ == nullptr) { return 0; }
-    auto& run = split_[split_index(role)];
     const std::size_t count = static_cast<std::size_t>(count_);
-    const bool verify = std::getenv("NINFER_POOL_VERIFY") != nullptr;
-    cache_->restore_seat_state(run.bank, std::span<const std::int32_t>(new_slots, count),
-                               std::span<const std::uint32_t>(new_free_slots, new_free_count));
+    static const bool upload_probe = std::getenv("NINFER_POOL_UPLOAD_TIMING") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     std::vector<ExpertCacheKey> keys;
+    keys.reserve(count);
     std::vector<std::uint8_t> in_keys(count, 0);
-    for (std::size_t e = 0; e < count; ++e) {
-        if (new_slots[e] < 0) {
+    const std::size_t runs = std::min<std::size_t>(split_.size(), std::size_t{3});
+    for (std::size_t r = 0; r < runs; ++r) {
+        auto& run = split_[r];
+        cache_->restore_seat_state(run.bank, std::span<const std::int32_t>(new_slots[r], count),
+                                   std::span<const std::uint32_t>(new_free_slots[r],
+                                                                  new_free_count[r]));
+        std::fill(in_keys.begin(), in_keys.end(), std::uint8_t{0});
+        auto& previous = *previous_slots[r];
+        for (std::size_t e = 0; e < count; ++e) {
+            if (new_slots[r][e] < 0) {
+                cache_->invalidate_ready(run.bank, static_cast<std::uint32_t>(e));
+                continue;
+            }
+            if (e < previous.size() && previous[e] == new_slots[r][e]) { continue; }
             cache_->invalidate_ready(run.bank, static_cast<std::uint32_t>(e));
-            continue;
-        }
-        if (e < previous_slots.size() && previous_slots[e] == new_slots[e]) { continue; }
-        cache_->invalidate_ready(run.bank, static_cast<std::uint32_t>(e));
-        in_keys[e] = 1;
-        keys.push_back(ExpertCacheKey{run.bank, static_cast<std::uint32_t>(e)});
-    }
-    // The eager ensure_split() uploads this step's ROUTED keys (prepare(required_)) whether or not
-    // their slot moved: a resident expert whose seat stayed can still hold stale bytes (its seat
-    // was reassigned by an earlier install without an upload; ready == false). The device seat
-    // delta alone misses exactly those. The admit kernel saved the route ids in the mirror, so add
-    // them here; prepare() skips the ones already ready and uploads the rest.
-    if (routed_ids != nullptr) {
-        // task-57 P2: a verify rectangle routes top_k * columns ids (k12 C4: 416 values). The mirror
-        // now carries the whole admission id block (kAdmitMaxIds), so use all of it: a route admitted
-        // to a seat that changed since the last upload must be refreshed even when it is past the old
-        // 32-id decode cap.
-        for (int i = 0; i < routed_values; ++i) {
-            const int raw = routed_ids[i];
-            if (raw < 0 || raw >= static_cast<int>(count)) { continue; }
-            const std::size_t e = static_cast<std::size_t>(raw);
-            if (new_slots[e] < 0 || in_keys[e] != 0) { continue; }
             in_keys[e] = 1;
             keys.push_back(ExpertCacheKey{run.bank, static_cast<std::uint32_t>(e)});
         }
-    }
-    previous_slots.assign(new_slots, new_slots + count);
-    if (keys.empty()) { return 0; }
-    std::sort(keys.begin(), keys.end(), [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
-        return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
-    });
-    cache_->prepare(keys, side_stream);
-    cache_->wait_for_progress(side_stream);
-    if (done_device != nullptr) {
-        // Async completion: the copies are ordered before side_stream by wait_for_progress's
-        // cudaStreamWaitEvent on each turn event; a 1-thread kernel on side_stream raises the
-        // mapped done_gen only after they landed. The service thread returns immediately, so it
-        // can queue more uploads while the graph is still computing earlier layers. The captured
-        // wait kernel spins on the same done_gen word, so nothing else for the graph changes.
-        ops::moe_doorbell_signal(done_device, done_generation, side_stream);
-    } else {
-        (void)cudaStreamSynchronize(side_stream);
-    }
-    if (verify) {
-        (void)cudaStreamSynchronize(side_stream);
-        std::size_t good = 0, bad = 0;
-        for (const auto& key : keys) {
-            const auto slot = cache_->expert_slot(key.bank, key.expert);
-            std::size_t first_diff = 0;
-            std::uint8_t got_byte = 0, ref_byte = 0;
-            if (slot && cache_->validate_slot_bytes(key.bank, key.expert, *slot, &first_diff,
-                                                    &got_byte, &ref_byte)) {
-                ++good;
-            } else {
-                ++bad;
-                if (bad <= 2) {
-                    std::uint64_t entry_off = ~0ULL;
-                    bool ready = false, queued = false;
-                    (void)cache_->entry_state(key.bank, key.expert, entry_off, ready, queued);
-                    const std::int32_t prev =
-                        key.expert < previous_slots.size() ? previous_slots[key.expert] : -999;
-                    std::fprintf(stderr,
-                                 "[slotverify-bad] bank=%u expert=%u slot=%d prev=%d slot_off=%llu "
-                                 "entry_off=%llu ready=%d queued=%d first_diff=%zu got=%u ref=%u "
-                                 "hits=%llu last_uploaded=%u keys=%zu\n",
-                                 key.bank, key.expert, slot ? static_cast<int>(*slot) : -1,
-                                 static_cast<int>(prev),
-                                 slot ? static_cast<unsigned long long>(cache_->slot_offset(*slot))
-                                      : 0ULL,
-                                 static_cast<unsigned long long>(entry_off), ready ? 1 : 0,
-                                 queued ? 1 : 0, first_diff, static_cast<unsigned>(got_byte),
-                                 static_cast<unsigned>(ref_byte),
-                                 static_cast<unsigned long long>(cache_->hits()),
-                                 cache_->last_uploaded(), keys.size());
-                    std::fflush(stderr);
-                }
+        // Same rule as the per-run form: every routed expert is named, not just the seat-delta set,
+        // because a seat that did not move can still be holding stale bytes ready == 0.
+        if (routed_ids[r] != nullptr) {
+            for (int i = 0; i < routed_values[r]; ++i) {
+                const int raw = routed_ids[r][i];
+                if (raw < 0 || raw >= static_cast<int>(count)) { continue; }
+                const std::size_t e = static_cast<std::size_t>(raw);
+                if (new_slots[r][e] < 0 || in_keys[e] != 0) { continue; }
+                in_keys[e] = 1;
+                keys.push_back(ExpertCacheKey{run.bank, static_cast<std::uint32_t>(e)});
             }
         }
-        static std::uint64_t total_good = 0, total_bad = 0;
-        total_good += good;
-        total_bad += bad;
-        std::fprintf(stderr, "[slotverify] checked=%zu ok=%zu bad=%zu totals ok=%llu bad=%llu\n",
-                     keys.size(), good, bad,
-                     static_cast<unsigned long long>(total_good),
-                     static_cast<unsigned long long>(total_bad));
-        std::fflush(stderr);
+        previous.assign(new_slots[r], new_slots[r] + count);
+    }
+    const auto t_keys = std::chrono::steady_clock::now();
+    auto t_sort = t_keys, t_prep = t_keys, t_wait = t_keys;
+    if (!keys.empty()) {
+        std::sort(keys.begin(), keys.end(), [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
+            return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
+        });
+        t_sort = std::chrono::steady_clock::now();
+        cache_->prepare(keys, side_stream);
+        t_prep = std::chrono::steady_clock::now();
+        cache_->wait_for_progress(side_stream);
+        t_wait = std::chrono::steady_clock::now();
+    }
+    // The host side raises the captured wait's done word once the copies have landed: sync the
+    // consumer stream first. A side-stream completion kernel was tried (twice, with a system-scope
+    // acquire load in the wait kernel the second time) and the copies never landed without this
+    // sync; keep the blocking form, which is what makes the wait work.
+    (void)cudaStreamSynchronize(side_stream);
+    const auto t_sync = std::chrono::steady_clock::now();
+    const std::uint32_t actually_uploaded = cache_->last_uploaded();
+    if (upload_probe) {
+        static std::uint64_t calls = 0, key_sum = 0, up_sum = 0;
+        static double total_ms = 0.0, keys_ms = 0.0, sort_ms = 0.0, prep_ms = 0.0, wait_ms = 0.0,
+                      sync_ms = 0.0;
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        ++calls;
+        key_sum += keys.size();
+        up_sum += actually_uploaded;
+        keys_ms += ms(t0, t_keys);
+        sort_ms += ms(t_keys, t_sort);
+        prep_ms += ms(t_sort, t_prep);
+        wait_ms += ms(t_prep, t_wait);
+        sync_ms += ms(t_wait, t_sync);
+        total_ms += ms(t0, t_sync);
+        if (calls % 40 == 0) {
+            std::fprintf(stderr,
+                         "[poolupload-svc-layer] layers=%llu per-layer ms=%.3f "
+                         "(keys %.3f sort %.3f prepare %.3f wait %.3f sync %.3f) keys=%.1f "
+                         "actual_uploaded=%.1f\n",
+                         static_cast<unsigned long long>(calls), total_ms / 40.0, keys_ms / 40.0,
+                         sort_ms / 40.0, prep_ms / 40.0, wait_ms / 40.0, sync_ms / 40.0,
+                         static_cast<double>(key_sum) / 40.0,
+                         static_cast<double>(up_sum) / 40.0);
+            std::fflush(stderr);
+            key_sum = up_sum = 0;
+            total_ms = keys_ms = sort_ms = prep_ms = wait_ms = sync_ms = 0.0;
+        }
     }
     return keys.size();
 }
@@ -6887,6 +6873,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         wait_total += upload_wait_ms;
         rebase_total += upload_rebase_ms;
         front_total += fill_front_ms;
+        static double uploaded_window = 0.0, upload_bytes_window = 0.0;
+        uploaded_window += static_cast<double>(last_cost_.uploaded);
+        upload_bytes_window += static_cast<double>(last_cost_.upload_bytes);
         if (++calls % 40 == 0) {
             std::fprintf(stderr,
                          "[split] gate/up/down per-layer route=%.3fms layout=%.3fms "
@@ -6908,7 +6897,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             std::fprintf(stderr,
                          "[split] upload per-layer prepare=%.3fms wait=%.3fms rebase=%.3fms "
                          "front=%.3fms keys=%zu uploaded=%llu bytes=%llu src_ram=%.1fMB "
-                         "src_ssd=%.1fMB ondemand=%llu ahead=%llu\n",
+                         "src_ssd=%.1fMB ondemand=%llu ahead=%llu | window-up/layer=%.2f "
+                         "window-bytes/layer=%.0f\n",
                          prep_total / 40.0, wait_total / 40.0, rebase_total / 40.0,
                          front_total / 40.0,
                          required_.size(),
@@ -6918,7 +6908,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                          static_cast<double>(cache_->upload_sources().ssd_bytes) / (1024.0 * 1024.0),
                          static_cast<unsigned long long>(cache_->upload_sources().ondemand),
                          static_cast<unsigned long long>(
-                             host_ != nullptr ? host_->fill_ahead_outstanding() : 0));
+                             host_ != nullptr ? host_->fill_ahead_outstanding() : 0),
+                         uploaded_window / 40.0, upload_bytes_window / 40.0);
+            uploaded_window = 0.0;
+            upload_bytes_window = 0.0;
             prep_total = wait_total = rebase_total = front_total = 0.0;
         }
     }

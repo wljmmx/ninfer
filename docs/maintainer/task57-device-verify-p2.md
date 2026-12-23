@@ -199,3 +199,91 @@ C4 (4 concurrent prompts):
   flag conditional).
 - All runs used `bench_mutex.py` + `bench_guard.py --min-free-mb 6000 --start-min-free-mb 16000`.
   No build ran concurrently with a GPU run.
+
+## P2b follow-up (2026-12-23, same worktree)
+
+### What changed
+
+- **Layer-batched seat upload** (`CpuDoorbellRuntime::seat_upload_loop` +
+  `ExpertStream::split_seat_host_upload_layer`): the three run mirrors of one layer are serviced in
+  ONE `prepare` / `wait_for_progress` / stream-sync turn (the loop requires all three gens equal as
+  the layer-ready barrier); the host raises one layer done word (the gate run's
+  `kSeatMirrorDoneWord`) that all three captured wait kernels observe. Previously one service call
+  per (layer, run) paid three host round trips per layer on the GPU critical path. The old per-run
+  `split_seat_host_upload` (only called from that loop) is removed.
+- **Admission kernel fast path** (`moe_pool_admit_kernel`): the per-bank decision runs from shared
+  memory (the block stages set / chosen / route ids in parallel and writes back in parallel) and
+  the victim test uses a routed-id bitmap built from this step's ids (O(1) per candidate) instead
+  of rescanning the route list per candidate. Decisions unchanged.
+- Diagnostic only (env-gated, inert): `NINFER_POOL_UPLOAD_TIMING` prints per-layer service phases
+  and actual cache uploads; `NINFER_POOL_UPLOAD_TRACE` now prints one line per layer.
+  `NINFER_SPEC_GRAPH` gating unchanged.
+
+### What the cost actually is
+
+- The P2 note's "415,146 expert uploads" was `keys.size()` on the per-(layer, run) trace (the
+  routed keys the service *names*), not transfers. Instrumenting `cache_->last_uploaded()` over a
+  C1 graph run: **~34,996 actually-uploaded expert images vs ~35,633 for eager** - the two paths
+  move the same volume. Admission churn is not what makes the graph slower.
+- Per-layer service time (`NINFER_POOL_UPLOAD_TIMING`, layer-batched, EC14900 C1): ~1.09 s over the
+  run - `cudaStreamSynchronize(side_stream)` ~0.77 s, `wait_for_progress` ~0.29 s, `prepare` ~0.01 s,
+  restore/keys/sort ~0.01 s. The ~5.6 missing experts/layer copies sit on the critical path and the
+  host blocks on them; the eager body queues the same copies on a side stream and does not
+  host-wait (its `wait_for_progress` only queues stream waits).
+- Ablations (diagnostic envs, removed from the committed tree): skipping the captured upload wait
+  gave **91.5 tok/s**; skipping the admit kernel (which also empties the upload list via stale ids)
+  gave 94.5 tok/s. So the current graph body can run at >90 tok/s; the upload wait is the gap.
+- Tried again to make the completion device-side so the host need not block: a side-stream
+  completion kernel writing the mapped done word, also with a system-scope `ld.acquire.sys` load
+  in the wait kernel. Replay hangs at layer 0 both times; the upload watchdog shows the copy
+  stream's turn events and `consumer_event` pending and a staging slab still collecting - the
+  cache's copy pipeline does not drain without the host `cudaStreamSynchronize(consumer)`. Not
+  fixed; host sync kept.
+
+### Numbers (build-win/apps/ninfer-serve.exe at this commit, same harness, EC14900 / slots49152 / state1, 13500 chars / 256 new)
+
+C1:
+
+| arm | decode tok/s | TTFT s | wall s | accepted | sha16 |
+|---|---|---|---|---|---|
+| A no-spec + CUDA graph | 70.4 | 1.176 | 4.84 | n/a | a8bbefed690109cf |
+| B DFlash2 k12 EAGER | 78.8 | 1.382 | 4.66 | 168/1002 (16.8%) | aeaae1a5e66a10e6 |
+| C DFlash2 k12 GRAPH | 71.7 | 1.269 / 1.364 | 4.89 / 5.02 | 168/1002 (16.8%) | aeaae1a5e66a10e6 |
+| D MTP k3 EAGER | 51.7 (P2, path unchanged) | 2.527 | 7.50 | 158/290 (54.5%) | f3b6713c263e4b9e |
+| E MTP k3 GRAPH | not ready (post-pivot launch failure, below) | | | | |
+
+- C1 graph: 71.7 tok/s in two consecutive runs (P2: 66.5); content hash and acceptance identical
+  to eager. Within this build's matrix: +1.8% vs no-spec (70.4), -9% vs eager (78.8). Run-to-run
+  spread on this box is ~4% (P2 runs: no-spec 73.9, eager 81.7). So the graph arm is now **at
+  no-spec parity and still below eager**; it does not reliably beat either.
+
+C4 (same build):
+
+| arm | wall s | per-request decode tok/s |
+|---|---|---|
+| A no-spec + graph | 15.66 | 62.8, 117.5, 106.4, 70.2 |
+| B DFlash2 k12 EAGER | 17.96 | 75.6, 78.4, 78.5, 72.2 |
+| C DFlash2 k12 GRAPH env | 20.34 | 60.8, 67.5, 67.9, 70.6 |
+| D MTP k3 EAGER | 25.22 (P2) | 50.9, 71.5, 72.0, 46.4 |
+| E MTP k3 GRAPH | not ready | |
+
+- C4 graph hashes equal eager's exactly (aeaae1a5e66a10e6, 92e671caf29c8293, b05c439c86987ef7,
+  c06e80a560658feb) and the per-prompt acceptance sets are identical.
+- C4 graph still captures only batch 1: the same three refusals ("batch=2/3/4 verify width=26/39/52
+  exceeds the device placement seat capacity") remain, so a 4-lane round runs the eager body. The
+  20.34 s is the eager body plus 1-lane graph rounds; still slower than eager C4.
+- EC side experiment (not the standard context): with `--ec 16000` (the tuned value; the spec
+  runner's auto-safe had lowered it to 14900) graph 73.9, eager 80.8, **no-spec 93.7** tok/s: pool
+  capacity (~176 vs 164 seats/bank) dominates no-spec decode. `--ec 16800` triggers the WDDM
+  governor (TTFT 2.6 s, 62.1 tok/s). Not adopted; recorded as the capacity bound.
+- MTP k3 GRAPH C1 with this build: still not ready. Capture + warmup graph rounds succeed, then the
+  post-prefill re-pivot ("[pivot] streams=40 pool=21640 host=9080 uploads=6221") is followed by
+  `CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorLaunchFailure` (device.cu:201).
+  MTP k3 GRAPH C4: still `FATAL server failed during startup | hc_mix: invalid tensor shape or
+  dtype`. Both unchanged; no MTP graph numbers exist.
+- Gates on this build (clean env): 24-id ids match the golden sequence; PPL 0.161607 / 1.175399
+  match (`gates_p2b.json`, `gate24_p2b.log`, `gateppl_p2b.log`; `ninfer-perplexity.exe` rebuilt).
+- Files: `.temp/task54/t57_p2b_final_*.json/.err/.out`, probes `t57_p2b_graph_*_c1.*`; guards
+  `.temp/task57/guard_p2b_*.json`; gate JSON `.temp/task54/gates_p2b.json`; summary
+  `.temp/task57/p2b_summary.json`. All runs under bench_mutex + guard(6000/16000); no concurrent
+  build/GPU.

@@ -404,18 +404,18 @@ public:
     // tables on the device (same call publish_split_run's changed branch makes).
     void expand_split_from_device(ExpertMatrixRole role, const std::uint32_t* placement_device,
                                   cudaStream_t stream);
-    // Prototype (NINFER_POOL_UPLOAD): apply a device seat state to the host shadow, invalidate the
-    // ready bits of changed experts and upload their bytes on a side stream (prepare + wait +
-    // stream sync). Returns the number of experts re-uploaded; previous_slots is updated to the
-    // new state and is the diff basis for the next call.
-    std::size_t split_seat_host_upload(ExpertMatrixRole role, const std::int32_t* new_slots,
-                                       const std::uint32_t* new_free_slots,
-                                       std::size_t new_free_count,
-                                       std::vector<std::int32_t>& previous_slots,
-                                       cudaStream_t side_stream,
-                                       const std::int32_t* routed_ids = nullptr,
-                                       int routed_values = 0, void* done_device = nullptr,
-                                       std::uint32_t done_generation = 0);
+    // task-57 P2b: all three runs of one layer in a single upload turn (one prepare, one
+    // wait_for_progress, one stream synchronize). The captured verify body publishes the three seat
+    // mirrors for a layer and then waits; servicing each mirror with its own prepare/wait/sync paid
+    // three host round trips per layer on the GPU's critical path. Arrays are indexed by run
+    // (gate/up/down); every entry names the mirror word of that run.
+    std::size_t split_seat_host_upload_layer(const std::int32_t* const new_slots[3],
+                                             const std::uint32_t* const new_free_slots[3],
+                                             const std::size_t new_free_count[3],
+                                             std::vector<std::int32_t>* const previous_slots[3],
+                                             cudaStream_t side_stream,
+                                             const std::int32_t* const routed_ids[3],
+                                             const int routed_values[3]);
     [[nodiscard]] const void* split_offsets_device(ExpertMatrixRole role) const {
         const auto& bank = split_[split_index(role)];
         return bank.offsets_device ? bank.offsets_device->p : nullptr;

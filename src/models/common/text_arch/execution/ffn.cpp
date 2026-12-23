@@ -1961,13 +1961,18 @@ public:
                             m + kSeatMirrorValuesWord, m, entry->count,
                             entry->runs[r].free_capacity, stream);
                     }
+                    // task-57 P2b: the layer's three runs are one upload turn; the service raises
+                    // the gate run's done word once all of them have landed, and the three waits
+                    // (one per run mirror's gen) all observe that word.
+                    auto* const layer_done = mirrors + layer_slot * 3 * kSeatMirrorWords +
+                                             kSeatMirrorDoneWord;
                     for (int r = 0; r < 3; ++r) {
                         auto* const m =
                             mirrors + (layer_slot * 3 + static_cast<std::size_t>(r)) *
                                           kSeatMirrorWords;
                         ops::moe_doorbell_graph_wait(
                             reinterpret_cast<const void*>(m),
-                            reinterpret_cast<const void*>(m + kSeatMirrorDoneWord), stream);
+                            reinterpret_cast<const void*>(layer_done), stream);
                     }
                 }
             }
@@ -2295,61 +2300,78 @@ private:
     // wait kernel (moe_doorbell_graph_wait) spins on before the routed GEMM reads the slot.
     void seat_upload_loop() {
         auto* const mirrors = static_cast<std::uint32_t*>(seat_mirror_.host);
-        std::vector<std::uint32_t> last_gen(kSeatMirrorCount, 0);
+        // task-57 P2b: one generation per layer (the three run mirrors are published together), so
+        // the three runs of a layer are serviced in one prepare/wait/sync turn.
+        std::vector<std::uint32_t> last_gen(kAdmitLayerSlots, 0);
         std::uint64_t spins = 0;
         for (;;) {
             bool worked = false;
-            for (std::size_t idx = 0; idx < kSeatMirrorCount; ++idx) {
-                auto* const m = mirrors + idx * kSeatMirrorWords;
-                auto* const gen_word = reinterpret_cast<volatile std::uint32_t*>(m);
-                const std::uint32_t gen = *gen_word;
-                if (gen == last_gen[idx]) { continue; }
+            for (std::size_t layer_slot = 0; layer_slot < kAdmitLayerSlots; ++layer_slot) {
+                std::uint32_t* const ms[3] = {
+                    mirrors + (layer_slot * 3 + 0) * kSeatMirrorWords,
+                    mirrors + (layer_slot * 3 + 1) * kSeatMirrorWords,
+                    mirrors + (layer_slot * 3 + 2) * kSeatMirrorWords};
+                const std::uint32_t gen =
+                    *reinterpret_cast<volatile std::uint32_t*>(ms[0]);
+                if (gen == last_gen[layer_slot]) { continue; }
+                // The captured body publishes the three run mirrors back to back; all three
+                // carrying the same generation is the layer-ready barrier. A half-published layer
+                // is simply visited again on the next pass.
+                if (*reinterpret_cast<volatile std::uint32_t*>(ms[1]) != gen ||
+                    *reinterpret_cast<volatile std::uint32_t*>(ms[2]) != gen) {
+                    continue;
+                }
                 std::atomic_thread_fence(std::memory_order_acquire);
-                last_gen[idx] = gen;
+                last_gen[layer_slot] = gen;
                 worked = true;
-                const std::size_t layer_slot = idx / 3;
-                const std::size_t run = idx % 3;
                 ExpertStream* const es = seat_upload_streams_[layer_slot];
                 static const bool upload_trace =
                     std::getenv("NINFER_POOL_UPLOAD_TRACE") != nullptr;
                 if (upload_trace) {
                     std::fprintf(stderr,
-                                 "[poolupload-t] idx=%zu gen=%u layer_slot=%zu run=%zu es=%p\n",
-                                 idx, gen, layer_slot, run, static_cast<void*>(es));
+                                 "[poolupload-t] layer_slot=%zu gen=%u es=%p\n", layer_slot, gen,
+                                 static_cast<void*>(es));
                     std::fflush(stderr);
                 }
-                if (es == nullptr) { m[kSeatMirrorDoneWord] = gen; continue; }
-                bool async_done = false;
+                if (es == nullptr) {
+                    for (int r = 0; r < 3; ++r) {
+                        std::atomic_thread_fence(std::memory_order_release);
+                        ms[r][kSeatMirrorDoneWord] = gen;
+                    }
+                    continue;
+                }
                 try {
-                    const auto* mslots = reinterpret_cast<const std::int32_t*>(m + 4 + 256);
-                    const auto* mfree = m + 4 + 2 * 256;
-                    const ExpertMatrixRole role =
-                        run == 0 ? ExpertMatrixRole::Gate
-                                 : (run == 1 ? ExpertMatrixRole::Up : ExpertMatrixRole::Down);
-                    const auto* mids =
-                        reinterpret_cast<const std::int32_t*>(m + kSeatMirrorIdWord);
-                    const int mvalues =
-                        static_cast<int>(m[kSeatMirrorValuesWord] & 0x3fffffffU);
-                    // task-57 P2: complete each seat upload on the host side. The async completion
-                    // kernel on the side stream was tried first and its write to the mapped done word
-                    // was not observed by the captured wait kernel (the first replay of a verify graph
-                    // hung at layer 0 after the upload service had processed all three runs). The
-                    // service thread is the one waiting either way, so sync the side stream and let the
-                    // host raise done_gen below (the form the O1 prototype proved).
-                    void* done_device = nullptr;
-                    const std::size_t uploaded = es->split_seat_host_upload(
-                        role, mslots, mfree, m[3], seat_upload_previous_[idx],
-                        seat_upload_side_stream_, mids, mvalues, done_device, gen);
-                    async_done = done_device != nullptr;
+                    const std::int32_t* slots[3];
+                    const std::uint32_t* free_slots[3];
+                    std::size_t free_count[3];
+                    std::vector<std::int32_t>* previous[3];
+                    const std::int32_t* ids[3];
+                    int values[3];
+                    for (int r = 0; r < 3; ++r) {
+                        slots[r] = reinterpret_cast<const std::int32_t*>(ms[r] + 4 + 256);
+                        free_slots[r] = ms[r] + 4 + 2 * 256;
+                        free_count[r] = ms[r][3];
+                        previous[r] = &seat_upload_previous_[layer_slot * 3 + std::size_t(r)];
+                        ids[r] = reinterpret_cast<const std::int32_t*>(ms[r] + kSeatMirrorIdWord);
+                        values[r] =
+                            static_cast<int>(ms[r][kSeatMirrorValuesWord] & 0x3fffffffU);
+                    }
+                    // task-57 P2b: one prepare/wait/sync for all three runs, then the host raises
+                    // the layer's done words. A side-stream completion kernel (the device writing
+                    // the mapped done word) was tried twice and the copies did not land without the
+                    // host sync; keep it.
+                    const std::size_t uploaded = es->split_seat_host_upload_layer(
+                        slots, free_slots, free_count, previous, seat_upload_side_stream_, ids,
+                        values);
                     if (upload_trace) {
                         std::fprintf(stderr,
-                                     "[poolupload-t] idx=%zu gen=%u uploaded=%zu async=%d mvalues=%d\n",
-                                     idx, gen, uploaded, async_done ? 1 : 0, mvalues);
+                                     "[poolupload-t] layer_slot=%zu gen=%u uploaded=%zu mvalues=%d\n",
+                                     layer_slot, gen, uploaded, values[0]);
                         std::fflush(stderr);
                     }
                     if (std::getenv("NINFER_O1_DEBUG") != nullptr && uploaded != 0) {
-                        std::fprintf(stderr, "[poolupload] idx=%zu gen=%u uploaded=%zu\n", idx, gen,
-                                     uploaded);
+                        std::fprintf(stderr, "[poolupload] layer_slot=%zu gen=%u uploaded=%zu\n",
+                                     layer_slot, gen, uploaded);
                         std::fflush(stderr);
                     }
                 } catch (const std::exception& error) {
@@ -2357,9 +2379,9 @@ private:
                 } catch (...) {
                     record_failure("pool upload service: unknown failure");
                 }
-                if (!async_done) {
+                for (int r = 0; r < 3; ++r) {
                     std::atomic_thread_fence(std::memory_order_release);
-                    m[kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
+                    ms[r][kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                 }
             }
