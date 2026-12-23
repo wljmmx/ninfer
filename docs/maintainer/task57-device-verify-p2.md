@@ -1950,3 +1950,49 @@ draft0,
   above covered). It does not cover no-host / Strata engines, which do not use this class. Other
   `arena_image()` users (ring direct feed, probes/preheat) were not converted in this focused fix;
   `uploads_settled()` wholesale clear still applies to those leases.
+
+## P2bt (task-91): containment gate removed after arena snapshot fix — C4 graph 5x/20 exact, C2 3x/6 exact
+
+- `src/models/common/text_arch/program/decode.cpp`: removed the task-70 `single_request_only =
+  max_concurrency == 1` containment gate added by 79d4f20be. The MTP round graph now takes the
+  captured path whenever `speculative_round_graphs.covers(batch, maximum_frontier)` and
+  `spec_verify_device_prepare()` succeed, for any admission width, when the graph is explicitly
+  env-enabled. The default remains eager (NINFER_SPEC_GRAPH is still the research opt-in); the
+  stale warning claiming C2/C4 still drifts was replaced with the validated status. No other
+  default or release changed.
+- Regression test: new `tests/test_arena_snapshot.cpp` + `ninfer_arena_snapshot_test` target in
+  `tests/cmake/CoreTests.cmake`. It attaches a fake `ExpertArenaSource` to `ExpertCache`, whose
+  raw `arena_image()` returns a 0xEE poison buffer while `arena_image_copy()` delivers the image
+  and then overwrites the live buffer (the fill's post-copy overwrite). Asserts: both experts use
+  `arena_image_copy` with the correct (bank, expert) key and capacity; raw `arena_image()` is never
+  called; device slots match the artifact via `validate_slot_bytes`; refused snapshot falls back to
+  the artifact; a legacy source using the default `arena_image_copy` (returns false) also falls
+  back to the artifact and never reads the raw pointer. Run result:
+  `arena snapshot test: snapshots=2 raw_calls=0 fallback=ok legacy_default=ok`, guard rc=0, 0.3 s.
+- Build: MSVC vcvars64, `ninfer-serve ninfer ninfer-perplexity` + `ninfer_arena_snapshot_test`,
+  rc=0. No-containment serve sha256 `96288e57…ea`; ninfer `defb70ec…e506`; ninfer-perplexity
+  `9e06f889…b002`.
+- Full graph regression without any escape env (base graph env from P2bs: SPEC_GRAPH + DOORBELL +
+  POOL_ADMIT/SEAT/UPLOAD + AHEAD_BARRIER + SKIP_DRAFT_AHEAD + PUBLISH_FILL_WINDOW):
+  - C4 `t91_c4_smoke`, `t91_c4_graph_2..5`: **5/5 runs, 20/20 responses exact** (4034
+    `f3b6713c263e4b9e`, 4089 `efd884a101edc6c5`, 4076 `847685d7133dd673`, 4059
+    `45837cb946c8289a`, completion 256/256/165/147). Walls **30.71, 31.76, 31.26, 31.44, 31.89 s**
+    (mean 31.41 s). All 5 logs show the new graph-validated warning and zero "containment" /
+    "runs eagerly" lines.
+  - C2 `t91_c2_graph_1..3`: **3/3 runs, 6/6 responses exact** (4034 + 4089 hashes above), walls
+    **18.12, 18.02, 17.82 s**, all graph (no containment/eager line).
+  - C1 graph `t91_c1_graph`: 4034 exact, wall 8.81 s. C1 two-sequential `t91_c1seq2_graph`: 4034
+    + 4089 exact, wall 17.94 s.
+  - No pre-ready crash occurred in these 8 concurrent graph runs (5 C4 + 3 C2). The two pre-ready
+    warmup `cudaErrorLaunchFailure` aborts seen in task90 on the temporary escape build did not
+    reproduce here; they were at `[pivot]` before requests and not token drift. Recorded as the
+    separate pre-existing warmup flake (task70/mtp-flake-specialist), not caused by the graph
+    gate and not a reason to retain the upload-source containment.
+- Gates on this no-containment build (clean env): q4native 24-id exact + PPL `0.161607 / 1.175399`
+  (1441); precision 24-id exact + PPL `0.163670 / 1.177825` (1441); both pass
+  (`.temp/task90/gates_t91_final.json`, `.temp/task90/gates_precision.json`).
+- No-spec sanity: q4native serve `--spec none`, C1 4034 prompt, 64 new tokens, ready/ok, wall
+  2.29 s, hash `336ef2beaed909fb` (same as P2bs).
+- Speed status: exact C4 graph now ~31.4 s vs pre-fix 28–29.3 s normal band; task90/93 account
+  this to the 73–74 GiB snapshot memcpy (arena-perf task93 is optimizing the lease-backed
+  zero-copy path separately). No default/release/final5/R changes; no ninfer processes left.

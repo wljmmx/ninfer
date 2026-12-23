@@ -1667,32 +1667,14 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // admission/seat kernels. A round whose geometry has no captured profile (capacity
             // fallback at capture) or whose host pre-stage cannot present the planned partition
             // runs the eager body for this whole round.
-            // task-70: the sequential cross-request drift is fixed (the graph-churned static set
-            // is dropped at the request boundary / prefill reset; see expert_stream.cpp), so two
-            // sequential requests at max_concurrency == 1 are exact eager. A second request after
-            // concurrent admission still drifts (C2/C4): its prefill tail is addressable again but
-            // its MTP draft proposals differ from eager, so the graph stays behind the explicit
-            // research env only (NINFER_SPEC_GRAPH + doorbell/pool service); the default is eager.
-            // task-70 containment gate: the captured MTP round is experimentally exact only for
-            // single-request admission (max_concurrency == 1). With a larger admission window a
-            // later request can drift (C2/C4, both the prefill-draft and the decode-Draft
-            // flavours). When more than one request may be admitted, never take the graph round:
-            // the eager body is exact. (The default is eager anyway; this only removes the
-            // env-enabled research path's multi-request exposure.)
-            const bool single_request_only = max_concurrency == 1;
-            if (!single_request_only) {
-                static bool containment_told = false;
-                if (!containment_told) {
-                    containment_told = true;
-                    std::fprintf(stderr,
-                                 "[spec-graph] max_concurrency=%u > 1: MTP round graph disabled "
-                                 "for containment (single-request admission only); this round "
-                                 "runs eagerly\n",
-                                 max_concurrency);
-                    std::fflush(stderr);
-                }
-            }
-            if (single_request_only && speculative_round_graphs.covers(batch, maximum_frontier) &&
+            // task-70: the graph-churned static set is dropped at the request boundary / prefill
+            // reset (see expert_stream.cpp). task-90/task-91: the remaining C2/C4 cross-request
+            // drift was an upload source race - HostExpertResidency::arena_image handed upload_one
+            // a raw arena slot pointer while fill_parallel's middle phase could overwrite the slot.
+            // upload_one now takes a validated snapshot under both tier locks. The captured MTP
+            // round remains an explicit research path (NINFER_SPEC_GRAPH + doorbell/pool service);
+            // the default is eager.
+            if (speculative_round_graphs.covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
                 round         = &speculative_round_graphs.install(profile);
@@ -1700,15 +1682,15 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 if (!mtp_graph_warned) {
                     mtp_graph_warned = true;
                     std::fprintf(stderr,
-                                 "[spec-graph] MTP verify+accept graph is EXPERIMENTAL: sequential "
-                                 "max_concurrency=1 requests are exact, but a second request after "
-                                 "concurrent admission (C2/C4) still drifts. Do not use as a "
-                                 "fallback.\n");
+                                 "[spec-graph] MTP verify+accept graph is EXPERIMENTAL: C1/seq2 and "
+                                 "C2/C4 graph rounds are validated with the arena snapshot source; "
+                                 "keep it opt-in (NINFER_SPEC_GRAPH + doorbell/pool service). Do not "
+                                 "use as a fallback.\n");
                     std::fflush(stderr);
                 }
                 envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
                                                            draft_window, capacity);
-            } else if (single_request_only) {
+            } else {
                 static bool told = false;
                 if (!told) {
                     told = true;

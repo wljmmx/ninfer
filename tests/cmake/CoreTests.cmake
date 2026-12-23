@@ -111,6 +111,12 @@ add_test(NAME ninfer_chat_templates_test
 
 ninfer_add_test(ninfer_expert_cache_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_cache.cpp" LIBRARIES ninfer_core ninfer_artifact)
 
+# task-90/task-91: upload_one must take the validated arena snapshot (never the raw
+# arena_image pointer) and keep the artifact fallback for refusal/the legacy default.
+ninfer_add_test(ninfer_arena_snapshot_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena_snapshot.cpp"
+  LIBRARIES ninfer_core ninfer_artifact)
+
 # Per-bank slot pricing: 40 narrow banks plus one wide one, which is the 35B-A3B MTP shape. Covers the
 # stride/bias arithmetic the Device placement table performs, address disjointness, and the grow /
 # shrink round trip that the artifact-level resize tests cannot reach (they run a 40-bank artifact,
