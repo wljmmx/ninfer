@@ -1841,6 +1841,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // task-57 P2q: target verify + accept is the captured body (VerifyAccept); the
             // alignment / autoregressive draft pass runs as a second eager body call (Draft) so the
             // captured family can be the verify+accept alone (P2m isolation experiment).
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
+                std::fprintf(stderr, "[spec-mtp] round batch=%zu frontier=%u graph=%d\n",
+                             lanes.size(), maximum_frontier, round != nullptr ? 1 : 0);
+                std::fflush(stderr);
+            }
             {
                 ::SpecVerifyGraphScope verify_scope(round != nullptr);
                 execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,

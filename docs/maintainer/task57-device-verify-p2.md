@@ -833,3 +833,21 @@ Gates on the P2u build (`gates_p2u.json`): 24-id + PPL pass.
 - Next: reconcile C4 hashes/acceptance (e.g. compare per-request, check whether graph batching
   changes lane composition), then rerun gates. No default/R change.
 Gates on the P2v build (`gates_p2v.json`): 24-id + PPL pass. Eager MTP C4 repeat gave the same 4 hashes (deterministic), so the graph C4 hash drift is real.
+
+## P2w: C4/C2 drift is NOT batching — all rounds batch=1 graph=1; second request is nondeterministic across runs
+
+- Added a NINFER_SPEC_TRACE-gated `[spec-mtp] round batch=%zu frontier=%u graph=%d` print in
+  decode_mtp_batch. C2 graph trace: **every round is batch=1 graph=1** (two lanes' rounds interleave
+  in the frontier log, but never form a batch>1 round). So the C4 hash drift is not a batch>=2
+  geometry/accept issue — no batch>1 round ever runs.
+- Results: C2 graph run 1: prompt 4034 -> f3b6713c (158/290 = eager), prompt 4089 -> 111c0549
+  (155/298). C2 graph trace run: 4034 -> f3b6713c (158/290), 4089 -> eef438c0 (151/310). Eager C2
+  (two runs): 4034 -> f3b6713c (158/290), 4089 -> efd884a1 (145/328) deterministic.
+  => the **second** request is nondeterministic in graph mode (three different values across
+  runs); the first request is always exactly the eager result.
+- Likely cause: state left by request 1 (device seat state / static_set after the captured verify's
+  device admission + resync_split_set_from_seats), interacting with the next request's prefill
+  ensure with timing-dependent uploads. Next: dump/compare seat & static_set state at the request
+  boundary graph vs eager; consider restoring the planned sets after a request (same recipe as the
+  draft-block post-capture restore) or resetting device seat state at request start.
+- No default/R change; gates not rerun (only a gated trace print added since P2v gates).
