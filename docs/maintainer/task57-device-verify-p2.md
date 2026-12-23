@@ -1393,3 +1393,31 @@ draft0,
   `.temp/task70/graph_multi_escape.patch` (same `NINFER_GRAPH_MULTI_PROBE` override, NOT for commit).
   Plan: apply both patches, build serve; C4 graph ABC + layer probe + SPEC_TRACE, and an eager run
   with the same probe; compare seed + per-layer hashes for the drifting 2nd-in-time request.
+
+## P2aq: layer-hash probe result — first difference at layer 1 (linear_attention / GDN mixer), inputs equal, product differs
+
+- Applied probe_layer_hash.patch (layer hashes) + graph_multi_escape.patch (temporary), built serve.
+  Runs: `t70_lh1_c4_graph` (C4 graph ABC + probe, order 4089,4059,4034,4076; drift 4059 2nd-in-time
+  `2b2dd811`), `t70_lh2_c4_eager` (same probe, eager, all exact); stage addition:
+  `t70_lh3_c4_graph_stage` (order 4076,4059,4089,4034; drift 4059 `28a98641`) and
+  `t70_lh4_c4_eager_stage`.
+- Layer hashes (small prefill chunks len<=8: the last two chunks of each prompt: base 4052 len5 and
+  base 4057 len2 for 4059; likewise 4027/4032, 4069/4074, 4082/4087): for the drifting prompt both
+  chunks have layer 0 equal to eager, **first differing layer = 1**; all other prompts' chunks all
+  layers equal. Seed (x, residual, normalized) equal for all. (seed in/out/inj are uninitialized
+  work_ leftovers - in/out/inj differ in the final chunk but that is not meaningful.)
+- Stage hashes inside layer 1 (linear_attention, GDN; layer_types from artifact metadata: L0..2
+  linear_attention, L3 indexed_attention, 10 indexed/30 linear):
+  - after the mixer combine (stage=mixer): `hc_.input` and `hc_.injection` are EQUAL to eager;
+    `hc_.output` (the GDN mixer product), `hc_.residual`, `hc_.normalized` DIFFER.
+  - layer 0 mixer stage and all other stages before layer 1 equal.
+  => the first operator whose output differs is **the GDN mixer (gdn_mix) of layer 1**, with the
+  same mixer input/injection. Not hc_stem, not hc_mix_into, not MoE/FFN (host expert bytes),
+  not an attention layer (indexed layers are 3,7,...).
+- Caveat: only len<=8 chunks were hashed (cost); the first big chunk (len 4052) was not probed, so
+  the divergence may have started there (layer 1 GDN state update) and only becomes visible in the
+  following chunk. Remaining candidates: GDN linear-attention state (conv/SSM state slice of layer 1
+  in the state image) or its per-chunk valid-columns/envelope/slot binding after a graph request.
+- Probe state: probe_layer_hash_stage.patch (+ stage hashes) saved in .temp/task70; all patches
+  reverted, tree clean, exes rebuilt (serve 2f14bbe3f87e4372…, ninfer 4868536f1646a361…,
+  ninfer-perplexity 43ccc125ecfe193c…), containment message present.
