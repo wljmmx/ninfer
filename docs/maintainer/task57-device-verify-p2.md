@@ -851,3 +851,22 @@ Gates on the P2v build (`gates_p2v.json`): 24-id + PPL pass. Eager MTP C4 repeat
   boundary graph vs eager; consider restoring the planned sets after a request (same recipe as the
   draft-block post-capture restore) or resetting device seat state at request start.
 - No default/R change; gates not rerun (only a gated trace print added since P2v gates).
+
+## P2x: cross-request drift — draft-block seat/missing hypothesis eliminated; next probes named
+
+- C2 graph trace (`t57_p2w_mtp_c2_graph_trace.err`): every `draft-block missing=` line over 203
+  rounds is `missing=0` (values=8 x416 AR steps, values=32 x204 Draft steps, 16/64 prefill) and
+  there is no `draft-block doorbell=` line, no second seat restore. So request 2 does NOT hit the
+  CPU doorbell path for the draft block -> the P2u-style seat/missing issue is not the source of
+  the request-2 nondeterminism.
+- Also: all rounds batch=1 graph=1 (P2w); request 1 always exact (f3b6713c / 158-290); request 2
+  differs across runs (111c0549 155/298, eef438c0 151/310 vs eager efd884a1 145/328).
+- Remaining suspects for the cross-request state: text-stream `static_set_` (resync_split_set_from_seats
+  overwrote the pivot set with device-churned seats at every spec_verify_device_prepare) vs the
+  eager ensure path's own set evolution; device admit/seat mirror generation words after the last
+  round of request 1 (stale done/gen allowing an early wait?); `miss_fraction` / ids_first statics.
+- Candidate experiments: (a) dump text-stream static_set_/seat state at the request boundary
+  (first o1_take_prefill_rearm round) graph vs eager; (b) at the rearm block (decode.cpp ~1799)
+  restore text streams like P2u (clear set + rebuild from seat plan via pivot_install/pivot_reset);
+  (c) check the seat-upload done word generation across requests.
+- No code change this turn (only this note; git tree clean at 1f2fde41b).
