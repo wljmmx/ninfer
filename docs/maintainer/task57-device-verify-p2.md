@@ -1567,3 +1567,30 @@ draft0,
 - T2 and T4 both negative on their direct probes; next suspects: host_flags/host_offsets device
   tables (host=0 -> should be all zero), routed_swiglu device-side `routes.coefficients` buffer,
   or the seat/offset device table at non-zero layers.
+
+## P2ax: device router data equal; all-layer device offset/mask tables equal host (T4 negative everywhere); S1 seat-upload busy probe 0 hits; no-seat env arm disables graph
+
+- Probe `probe_routerdev_seatrace.patch` (env NINFER_L0_ROUTERDEV_PROBE), after layer-0 ensure for the
+  big chunk: D2H routes.ids (compare with host fetch.ids) / routes.coefficients / shared_coeff;
+  D2H view.host_flags / host_offsets (nonzero counts); for ALL banks+layers D2H view.offsets and
+  mask_device vs host mirrors (print only mismatches).
+- Runs: `t70_l0rd1_c4_graph` (order 4089,4034,4076,4059; **drift 4034 `2dccc325`, 4076 `1fcc8cf7`**)
+  vs `t70_l0rd2_c4_eager` (all exact).
+  - routes.ids: idmism=0 every chunk (hostIdsH == devIdsH); devCoefH and devSharedH equal graph vs
+    eager for every chunk -> the device-side router data the FFN consumes is correct.
+  - host_flags/host_offsets device tables are NOT zero and their nonzero counts differ graph vs
+    eager per chunk (4096: 48 vs 49; 4082: 26 vs 61; 4027: 31 vs 58; 4069: 59 vs 26; 4052: 60 vs
+    26) - the host-leg placement depends on seat churn (no host mirror was read to compare).
+  - `[l0devtbl]` mismatch lines: 0 -> device offsets/mask equal host for all 3 roles of ALL layers
+    and chunks -> T4 negative beyond layer 0 as well.
+- S1 attempts:
+  - env arm without NINFER_POOL_SEAT / NINFER_POOL_UPLOAD: graph disabled ("[graph] disabled:
+    speculative decoding (mtp) runs the draft path eagerly"), run failed ready=False -> invalid arm.
+  - busy counter: globals g_t70_seat_upload_busy / g_t70_seat_upload_entries around
+    split_seat_host_upload_layer; print in publish_split_run when busy != 0 during prefill
+    (NINFER_SEAT_RACE_PROBE). `t70_seatrace1_c4_graph` (drift 4076 `f7a7ea1a`): **0 hits** -> the
+    seat upload service was not inside split_seat_host_upload_layer at any prefill publish; did not
+    record entries>0 (service activity not confirmed).
+  - S1 not confirmed.
+- Next: confirm the seat service is active (NINFER_POOL_UPLOAD_TRACE), or add an explicit drain of the
+  service at graph round end / a generation handshake, then re-test.
