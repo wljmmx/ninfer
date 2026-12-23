@@ -237,3 +237,30 @@ changes; no-env gates change; near-tier OOM/free-after collapse; or verify time
 is neutral/worse in the primary C1 arm. In any of those cases, do not default or
 write a new kernel; report the numeric or performance stop and move to the next
 portable item.
+
+## Builder handoff (prepared, not run)
+
+The patch is saved outside the source tree so queued task72/task79 and task71's
+probe builds cannot pick up an unbuilt edit. Before applying, the builder should
+confirm the intended HEAD and that no other source change occupies this file.
+
+1. From `H:\repo-current`, `git apply --check .temp/task73/grouped_first.patch`
+   then `git apply .temp/task73/grouped_first.patch` (only the q4_q5 H2048
+   dispatch file; default remains off).
+2. Incremental build in `build-win` for `ninfer`, `ninfer-perplexity` and
+   `ninfer-serve` (Ninja; the q4_q5 dispatch object and dependants rebuild).
+   Record binary hashes and the exact command. No test framework, MTP or
+   unrelated kernel is touched.
+3. Keep **one binary for both A/B arms**: control is the same build with
+   `NINFER_MOE_GROUPED_FIRST` absent; arm is a fresh process with it set to 13.
+   This removes build drift between the arms. `NINFER_MOE_GROUPED_FIRST=47`
+   (and invalid values) must match the absent arm.
+4. Use the existing P2n/P2p k12 eager setup (window-off/scoped default,
+   `NINFER_DFLASH_PHASE_TIMER`, `NINFER_SPLIT_TIMING`, optionally
+   `NINFER_MOE_SPLIT_TIMING` for the grouped columns=32/64 timing). Do not set
+   other MoE token/int8 envs in the primary A/B. Save json/err/guard artifacts
+   under `.temp/task73/` and snapshot the built executables there.
+5. Apply T0–T6 above. T0/T6 are the default no-env gates; T2 is the primary
+   speed/exactness gate; T4 is the k3/k6 blast-radius control. The source edit
+   is one reversible file, so a failed numeric result is a clean `git apply -R`
+   (after preserving the evidence) rather than a merged default change.
