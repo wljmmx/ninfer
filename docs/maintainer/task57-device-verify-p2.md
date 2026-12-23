@@ -504,3 +504,19 @@ Localization attempts on MTP k3 C1 graph (same env), all reproduce the crash:
   validation. MTP k3 with the bound was not re-tested (post-repivot crash unchanged).
 - Files: `.temp/task54/t57_p2g_graph_k12_c4_union96.json/.err`,
   `.temp/task57/guard_p2g_graph_k12_c4_union96.json`.
+
+## P2h analysis note (CPU only, GPU token held by controller-wire)
+
+- Failure-mode change since P2b worth noting: the P2b build's MTP k3 C1 graph died after the
+  post-prefill re-pivot with `[pivot] ... uploads=6221` then `CUDA_CHECK(cudaStreamSynchronize)
+  failed: cudaErrorLaunchFailure` (device.cu:201). After P2d (hc_mix + MTP warm `SpecVerifyGraph`
+  scope) the same point shows `[pivot] ... uploads=1624` and a fast-fail `0xC0000409` (no CUDA
+  message). The warm-scope change alters the pre-prefill seat state (pivot upload count 6221 ->
+  1624), so it may have shifted the symptom; a clean A/B (warm scope on/off) is the next GPU test.
+- Other quick tests queued for when the token frees: MTP graph C1 with `--draft 2` (k-dependent?),
+  `NINFER_SPEC_VERIFY_UNION_BOUND=96` MTP k3 C4 capture all batches (draft cap 106 >= 96),
+  `NINFER_HOST_LEG_PREFILL=1` / `NINFER_QWEN4EXP_LEGACY_STATIC_SEATS=1` (avoid the post-prefill
+  re-pivot reset), and a recapture-after-pivot entry point if one can be added cheaply.
+- `o1_take_prefill_rearm()` at decode.cpp:1799 re-ensures text streams after
+  `spec_verify_device_prepare` (both just rebase when pivot state==2) -- same block exists in the
+  DFlash Finish path (2156), which works after prefill.
