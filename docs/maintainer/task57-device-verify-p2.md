@@ -581,3 +581,28 @@ captured) is therefore not the main lever; the split masked GEMM / host-alias ro
 the only path to a k12 win. No code change in this pass; measurement only.
 - Files: `.temp/task54/t57_p2k_phase_eager_k12_c1.*`, `.temp/task54/dflash_phase_eager_k12_c1.csv`,
   guard `.temp/task57/guard_p2k_phase_eager_k12_c1.json`.
+
+## P2l: target-verify internals — eager k3/k6/k12 C1 (NINFER_SPLIT_TIMING + NINFER_DFLASH_PHASE_TIMER)
+
+Per-round phase timer (eager): draft ~1.5-1.8 ms always; accept ~0.07; **verify ms/round is NOT
+monotonic in width**: k3 (4 cols) 47.9 ms (p50 53.7), k6 (7 cols) 67.6 ms (p50 65.2), k12 (13
+cols) **36.9 ms** (p50 35.7). This matches the observed eager tok/s (k3 49.1, k6 37.2, k12 78.8):
+eager k3/k6 are slow per round, not because their verify is wider.
+
+Host-side `[split]` timing over the eager verify rounds (sum / per-round):
+- upload wait: k12 0.569 s -> 6.5 ms/round; k6 0.150 s -> 1.5 ms/round; k3 0.156 s -> 1.5 ms/round.
+- layout (ensure_split host layout): k12 0.845 s -> 9.6 ms/round; k6 0.344 s -> 3.5; k3 0.353 -> 3.4.
+So k12 does have the largest upload wait (matches the graph k12 floor), but its eager verify is
+still the cheapest per round -> the k3/k6 eager slowness is the other side of the
+`kSplitSetUpdateTokens = 8` split: tokens<=8 (k3=4, k6=7) makes the verify step a *decode* step
+(planned/static seat path, host-leg refused, misses to CPU/ensure), while tokens=13 (k12) takes
+the seat-window path (capacity=count_=256, `set_resident_experts` window growth) — the same path
+that can borrow seats across the stride class. That is why graph k3/k6 win big (they remove the
+slow eager decode-step verify path) and k12 does not: its eager verify already uses the dynamic
+window, while the device seat path is capped at the fixed per-bank capacity (164) -> more
+uploads -> ~6.5 ms/round wait.
+
+Candidate fix (large): give the device verify the same window semantics (allow per-bank seats to
+grow across class-mates up to the actual union, or a dynamic capacity) so the k12 device set can
+cover 82 with a 256-seat window like eager; or split masked GEMM / host alias (P2j). Not a small
+change; default unchanged. Files: t57_p2l_* (.temp/task54), guards guard_p2l_*.
