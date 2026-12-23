@@ -631,3 +631,27 @@ change; default unchanged. Files: t57_p2l_* (.temp/task54), guards guard_p2l_*.
 - Later (audit): specialize MTP graphs by actual verify width T (draft_conf extents) instead of
   fixed k; draft-bank private resident experts (106 seats) + grouped kernels; QSA own-KV draft
   attention; per-step events. No default/R change.
+
+## P2n: zero-source P0 seat-window experiment, DFlash2 k12 C1 (same harness, 4 arms)
+
+| arm | decode tok/s | wall s | sha16 / accepted | uploads total | verify ms/round |
+|---|---|---|---|---|---|
+| A eager, window on (default) | 76.3 | 4.81 | aeaae1a5e66a10e6 / 168/1002 | 35,633 | 36.32 |
+| B eager, `NINFER_EXPERT_LAYER_WINDOW=0` | **89.3** | 4.38 | aeaae1a5e66a10e6 / 168/1002 | 27,876 | 30.76 |
+| C graph, window on | 70.6 | 5.05 | aeaae1a5e66a10e6 / 168/1002 | 34,996 (service) | — |
+| D graph, window off | 69.5 | 5.13 | aeaae1a5e66a10e6 / 168/1002 | 35,000 (service) | — |
+
+- Eager window on: `[split]` upload wait 0.578 s total, layout 0.917 s; verify (phase timer) 36.32 ms/round.
+  Eager window off: upload wait 0.238 s, layout 0.771 s; verify 30.76 ms/round; uploads 27,876 (-22%).
+- Graph window on/off: service total 1.094 / 1.092 s (unchanged; the device path does not use the
+  window), 34,996 / 35,000 actual uploads.
+- Union (tokens=13) identical across the eager arms: n=3520 bank-steps, max 82, mean 38.7 (graph
+  capture-time distinct max 80); all four hashes/acceptance identical.
+
+**Conclusion: seat-window hypothesis is falsified** — turning the window OFF makes eager *faster*
+(76.3 -> 89.3 tok/s, verify 36.3 -> 30.8 ms/round, uploads -22%), not slower; the window is costing
+eager, not giving it the k12 advantage. The graph arms are unchanged by the switch (~70). So do NOT
+fund a device-window implementation; per the decision rule the next candidate is the split masked
+GEMM (P2j). Side finding (not a default change): `NINFER_EXPERT_LAYER_WINDOW=0` is a large eager
+k12 win (89.3), needs k3/k6/C4 validation before any default decision.
+- Files: `.temp/task54/t57_p0_*`, `p0_eager_win_{on,off}_phase.csv`, guards `guard_p0_*`.
