@@ -1047,3 +1047,45 @@ Gates on the P2ac build (`gates_p2ac.json`): 24-id + PPL pass. Worktree clean; d
   0.161607/1.175399 exact (1441 scored), pass. `ninfer.exe` sha256 72fe9825b730f31a...,
   `ninfer-perplexity.exe` sha256 377374c86de400b3...
 - No default/R change; worktree: expert_stream.cpp + decode.cpp (trace lines/comment) + this doc.
+
+## P2ae: C2/C4 concurrent-admission drift — lane/state hypothesis falsified; host fill-ahead implicated (still open)
+
+- Probes added for this pass (env `NINFER_SPEC_STATE_PROBE`, all reverted after the pass; saved diff
+  `.temp/task70/c2_probe.patch`): `initialize_prefill` lane; at each prefill call the lane, state
+  selectors (`state_src/dst`), target/MTP KV rows, extent; the draft-token AR chain of the prefill
+  final chunk (D2H copies queued on the compute stream, read back after the chunk's sync); and the
+  `initial_drafts` vs `sequence.mtp_drafts` compare at prefill exit.
+- **Lane/state-selector hypothesis falsified.** Every request (warmup + the two accepted requests)
+  is
+  bound sequentially to `lane=0`; `state_src=state_dst=0`, `text_row=mtp_row=0` at every prefill and
+  every round-in; the second concurrently-admitted request never runs on lane 1. C2 sequential and
+  C2 concurrent have the same lane/state selectors, so the remaining drift is not a lane rehome or a
+  state-slot/KV-row mismatch. (max_concurrency=2 still runs every decode round with batch=1.)
+- **The prefill draft AR chain can already be wrong (run f5/g1).** Exact C1 seq2 (4089 second):
+  `ar-chain 13190@4089,220@4090,17@4091` = eager. C2 concurrent all-graph (4089 second):
+  `13190@4089,13190@4090,220@4091` - draft0 right, then the chain lags by one (draft1 repeats
+draft0,
+  draft2 = eager draft1); positions are correct. Another run (h1, 4034 second) had both requests'
+  AR chains correct yet request 2 still drifted later (153/305 vs 158/290 eager), so the corruption
+  is not always in the prefill draft chain. Some earlier runs' round-in anchor was also wrong
+  (`anchor=2` for 4034 instead of 40).
+- **Host fill-ahead is implicated.** C2 concurrent all-graph after the P2ad fix drifted in 6/6 runs
+  tried with defaults (4089 second: 155/299, 151/311, 151/311; 4034 second: 115/276, 102/210,
+  153/305). With `NINFER_HOST_FILL_AHEAD=0`: exact twice (`t70_g4_c2_ahead0`,
+`t70_g5_c2_ahead0_rep`;
+  158/290 + 145/328, AR chains correct). With `NINFER_HOST_FILL_ASYNC=0`: exact once
+  (`t70_g3_c2_fill_async0`; 145/328 + 158/290). So the background host-fill producer (ledger 117's
+  fire-and-forget `submit_fill(..., ahead=true)` jobs for the next layer's banks; `fill_barrier()`
+  never waits them) is involved. During the big prefill chunk the last text layer (banks 117-119)
+  ahead-fills banks 120-122 (the MTP draft block) with text routes.
+- A publish-race probe (re-snapshot host slots after `hold_slots`, print host-placed experts whose
+  slot moved + `fill_ahead_outstanding`) saw **0 moved slots** and no bank-120 publish with ahead
+  outstanding in a drifting run (h1) -> the simple snapshot->hold re-claim window is not the
+  observed failure. The exact ahead-fill mechanism is still open.
+- Candidate fixes to test next (need build+GPU): (1) wait for outstanding ahead fills at the
+  prefill->decode boundary / before a request's first decode step (new ahead barrier; `fill_barrier`
+  only waits step jobs), (2) do not ahead-fill the MTP draft banks 120-122 from the last text layer,
+  (3) serialize `publish_split_run`'s snapshot..hold against fills (needs a public fill-window
+  guard; not yet justified by the probe). Must then verify C4 concurrent + default/eager.
+- No new code commit beyond `e8642dd7c` (probes reverted, worktree clean); graph stays env-only
+  EXPERIMENTAL; default eager; no R/final5 change.
