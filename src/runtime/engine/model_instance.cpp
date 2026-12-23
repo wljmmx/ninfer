@@ -4653,7 +4653,14 @@ void apply_family_decode_defaults(EngineOptions& options,
     }
     set_env_default("NINFER_UPLOAD_TURNS", "8");
     set_env_default("NINFER_UPLOAD_STAGE", "1");
-    set_env_default("NINFER_EXPERT_LAYER_WINDOW", "1");
+    // task-57 P2p: DFlash2 with a wide draft (draft_tokens > 8 -> the verify rectangle exceeds
+    // kSplitSetUpdateTokens=8) measured window-off 76.3 -> 89.3 tok/s at C1 and 17.96 -> 16.12 s
+    // wall at C4 with identical hashes/acceptance, while k3/k6 and MTP are unchanged and no-spec
+    // hashes drift (a8bbefed... vs 6e423d03...). Scope the off default to the DFlash2 backend with
+    // draft_tokens > 8 only; an explicit NINFER_EXPERT_LAYER_WINDOW still wins (set_env_default).
+    const bool window_off_scoped = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                                   options.speculative.draft_tokens > 8;
+    set_env_default("NINFER_EXPERT_LAYER_WINDOW", window_off_scoped ? "0" : "1");
     set_env_default("NINFER_MOE_ROW_BLOCK", "64");
     // port (sm_89): the per-layer frozen expert placement. Verified numerically identical on the
     // Qwen4-35B precision artifact (the 24-id gate is bit-identical and PPL stays

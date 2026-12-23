@@ -685,3 +685,24 @@ k12 win (89.3), needs k3/k6/C4 validation before any default decision.
   accept that drift for no-spec or to scope the switch to DFlash2. One more repeat of k12 eager
   window-off C1 would confirm variance (measured twice: 89.3; window on 76.3/77.4).
 - Files: `.temp/task54/t57_p0v_*`, guards `.temp/task57/guard_p0v_*`.
+
+## P2p: scoped window-off default for DFlash2 with draft>8 (implemented + validated)
+
+- Patch: `apply_family_decode_defaults` (model_instance.cpp) now chooses the
+  `NINFER_EXPERT_LAYER_WINDOW` default as "0" only when
+  `options.speculative.backend == SpeculativeBackend::DFlash2 && options.speculative.draft_tokens > 8`,
+  else "1" as before; explicit env still wins (set_env_default).
+- Validation without any window env (scoped default active):
+  k12 eager C1 85.8 tok/s (window-off explicit 89.3, window-on 76.3), hash aeaae1a5...;
+  k12 graph C1 72.3; k12 eager C4 16.19 s (off 16.12, on 17.96), graph C4 19.62 s; all hashes
+  exact (aeaae1a5..., 92e671ca..., b05c439c..., c06e80a5...).
+  k3 graph C1 4.15 s / C4 14.24 s; k6 graph C1 4.62 s / C4 15.48 s — unchanged from window-on
+  (k3 4.22/13.96-14.17, k6 4.5/15.01-15.11); acceptance identical.
+  no-spec C1 graph 69.5 tok/s, hash **a8bbefed690109cf** (window still on for no-spec; no drift).
+  gov 0, free_after >2.2 GiB in all runs.
+- Gates: run with the scoped default build later (24-id/PPL were validated on the window-off
+  env before; scoped default only touches DFlash2/wide-draft processes).
+- Caveat: k12 eager C1 85.8 vs the 89.3 explicit window-off measurement is within run variance
+  (window-on 76.3/77.4); C4 16.19 matches 16.12.
+- Files: `.temp/task54/t57_p0w_*`, guards `.temp/task57/guard_p0w_*`.
+Gates on the P2p scoped-default build: 24-id + PPL pass (`gates_p0w.json`; `ninfer-perplexity.exe` rebuilt).
