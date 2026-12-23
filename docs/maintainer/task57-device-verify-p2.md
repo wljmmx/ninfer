@@ -520,3 +520,21 @@ Localization attempts on MTP k3 C1 graph (same env), all reproduce the crash:
 - `o1_take_prefill_rearm()` at decode.cpp:1799 re-ensures text streams after
   `spec_verify_device_prepare` (both just rebase when pivot state==2) -- same block exists in the
   DFlash Finish path (2156), which works after prefill.
+
+## P2i: warm-scope A/B (task67 build) and DFlash k12 budget re-read
+
+- MTP k3 C1 graph with `NINFER_MTP_WARM_VERIFY_SCOPE=0` (pre-P2d warm, env gate added):
+  capture OK (`backend=mtp mode=round batch_profiles=1 profiles=8`), still dies with rc
+  0xC0000409 after the post-prefill re-pivot -> the warm scope change is NOT the cause of the
+  fast-fail; resuming MTP later.
+- DFlash k12 C1 budget (same P2 builds, EC14900, 13500 chars / 256 new):
+  accept 168/1002 (16.8%) -> 1+12*0.168 = 3.0 tokens/round -> ~85 rounds; decode 3.57 s (71.7
+  tok/s) -> ~42 ms/round vs eager 3.25 s (78.8) -> 38 ms/round vs no-spec 3.64 s (70.4).
+  Upload service total ~1.09 s (0.77 sync + 0.29 wait_for_progress) -> ~13 ms/round; skip-wait
+  ablation 91.5 tok/s -> 2.80 s -> ~33 ms/round. So per round: ~33 ms compute+launch, ~9 ms
+  upload wait. The k3/k6 arms have smaller verify width (4/7 columns vs 13) and higher accept
+  per round (2.46 / 2.61 tokens per round at 93.4 / 80.2 tok/s -> ~26 / ~32 ms per round), so the
+  same ~9 ms upload wait is a smaller fraction and the graph's fixed launch saving wins.
+  k12's gap vs eager is the upload wait on the critical path (copies ~35k experts ~= eager's
+  35.6k); actual-union capture / device completion / larger pool all tried, no net win.
+  No new k12 fix landed in this pass.

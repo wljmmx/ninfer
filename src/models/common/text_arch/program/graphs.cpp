@@ -690,8 +690,19 @@ void ProgramImpl::prepare_graphs() {
                 // kernel for this gate/up format (the batch>1 warmup failure). The scope selects the
                 // device-placement branch the capture bakes; no pre-stage is needed for this dry
                 // run (it only shapes scratch; the admit mirror is seeded by the capture loop).
-                ::SpecVerifyGraphScope verify_scope;
-                run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max, nullptr);
+                // task-57 P2h: env gate for the A/B (default on; =0 restores the pre-P2d warm).
+                static const bool warm_verify_scope = [] {
+                    const char* v = std::getenv("NINFER_MTP_WARM_VERIFY_SCOPE");
+                    return v == nullptr || v[0] == '\0' || v[0] != '0';
+                }();
+                if (warm_verify_scope) {
+                    ::SpecVerifyGraphScope verify_scope;
+                    run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max,
+                        nullptr);
+                } else {
+                    run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max,
+                        nullptr);
+                }
             } else {
                 run(SpeculativePhase::Forward, static_cast<std::int32_t>(batch), code_warm.max,
                     nullptr);
