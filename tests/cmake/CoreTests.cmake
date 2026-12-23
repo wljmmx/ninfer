@@ -48,6 +48,10 @@ ninfer_add_test(ninfer_q8_0_transcode_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_q8_0_transcode.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_mtp_resident_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_mtp_resident_policy.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES ninfer_core ninfer_artifact)
 

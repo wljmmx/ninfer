@@ -441,3 +441,41 @@ preserving arithmetic and may retain the residency benefit. Do not invest in a b
 kernel until that control establishes that q8_q8 is the cause and that its speed advantage is
 worth reproducing. In parallel/independently, add a fixed baseline geometry reservation to the
 pool planner before any resident-expert mode is considered for adoption.
+
+## 11. Option (a) CPU-only implementation (2026-12-23, unbuilt)
+
+`NINFER_MTP_RESIDENT_EXPERTS` is now an explicit mode; the default remains off:
+
+| value | mode | binding/load behavior |
+|---:|---|---|
+| unset / 0 | Off | original shared-pool stream path |
+| 1 | q8_g32 transcode | existing Host-copy → q8_g32 transcode → Device promote path |
+| 2 | raw GGML Q8_0 | MTP expert block bound Device directly; raw artifact bytes; no Host copy, transcode, or promote |
+
+The mode parser is `load/mtp_resident_policy.h` (pure CPU, unit-tested by
+`tests/core/test_mtp_resident_policy.cpp`). `bind_mtp` sets `stream_experts=false` only for mode 2
+inside its RAII scope, so `bind_moe` declares the MTP expert block Device and the normal
+`materialize` path reserves and copies exactly the raw Q8_0 object bytes (816 MiB for the three Q8
+experts). Mode 2 does not add the `mtp_q8_resident_objects` promotion list, so
+`materialize_model` performs no Host promotion. The existing resident-MoE dispatch and GGML Q8_0
+policy then see `GGML_Q8_0` parents and the split shared expert remains separate.
+
+CPU-only checks done for this pass:
+
+- parser unit test added for unset/0/1/2 and non-boolean values;
+- existing `ninfer_q8_0_transcode_test` remains the mode-1 encoding oracle;
+- no test/compile was run in this pass because task-73 holds the token.
+
+**GPU gate plan (after token), keeping the text geometry deliberately unchanged from the
+baseline to expose the confound rather than hide it:**
+
+1. Build and run `ninfer_mtp_resident_policy_test` plus the existing Q8 transcode test.
+2. Record `[experts] banks=... slot=... pool=...`, `[budget] experts: gpu=...`, `[pool]`,
+   `[pivot] ... pool=... host=...`, and `[qsa-stream] ... free_after_mib=...` for mode 2; compare
+   against the env-off baseline (123 banks, text 21640 device + 9080 host) and mode-1 arm
+   (120 banks, text 19680 + 11040). No geometry pin is applied in this diagnostic arm.
+3. C1/C4 exact hashes and accepted counts vs same-build env-off, plus 24-id and PPL. If mode 2
+   reproduces env-off hashes despite the changed shared-pool geometry, q8_q8 activation rounding
+   is isolated as the drift source; if it does not, geometry/placement also contributes.
+4. Confirm the startup log has the mode-2 raw line and no `promoted`/`reserved ... transcode`
+   lines. The raw mode must be built and tested before any adoption; it remains default off.

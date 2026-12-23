@@ -29,22 +29,27 @@ struct BindingResidencyGuard {
 
 } // namespace
 
-bool mtp_q8_experts_resident() {
+MtpResidentExpertMode mtp_resident_expert_mode() noexcept {
     const char* value = std::getenv("NINFER_MTP_RESIDENT_EXPERTS");
-    return value != nullptr && value[0] != '\0' && std::strtol(value, nullptr, 10) != 0;
+    return value != nullptr ? parse_mtp_resident_expert_mode(value)
+                            : MtpResidentExpertMode::Off;
 }
 
 MtpWeights bind_mtp(Bindings& b, const TextConfig& config, const TextWeights& target) {
     const auto h = config.hidden_size;
     MtpWeights out;
-    // Task-72 experimental path. This only changes how MTP's routed experts are declared; every
-    // non-expert draft tensor keeps the normal residency. Loading promotes the retained Host
-    // bytes into a resident q8_g32 bank and rewrites these references to Device before the model
-    // is constructed. Default is the original streamed/shared-pool bind.
+    // Task-72 experimental modes. Only MTP's routed experts are re-declared; non-expert draft
+    // tensors keep normal residency. Mode 1 retains Host bytes for the q8_g32 transcode/promote
+    // path. Mode 2 binds the expert block Device directly, so the original Q8_0 bytes and the
+    // original GGML arithmetic are preserved. Default is the original streamed/shared-pool bind.
     BindingResidencyGuard residency{b, b.stream_experts, b.expert_host_copy};
-    if (mtp_q8_experts_resident()) {
+    const auto resident_mode = mtp_resident_expert_mode();
+    if (resident_mode == MtpResidentExpertMode::Q8G32) {
         b.stream_experts = true;
         b.expert_host_copy = true;
+    } else if (resident_mode == MtpResidentExpertMode::RawGgmlQ8) {
+        b.stream_experts = false;
+        b.expert_host_copy = false;
     }
     // The artifact states which stem it carries: the split pair keeps `fc_embedding` and `fc_hidden`
     // apart (the fused [h,2h] geometry has no registered kernel route at h=2560), while the

@@ -30,14 +30,18 @@ struct LoadPlan::Impl {
 
 namespace {
 
-std::vector<artifact::ObjectHandle> mtp_q8_host_objects(
-    const std::vector<loading::PendingWeight>& pending, const artifact::Reader& reader) {
+std::vector<artifact::ObjectHandle> mtp_q8_expert_objects(
+    const std::vector<loading::PendingWeight>& pending, const artifact::Reader& reader,
+    artifact::Residency expected_residency) {
     std::vector<artifact::ObjectHandle> handles;
-    if (!loading::mtp_q8_experts_resident()) { return handles; }
     for (const auto& item : pending) {
         if (item.reference.name.rfind("mtp/", 0) != 0 ||
-            item.reference.residency != artifact::Residency::Host) {
+            item.reference.name.find("/moe/experts/") == std::string::npos) {
             continue;
+        }
+        if (item.reference.residency != expected_residency) {
+            throw artifact::ArtifactError(
+                "NINFER_MTP_RESIDENT_EXPERTS: MTP expert binding has unexpected residency");
         }
         for (const auto& part : item.reference.binding.parts) {
             if (!is_q8_0_bank(reader.geometry(part.object))) {
@@ -264,24 +268,38 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->ple_eos   = text_arch::loading::ple_eos_token(reader.directory());
     }
     out->materialization = std::move(binder).finish();
-    const auto mtp_q8_handles =
-        mtp_q8_host_objects(out->pending, *out->materialization.source);
-    if (out->config.mtp && loading::mtp_q8_experts_resident() && mtp_q8_handles.empty()) {
-        throw artifact::ArtifactError(
-            "NINFER_MTP_RESIDENT_EXPERTS=1 but the MTP component has no GGML Q8_0 routed expert "
-            "banks");
-    }
-    out->mtp_q8_resident_objects = mtp_q8_handles;
-    if (!mtp_q8_handles.empty()) {
-        const auto extra = mtp_q8_promotion_bytes(
-            mtp_q8_handles, *out->materialization.source,
-            out->materialization.device_capacity_bytes);
-        out->materialization.device_capacity_bytes += extra;
-        std::fprintf(stderr,
-                     "[mtp] NINFER_MTP_RESIDENT_EXPERTS: reserved %llu bytes (%.1f MiB) to "
-                     "transcode %zu Q8_0 bank(s) into resident q8_g32\n",
-                     static_cast<unsigned long long>(extra),
-                     static_cast<double>(extra) / (1024.0 * 1024.0), mtp_q8_handles.size());
+    const auto resident_mode = loading::mtp_resident_expert_mode();
+    if (out->config.mtp && resident_mode != loading::MtpResidentExpertMode::Off) {
+        const bool transcode = resident_mode == loading::MtpResidentExpertMode::Q8G32;
+        const auto mtp_q8_handles = mtp_q8_expert_objects(
+            out->pending, *out->materialization.source,
+            transcode ? artifact::Residency::Host : artifact::Residency::Device);
+        if (mtp_q8_handles.empty()) {
+            throw artifact::ArtifactError(
+                "NINFER_MTP_RESIDENT_EXPERTS requires GGML Q8_0 routed expert banks");
+        }
+        if (transcode) {
+            out->mtp_q8_resident_objects = mtp_q8_handles;
+            const auto extra = mtp_q8_promotion_bytes(
+                mtp_q8_handles, *out->materialization.source,
+                out->materialization.device_capacity_bytes);
+            out->materialization.device_capacity_bytes += extra;
+            std::fprintf(stderr,
+                         "[mtp] NINFER_MTP_RESIDENT_EXPERTS: reserved %llu bytes (%.1f MiB) to "
+                         "transcode %zu Q8_0 bank(s) into resident q8_g32\n",
+                         static_cast<unsigned long long>(extra),
+                         static_cast<double>(extra) / (1024.0 * 1024.0), mtp_q8_handles.size());
+        } else {
+            std::uint64_t raw_bytes = 0;
+            for (const auto handle : mtp_q8_handles) {
+                raw_bytes += out->materialization.source->geometry(handle).bytes;
+            }
+            std::fprintf(stderr,
+                         "[mtp] NINFER_MTP_RESIDENT_EXPERTS=2: raw GGML_Q8_0 device-resident for "
+                         "%zu bank(s), %llu bytes (%.1f MiB); no Host copy, transcode or promote\n",
+                         mtp_q8_handles.size(), static_cast<unsigned long long>(raw_bytes),
+                         static_cast<double>(raw_bytes) / (1024.0 * 1024.0));
+        }
         std::fflush(stderr);
     }
     out->info.name       = reader.directory().metadata.value(
