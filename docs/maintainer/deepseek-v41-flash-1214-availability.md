@@ -14,7 +14,9 @@ Status: **research + downloads in progress**; no GPU run, no model conversion, a
   catalog, engine source and release notes. Do not use that stale page as availability evidence.
 - No usable local 1214 weights were present. `E:\Unsloth_model\hub\models--deepseek-ai--DeepSeek-V4.1-Flash-1214`
   and `...models--unsloth--DeepSeek-V4.1-Flash-1214` contain only `chat_template.jinja` and a ref;
-  their `blobs` directories and the xet cache contain no weights.
+  their `blobs` directories and the xet cache contain no weights. A filename scan over the likely
+  roots plus D:, G:, X: and Z: (patterns `deepseek|dsv41|1214|dspark|engram`) found only unrelated
+  code/templates/game files. R: held only Qwen artifacts before the new download directory.
 - Chosen model set: **official ISTA-DASLab GSQ-RCO IQ2_XXS** plus the shared Engram, DSpark-3 and
   vision companions (240.68 GiB total), delivered to `R:\model\deepseek-v41-flash-1214\`.
   IQ1_S is also approved and downloading to `...\IQ1_S\`: it is the smallest build but is only
