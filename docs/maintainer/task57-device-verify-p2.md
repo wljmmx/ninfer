@@ -1800,3 +1800,16 @@ draft0,
   different ordering). Fix reverted for now; containment still in place; clean tree.
 - Next: find the uncovered ready-setting path (adopt_slot, set_resident / ensure upload publish
   path, etc.), or invalidate on seat-generation boundary as well.
+
+## P2bl: owner tags also at adopt_slot ready sites — C4 run1 all 4 exact (29.3 s), run2 drifted 4076 -> still incomplete, reverted
+
+- On top of P2bk (slot_expert_owner at upload publish sites), added owner writes at adopt_slot's two
+  ready=true sites (expert_cache.cpp ~2946/2957). Patch `wip_slot_owner_fix2.patch`.
+- `t70_ownerfix3_c4_graph` (C4 graph ABC, escape): **all 4 exact** (4059 45837cb9, 4076 847685d7,
+  4089 efd884a1, 4034 f3b6713c), wall 29.3 s (normal).
+- `t70_ownerfix4_c4_graph` (repeat): **drift 4076 7d2def83** (ctok 119); 4089/4059/4034 exact.
+  => still incomplete: another ready-setting / ownership path remains uncovered.
+- Remaining ready=true write sites in expert_cache.cpp: upload publish (3764, 6721), adopt_slot
+  (2946, 2957) - all tagged now; so the hole is elsewhere (e.g. a slot reassigned in set_resident
+  without upload keeps its old owner tag == the expert, or a non-upload path sets bytes).
+- Fix reverted; containment intact; tree clean.
