@@ -2114,3 +2114,56 @@ draft0,
   `.temp/task90/{gate24_t93_q4_default,gate24_t93_q4_lease,gateppl_t93_q4_default,gateppl_t93_q4_lease}.log`,
   `.temp/task93/gates_precision.json`; guard logs `.temp/task93/guard_*.json`. No default,
   final5, R, or release changes; only env-gated lease + env-gated instrumentation.
+
+## P2bw (task-95): enable lease path for tuned near recipe/precision + final-fit regression
+
+- Enabling:
+  - `tools/console/lmcache_console.py`: `_Q4NATIVE_C4_TUNED_ENV` now includes
+    `NINFER_UPLOAD_ARENA_LEASE=1`, so the opt-in tuned q4native 262k/C4 near scene gets the
+    lease direct-DMA path (the plain untuned console default is unchanged). Operator
+    `NINFER_UPLOAD_ARENA_LEASE=0` still wins over the preset via `apply_console_startup_env`;
+    `tools/console/test_console_env.py` asserts both the tuned key and the opt-out precedence
+    (`console startup env: ok`).
+  - `src/runtime/engine/model_instance.cpp`: for the Qwen4-35B K-quant/host-leg-prefill family
+    (precision), `set_env_default("NINFER_UPLOAD_ARENA_LEASE", "1")`. An explicit env 0 opts out.
+    q4native is not in that family default (it is the tuned console preset above).
+  - Runtime gating is unchanged: lease-direct only for batch/turn uploads with
+    `arena_image_dma_ready()` (pinned), non-capture and a separate copy stream; pageable tiers,
+    capture/consumer-stream turns, and lease refusals keep the task90 snapshot. To turn the new
+    path off, set `NINFER_UPLOAD_ARENA_LEASE=0` in the process environment (or explicitly 0 in
+    the tuned recipe); no new CLI flag. Instrumentation remains opt-in via
+    `NINFER_ARENA_COPY_STATS=1` / `NINFER_ARENA_LEASE_TRACE=1`.
+- Final-fit graph regression with the tuned q4native recipe (lease now included; guard rc=0
+  `killed=False`; all arms exact against the same four hashes):
+
+| arm | walls (s) | exact / responses | copy/lease evidence |
+|---|---|---:|---|
+| C4 graph x3 | 27.04 / 27.61 / 26.59 (mean 27.08) | 12/12 | no `[arena-copy]`; `[arena-lease]` n=114,688–122,880, 67,479–72,354 MiB at last print |
+| C2 graph x3 | 15.30 / 15.53 / 15.70 (mean 15.51) | 6/6 | no `[arena-copy]`; `[arena-lease]` n=65,536 |
+| C1 graph | 7.67 | 1/1 (4034) | no copy; `[arena-lease]` n=32,768 |
+| C1 seq2 graph | 16.03 | 2/2 (4034+4089) | no copy; `[arena-lease]` n=57,344 |
+| C1 no-spec (`--spec none`, 64 new) | 1.84 | 1/1 hash `336ef2beaed909fb` | no copy; `[arena-lease]` n=40,960 |
+| C4 **opt-out** (`NINFER_UPLOAD_ARENA_LEASE=0`) | 30.57 | 4/4 | snapshot restored: `[arena-copy]` n=122,880, 72,255.65 MiB, 0.04 ms/call, 15.11 GB/s |
+
+  - C4 hash/completion set: 4034 `f3b6713c263e4b9e` (256), 4089 `efd884a101edc6c5` (256),
+    4076 `847685d7133dd673` (165), 4059 `45837cb946c8289a` (147). C2 uses the first two.
+  - Lease-arm guard min free: C4 13,917–13,923 MiB, C2 16,764–16,961 MiB, C1 16,976 MiB,
+    seq2 18,174 MiB, opt-out 13,960 MiB. One earlier C4 attempt with the task93 13,825 MiB
+    floor was guard-killed at 13,743 MiB before producing a result; rerun with task91's
+    6,000 MiB floor completed all three C4 arms (not counted as data).
+- Gates on final build:
+  - q4native clean default 24-id exact + PPL `0.161607 / 1.175399`, pass
+    (`.temp/task93/gates_t95_q4_default.json`); explicit lease-on gate also pass
+    (`gates_t95_q4_lease.json`).
+  - precision clean default 24-id exact + PPL `0.163670 / 1.177825`, pass
+    (`.temp/task93/gates_precision_t95_default.json`; the short gate made no arena-hit uploads
+    — `cum ram=0` — so its 24-id/PPL history is unchanged; the lease path itself is covered by
+    the q4native graph arms above).
+- Final build (MSVC vcvars64, task91+task94+task93+task95): ninfer-serve sha256
+  `d9bd42068e5241e877ac35aa5606af8e39709c51b7c0bc12436233153cfbc687`, ninfer
+  `5982d798382a759198b5dedab4745d7ce0765f32a2d7df62005f7f4ccb70856a`, ninfer-perplexity
+  `89daf3fb937633f543f618a8efa8c60330954739e04a5465764f53c62ddb0326`.
+- Evidence: `.temp/task54/t95_*.{json,err}`, `.temp/task93/t95_fit_summary_all.json`,
+  `.temp/task93/guard_t95_*.json`, `.temp/task93/gate_t95_*.log`,
+  `.temp/task93/run_t95_fit.log`, `.temp/task93/run_t95_fit_remaining.log`. No final5/R/release
+  change; opt-out is `NINFER_UPLOAD_ARENA_LEASE=0`.

@@ -69,6 +69,19 @@ if optin_profile.is_file():
     optin = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
     assert optin and optin["NINFER_EXPERT_PROFILE"].endswith("q4_expert_profile.bin")
     assert optin["NINFER_TUNED_CONSOLE_PRESET"] == "q4native-262k-c4"
+    # Task95: the tuned near scene opts into the validated lease direct-DMA upload path. An
+    # operator's explicit 0 still wins over the preset (apply_console_startup_env below).
+    assert optin["NINFER_UPLOAD_ARENA_LEASE"] == "1"
+    _saved_lease = os.environ.pop("NINFER_UPLOAD_ARENA_LEASE", None)
+    try:
+        _env = {"NINFER_UPLOAD_ARENA_LEASE": "0"}
+        _applied = mod.apply_console_startup_env(
+            _env, {"NINFER_UPLOAD_ARENA_LEASE": optin["NINFER_UPLOAD_ARENA_LEASE"]}, {})
+        assert _env["NINFER_UPLOAD_ARENA_LEASE"] == "0"
+        assert "NINFER_UPLOAD_ARENA_LEASE" not in _applied
+    finally:
+        if _saved_lease is not None:
+            os.environ["NINFER_UPLOAD_ARENA_LEASE"] = _saved_lease
     os.environ["NINFER_CONSOLE_TUNED"] = "1"
     assert mod.q4native_console_tuned_env(qmodel, 262144, 4)
     os.environ["NINFER_CONSOLE_TUNED"] = "0"

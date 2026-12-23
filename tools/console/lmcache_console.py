@@ -860,6 +860,10 @@ _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_SEAT_PRESERVE", "1"),
     ("NINFER_EXPERT_HOST_ARENA_MB", "19000"),
     ("NINFER_HOST_FULL_PIN", "1"),
+    # task-95: the validated token-owned arena lease direct-DMA upload path (C4 30.7 -> 27.6 s,
+    # exact 12/12 + gates). It is only used for pinned, DMA-ready slots; pageable/capture turns
+    # keep the snapshot. Operator env NINFER_UPLOAD_ARENA_LEASE=0 wins over this preset opt-out.
+    ("NINFER_UPLOAD_ARENA_LEASE", "1"),
     ("NINFER_HOST_LEG_GRAPH", "1"),
     ("NINFER_HOST_LEG_GRAPH_BATCH", "4"),
     ("NINFER_PREFILL_HOST_FULL", "1"),

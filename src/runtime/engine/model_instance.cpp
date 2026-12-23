@@ -4686,6 +4686,10 @@ void apply_family_decode_defaults(EngineOptions& options,
         // block below then sets the rest of its configuration from this one switch, so an operator
         // no longer has to know the env name to get the documented 4K prefill.
         set_env_default("NINFER_HOST_LEG_PREFILL", "1");
+        // task-95: the validated token-owned arena-lease direct-DMA upload path. It is used only
+        // when the arena is pinned and DMA-ready; pageable tiers and capture turns keep the
+        // snapshot path. Explicit NINFER_UPLOAD_ARENA_LEASE=0 still opts out (set_env_default).
+        set_env_default("NINFER_UPLOAD_ARENA_LEASE", "1");
     }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
         if (std::getenv("NINFER_HOST_LEG_NO_FREEZE") == nullptr) {
