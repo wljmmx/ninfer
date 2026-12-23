@@ -1838,3 +1838,17 @@ draft0,
   Owner-tag invalidation cannot catch this: bytes and owner disagree.
 - Next: find what writes slot 7203 bytes without the owner stamp (upload source corruption, a
   non-upload path, or stamp before copy completes).
+
+## P2bp: owner-v3 valowner+match_e run — invalid seat e233 down slot460 holds e231 image, owner says 233
+
+- Reran after cooldown (`t70_ownerfix8_c4_graph`, C4 graph ABC, escape, owner-v3 + all-slot validate
+  with owner and match_e brute force). order 4034,4076,4089,4059; **drift 4076 b9fad789** (ctok 165);
+  4034 f3b6713c, 4089 efd884a1, 4059 45837cb9 exact. wall 29.2 s.
+- Exactly one [valowner] line: columns=4069 role=2 (down) e=233 slot=460 valid=0 **owner=233**
+  **match_e=231** ready=1 queued=0 off=486801408.
+  => the slot holds **expert 231's down image** while the owner tag says 233 (the expected expert)
+  and ready=1. So the upload stamped owner=233 but the bytes in slot460 are 231's: stale/incorrect
+  source or a late overwrite after the stamp.
+- Previous run (ownerfix6): e244 gate slot7203 valid=0 owner=244 (match not computed).
+- Next: trace the upload that stamped owner 233 into slot 460: source (arena_image / staging),
+  turn/destination/completion order; check whether the source bytes were 231's image.
