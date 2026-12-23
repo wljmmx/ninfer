@@ -1059,6 +1059,11 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
                               Tensor* conditioning) {
     cudaStream_t s          = ctx_.stream;
     const int T             = roots.residual.ne[1];
+    static const bool spec_trace = std::getenv("NINFER_SPEC_TRACE") != nullptr;
+    const auto tr = [&](const char* what) {
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] hc_tail %s T=%d\n", what, T); std::fflush(stderr); }
+    };
+    tr("enter");
     const auto hidden_width = dimension(config_.hidden_size);
     const auto streams      = dimension(config_.hc->count);
     // The HC ops take the [h, count, T] geometry; the stem allocated the same bytes as [h*count, T].
@@ -1080,6 +1085,7 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
     Tensor v_flat         = v.view({dimension(config_.attention->key_width()), T});
     mtp_projection(roots.input, mtp_->projection, *config_.attention, q_flat, gate_flat, k_flat,
                    v_flat, work_, s);
+    tr("after projection");
 
     const auto results  = workspace::mtp_attention_results(work_, config_, T);
     const bool unit_norm = mtp_->norm_unit_offset;
@@ -1132,6 +1138,7 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
             batch_mtp_kv_->batch_layer_view(0), envelope, work_, a, ctx_.execution_view());
     }
     ops::sigmoid_mul(gate, a, s);
+    tr("after attention");
 
     // The block output is a product, not a residual add: the correction injects it into the four
     // streams with the coefficients the input fold published, then re-norms the BF16 result for the
@@ -1144,12 +1151,14 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
                          unit_norm);
     hc_mix(normalized, mtp_->post_attention_hc->block_form(), work_, roots.input,
            roots.injection, ctx_.execution_view());
+    tr("after attn mix");
 
     CUDA_CHECK(cudaMemsetAsync(roots.product.data, 0, roots.product.bytes(), s));
     {
         auto post_mixer_scope = work_.scope();
         ffn(roots.input, mtp_->ffn, roots.product, {}, work_, ctx_.execution_view(), true);
     }
+    tr("after draft ffn");
     ops::hc_combine_norm(residual, roots.product, roots.injection,
                          mtp_->final_norm.view({hidden_width, streams}), config_.rms_norm_eps,
                          residual, normalized, ctx_.execution_view(), unit_norm);
@@ -1164,6 +1173,7 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
         core::copy_bytes(conditioning->data, roots.residual.data, roots.residual.bytes(),
                          core::TransferDirection::DeviceToDevice, s);
     }
+    tr("done");
 }
 
 void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
@@ -1321,6 +1331,10 @@ void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, cons
         const std::int32_t tokens = ids.ne[0] * ids.ne[1];
         auto roots = workspace::mtp_hc_roots(work_, config_, tokens);
         mtp_hc_stem(ids, hidden, input_embeddings, roots);
+        if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
+            std::fprintf(stderr, "[spec-mtp] hc_stem done tokens=%d\n", tokens);
+            std::fflush(stderr);
+        }
         // task-57 P2d: the hc mixers take a [hidden, T] matrix view, but a decode-batch caller hands
         // a [hidden, width, batch] frame (the decode-batch entry point requires that shape). They
         // are the same bytes in the same order for a contiguous frame - and only batch == 1 makes
@@ -1576,6 +1590,12 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
 
 void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& proposal_tokens,
                                   ops::SamplingMask mask) {
+    static const bool spec_trace = std::getenv("NINFER_SPEC_TRACE") != nullptr;
+    if (spec_trace) {
+        std::fprintf(stderr, "[spec-mtp] proposal_argmax enter T=%lld maskword=%d\n",
+                     static_cast<long long>(hidden.ne[1]), mask.words != nullptr ? 1 : 0);
+        std::fflush(stderr);
+    }
     auto proposal_scope = work_.scope();
     const int T         = hidden.ne[1];
     require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), T},
@@ -1617,8 +1637,10 @@ void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& 
         return;
     }
     if (proposal_head_ != nullptr) {
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] proposal head path\n"); std::fflush(stderr); }
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, T});
         project(hidden, *proposal_head_, proposal_logits, work_, ctx_.stream);
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] proposal project done\n"); std::fflush(stderr); }
         ops::argmax(proposal_logits, proposal_tokens,
                     proposal_head_ids_
                         ? proposal_head_n_
@@ -1629,10 +1651,13 @@ void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& 
                                           ctx_.stream);
         }
     } else {
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] proposal output_head path\n"); std::fflush(stderr); }
         Tensor output_logits = matrix_window(logits, T);
         project(hidden, mtp_->output_head, output_logits, work_, ctx_.stream);
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] proposal project done\n"); std::fflush(stderr); }
         ops::argmax(output_logits, proposal_tokens,
                     dimension(parameters_.model.resources().public_token_count), ctx_.stream);
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] proposal argmax done\n"); std::fflush(stderr); }
     }
 }
 

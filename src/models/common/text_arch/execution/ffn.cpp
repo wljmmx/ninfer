@@ -1576,7 +1576,13 @@ public:
 
     void finish(const Ticket& ticket, const void* gpu_term, void* residual, int count,
                 cudaStream_t stream) {
+        const bool spec_trace = std::getenv("NINFER_SPEC_TRACE") != nullptr;
+        if (spec_trace) {
+            std::fprintf(stderr, "[spec-mtp] finish enter gen=%u slot=%u\n", ticket.gen, ticket.slot);
+            std::fflush(stderr);
+        }
         throw_if_failed();
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] finish after throw_if_failed\n"); std::fflush(stderr); }
         const auto wait_begin = std::chrono::steady_clock::now();
         const CUresult wait   = cuStreamWaitValue32(reinterpret_cast<CUstream>(stream),
                                                   ticket.out_flag_dev,
@@ -1586,12 +1592,14 @@ public:
             throw std::runtime_error("cpu doorbell: the result gate wait was refused (" +
                                      std::to_string(static_cast<int>(wait)) + ")");
         }
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] finish after wait\n"); std::fflush(stderr); }
         const double gate_us = std::chrono::duration<double, std::micro>(
                                    std::chrono::steady_clock::now() - wait_begin)
                                    .count();
         const auto merge_begin = std::chrono::steady_clock::now();
         ops::moe_merge_host_term(reinterpret_cast<const void*>(ticket.out_dev), gpu_term, residual,
                                  count, stream);
+        if (spec_trace) { std::fprintf(stderr, "[spec-mtp] finish after merge\n"); std::fflush(stderr); }
         const double merge_us = std::chrono::duration<double, std::micro>(
                                     std::chrono::steady_clock::now() - merge_begin)
                                     .count();
@@ -3161,6 +3169,16 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const bool force_resident = resident_switch != nullptr && resident_switch[0] != '0';
     const bool resident = force_resident || !streaming || moe.stream->fully_resident() ||
                           moe.stream->host_leg_decode(columns);
+    if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block() && columns <= 8) {
+        std::fprintf(stderr,
+                     "[spec-mtp] split draft-block enter columns=%d bank=%u resident=%d host_leg=%d "
+                     "fully=%d spec_graph=%d\n",
+                     columns, moe.stream ? moe.stream->bank_index() : 0U, resident ? 1 : 0,
+                     moe.stream && moe.stream->host_leg_decode(columns) ? 1 : 0,
+                     moe.stream && moe.stream->fully_resident() ? 1 : 0,
+                     spec_verify_graph() ? 1 : 0);
+        std::fflush(stderr);
+    }
     if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr && columns <= 8) {
         static std::atomic<int> entry_logs{0};
         if (entry_logs.fetch_add(1) < 16) {
@@ -3958,7 +3976,19 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                    ops::MoeEpilogue::Write, seg_a, arena, execution);
             }
             ninfer::detail::SpanClock clk_ensure("ensure");
-            if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                std::fprintf(stderr,
+                             "[spec-mtp] draft-block ensure before tokens=%d top_k=%d ids0=%d\n",
+                             columns, top_k, fetch.ids.empty() ? -1 : fetch.ids[0]);
+                std::fflush(stderr);
+            }
+            const bool ensure_ok = moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data());
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                std::fprintf(stderr, "[spec-mtp] draft-block ensure after ok=%d\n",
+                             ensure_ok ? 1 : 0);
+                std::fflush(stderr);
+            }
+            if (!ensure_ok) {
                 throw std::runtime_error(moe.split->parameter +
                                          ": the expert pool refused this layer's placement "
                                          "(gate/up/down form)");
@@ -3967,9 +3997,17 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             if (graph_doorbell_on && columns == 1 && std::getenv("NINFER_POOL_ADMIT") != nullptr) {
                 // Eager ensure_split() has just rebuilt the host admission set: seed the device
                 // admission state from it (also the only seed after prefill/rearm eager steps).
+                if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                    std::fprintf(stderr, "[spec-mtp] draft-block admit_seed begin\n");
+                    std::fflush(stderr);
+                }
                 (void)CpuDoorbellRuntime::instance().admit_seed(
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
                     *moe.stream);
+                if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                    std::fprintf(stderr, "[spec-mtp] draft-block admit_seed done\n");
+                    std::fflush(stderr);
+                }
             }
             if (std::getenv("NINFER_MASK_COUNT") != nullptr && columns == 1) {
                 int ones = 0;
@@ -4041,6 +4079,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 const double fraction = static_cast<double>(missing) /
                                         static_cast<double>(fetch.ids.size());
                 miss_fraction += (fraction - miss_fraction) / 8.0;
+            }
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                std::fprintf(stderr, "[spec-mtp] draft-block missing=%llu values=%zu\n",
+                             static_cast<unsigned long long>(missing), fetch.ids.size());
+                std::fflush(stderr);
             }
             // NINFER_PREFILL_CPU_SHARE: the load-balancing mask, decided from the routes the host
             // already holds. The Genuine miss count above is the pool's; the share below is a
@@ -4217,6 +4260,12 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 // kernels rather than below them.
                 bool doorbell = cpu_doorbell_on && host_term_device != nullptr && streaming &&
                                 moe.stream->host() != nullptr;
+                if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                    std::fprintf(stderr, "[spec-mtp] draft-block doorbell=%d host_term=%d host=%d\n",
+                                 doorbell ? 1 : 0, host_term_device != nullptr ? 1 : 0,
+                                 moe.stream->host() != nullptr ? 1 : 0);
+                    std::fflush(stderr);
+                }
                 if (doorbell) {
                     // The prototype is non-graph: a stream memory wait cannot be captured, so a
                     // captured stream falls back to the synchronous read-back / CPU half.
@@ -4239,6 +4288,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     doorbell_ticket = CpuDoorbellRuntime::instance().begin(
                         hidden, residual, routes, routed, moe.stream->host(), banks, addressable,
                         stream);
+                    if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                        std::fprintf(stderr, "[spec-mtp] draft-block doorbell begin done\n");
+                        std::fflush(stderr);
+                    }
                 } else if (fetch.ids_only) {
                     fetch_host_routed_rest(fetch, hidden, residual, routes, stream,
                                            pack_read_back ? pack_span.data : nullptr);
@@ -4270,6 +4323,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                        ops::ExpertSubset{ops::ExpertSubsetKind::None, {}},
                                        ops::MoeEpilogue::Write, mixed_f32, arena, execution);
                 }
+                if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                    std::fprintf(stderr, "[spec-mtp] draft-block masked device done\n");
+                    std::fflush(stderr);
+                }
                 Tensor host_mask(addressable.data(), Device::cpu(), DType::I32,
                                  {static_cast<std::int32_t>(addressable.size())});
                 ffn_t_dev = std::chrono::steady_clock::now();
@@ -4280,6 +4337,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     CpuDoorbellRuntime::instance().finish(
                         doorbell_ticket, mixed_f32.data, residual.data,
                         static_cast<int>(mixed_f32.ne[0]) * columns, stream);
+                    if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                        std::fprintf(stderr, "[spec-mtp] draft-block doorbell finish done\n");
+                        std::fflush(stderr);
+                    }
                 } else {
                     // NINFER_PREFILL_CPU_SHARE_EQ (diagnostic, default off, one layer per process):
                     // after the share's own layer arithmetic has been queued, run the Device kernels

@@ -771,3 +771,25 @@ The rest of the proposal block (after step 1) is submitted before the async erro
   left the streams in a different state). Next: trace inside mtp_forward_core (draft block layers
   120-122 / attention / PLE) for the AR step, and diff the state after capture.
 Gates on the P2s build (`gates_p2s.json`): 24-id + PPL pass; trace code reverted, only the cuda_check fflush kept.
+
+## P2t: AR-step crash chain — after capture the draft-block ensure leaves missing=3/8 -> CPU doorbell path -> merge kernel crash
+
+Env-gated (`NINFER_SPEC_TRACE`) traces kept in text.cpp (mtp_hc_tail sub-steps, proposal_argmax) and ffn.cpp
+(split draft-block enter, ensure before/after, admit_seed, missing count, doorbell branch, finish steps).
+
+MTP k3 C1 graph, AR step 1 (draft block banks 120-122, columns=1, top_k=8):
+- hc stem -> projection -> attention -> attn mix -> ffn ... (all completed in async mode; blocking shows
+  the abort is inside this ffn) -> `split draft-block enter columns=1 bank=120 resident=0 host_leg=0
+  fully=0 spec_graph=0` -> `draft-block ensure before ids0=180` -> `ensure after ok=1` ->
+  `admit_seed begin/done` -> **`draft-block missing=3 values=8`**.
+- missing>0 path: `doorbell=1 host_term=1 host=1` -> `doorbell begin done` -> `masked device done` ->
+  `finish enter gen=1 slot=0` -> `after throw_if_failed` -> `after wait` -> **crash inside
+  ops::moe_merge_host_term** (never reaches `after merge`).
+- Eager run (no graph env), same AR step: **`draft-block missing=0 values=8`** (302 entries, all 0) ->
+  never takes the doorbell path. So the graph-capture state change (capture's device seat/admit calls
+  for the draft-block streams) leaves the draft banks' seats unable to cover 3 of the 8 AR routes in
+  the eager ensure; the CPU doorbell path then ends in the merge kernel crash.
+- Next: (1) why the post-capture eager ensure of banks 120-122 leaves missing=3 (static_set_/seats
+  after capture's spec_verify_device_prepare + admit_seed; probably restore the draft-block seat state
+  after capture or reseed from host), (2) why the doorbell `finish` merge crashes on that path.
+Gates on the P2t build (`gates_p2t.json`): 24-id + PPL pass. Traces are env-gated (NINFER_SPEC_TRACE) and default-silent.
