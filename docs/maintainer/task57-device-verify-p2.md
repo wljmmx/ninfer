@@ -1632,3 +1632,20 @@ draft0,
   at prefill start (drain was a no-op). The run still drifted: 4059 `a25ca373`, ctok 256.
 - => explicit drain of seat-upload generations before prefill changes nothing; S1 (late mirror
   application) not confirmed. (Service active per 29600 poolupload-t lines; busy 0 at publish.)
+
+## P2bb: split FFN stages — pre-state zero & equal; routed-expert product differs (final differs); shared stage not implicated
+
+- Patch `probe_split_ffn_stages.patch` (env NINFER_SPLIT_FFN_PROBE; layer 0 bank 0, columns>=1000):
+  hash `residual` in split_moe_ffn at entry (pre), just before the shared-expert section (routed =
+  routed device GEMM + CPU half accumulated, residual still zero-based), and just before
+  predict_next/after shared (final).
+- `t70_ffnp1_c4_graph` (order 4059,4034,4089,4076; **drift 4034 `258aba40`, ctok 148**) vs
+  `t70_ffnp2_c4_eager`:
+  - pre equal for every chunk and equal to the FNV of zeros (out buffer zeroed before the FFN in
+    both graph and eager -> no stale output/accumulation residue).
+  - the other 4 chunks (4096,4052,4082,4069): pre/routed/final all equal.
+  - drifting 4027 chunk: pre equal; **routed differs** (G `0d459a1cd54d959e` vs E
+    `cbaa4eb0a5f09f4e`); final differs (G `3acfa5c475c7530e` vs E `200764356e95fbcd`).
+  => the wrong value appears in the routed-expert product (device routed GEMM + CPU half) before the
+  shared expert adds anything; the shared stage is not implicated; out-buffer pre-state is zero in
+  both.
