@@ -359,3 +359,26 @@ To collect next:
 - Official model card: [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 - Reference fork: [iamwavecut/ninfer-all @ aa433d3c](https://github.com/iamwavecut/ninfer-all/tree/aa433d3c4a23ddfbb15c5a85f247ef6a00f50c54), `docs/deepseek-v41.md`, Apache-2.0 `LICENSE`
 - Local evidence: `H:\TeleAgentWorks\.temp\task74\` (`download*.json`, `*.rco-allocation.txt`, `release-v0.2.*.json`, `modelscope-files.json`); local fork snapshot `H:\TeleAgentWorks\.temp\task74\infer-all`; local Strata official checkout `H:\TeleAgentWorks\.temp\strata-official`.
+
+## Appendix: ModelScope SHA-256 for the downloaded files
+
+Shard names are `DeepSeek-V4.1-Flash-1214-GSQ-RCO-<ID>-0000k-of-00005.gguf` (model repo prefix)
+and the companions are listed above. SHA-256 values are from the ModelScope file API on
+2026-12-23 and are checked by the downloader. The manifests under `.temp/task74/` are authoritative
+for exact names.
+
+| File / shard | Bytes | SHA-256 |
+|---|---:|---|
+| Engram-IQ4_NL | 110,595,290,720 | `ddac0174e07f396ddf1933e651b6e595681cadee1bb8719179ccae79fd3c214a` |
+| DSpark-MXFP4 | 8,506,280,032 | `f8ce47f0f921eadd18993bfbbefb90d8382b47fc18e2379a487473035adb9bdd` |
+| mmproj-Q8_0 | 518,043,616 | `56150486a6f469ffc780d11fe75a2f6b506e632889c1b46176823ba7bcf3091d` |
+| IQ1_S 00001 | 5,779,749 | `ff517301221edbf118db71da53ac416d99e2b0de1222eab9d75d633e1b44e3f2` |
+| IQ1_S 00002 | 20,674,880,256 | `57b587cdfea6fcb396cd8935a9accc7d696a062d7cf8c90e1861d28b364a806e` |
+| IQ1_S 00003 | 19,119,145,088 | `5579211f9f7efe8cbdeac62a7ddf322b614a2600f0dffb8a740be216036e30fe` |
+| IQ1_S 00004 | 39,443,632,000 | `888a290b3c3462187c3bd5ea44bc19c90c54f9e8decd8ebe8dad27ce1ec2e564` |
+| IQ1_S 00005 | 24,596,993,728 | `d7b32ac2e780d6fe4ccd9785c41d380df6c7b003d7d737f4f72c301152a15db8` |
+| IQ2_XXS 00001 | 5,779,751 | `821a0a6fed78fd0e20cddb78a2fca1b48279dc68041f0d7d15b6b25dad69cbbf` |
+| IQ2_XXS 00002 | 39,822,993,184 | `735a420392c1d334efeeb51d6e419aae7ddd8ed72489c8d2f9f35293933db723` |
+| IQ2_XXS 00003 | 39,185,697,280 | `d1e2283185acfb61d0829f524f5397dbbdbdffaadd0491705c7b8415847099d7` |
+| IQ2_XXS 00004 | 38,856,356,416 | `440ee858b909d66a2e1cb09a39dbda60901ad2a25ce2d919e777ff4249988735` |
+| IQ2_XXS 00005 | 20,934,862,400 | `d94ab5ae0c9d0ec6807d1c47b485c1afd6af512b7202835c7ac459b63b4f4f5d` |
