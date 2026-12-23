@@ -443,3 +443,24 @@ union of that step's route ids:
   `.temp/task54/t57_p2c_*`, guards `.temp/task57/guard_p2d_*.json`.
 - Gates on the P2d build (`ninfer.exe` + rebuilt `ninfer-perplexity.exe`, clean env): 24-id + PPL pass
   (`gates_p2d.json`).
+
+## P2e note: what the worst-case coverage guard actually blocked
+
+- The measured runtime (eager k12 C4 / k6 C4 traces) only ever issued verify steps with `tokens =
+  draft_window+1` (13 columns for k12, 7 for k6) — i.e. **batch 1** rounds. No 26/39/52-column
+  (batch 2/3/4) verify ran in the harness, so the guard's refusals for those widths blocked only
+  profiles the measured workload never selects. The batch-1 profile (13 columns → 104 values ≤ 164)
+  is accepted by the guard and is what the measured "k12 C4 graph" arm uses (20.34 s wall vs eager
+  17.96 s / no-spec 15.66 s: the graph is used only for the quick batch-1 rounds, and a batch-1
+  graph round is 71.7 vs eager 78.8 tok/s — consistent).
+- Actual per-bank union (from the same runs' `[ensure-layer] distinct`): k12 tokens=13 n=13320
+  max 82 (p95 56, p99 65, mean 40, values=104); k6 tokens=7 n=12120 max 53 (p95 39, p99 45, mean
+  28.7). So capacity 164 has headroom for every observed verify union; the worst-case 208/256 was
+  never exercised.
+- Guard redesign is **not landed**: allowing the actual-union path needs a runtime proof that no
+  routed id is dropped. The admit kernel can compute a per-round "routed but not chosen" count and
+  write it to a mapped word, but a graph round has already mutated KV/state by the time the round
+  boundary can read it; a safe fallback needs the whole-round snapshot/restore + eager replay (the
+  O1 path has this only for single-lane non-graph-doorbell steps). Until that exists the worst-case
+  guard stays; removing it would turn an overflow into silently missing routes (the masked
+  `routed_swiglu` skips mask-0 experts without a host fallback).
