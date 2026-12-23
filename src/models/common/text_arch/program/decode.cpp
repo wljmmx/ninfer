@@ -1673,7 +1673,26 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // concurrent admission still drifts (C2/C4): its prefill tail is addressable again but
             // its MTP draft proposals differ from eager, so the graph stays behind the explicit
             // research env only (NINFER_SPEC_GRAPH + doorbell/pool service); the default is eager.
-            if (speculative_round_graphs.covers(batch, maximum_frontier) &&
+            // task-70 containment gate: the captured MTP round is experimentally exact only for
+            // single-request admission (max_concurrency == 1). With a larger admission window a
+            // later request can drift (C2/C4, both the prefill-draft and the decode-Draft
+            // flavours). When more than one request may be admitted, never take the graph round:
+            // the eager body is exact. (The default is eager anyway; this only removes the
+            // env-enabled research path's multi-request exposure.)
+            const bool single_request_only = max_concurrency == 1;
+            if (!single_request_only) {
+                static bool containment_told = false;
+                if (!containment_told) {
+                    containment_told = true;
+                    std::fprintf(stderr,
+                                 "[spec-graph] max_concurrency=%u > 1: MTP round graph disabled "
+                                 "for containment (single-request admission only); this round "
+                                 "runs eagerly\n",
+                                 max_concurrency);
+                    std::fflush(stderr);
+                }
+            }
+            if (single_request_only && speculative_round_graphs.covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
                 round         = &speculative_round_graphs.install(profile);
@@ -1689,7 +1708,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 }
                 envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
                                                            draft_window, capacity);
-            } else {
+            } else if (single_request_only) {
                 static bool told = false;
                 if (!told) {
                     told = true;

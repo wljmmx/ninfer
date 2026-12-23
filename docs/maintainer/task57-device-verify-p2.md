@@ -1275,3 +1275,30 @@ draft0,
   message. Evidence: C1 and sequential C1 seq2 exact at max_concurrency=1; C2 concurrent exact
   only with ABC envs; C4 concurrent drifted 7/7. Recommendation: apply the gate, keep default
   eager and graph env-only EXPERIMENTAL; only spend another GPU slot on X1 if still worthwhile.
+
+## P2am: containment gate applied and validated — the MTP graph round is taken only when max_concurrency == 1
+
+- Applied `.temp/task70/containment_graph_single_request.patch` (decode.cpp +21/-2): in
+  decode_mtp_batch, `single_request_only = max_concurrency == 1`; only then may a captured MTP
+  round be taken. Otherwise a one-time message
+  `[spec-graph] max_concurrency=N > 1: MTP round graph disabled for containment (single-request
+  admission only); this round runs eagerly` is printed and the round runs the eager body. Default
+  (no NINFER_SPEC_GRAPH env) was already eager; graph stays env-only EXPERIMENTAL; candidates
+  A/B/C remain env-gated default OFF; D is reverted.
+- Validation (graph env = NINFER_SPEC_GRAPH=1 NINFER_CPU_DOORBELL=1 NINFER_CPU_DOORBELL_GRAPH=1
+  NINFER_POOL_ADMIT=1 NINFER_POOL_SEAT=1 NINFER_POOL_UPLOAD=1):
+  - C1 single graph `t70_c1_containment`: p4034 `f3b6713c` 158/290 exact; EXPERIMENTAL warning
+    present, no containment message -> graph round used.
+  - C1 seq2 graph `t70_c1seq2_containment_r2`: `f3b6713c` 158/290 + `efd884a1` 145/328 exact.
+    (First attempt `t70_c1seq2_containment` died with the pre-existing flaky
+    `cudaErrorLaunchFailure: unspecified launch failure` at a pivot; rerun passed. Same flake hit
+    `t70_c4_containment` first attempt; rerun passed.)
+  - C2 concurrent graph `t70_c2_containment`: `f3b6713c` + `efd884a1` exact; containment message
+    present, no EXPERIMENTAL warning -> eager fallback.
+  - C4 concurrent graph `t70_c4_containment_r2`: all four eager hashes exact (`f3b6713c`,
+    `efd884a1`, `847685d7`, `45837cb9`; 84/189, 145/328, 158/290, 97/204); containment message
+    present. C4 graph + A+B+C env `t70_c4_containment_abc`: same four exact hashes.
+  - Default no-env C2 `t70_eager_c2_containment`: exact `f3b6713c` + `efd884a1`.
+  - Gates `t70_containment`: 24-id exact; PPL 0.161607/1.175399 (1441 scored) pass.
+- Conclusion: C2/C4 concurrent with graph env now run the eager round and are exact; graph still
+  exact for single-request admission (C1, C1 seq2). Graph stays env-only EXPERIMENTAL.
