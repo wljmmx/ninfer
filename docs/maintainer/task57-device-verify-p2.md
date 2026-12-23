@@ -750,3 +750,24 @@ Temporary traces (reverted after the runs; all gated experiments kept in the log
   state/admit seed) at the mid-prefill pivot. Next: trace inside the prefill tail
   (`mtp_bridge_and_propose` / sample path after the chunk) to find the exact statement, and
   compare the eagre-vs-graph state at the pivot (1632 vs 1357 uploads).
+
+## P2s: MTP crash localized to the 2nd prefill chunk's MTP AR step (mtp_forward_ar_step) after the pivot
+
+Env-gated (`NINFER_SPEC_TRACE`) trace in text.cpp prefill/tail + prefill.cpp, MTP k3 C1 graph:
+- chunk 1 (22 tokens): `prefill_text_chunk returned processed=22 final=0`, `prefill_impl after final sync`.
+- chunk 2 (len=1): `[pivot] ... uploads=1624` -> `[layer-graph] enabled=1` ->
+  `mtp_prefill_chunk begin extent=2 len=1` -> `mtp_prefill_chunk done` -> `ar step 1 begin`
+  -> (normal) `ar step 1 done` -> `mtp proposal block done` -> `chunk post-mtp` ->
+  `prefill_impl before final sync t0=1` -> **crash before `after final sync`**.
+- With `CUDA_LAUNCH_BLOCKING=1`: trace stops at `ar step 1 begin` (aborts inside the AR step).
+=> the failing statement is inside the MTP AR step (`TextContext::mtp_forward_ar_step` ->
+`mtp_forward_core`) of the last-token chunk, after the mid-prefill pivot changed the seat state.
+The rest of the proposal block (after step 1) is submitted before the async error surfaces, so the
+"after sync" crash is just the sync reporting the AR step's device error.
+- Also: `cuda_check` now flushes stderr before abort (no CUDA_CHECK line had been visible from the
+  abort path); rebuilt and it still shows no message at the AR step with blocking -> the abort is
+  not from cuda_check (likely std::terminate/abort from an exception or assert).
+- State difference at the pivot (eager vs graph): uploads 1357 vs 1624 (capture's device seat calls
+  left the streams in a different state). Next: trace inside mtp_forward_core (draft block layers
+  120-122 / attention / PLE) for the AR step, and diff the state after capture.
+Gates on the P2s build (`gates_p2s.json`): 24-id + PPL pass; trace code reverted, only the cuda_check fflush kept.
