@@ -1712,3 +1712,22 @@ draft0,
   blen=0) - validate_slot_bytes covers bytes.
 - Caveat: this run's drift prompt is 4059 (chunk 4052), while the P2be e233 token-diff was for
   prompt 4034 chunk 4027 in an earlier run; but e233's slot bytes validate everywhere anyway.
+
+## P2bg: same-run diff->routes cross-check — this run's bad expert is 243 (817 tokens); single expert again (not fixed to 233)
+
+- Probe `probe_rundump.patch` (env NINFER_RUN_DUMP=<prefix>): one build/run writes route ids/.coef and
+  prints per-expert slot/offset/host-flag/host-slot for all 3 roles after layer-0 ensure for each big
+  chunk, plus the routed product (residual before shared) .routed.bin.
+- Same graph run `t70_rund1_c4_graph` drifted on 4034 `c5443cb3` and 4089 `bb3e4797` (4059, 4076 exact).
+  vs `t70_rund2_c4_eager` (all exact).
+  - routed product diff: only chunk 4027 (prompt 4034): diffbits 1651578; diff tokens **817**.
+  - chunk 4082 (prompt 4089) routed product is bitwise equal although 4089 drifted -> that drift is
+    later-stage, not layer-0 FFN.
+  - routes.ids equal graph vs eager; experts whose token set == diff set: **[243] only**
+    (expert 243 is routed by exactly those 817 tokens, avg weight ~0.11-0.16, positions mostly 1..6).
+  - e243 slots in the drifting chunk differ graph vs eager: gate 7177 vs 6795 (off 5703860224 vs
+    5453512704), up 6795 vs 6993, down 435 = 435; hflag=0 both; host-slot snapshot differs.
+- Across runs: e233 = 10 tokens (rare), e243 = 817 tokens (common) — the bad expert is not fixed;
+  in each drifting run exactly one expert's token set equals the differing token set.
+- Next: validate_slot_bytes for the found expert in the same run (probe used only slot/flags here),
+  and per-route contrib/gate/up isolation for e243.
