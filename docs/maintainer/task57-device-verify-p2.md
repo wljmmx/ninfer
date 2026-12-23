@@ -1493,3 +1493,29 @@ draft0,
 - Next: probe inside layer0's FFN for the big chunk: route ids / expert placement table / host slot
   addresses during that FFN (bank 0,1,2), and compare the FFN product against a recomputation or
   eager; correlate with host-fill/ahead state at that moment.
+
+## P2au: layer0 FFN internals probe + task83-H1 discriminators — routes identical; big chunk has host=0 and addr=values; alias0 / async0 still drift on C4
+
+- Probe `probe_l0ffn.patch` (temp; env NINFER_L0_FFN_PROBE, bank 0, columns>=1000), taken just after the
+  router: hash ids / coefficients / shared_coeff; split set/mask hash; per-expert slot map hash +
+  host-slot snapshot hash for all 3 roles; host_routes/cpu_routes; fill_ahead/fill_pending.
+  - `t70_l0f2_c4_graph` (order 4059,4089,4034,4076; drift 4089 `7c340a2a`) vs `t70_l0f3_c4_eager`:
+    **ids/coef/shared hashes are EQUAL for every prompt incl. the drifting one** -> router output
+    identical. mask hash equal; set hash / slot-map hashes / host-snapshot hashes differ (pool
+    seating churn, same semantics: mask equal). Drifting 4082 chunk: host_routes=3 both,
+    cpu_routes=0, fill_ahead=0, fill_pending=0 at this point.
+- Task83 H1 discriminators (C4 graph ABC + escape):
+  - `t70_h1_splitlayer_graph` (NINFER_SPLIT_LAYER_TRACE=1; drift 4034 `53df7bf9`, 160/283) vs eager
+    reference: for the big chunks (4027/4082/4069) **host=0 everywhere and addr==values everywhere**
+    (no addressability loss, no host placement used); only distinct/seats counters differ slightly
+    (seat churn; e.g. 4027 bank6 distinct 197 G vs 196 E; 4082 bank3 seats 183/191/183 G vs
+    183/183/183 E). tokens=4052, 4096, 486 identical.
+  - `t70_h1_alias0_graph` (NINFER_PREFILL_HOST_ALIAS=0): still drifts (4034 `601a8ec0`, 150/311).
+  - `t70_h1_async0_graph` (NINFER_HOST_FILL_ASYNC=0): still drifts on C4 (4034 `0b9d459e`, 155/298);
+    earlier it fixed C2 only.
+  => H1 (host-placement published before this layer's async fill) does not explain the big-chunk
+  FFN corruption: the big chunk runs entirely on the device pool (host=0), all routes addressed
+  (addr=values), and alias0/async0 do not fix C4.
+- Next: the device-pool FFN compute itself: seat maps differ graph vs eager (seats counters above),
+  check the device expert weights/upload/seat mapping for the big chunk (e.g. whether the wrong
+  product corresponds to stale device expert bytes), or recompute the FFN product on device.
