@@ -300,3 +300,76 @@ whole-bank q8_g32 allocation size; do not use it to set the reservation.
 6. **Failure path:** env-on against a non-Q8_0 MTP artifact (or synthetic unsupported geometry)
    returns the explicit `ArtifactError`; no partial Host-bound model is constructed. Do not
    weaken the capacity guard to make a too-small reservation pass.
+
+## 9. Build/GPU result (2026-12-23): functional, accounting confirmed, exactness gate FAILED
+
+The env path was built from the working tree with a Visual Studio developer environment (the
+plain shell has no `INCLUDE`; this is the known toolchain issue, not a task-72 compile error).
+The unit test passed:
+
+```
+q8_0 -> q8_g32: codes, scales and padding match the block-layout oracle
+```
+
+Binaries (same-build snapshot): `ninfer-serve.exe` sha256 `d34502b6...`, `ninfer.exe`
+`f19b9172...`, `ninfer-perplexity.exe` `927daeb3...`. Artifact:
+`R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer`.
+
+### Startup/accounting
+
+Both env-on C1 runs printed:
+
+```
+[mtp] NINFER_MTP_RESIDENT_EXPERTS: reserved 855638016 bytes (816.0 MiB) ... 3 Q8_0 bank(s)
+[mtp] promoted 3 retained Q8_0 expert bank(s) to resident q8_g32 (855638016 bytes, 816.0 MiB)
+```
+
+So the 816 MiB reservation, transcode and promotion are confirmed. The shared stream/pool
+changed as expected: env-off had 123 banks / 41 runtime banks / `pool=14677 MiB` / `gpu=21958`
+seats; env-on had 120 banks / 40 runtime banks / `pool=14800 MiB` / `gpu=19680` seats. After the
+text pivot, env-off was 21640 device + 9080 host text seats; env-on was 19680 device + 11040 host.
+The private path therefore removed the three MTP banks but **also changed the planner's text
+seat geometry, reducing text device seats by 1960**. That is a potential text regression in
+capacity terms even though the default remains off; it must be addressed before adoption.
+
+### Correctness (gates)
+
+Both env-off and env-on passed the existing 24-id and PPL gates with the golden ids and
+`0.161607 / 1.175399` (env-on label `t72_on`; logs `gate24_t72_on.log`, `gateppl_t72_on.log`).
+
+**C1 (13500 chars, 256 new, near geometry)**
+
+| arm | wall s | TTFT s | decode tok/s | content sha16 | MTP accepted |
+|---|---:|---:|---:|---|---|
+| env-off | 9.12 | 3.096 | 42.6 | `f3b6713c263e4b9e` | 158/290 |
+| env-on | 6.97–7.34 | 1.45–1.52 | 44.1–46.5 | `f3b6713c263e4b9e` | 158/288 |
+
+Content hash matches; accepted count matches but total draft count differs (288 vs 290).
+Throughput is preliminary only: the exactness gate as specified includes acceptance.
+
+**C4 (four concurrent requests)**
+
+| arm | wall s | content hashes in request order | completion tokens | free_after MiB |
+|---|---:|---|---|---:|
+| env-off | 31.88 | `f3b6713c...`, `efd884a1...`, `847685d7...`, `45837cb9...` | 256,256,165,147 | 2086.0 |
+| env-on run 1 | 25.60 | `f3b6713c...`, `951e22bb...`, `847685d7...`, `c3c52131...` | 256,256,165,256 | 1389.7 |
+| env-on run 2 | 25.26 | same as env-on run 1 | same | 1387.0 |
+
+Env-on is deterministic, but **two of four content hashes differ** from the same-build env-off
+arm and one request runs to a different completion length. This fails the exact-hash/acceptance
+gate. Do not enable the env by default and do not claim a speed win from this run: generated
+tokens differ, so wall time is not an apples-to-apples throughput comparison.
+
+### Root-cause direction
+
+The artifact is Q8_0; the transcode preserves every code and scale, but the q8_q8 `routed_swiglu`
+policy computes the dot products/accumulation in a different kernel order than the original
+GGML Q8_0 policy. The C1 same-output/slightly-different-draft-attempt-count and deterministic
+C4 divergence are consistent with a numerical kernel-order difference, not an encoder error.
+Next CPU/build work should isolate this with MTP column logits and evaluate either (a) a
+resident GGML-Q8_0 path that preserves the original policy, or (b) a bit-exact q8_q8 variant.
+Also pin or account for the text device-seat geometry so enabling this cannot reduce text
+capacity.
+
+Evidence: `.temp/task72/t72_summary.json`, `.temp/task54/t72_env_{off,on}_*`,
+`gates_t72_{off,on}.json`. No default/release/`R:` change.
