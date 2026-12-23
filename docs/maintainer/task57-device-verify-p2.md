@@ -870,3 +870,24 @@ Gates on the P2v build (`gates_p2v.json`): 24-id + PPL pass. Eager MTP C4 repeat
   restore text streams like P2u (clear set + rebuild from seat plan via pivot_install/pivot_reset);
   (c) check the seat-upload done word generation across requests.
 - No code change this turn (only this note; git tree clean at 1f2fde41b).
+
+## P2y: text-stream static_set_ churns in graph rounds; boundary re-pivot does NOT fix request 2
+
+- Probe (NINFER_SPEC_TRACE, top of decode_mtp_batch): text layer 0 and draft stream static set
+  hash / mask / capacity / resident per round. C2 graph vs eager:
+  - eager: text0 static_set_ = constant 327c341717b0ef08 for all 209 rounds (set=191, cap=191);
+    draft = constant c29efb49d4201212 (set=106).
+  - graph: text0 hash changes almost every round (190 distinct over 203 rounds) — each
+    spec_verify_device_prepare's resync_split_set_from_seats() copies the device-churned seats into
+    static_set_; draft block stays constant.
+  - At the first decode round of each request text0 is already back to 327c (the boundary looks
+    like eager) — both requests.
+- Tried the boundary restore: call `execution::repivot_experts_for_decode(device.stream)` in the
+  `o1_take_prefill_rearm()` block (first decode round after prefill, graph only): 8 pivot lines
+  (uploads 14451/13676 ~700 ms + zero-upload re-installs). Result: request 2 still 111c0549
+  (155/298) vs eager efd884a1 (145/328) — **re-pivot after prefill does not fix it** (reverted the
+  call; probe kept).
+- Implication: the divergence is already set before that boundary — i.e. during request 2's
+  **prefill**, which runs on the churned seat state left by request 1's graph rounds. Next: move
+  the restore to before the prefill (request start), or dump state at prefill start and see which
+  ensure path (seat_window) differs; also compare seat slot tables (not just sets).

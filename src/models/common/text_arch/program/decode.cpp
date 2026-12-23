@@ -1796,6 +1796,47 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         // boundary. Every id it needs is already in this round's Host ingress (anchors, drafts,
         // extents), so stage the window here, outside the launch; the body's target_verify and
         // target_accept then only read the staged window and queue the device commits.
+        if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
+            // task-57 P2y: cross-request state probe — the text layer 0 and draft-block stream
+            // static sets / capacities at the top of every (batch-1) round, graph and eager alike.
+            const auto state_of = [&](const char* tag, const void* moe_ptr) {
+                const auto* moe = static_cast<const execution::RoutedMoeParameters*>(moe_ptr);
+                if (moe == nullptr || moe->stream == nullptr || !moe->stream->split_banks()) { return; }
+                auto* s = moe->stream.get();
+                const auto set = s->split_set_host(execution::ExpertMatrixRole::Gate);
+                std::uint64_t h = 1469598103934665603ULL;
+                for (const auto e : set) { h ^= e; h *= 1099511628211ULL; }
+                std::uint64_t mh = 1469598103934665603ULL;
+                std::size_t ones = 0;
+                for (const auto m : s->split_mask_host(execution::ExpertMatrixRole::Gate)) {
+                    if (m != 0) { ++ones; }
+                    mh ^= static_cast<std::uint32_t>(m);
+                    mh *= 1099511628211ULL;
+                }
+                std::fprintf(stderr,
+                             "[spec-mtp] state frontier=%u graph=%d %s bank=%u set=%zu h=%016llx "
+                             "mask1=%zu mh=%016llx cap=%u resident=%u\n",
+                             maximum_frontier, round != nullptr ? 1 : 0, tag,
+                             s->split_bank(execution::ExpertMatrixRole::Gate), set.size(),
+                             static_cast<unsigned long long>(h), ones,
+                             static_cast<unsigned long long>(mh),
+                             s->split_resident_capacity(execution::ExpertMatrixRole::Gate),
+                             s->split_resident(execution::ExpertMatrixRole::Gate));
+                std::fflush(stderr);
+            };
+            for (const auto& layer : parameters.text.layers) {
+                if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn)) {
+                    state_of("text0", moe);
+                    break;
+                }
+            }
+            if (parameters.mtp.has_value()) {
+                if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(
+                        &parameters.mtp->ffn)) {
+                    state_of("mtp", moe);
+                }
+            }
+        }
         if (round != nullptr && execution::o1_take_prefill_rearm()) {
             // A prefill chunk reset the permanent partition; put it back before the round graph
             // reads its tables. ensure(nullptr, ..., 1) takes the host-leg branch and rebases.
