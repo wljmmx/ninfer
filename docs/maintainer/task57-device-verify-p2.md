@@ -1767,3 +1767,18 @@ draft0,
 - Next/fix candidate: invalidate ready whenever a slot's occupant changes on a seat move (seat
   generation / slot owner generation in ready), or validate-on-publish and re-upload on mismatch;
   remove the same-seat keep-ready shortcut in restore_seat_state / split_seat_host_upload_layer.
+
+## P2bj: churn-full-reupload hook makes C4 graph EXACT (all 4 goldens) but is very slow; real fix = generation-aware ready
+
+- Fix-candidate hook `NINFER_SEAT_CHURN_UPLOAD_ALL=1` in `split_seat_host_upload_layer`: when the seat
+  snapshot differs from `previous_slots`, invalidate_ready + key + upload ALL experts of the three
+  roles (not only the changed-seat set). Tested with `t70_churnall1_c4_graph` (C4 graph ABC + escape):
+  all four hashes exact: 4059 45837cb9, 4089 efd884a1, 4076 847685d7, 4034 f3b6713c.
+  -> the stale seat content (e233 down slot486 == e249 image, ready=1) is the drift cause and
+  invalidating ready + reuploading the whole set removes it.
+- Cost: wall 247 s (vs ~28 s), decode 3.7 tok/s -> unshippable as-is; needs a cheaper
+  generation-aware ready (slot-owner/seat generation tag) so only the experts whose slot occupant
+  changed between host observations are invalidated (the host snapshot compare misses a slot that
+  went A->B->A or was overwritten between observations).
+- Containment fallback (max_concurrency>1 eager round) remains in place.
+- Patch saved: `.temp/task70/probe_churn_upload_all.patch`.
