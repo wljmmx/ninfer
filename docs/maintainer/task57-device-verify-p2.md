@@ -1118,3 +1118,30 @@ draft0,
   eager change; the graph remains env-only EXPERIMENTAL. Next: C4-only drift (third request /
   whichever runs late with max_concurrency 4) with the same probe style (lane/state at admission, AR
   chain, host fill timing), plus test whether enabling A+B+C by default in the graph recipe is safe.
+
+## P2ag: C4 follow-up — same "next request after a graph request" boundary contamination, not a lane/state-slot issue; requests 3/4 are exact
+
+- C4 concurrent all-graph with A+B+C and the `NINFER_SPEC_STATE_PROBE` / SPEC_TRACE probes (run
+  `t70_x1_c4_ABC_probe`): all 4 accepted requests are bound sequentially to `lane=0`
+  (`initialize_prefill lane=0`), `state_src=state_dst=0`, `text_row=mtp_row=0` at every prefill and
+  every round-in; all 344 rounds batch=1 graph=1. So C4 is NOT a lane/state-slot/KV-row ownership
+  mismatch either. Request prefill order was 4089, 4034, 4059, 4076.
+- Drift was **only the 2nd-in-time request** (4034). Its first round-in is `anchor=2
+  drafts=13190,220,16` (= request 1/4089's values; eager 4034 = anchor 40, drafts 1144,264,498),
+  and its prefill AR chain is `13190@4034,220@4035,16@4036` in its own positions. Eager C4 chains
+  (run `t70_x2_c4_eager_probe`): 4059 `1144,310,3150`, 4089 `13190,220,17`, 4034 `1144,264,498`,
+  4076 `1459,248046,2`. Requests 3 and 4 (4059, 4076) in the graph run produced exactly their eager
+  chains and hashes -> they are exact; only the request immediately after the first graph request is
+  contaminated. (Earlier ABC C4 runs drifted on p4076 instead of p4034, i.e. whichever prompt was
+  second-in-time.)
+- So the remaining C4 "one of four" drift is the same one-shot boundary effect as C2, not a new
+  concurrency-4 mechanism; A+B+C reduces its frequency (C2 5/5, C4 1/4 of prompts per run) but
+  does not close it. The symptom is the whole *prefill finalize* of request 2 reading request 1's
+  outputs (anchor + draft chain = previous request's), i.e. stale io/token/drafts or state-image
+  handoff at the request boundary after graph decode.
+- Tried `NINFER_STATE_IMAGE_DEVICE_SLOTS=4` as a state-image probe: invalid (capture found no
+  covered profile → eager fallback + cudaErrorIllegalAddress crash); do not use this env here.
+- Next probes: hash/D2H `io.token`, `io.mtp->draft_tokens`, `ar_conditioning`, `prefill_hidden` at
+  request-1 end and request-2 prefill finalize (before/after the final `mtp_prefill_chunk`), and the
+  StateImageStore handle identity/epoch at bind + prefill for both requests; compare graph vs eager.
+  Until then the candidate code stays default-OFF env-gated; graph env-only EXPERIMENTAL; no R.
