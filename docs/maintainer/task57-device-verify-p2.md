@@ -153,3 +153,49 @@ hard limits that would silently truncate a verify round's routes or skip MTP's d
   C4 round (batch=4) falls back to eager by `covers()`. A C4 graph arm is therefore the eager
   body today (not measured as a graph arm).
 - MTP k3: not yet run after this stage (next).
+
+### Additional arms (same build/harness, 13500 chars / 256 new, near geometry)
+
+C1 (EC14900/slots49152/state1):
+| arm | decode tok/s | TTFT s | wall s | accepted | sha16 |
+|---|---|---|---|---|---|
+| A no-spec + normal CUDA graph (host-leg graph) | 73.9 | 1.410 | 4.90 | n/a | a8bbefed690109cf |
+| B DFlash2 k12 EAGER | 81.7 | 1.296 | 4.49 | 168/1002 (16.8%) | aeaae1a5e66a10e6 |
+| C DFlash2 k12 GRAPH | 66.5 | 1.297 | 5.21 | 168/1002 (16.8%) | aeaae1a5e66a10e6 |
+| D MTP k3 EAGER | 51.7 | 2.527 | 7.50 | 158/290 (54.5%) | f3b6713c263e4b9e |
+| E MTP k3 GRAPH | FAILED to become ready | | | | |
+
+C4 (4 concurrent prompts):
+| arm | wall s | per-request decode tok/s | TTFT s (requests) |
+|---|---|---|---|
+| A no-spec + graph | 14.61 | 74.3, 123.6, 109.2, 68.4 | 1.33, 10.84, 8.35, 6.03 |
+| B DFlash2 k12 EAGER | 17.41 | 73.3, 83.0, 81.6, 78.9 | 14.14, 6.24, 10.51, 1.46 |
+| C DFlash2 k12 GRAPH env | 20.58 | 65.5, 67.5, 59.4, 63.8 | 1.35, 6.62, 17.38, 11.81 |
+| D MTP k3 EAGER | 25.22 | 50.9, 71.5, 72.0, 46.4 | 2.58, 19.69, 15.38, 10.76 |
+| E MTP k3 GRAPH | FAILED to become ready | | |
+
+- C4 DFlash2 "GRAPH" is NOT a graph arm for the batch-4 rounds: `spec_verify_device_columns_covered`
+  refused batches 2..4 at capture ("batch=2 verify width=26 exceeds the device placement seat
+  capacity ... batch=4 verify width=52 ..."), only batch 1 (6 frontier profiles) was captured.
+  `covers()` therefore sends a 4-lane round to the eager body. The 20.58 s wall is the eager body
+  plus any 1-lane graph rounds in between (which are slower, see C1). Content hashes of the 4
+  prompts are identical to eager (aeaae1a5e66a10e6, 92e671caf29c8293, b05c439c86987ef7,
+  c06e80a560658feb) and acceptance per prompt is identical.
+- MTP k3 GRAPH C1: capture succeeded ("backend=mtp mode=round batch_profiles=1 profiles=8"),
+  warmup ran graph rounds; after the warmup the next post-prefill re-pivot occurred
+  ("[pivot] streams=40 pool=21640 host=9080 uploads=6221") and the following round died with
+  `CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorLaunchFailure: unspecified launch
+  failure` (device.cu:201). Reproduced in 3 runs (2 C1 short, 1 with upload trace: the last
+  service activity was the MTP draft-block mirrors idx 120-122, gen 9, mvalues=8, uploaded=8;
+  the crash follows the draft block's device-placement body). Not fixed.
+- MTP k3 GRAPH C4: capture/startup dies earlier with
+  `FATAL server failed during startup | hc_mix: invalid tensor shape or dtype` (before listening).
+  This looks like the batch>1 MTP warm/capture path, not the verify placement (MTP eager C4 works).
+- So E is not measured: no MTP graph numbers exist; MTP eager C1/C4 are the reference numbers.
+- Files: `H:\dshworkfiles\...` not used for results; all runs are in `.temp/task54/`
+  (`t57_p2_*.json/.err/.out`) with guard records in `.temp/task57/guard_p2_*.json`; summary in
+  `.temp/task57/p2_summary.json`. Runner for the no-spec arm (task54_run refuses --spec none with
+  --draft-tokens): `.temp/task57/task57_run_nospec.py` (copy of task54_run with the draft-token
+  flag conditional).
+- All runs used `bench_mutex.py` + `bench_guard.py --min-free-mb 6000 --start-min-free-mb 16000`.
+  No build ran concurrently with a GPU run.
