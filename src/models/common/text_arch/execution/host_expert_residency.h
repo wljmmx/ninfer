@@ -1062,6 +1062,20 @@ public:
         if (fill_failure_ != nullptr) { std::rethrow_exception(fill_failure_); }
     }
 
+    // task-70 candidate A (env NINFER_AHEAD_BARRIER): wait for every queued fill including the
+    // next-step `ahead` jobs that fill_barrier() deliberately ignores. A big prefill chunk's last
+    // layer submits fire-and-forget ahead fills for the next bank group (banks 120-122 = the MTP
+    // draft block in the MTP recipe); the following small chunk / decode steps do no async fill, so
+    // nothing would wait them. Called before a small (<= 8 column) ensure so no background fill can
+    // still be claiming host slots while that step publishes/reads its host tables.
+    void fill_barrier_all() {
+        std::unique_lock<std::mutex> guard(fill_mutex_);
+        fill_done_cv_.wait(guard, [this] { return fill_outstanding_ == 0; });
+        fill_order_.clear();
+        fill_ahead_order_.clear();
+        if (fill_failure_ != nullptr) { std::rethrow_exception(fill_failure_); }
+    }
+
     // Ledger 117: how many jobs of the next step are still being read (observation, and what the
     // step's own log line reports so "the leg never empties" is visible rather than assumed).
     [[nodiscard]] std::uint64_t fill_ahead_outstanding() const noexcept {
@@ -2182,6 +2196,23 @@ public:
             if (slot < device_held_.size()) { device_held_[slot] = 1; }
         }
     }
+    // task-70 candidate C (env NINFER_PUBLISH_FILL_WINDOW): publish_split_run snapshots the host
+    // slots and then holds the slots its Device table names; between those two calls a fill (the
+    // ahead-fill producer in particular) may re-claim a slot the table is about to name. This guard
+    // takes the same fill window ensure()/fill_ahead() take, so no fill can run across
+    // snapshot..hold. The caller releases it right after hold_slots().
+    class FillWindowGuard {
+    public:
+        explicit FillWindowGuard(HostExpertResidency& host) noexcept : host_(host) {
+            host_.backfill_window_mutex_.lock();
+        }
+        ~FillWindowGuard() { host_.backfill_window_mutex_.unlock(); }
+        FillWindowGuard(const FillWindowGuard&) = delete;
+        FillWindowGuard& operator=(const FillWindowGuard&) = delete;
+
+    private:
+        HostExpertResidency& host_;
+    };
     // port (sm_89): two generations, not one. The Device reads asynchronously, and the next layer's
     // fill happens before the previous layer's GEMM has necessarily finished, so a single set cleared
     // at layer start would release exactly the slots that are still being read. Rotating means a slot

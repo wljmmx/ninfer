@@ -3888,6 +3888,14 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
     }
     const auto* host_base = placement_mode ? host_->arena_device_base() : nullptr;
     bool tier_usable      = host_base != nullptr;
+    // task-70 candidate C (env NINFER_PUBLISH_FILL_WINDOW): hold the host fill window across the
+    // snapshot -> hold section so a concurrent ahead fill cannot re-claim a slot the published
+    // table names. Default-off for the A/B.
+    static const bool publish_fill_window_env = [] {
+        const char* value = std::getenv("NINFER_PUBLISH_FILL_WINDOW");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    std::unique_ptr<HostExpertResidency::FillWindowGuard> publish_fill_window;
     if (tier_usable) {
         HostExpertResidency::SlotPlane planes[6];
         std::uint64_t entry_bytes = 0;
@@ -3895,6 +3903,10 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
             for (std::size_t k = 0; k < 3; ++k) { run.host_plane[k] = planes[k].offset; }
             run.host_high_bytes = planes[1].bytes;
             run.host_scales_bytes = planes[2].bytes;
+            if (publish_fill_window_env) {
+                publish_fill_window =
+                    std::make_unique<HostExpertResidency::FillWindowGuard>(*host_);
+            }
             host_->snapshot_slots(run.bank, run.host_slots);
         } else {
             // The tier cannot describe this bank: nothing it holds is offerable, so every route the
@@ -3966,7 +3978,11 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
         run.host_flags[expert] = on_host ? 1 : 0;
         if (on_host) { run.placed_slots.push_back(placement & ~ops::kExpertPlacementHost); }
     }
-    if (tier_usable) { host_->hold_slots(run.placed_slots); }
+    if (tier_usable) {
+        host_->hold_slots(run.placed_slots);
+        // The hold is in place; let fills run again.
+        publish_fill_window.reset();
+    }
 
     // The host mirror of the tables the Device derives. Readers that are not kernels ask for these
     // (the tests, the coverage attribution, the demotion journal); they are the same four rules
@@ -4579,6 +4595,17 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                                 cudaStream_t stream, const std::int32_t* host_ids) {
     if (top_k <= 0 || tokens <= 0) {
         throw std::invalid_argument("expert stream needs a positive route grid");
+    }
+    // task-70 candidate A (env NINFER_AHEAD_BARRIER): before a small step, drain host fill-ahead jobs
+    // a big prefill chunk's last layer left behind (see fill_barrier_all). Cheap when none are
+    // outstanding (one atomic load); default-off so the A/B is an env switch.
+    static const bool ahead_barrier_env = [] {
+        const char* value = std::getenv("NINFER_AHEAD_BARRIER");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (ahead_barrier_env && host_ != nullptr && tokens <= kSplitSetUpdateTokens &&
+        host_->fill_ahead_outstanding() != 0) {
+        host_->fill_barrier_all();
     }
     // P4.1b: the A/B counters split prefill from decode without touching either path's behavior. The
     // warm-up prefill chunk is the only ensure() with tokens above the update threshold.
@@ -6234,9 +6261,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                     plan_ids  = ahead_plan.data();
                     plan_size = ahead_plan.size();
                 }
+                // task-70 candidate B (env NINFER_SKIP_DRAFT_AHEAD): the last bank group is the MTP
+                // draft block, which is not part of a prefill chunk. An ahead fill of those banks
+                // with this text layer's routes is speculative work the chunk never consumes, and it
+                // can evict host slots the draft-block AR step names at the prefill tail. The
+                // production form should name the draft banks explicitly; this probe recognizes
+                // them as the trailing `step_banks` of the host tier.
+                static const bool skip_draft_ahead = [] {
+                    const char* value = std::getenv("NINFER_SKIP_DRAFT_AHEAD");
+                    return value != nullptr && value[0] != '\0' && value[0] != '0';
+                }();
                 for (const auto& run : split_) {
                     const auto next = run.bank + step_banks;
                     if (next >= host_->bank_count()) { continue; }
+                    if (skip_draft_ahead && next + step_banks >= host_->bank_count()) { continue; }
                     const auto take =
                         std::min<std::size_t>(plan_size, host_->routed_slots_for_bank(next));
                     if (take == 0) { continue; }

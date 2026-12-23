@@ -1089,3 +1089,32 @@ draft0,
   guard; not yet justified by the probe). Must then verify C4 concurrent + default/eager.
 - No new code commit beyond `e8642dd7c` (probes reverted, worktree clean); graph stays env-only
   EXPERIMENTAL; default eager; no R/final5 change.
+
+## P2af: host fill-ahead fix candidates A/B/C (env-gated) — C2 now exact 5/5; C4 concurrent still drifts on one of four
+
+- Built `candidate_all_gated` on HEAD `5c897f9ee` (HEAD at build time): default-OFF env-gated candidates
+  in `expert_stream.cpp` + `host_expert_residency.h`:
+  A `NINFER_AHEAD_BARRIER=1`: `HostExpertResidency::fill_barrier_all()` waits for every queued fill
+  (including `ahead` jobs) and `ensure_split` calls it at the top of a small (<= 8 column) step when
+  `fill_ahead_outstanding() != 0`.
+  B `NINFER_SKIP_DRAFT_AHEAD=1`: the ahead-fill loop skips the next bank group when it is the trailing
+  `step_banks` group of the host tier (the MTP draft block; probe-only identification).
+  C `NINFER_PUBLISH_FILL_WINDOW=1`: `HostExpertResidency::FillWindowGuard` (takes
+  `backfill_window_mutex_`, the mutex every fill path takes) held from before the host slot snapshot
+  of `publish_split_run` through after `hold_slots(run.placed_slots)`.
+- C2 concurrent all-graph (max_concurrency 2, graph env + doorbell/pool), exact means both hashes equal
+  eager f3b6713c/efd884a1 (or the prompt's eager answer):
+  - control (no candidate env) 0/2 exact (drift 155/299; 67/144).
+  - A 0/2 exact; B 0/2 exact.
+  - C 5/7 exact (r1 drift 151/307, r7 drift 120/273; r2-r6 exact).
+  - A+B+C 5/5 exact (k5 r1-r4 + v3 C2 r5).
+- C1 sequential 2 requests with A+B+C: exact (`f3b6713c` 158/290 + `efd884a1` 145/328).
+- C4 concurrent with A+B+C: 2 runs, 3 of 4 prompts exact each; `p4076` (`847685d7`/165 eager) drifts
+  (`0a6e8092`/173 and `b79d0a0d`/256 in the two runs; the other three prompts match f3b6713c,
+  efd884a1, 45837cb9). C4 with `NINFER_HOST_FILL_AHEAD=0` (candidate build): `p4034` drifts
+  (`94169ae1`/256 vs f3b6713c) while the other three match. So C4 concurrent is NOT fixed by these
+  candidates (pre-candidate C4 drifted 3/4; now 1/4 per run); C4 still needs its own root cause.
+- The candidate code is committed **default-OFF / env-gated** (A/B/C separate envs), no default or
+  eager change; the graph remains env-only EXPERIMENTAL. Next: C4-only drift (third request /
+  whichever runs late with max_concurrency 4) with the same probe style (lane/state at admission, AR
+  chain, host fill timing), plus test whether enabling A+B+C by default in the graph recipe is safe.
