@@ -1519,3 +1519,27 @@ draft0,
 - Next: the device-pool FFN compute itself: seat maps differ graph vs eager (seats counters above),
   check the device expert weights/upload/seat mapping for the big chunk (e.g. whether the wrong
   product corresponds to stale device expert bytes), or recompute the FFN product on device.
+
+## P2av: task84-T1 probe — validate_slot_bytes TRUE for all sampled routed experts, offsets consistent; FORCE_REUPLOAD does not fix → stale-ready not confirmed
+
+- Probe `probe_l0_validate.patch` (temp): adds temp `ExpertStream::probe_cache()` accessor; after the
+  layer-0 ensure() for the big chunk (columns>=1000, bank 0): sample the first 8 distinct routed
+  experts of fetch.ids; for Gate/Up/Down print entry_state(offset,ready,queued), expert_slot,
+  `validate_slot_bytes(...)` (vs artifact), run.offsets vs cache->slot_offset, layout/bank
+  generations, seat count. Env NINFER_L0_VALIDATE_PROBE.
+- Runs: `t70_l0val1_c4_graph` (order 4034,4059,4089,4076; **drift 4059 `7615f0a2`**, ctok 184) vs
+  `t70_l0val2_c4_eager` (all exact).
+  - graph: 120 validate rows (5 big chunks x 3 roles x 8): **ready=1 120/120, queued=0,
+    valid=1 120/120** (`validate_slot_bytes` true), run_off == slot_off == entry_off for all,
+    unready=0. eager also 120/120 valid.
+  - laygen graph 378,846,1201,1574,1961 vs eager 366,834,1189,1562,1949 (+12), bankgen equal;
+    seat counts slightly differ (e.g. 196 vs 197) — seat churn, not wrong bytes.
+  => sampled routed experts' device slot bytes match the artifact and the offsets agree.
+- `t70_l0fr1_c4_graph` with NINFER_FORCE_REUPLOAD=1 (invalidate_ready for every mask=1 expert of the
+  three roles + prepare(keys) + wait_for_progress before the GEMM; [force-reupload] bank0 keys
+  679..709 per chunk): **still drifts twice** (4076 `b3fbd6d5`, 4034 `d4b0a595`; 4059 + 4089 exact)
+  => re-uploading the whole wanted set does not fix; T1 (stale ready) not confirmed.
+- (t70_l0dev1_c4_graph ran the device-pool pointer/offset probe with no eager reference - not
+  analysed; superseded by the validate probe above.)
+- Next: task84 T2 (in-flight arena upload source / uploads_settled window), device offset table
+  generation / expand changed-only, and other seat/upload ordering arms.
