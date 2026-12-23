@@ -1232,3 +1232,20 @@ draft0,
   A+B+C + NINFER_RESET_MTP_SCRATCH=1 (2-3 runs; compare round-in rel0 vs eager 4076 `1459,248046,2`,
   4034 `1144,264,498`, 4089 `13190,220,17`, 4059 `1144,310,3150`); then add
   NINFER_REQUEST_BOUNDARY_SYNC=1; if exact, C2 concurrent, C1 seq2, eager, gates.
+
+## P2ak: candidate D (MTP scratch reset / request-boundary sync) — negative for C4, both drift flavours persist
+
+- Applied `.temp/task70/candidate_D_reset_mtp_scratch.patch` on HEAD `e71e0466b` (with A+B+C envs) and
+  built `ninfer-serve`. Both arms drifted on the 2nd-in-time request; D is reverted (not committed,
+  patch kept in `.temp/task70/`).
+- `t70_d1_C4_ABC_reset_r1` (A+B+C + `NINFER_RESET_MTP_SCRATCH=1`, order 4059, 4089, 4034, 4076):
+  4089 (2nd) drifted `619ae90b`/256, acc 152/309 (eager `efd884a1` 145/328); 4034/4076/4059 exact.
+  Its round-in rel0: `anchor=2 drafts=13190,220,98151` vs eager `13190,220,17` -> draft0/1 right,
+  draft2 wrong (prefill AR-chain partial contamination still present after zeroing the scratch).
+- `t70_d2_C4_ABC_reset_sync_r1` (+ `NINFER_REQUEST_BOUNDARY_SYNC=1`, order 4089, 4034, 4059, 4076):
+  4034 (2nd) drifted `a04d5d94`/256, acc 147/322 (eager `f3b6713c` 158/290); others exact. Round-ins
+  match eager through rel 2; first divergence at rel 3 (draft1/2: 424,579 vs 3050,1928), round-outs
+  match until rel 5 -> the decode Draft-divergence flavour persists as well.
+- So zeroing the shared MTP scratch at request start and/or synchronizing the device at the request
+  boundary does not remove the C4 2nd-in-time drift; both the prefill-AR-chain and the decode-Draft
+  flavours remain. Candidate D not committed; A/B/C stay env-gated default-OFF (`b7c6fc794`).
