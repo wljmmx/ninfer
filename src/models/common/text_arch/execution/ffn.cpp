@@ -5697,6 +5697,35 @@ bool spec_verify_device_prepare(const Parameters& parameters, cudaStream_t strea
     // 2. Re-derive the static sets from the seats the pool holds now and seed the device
     //    admission/seat mirror (per run, incl. the MTP draft banks 120-122) from that exact state.
     for (const auto& entry : streams) { entry.stream->resync_split_set_from_seats(); }
+    {
+        static const bool spec_prepare_debug = std::getenv("NINFER_SEAT_DEBUG") != nullptr;
+        if (spec_prepare_debug) {
+            static std::uint64_t prepare_seq = 0;
+            ++prepare_seq;
+            for (const auto& entry : streams) {
+                const std::uint32_t bank =
+                    entry.stream->split_bank(ExpertMatrixRole::Gate);
+                if (bank != 0 && bank != 120) { continue; }
+                std::fprintf(stderr,
+                             "[spec-prepare] n=%llu bank=%u bias=%llu stride=%llu cap=%u "
+                             "set=%zu role_bias=%llu/%llu/%llu\n",
+                             static_cast<unsigned long long>(prepare_seq), bank,
+                             static_cast<unsigned long long>(
+                                 entry.stream->split_slot_bias(ExpertMatrixRole::Gate)),
+                             static_cast<unsigned long long>(
+                                 entry.stream->split_slot_stride(ExpertMatrixRole::Gate)),
+                             entry.stream->split_resident_capacity(ExpertMatrixRole::Gate),
+                             entry.stream->split_set_host(ExpertMatrixRole::Gate).size(),
+                             static_cast<unsigned long long>(
+                                 entry.stream->split_slot_bias(ExpertMatrixRole::Gate)),
+                             static_cast<unsigned long long>(
+                                 entry.stream->split_slot_bias(ExpertMatrixRole::Up)),
+                             static_cast<unsigned long long>(
+                                 entry.stream->split_slot_bias(ExpertMatrixRole::Down)));
+                std::fflush(stderr);
+            }
+        }
+    }
     for (const auto& entry : streams) {
         if (!CpuDoorbellRuntime::instance().admit_seed(
                 entry.stream->split_bank(ExpertMatrixRole::Gate), *entry.stream)) {

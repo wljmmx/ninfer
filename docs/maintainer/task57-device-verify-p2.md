@@ -464,3 +464,24 @@ union of that step's route ids:
   O1 path has this only for single-lane non-graph-doorbell steps). Until that exists the worst-case
   guard stays; removing it would turn an overflow into silently missing routes (the masked
   `routed_swiglu` skips mask-0 experts without a host fallback).
+
+## P2f note: MTP post-repivot crash bisect (not fixed)
+
+Localization attempts on MTP k3 C1 graph (same env), all reproduce the crash:
+
+- `NINFER_POOL_SEAT_LAYERS=40` (seat/upload off for the draft block only): still crashes.
+- `NINFER_POOL_SEAT_LAYERS=0` (admit only; no seat kernel / mirror / upload): still crashes, so the
+  seat/upload path is not the cause. The capture resolves (batch1 profiles=8) in both cases.
+- `NINFER_SEAT_DEBUG=1` in `spec_verify_device_prepare`: slot bias/stride are unchanged across all
+  9 prepares (bank 0 bias=1000341504 stride=655360 cap=191; draft bank 120 bias=0 stride=1179648
+  cap=106, set=106) — so the seat-window/bias hypothesis is ruled out; admit-seed for the draft
+  block is host_set=106 == capacity=106 both before and after the re-pivot.
+- `compute-sanitizer` is not installed in this CUDA toolkit (v13.5 dirs have none); no sanitizer
+  run. `CUDA_LAUNCH_BLOCKING=1` turns the failure into a fast-fail (0xC0000409) right after
+  `[layer-graph] enabled=1` with no CUDA message.
+- Remaining suspects: captured body state that the post-prefill re-pivot changes outside the seat
+  path (host-leg table publication / PLE verify window / draft-block planned-tier state), or a
+  stale captured-node parameter. Next step: re-capture the speculative round family after a
+  re-pivot (needs a capture entry point from decode) and/or an external sanitizer/driver debugger.
+- Probes committed: `ExpertStream::split_slot_bias/stride`, `[spec-prepare]` line behind
+  `NINFER_SEAT_DEBUG`.

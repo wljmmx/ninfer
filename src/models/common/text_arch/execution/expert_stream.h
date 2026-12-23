@@ -427,6 +427,11 @@ public:
     }
     // Experts of this run the pool holds right now, and how many of this layer's routes it covered.
     [[nodiscard]] std::uint32_t split_resident_capacity(ExpertMatrixRole role) const noexcept;
+    // task-57 P2f probe: the bank's slot bias/stride (what expand_split_from_device bakes at capture
+    // time). A seat window move after a prefill changes the bias without touching the captured
+    // kernel arguments; the pre-stage logs the pair before/after a re-pivot.
+    [[nodiscard]] std::uint64_t split_slot_bias(ExpertMatrixRole role) const noexcept;
+    [[nodiscard]] std::uint64_t split_slot_stride(ExpertMatrixRole role) const noexcept;
     // Experts the last publication put in the pool of this run (the mask's population less the
     // experts the pinned tier owns).
     [[nodiscard]] std::uint32_t split_resident(ExpertMatrixRole role) const noexcept {

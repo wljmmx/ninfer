@@ -941,6 +941,16 @@ std::uint32_t ExpertStream::split_resident_capacity(ExpertMatrixRole role) const
     return cache_->resident_capacity(split_[split_index(role)].bank);
 }
 
+std::uint64_t ExpertStream::split_slot_bias(ExpertMatrixRole role) const noexcept {
+    if (!split_banks_ || cache_ == nullptr) { return 0; }
+    return cache_->slot_bias(split_[split_index(role)].bank);
+}
+
+std::uint64_t ExpertStream::split_slot_stride(ExpertMatrixRole role) const noexcept {
+    if (!split_banks_ || cache_ == nullptr) { return 0; }
+    return cache_->slot_stride(split_[split_index(role)].bank);
+}
+
 std::optional<std::uint32_t> ExpertStream::split_expert_slot(ExpertMatrixRole role,
                                                              std::uint32_t expert) const {
     if (!split_banks_ || cache_ == nullptr) { return std::nullopt; }
