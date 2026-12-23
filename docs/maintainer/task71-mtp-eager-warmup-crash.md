@@ -142,3 +142,69 @@ soon as `/v1/models` answers (both warmups done → crash point passed).
   `t71_b_summary.jsonl`; guards `guard_stress_a1.json`, `guard_stress_tr1.json`,
   `guard_stress_full1.json`, `guard_stress_b1.json`; stdout `stress_a1.out`, `stress_tr1.out`,
   `stress_full1.out`, `stress_b1.out`.
+
+## Addendum (2026-12-24): sampler trap ← all-NaN logits ← layer-0 FFN NaN after pivot; current build does not reproduce
+
+Follow-up after the first phase (reproduced 5/126 on clean P2ac). Builds below are private
+`src_p2ac` (3f495ebdb) + env-gated `NINFER_FLAKE_PROBE` markers only; default path unchanged.
+Main worktree was untouched; current build used for the last comparison is the existing
+`build-win/apps/ninfer-serve.exe` sha256 `d9bd42068e52…` (built 00:40 from ~HEAD c2114f814,
+i.e. includes the task90 arena-snapshot + task91/93/94 lease work; task95 default flip was after).
+
+### Probe builds
+
+| exe sha16 | additions (all env-gated, NINFER_FLAKE_PROBE=1) |
+|---|---|
+| 5dd3e5186e54 | per-stage markers + non-blocking `cudaStreamQuery` after each T=1 layer (`t1-layer a=0..39`), `t1-layers-done`, `lm-head-sample`, `mtp-prefill-chunk`, `prefill-before-sync`, `after-prefill-text-chunk`, `copy-round-token`, `tail-copies-done`, `resolve-pivot` |
+| 72b4abb5741d | + host-side finite check of the lm_head logits after `project` (`[flake-probe] logits n=… nan=… inf=… finite=… min=… max=…`) |
+| dfc6d6aeff30 / c89b8aa6d1f2 | + NINFER_NAN_PROBE gated to the T=1 (columns=1) prefill pass only (local run_layers probes in text.cpp; diagnostics.cpp `nan_probe_tensor` col==1 gate) |
+| de2c15d4be94 | + `post-ffn-product` (hc_.output), `post-ffn-injection`, `post-moe-combine-residual`, `post-moe-combine-normed` probes |
+
+### Results (all P2ac baseline, exact P2ac default env, MTP k3 C1, skip-request)
+
+| arm | env | trials | crashes | where |
+|---|---|---|---|---|
+| probe-only | NINFER_FLAKE_PROBE=1 | 80 | 1 (idx 78) | all queries 600 until sync; `prefill-before-sync` 600 → device.cu:202; no error visible before sync |
+| probe + blocking | + CUDA_LAUNCH_BLOCKING=1 | 60 | 4 (idx 1,18,28,37) | t1-layer 0..39 **query=0**, t1-layers-done 0 → **sampling.cu:51** `sampling_group_finalize_sample_kernel` fails |
+| probe2 + blocking | + logits check | 60 | 3 | crash run logits: **n=248320 nan=248320 inf=0 finite=0**; passing: nan=0 finite=248320 min≈-10 max≈25.5 (hi pass always finite) |
+| NAN_PROBE + blocking (probe4) | + NINFER_NAN_PROBE=1 | 60 | 1 (idx 45) | first bad probe `layer=1 hc-normed` (8192 NaN); layer-0 local probes all finite |
+| NAN_PROBE + blocking (probe5) | + post-ffn product probes | 46 (killed after hit) | 1 (idx 28) | first propagating bad = **`layer=0 post-ffn-product`** right after `[pivot] uploads=6213`; all earlier layer-0 probes finite; logits all NaN |
+
+- Under `CUDA_LAUNCH_BLOCKING=1` every T=1 layer returns `query=0`, so the 40 host-leg layers
+  complete without a CUDA error; the failure is the sampling launch (`sampling.cu:48-51`,
+  `sampling_group_finalize_sample_kernel`) — a trap in `sampling_normalize_support` when the
+  support is non-finite, not an illegal access in the sampling buffer.
+- With the logits check, the same crash shows **all 248,320 logits NaN**. So the sampling failure
+  is downstream of a numeric corruption. (Warmup requests use the model-default thinking sampling,
+  temperature 1.0 → non-greedy multiblock path; greedy would have taken another trap site.)
+- NAN_PROBE=1 on the T=1 pass: the first propagating non-finite value is the **layer-0 FFN
+  product (`hc_.output`)** in warmup req2's T=1 tail pass, immediately after the pivot (6213
+  uploads) that pass's first `ensure_split` installs. Everything before it in layer 0
+  (mixers, residual, normalized, pre-combine, post-mixer, injection, post-ffn-product) is
+  finite; the "hi" warmup's T=1 pass and logits are finite. NaN then propagates through layer 1
+  onward (first seen at `layer=1 hc-normed` in the probe4 run).
+  One non-propagating false positive to ignore: `post-ffn-injection` shows NaN at layer 26 in
+  both passes (leftover injection buffer) without affecting anything.
+- So the first numeric corruption is the **layer-0 routed FFN output in the first T=1 pass after
+  the pivot**. That FFN reads the host-leg partition just installed by
+  pivot_install → materialise (6213 uploads) → publish. Candidate mechanism: a wrong/stale expert
+  image or seat/ready publication after the pivot — the same family as task70's stale-seat root
+  cause (`e233 down slot460 holds e231 image while owner=233 ready=1`), fixed by task90's arena
+  snapshot copy + task91/93/94/95 lease work.
+
+### Current build does not reproduce (2026-12-24 02:12–02:5x)
+
+Same stress harness/env, no probe env, `build-win/apps/ninfer-serve.exe` d9bd42068e52:
+**0 crashes in 60 + 120 = 180 skip-request fresh-server trials** (0.0 %, exact 95 % Wilson CI
+0.0–2.1 %). P2ac baseline for comparison: 4/82 skip-request baseline (4.9 %, CI 1.9–11.9 %);
+all P2ac baseline+traced 5/126. Two-sided Fisher exact 0/180 vs 4/82: p≈0.009; 0/180 vs 5/126:
+p≈0.011. So on the tested evidence the current build (task90 snapshot + lease fixes) no longer
+shows the startup-warmup flake; the P2ac flake is consistent with a stale-seat/upload-snapshot
+race that those fixes cover. Not a proof of the exact micro-mechanism (no kernel-level proof that
+the layer-0 FFN read a stale image), but the numeric localization and the build comparison agree.
+
+No source change was made for task96; default unchanged. Recommendation: keep task90+ lease fixes;
+if this flake is ever seen again on a current build, use the probe exe path
+(`.temp/task71/PROBE_NOTES.md`, `analyze_nan_crash.py`) with CUDA_LAUNCH_BLOCKING=1 +
+NINFER_FLAKE_PROBE=1 + NINFER_NAN_PROBE=1 and read the first non-finite `nan-probe` line.
+
