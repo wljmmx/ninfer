@@ -1333,3 +1333,37 @@ draft0,
   T = P2ah finalize hash extended to xf/mtp_ids/positions in a prefill-flavour run.
 - Rule out list: lane/state-slot, handle epochs, hidden hashes, scratch reset alone, prefill layer
   graph cache, draft-block round-start state line. Recommended next slot: T1 + T3 in one build.
+
+## P2ao: T1/T3 targeted verification + NINFER_HOST_FILL_THREADS=1 arm — xf already differs (prefill residual), T1 bookkeeping identical, threads=1 still drifts
+
+- Built with the containment gate plus a TEMPORARY probe-only escape hatch
+  (`NINFER_GRAPH_MULTI_PROBE`, decode.cpp, UNCOMMITTED, removed before any commit) so the graph round
+  can run at max_concurrency>1 again. T1 probe (NINFER_T1_PROBE): draft-block stream Gate split_set
+  hash / mask hash / cap / resident / decode_step / planned_tier / device_held counts at round-start,
+  draft-entry and post-draft (host-only reads). T3 probe (NINFER_T3_PROBE): per-AR-step D2H hashes in
+  the prefill final chunk (draft, ar_conditioning, ar_hidden, xf) + positions.
+- T1 result: **zero differences** graph vs eager in any round (incl. all rounds of the drifting
+  2nd-in-time request) in three C4 graph ABC runs: t1c (order 4076,4059,4089,4034; drift 4059
+  round-in rel0 anchor=2 drafts=13190,220,19), t1d & t1e (order 4034,4076,4089,4059; drift 4076
+  round-in rel0 drafts=1459,914,248046 vs eager 1459,248046,2). CF1/CF2 bookkeeping not the carrier.
+- T3 result (KEY): in t1e the drifting 4076's final prefill chunk already has a different
+  conditioning frame: graph `step=0 base=4074 T=2 draft=1459 ac=783b3b99… ah=83fe5745… 
+  xf=03193c79b4425480` vs eager `draft=1459 ac=d19564d6… ah=834b0ca4… xf=533403975d5c0b9a`.
+  draft0 is the same (1459) but xf (the residual/MTP frame from prefill_hidden) differs BEFORE the
+  MTP block; ac/ah then follow. The other requests' xf hashes equal eager (4034 b6865f17…, 4089
+  169da0fb…, 4059 a6737f9c…). => the corruption is **upstream in the target prefill forward /
+  residual frame** of the 2nd-in-time request (wrong expert bytes or state), not the MTP AR/KV.
+- NINFER_HOST_FILL_THREADS=1 arm (task81's decisive test): the env makes ensure/fill_ahead use
+  fill_locked with mutex_ held across the whole fill (host_expert_residency.h:988-1013). With the
+  guard floors it could not finish: free memory collapses to ~1-3 GB during threads=1 startup (the
+  serial fill demand-pages the mapped artifact; guard kills at its 6000/3500/1200 MB floors at
+  18-31 s, minfree 1.0 GB last try). One unguarded run completed (t70_ft1_c4_ABC_noguard, order
+  4059,4034,4089,4076): **still drifted** - 4034 (2nd) `204183fa`, 4089 (3rd) `dfbee9fe`, 4059 and
+  4076 exact (free_after 1911 MB). => under threads=1 snapshot_slots/arena_image (both lock mutex_)
+  cannot observe a mid-fill slot, yet drift persists: the "phase2 unlocked publish-before-bytes"
+  window is not sufficient to explain the drift (or another window remains: pivot snapshot->hold,
+  which candidate C does not cover).
+- Next candidates: (a) pending-slot probe (fill_pending bitmap counted at snapshot_slots/arena_image)
+  to see if pending slots are actually named in the drifting request; (b) cover the pivot
+  snapshot->hold class (audit 2.1/2.3) the same way C covers publish; (c) implement the readiness
+  bitmap as correctness hardening and retest.
