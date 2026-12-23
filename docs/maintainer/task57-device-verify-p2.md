@@ -1782,3 +1782,21 @@ draft0,
   went A->B->A or was overwritten between observations).
 - Containment fallback (max_concurrency>1 eager round) remains in place.
 - Patch saved: `.temp/task70/probe_churn_upload_all.patch`.
+
+## P2bk: owner-aware ready invalidation (WIP) — slot_expert_owner tagged at upload publish; C4 graph still drifted once (4089), 3/4 exact; incomplete
+
+- WIP patch `.temp/task70/wip_slot_owner_fix.patch`:
+  - ExpertCache::Impl gains `slot_expert_owner[slot]` (kAbsentSlot default), written wherever ready=true
+    is published after an upload (single path and the staged publish block), sized with slot_role.
+  - `ExpertCache::slot_expert_owner_of(slot)` query.
+  - `split_seat_host_upload_layer`: the same-seat skip now requires
+    `previous[e] == new_slots[e]` AND `slot_expert_owner_of(new_slots[e]) == e`; otherwise
+    invalidate_ready + key + upload.
+- Test: rebuilt with escape (graph enabled), `t70_ownerfix2_c4_graph` (C4 graph ABC): wall 29.2 s
+  (normal speed), **3/4 exact**: 4076 847685d7, 4034 f3b6713c, 4059 45837cb9 exact, but 4089 drifted
+  050d4958. (The previous t70_ownerfix1 run had containment active → eager, all exact, not a test.)
+- => owner tag at the upload-publish sites is not sufficient: some stale-seat path is not covered
+  (e.g. a ready bit set by adopt_slot/ring, or a seat upload that doesn't go through this loop /
+  different ordering). Fix reverted for now; containment still in place; clean tree.
+- Next: find the uncovered ready-setting path (adopt_slot, set_resident / ensure upload publish
+  path, etc.), or invalidate on seat-generation boundary as well.
