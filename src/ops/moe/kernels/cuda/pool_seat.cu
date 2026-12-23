@@ -79,7 +79,9 @@ __global__ void moe_pool_seat_mirror_kernel(const std::uint32_t* set, const std:
     for (std::uint32_t e = 0; e < count; ++e) { mslots[e] = slots[e]; }
     for (std::uint32_t i = 0; i < fcount && i < free_capacity; ++i) { mfree[i] = free_slots[i]; }
     *mirror_values = static_cast<std::uint32_t>(values > 0 ? values : 0);
-    for (int i = 0; i < values && i < max_ids && i < 32; ++i) { mirror_ids[i] = ids[i]; }
+    // task-57 P2: publish every admitted route id (the verify rectangle routes top_k * columns
+    // values; the old 32-id decode cap silently hid the rest from the upload service).
+    for (int i = 0; i < values && i < max_ids; ++i) { mirror_ids[i] = ids[i]; }
     __threadfence_system();
     mirror[0] = mirror[0] + 1;
     __threadfence_system();

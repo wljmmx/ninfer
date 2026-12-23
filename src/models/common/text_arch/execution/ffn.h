@@ -44,4 +44,23 @@ void discard_layer_graph_captures() noexcept;
 // rule over the shadow set from the device state + saved ids and report disagreements.
 void graph_pool_admit_check(cudaStream_t stream);
 
+// task-57 P2 - device-only verify placement.
+//
+// A captured speculative verify rectangle (DFlash2 Finish / MTP Round, draft_window+1 columns per
+// row) must not call ensure(): that reads the route ids back and synchronises the stream. These two
+// helpers are the host half of the replacement:
+//   * spec_verify_device_columns_covered: pure host capacity check for a rectangle of `columns`
+//     flattened columns. Every routed stream (text layers and the fused MTP draft block) must have
+//     a per-bank seat capacity that can hold the distinct routes of `top_k * columns` values. An
+//     uncovered width is a round-boundary decision: capture is skipped for that batch and the round
+//     runs eagerly (never fall back inside a capture).
+//   * spec_verify_device_prepare: (host, outside any capture) installs the permanent pool partition
+//     (a one-column ensure per routed text stream), arms the MTP draft block's planned static set,
+//     rebuilds each static set from the seats the pool actually holds and seeds the device
+//     admission/seat mirror (CpuDoorbellRuntime::admit_seed) for every routed stream. Returns false
+//     when the pool cannot present the planned partition; the caller must then run the round eagerly.
+[[nodiscard]] bool spec_verify_device_columns_covered(const Parameters& parameters,
+                                                       std::int32_t columns);
+[[nodiscard]] bool spec_verify_device_prepare(const Parameters& parameters, cudaStream_t stream);
+
 } // namespace ninfer::models::text_arch::execution

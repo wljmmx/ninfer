@@ -196,6 +196,21 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         Tensor alignment_conditioning = frame.alignment_conditioning.slice(2, 0, batch_size);
         Tensor ar_conditioning        = frame.ar_conditioning.slice(1, 0, batch_size);
 
+        // P4.2d: Host mirrors of the verify rectangle's QSA metadata (see TargetVerifyFrameView).
+        std::vector<std::int32_t> host_verify_positions(static_cast<std::size_t>(width) * batch_size);
+        std::vector<std::int32_t> host_verify_valid(batch_size);
+        std::vector<std::int32_t> host_verify_rows(batch_size);
+        for (std::int32_t row = 0; row < batch_size; ++row) {
+            const std::int32_t extent = std::max(
+                0, std::min(state.host_ingress.current_extents[row],
+                            static_cast<std::int32_t>(k)));
+            for (std::int32_t column = 0; column < width; ++column) {
+                host_verify_positions[static_cast<std::size_t>(row) * width + column] =
+                    state.host_ingress.base_frontiers[row] + std::min(column, extent);
+            }
+            host_verify_valid[row] = state.host_ingress.target_valid_columns[row];
+            host_verify_rows[row]  = state.host_ingress.text_kv_table_rows[row];
+        }
         TargetVerifyFrameView verify{            .ids                     = verify_ids,
             .cache_positions         = target_positions,
             .rope_positions          = target_rope,
@@ -231,6 +246,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             .row_masks      = std::span<const ops::SamplingMask>(
                 state.host_ingress.verify_masks.data(), static_cast<std::size_t>(batch_size)),
             .mask_positions = static_cast<std::int32_t>(k) + 1,
+            .host_cache_positions = host_verify_positions,
+            .host_valid_columns   = host_verify_valid,
+            .host_table_rows      = host_verify_rows,
         };
         if (phase == SpeculativePhase::Forward) {
             ops::speculative_prepare_verify_inputs(anchors, current_drafts, frontiers,

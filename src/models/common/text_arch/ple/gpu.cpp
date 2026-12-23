@@ -111,6 +111,14 @@ void PleGpuPreparation::upload(PleTicket ticket, CudaExecutionView transfer) {
     try {
         core::copy_bytes(slot.device.p, input.values.data, input.values.bytes,
                          core::TransferDirection::HostToDevice, transfer.stream);
+        {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(transfer.stream, &cap) == cudaSuccess &&
+                cap != cudaStreamCaptureStatusNone) {
+                std::fprintf(stderr, "[ple-cap] upload inside capture!\n");
+                std::fflush(stderr);
+            }
+        }
         slot.uploaded.record(transfer.stream);
         slot.upload_recorded = true;
     } catch (...) { p.submission_failed(ticket, slot); }
@@ -138,6 +146,14 @@ void PleGpuPreparation::record_consumed(PleTicket ticket, CudaExecutionView cons
     if (slot.consumer != consumer.stream || slot.consumption_recorded)
         throw std::logic_error("PLE consumer completion has no matching acquisition");
     try {
+        {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(consumer.stream, &cap) == cudaSuccess &&
+                cap != cudaStreamCaptureStatusNone) {
+                std::fprintf(stderr, "[ple-cap] record_consumed inside capture!\n");
+                std::fflush(stderr);
+            }
+        }
         slot.consumed.record(consumer.stream);
     } catch (...) { p.submission_failed(ticket, slot); }
     slot.consumption_recorded = true;

@@ -1,4 +1,5 @@
 #include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/ffn.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/program/program_impl.h"
@@ -312,6 +313,7 @@ void ProgramImpl::prepare_graphs() {
                 dflash_host_ingress->active_lanes[row]            = static_cast<std::int32_t>(row);
                 dflash_host_ingress->state_source_slots[row]      = capture_state_slot(row);
                 dflash_host_ingress->state_destination_slots[row] = capture_state_slot(row);
+                dflash_host_ingress->ple_slots[row]               = static_cast<std::int32_t>(row);
                 dflash_host_ingress->sampling[row]                = {};
             }
         }
@@ -341,6 +343,7 @@ void ProgramImpl::prepare_graphs() {
                 mtp_host_ingress->mtp_kv_table_rows[row]       = static_cast<std::int32_t>(row);
                 mtp_host_ingress->state_source_slots[row]      = capture_state_slot(row);
                 mtp_host_ingress->state_destination_slots[row] = capture_state_slot(row);
+                mtp_host_ingress->ple_slots[row]               = static_cast<std::int32_t>(row);
                 mtp_host_ingress->rope_deltas[row]             = 0;
                 mtp_host_ingress->sampling[row]                = {};
             }
@@ -601,9 +604,18 @@ void ProgramImpl::prepare_graphs() {
         const auto forward_profiles =
             mtp ? mtp_graph_profiles(capacity, draft_window)
                 : dflash_graph_profiles(speculative_backend, capacity, draft_window);
-        // DFlash acceptance has no context-dependent nodes or resource envelope.
-        const auto finish_profiles =
-            mtp ? forward_profiles : std::vector<GraphExecutionProfile>{{0, capacity - 1}};
+        // DFlash2's Finish phase now carries the target verify + accept (Forward is the draft-only
+        // phase). The target verify attention envelope is frontier-dependent, so Finish uses the
+        // same resource profiles as the verify it records (a single capacity-wide envelope made the
+        // captured attention far more expensive than the eager frontier-exact pass).
+        // MTP's merged Round phase carries Forward+Finish in one launch and uses the forward profiles.
+        auto finish_profiles = forward_profiles;
+        if (!mtp) {
+            // Keep one executable per batch (topology class) and let install()/update() switch it
+            // between the frontier profiles: six classes per batch measured +hundreds of MiB of
+            // graph-executable memory at C=4 (WDDM governor pressure in the near tier).
+            for (auto& profile : finish_profiles) { profile.topology_class = 0; }
+        }
         validate_graph_profiles(forward_profiles, capacity - 1, "speculative forward");
         validate_graph_profiles(finish_profiles, capacity - 1, "speculative finish");
         const auto mtp_context = [&] {
@@ -664,67 +676,237 @@ void ProgramImpl::prepare_graphs() {
         };
 
         const auto code_warm = forward_profiles.front();
-        prepare_representative(code_warm.min, 1);
-        device.synchronize();
-        run(SpeculativePhase::Forward, 1, code_warm.max, nullptr);
-        run(SpeculativePhase::Finish, 1, code_warm.max, nullptr);
-        device.synchronize();
-
-        for (const auto phase : {SpeculativePhase::Forward, SpeculativePhase::Finish}) {
-            const bool forward = phase == SpeculativePhase::Forward;
-            auto& family       = forward ? speculative_forward_graphs : speculative_finish_graphs;
-            const auto& planned_profiles = forward ? forward_profiles : finish_profiles;
-            family.profiles.reserve(planned_profiles.size() * max_concurrency);
-            for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
-                for (const auto planned : planned_profiles) {
-                    family.profiles.emplace_back();
-                    auto& profile                  = family.profiles.back();
-                    profile.batch_size             = batch;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    profile.topology_class = planned.topology_class * max_concurrency + batch - 1U;
-                    capture(phase, profile);
-                }
+        // Warm every batch width eagerly first: a wider batch can own lazily allocated, shape-sized
+        // scratch (the PLE step arena, pack-drafter per-sequence rings), and cudaMalloc/cudaMemset
+        // inside a capture are illegal. The DFlash Forward pass is draft-only now; its Finish pass
+        // runs target verify + accept. MTP's merged Round warms both halves in one call.
+        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            prepare_representative(code_warm.min, batch);
+            device.synchronize();
+            if (mtp) {
+                run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max, nullptr);
+            } else {
+                run(SpeculativePhase::Forward, static_cast<std::int32_t>(batch), code_warm.max,
+                    nullptr);
+                run(SpeculativePhase::Finish, static_cast<std::int32_t>(batch), code_warm.max,
+                    nullptr);
             }
-            instantiate_graph_family(family, forward ? "speculative forward" : "speculative finish",
-                                     device);
+            device.synchronize();
+        }
+        // P3': the speculative verify rectangle's PLE window is staged on the Host side of the graph
+        // boundary, exactly like the ordinary decode graph's token window. The captured verify body
+        // then only reads the staged embeddings (target_verify_batch_impl skips its host readback +
+        // begin when ple_window_preset() is set) and queues the device commits in target_accept
+        // (PleProgramState::commit_verify_capture). The Host half of the commit (tail advance, stage
+        // end) is completed by decode.cpp after the graph has synchronised.
+        const auto stage_spec_ple_window = [&](std::int32_t batch_size) {
+            if (ple == nullptr || !ple->present()) { return; }
+            const std::uint32_t width = draft_window + 1U;
+            std::array<std::int32_t, kMaximumConcurrency * (kMaximumMtpDraftTokens + 1U)> ids{};
+            std::array<std::int32_t, kMaximumConcurrency> slots{};
+            std::array<std::uint32_t, kMaximumConcurrency> live{};
+            for (std::int32_t row = 0; row < batch_size && row < static_cast<std::int32_t>(kMaximumConcurrency); ++row) {
+                std::int32_t anchor = 0;
+                std::int32_t extent = 0;
+                if (mtp) {
+                    anchor = mtp_host_ingress->anchors[static_cast<std::size_t>(row)];
+                    extent = mtp_host_ingress->current_extents[static_cast<std::size_t>(row)];
+                } else {
+                    anchor = dflash_host_ingress->anchors[static_cast<std::size_t>(row)];
+                    extent = dflash_host_ingress->proposal_extents[static_cast<std::size_t>(row)];
+                }
+                extent = std::max(0, std::min(extent, static_cast<std::int32_t>(draft_window)));
+                // Draft tokens are device-produced; the capture dry run uses the anchor for every
+                // candidate column. Runtime staging (decode.cpp) uses this round's host drafts.
+                for (std::uint32_t column = 0; column < width; ++column) {
+                    ids[static_cast<std::size_t>(row) * width + column] = anchor;
+                }
+                slots[static_cast<std::size_t>(row)] = row;
+                live[static_cast<std::size_t>(row)]  = static_cast<std::uint32_t>(extent + 1);
+            }
+            const ple::PleStepWindow window{
+                .ids           = std::span<const std::int32_t>(
+                    ids.data(), static_cast<std::size_t>(batch_size) * width),
+                .slots         = std::span<const std::int32_t>(slots.data(),
+                                                              static_cast<std::size_t>(batch_size)),
+                .valid_columns = std::span<const std::uint32_t>(
+                    live.data(), static_cast<std::size_t>(batch_size)),
+                .tokens        = static_cast<std::int32_t>(width)};
+            ple->stage().set_capture_embedding(true);
+            ple->stage().begin(window, device.execution_view(), /*defer_ready=*/true);
+            ple->stage().await_ready(device.execution_view());
+            ple->window_opened(static_cast<std::int32_t>(width), /*deferred=*/true);
+            set_ple_window_preset(true);
+            set_window_capture(true);
+            if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[spec-cap] staged ple window batch=%d tokens=%u\n", batch_size,
+                             width);
+                std::fflush(stderr);
+            }
+        };
+        const auto release_spec_ple_window = [&] {
+            if (ple == nullptr || !ple->present()) { return; }
+            set_window_capture(false);
+            set_ple_window_preset(false);
+            ple->window_closed();
+            ple->stage().end(device.execution_view());
+            ple->stage().set_capture_embedding(false);
+            if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[spec-cap] released ple window\n");
+                std::fflush(stderr);
+            }
+        };
+        if (ple != nullptr && ple->present()) {
+            // Size the stage-owned capture embedding at the widest batch first; every later window
+            // copies into the same address, which is the one the captured PLE apply blocks name.
+            stage_spec_ple_window(static_cast<std::int32_t>(max_concurrency));
+            release_spec_ple_window();
         }
 
-        // Merged Forward+Finish graph family: one cudaGraphLaunch per round (the
-        // split families submit twice and the second WDDM submission stalls the
-        // GPU ~2.5 ms/round on sm_89).
-        {
-            auto& family              = speculative_round_graphs;
-            const auto& planned_profiles = forward_profiles;
-            family.profiles.reserve(planned_profiles.size() * max_concurrency);
+        // task-57 P2: the captured speculative verify family exists only on the device-only
+        // placement path. Batches whose verify rectangle cannot be covered by the per-bank seat
+        // capacity are NOT captured - the round boundary falls back to the eager body (never a
+        // mid-capture fallback). The host pre-stage installs the permanent partition and seeds the
+        // device admission/seat mirror before each capture and replay.
+        const auto spec_capture_covered = [&](std::uint32_t batch) {
+            return execution::spec_verify_device_columns_covered(
+                parameters, static_cast<std::int32_t>((draft_window + 1U) * batch));
+        };
+        const auto tell_skip = [&](const char* family_name, std::uint32_t batch) {
+            static std::uint64_t told = 0;
+            if (told++ < 8) {
+                std::fprintf(stderr,
+                             "[spec-verify] %s batch=%u verify width=%u exceeds the device placement "
+                             "seat capacity; that batch runs eagerly\n",
+                             family_name, batch, (draft_window + 1U) * batch);
+                std::fflush(stderr);
+            }
+        };
+        if (mtp) {
+            // The runtime MTP path launches one merged Round graph per decode round. Only that
+            // family is captured; its split Forward/Finish siblings are not used by decode.cpp.
+            auto& family = speculative_round_graphs;
+            family.profiles.reserve(forward_profiles.size() * max_concurrency);
             for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
-                for (const auto planned : planned_profiles) {
+                if (!spec_capture_covered(batch)) {
+                    tell_skip("speculative round", batch);
+                    continue;
+                }
+                for (const auto planned : forward_profiles) {
+                    ::SpecVerifyGraphScope verify_scope;
+                    if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
+                        tell_skip("speculative round", batch);
+                        break;
+                    }
                     family.profiles.emplace_back();
                     auto& profile                  = family.profiles.back();
                     profile.batch_size             = batch;
                     profile.min_execution_frontier = planned.min;
                     profile.max_execution_frontier = planned.max;
                     profile.topology_class = planned.topology_class * max_concurrency + batch - 1U;
+                    stage_spec_ple_window(static_cast<std::int32_t>(batch));
+                    if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+                        std::fprintf(stderr, "[spec-cap] capture round batch=%u frontier=%u..%u\n",
+                                     batch, planned.min, planned.max);
+                        std::fflush(stderr);
+                    }
                     capture(SpeculativePhase::Round, profile);
+                    release_spec_ple_window();
                 }
             }
-            instantiate_graph_family(family, "speculative round", device);
+            if (!family.profiles.empty()) {
+                instantiate_graph_family(family, "speculative round", device);
+            }
+        } else {
+            // DFlash2: the draft phase stays eager (its pack-native context append and drafter read
+            // host state and the per-round append length); Finish (target verify + accept) is the
+            // captured graph, per batch, one profile.
+            auto& family = speculative_finish_graphs;
+            family.profiles.reserve(finish_profiles.size() * max_concurrency);
+            for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+                if (!spec_capture_covered(batch)) {
+                    tell_skip("speculative finish", batch);
+                    continue;
+                }
+                for (const auto planned : finish_profiles) {
+                    ::SpecVerifyGraphScope verify_scope;
+                    if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
+                        tell_skip("speculative finish", batch);
+                        break;
+                    }
+                    family.profiles.emplace_back();
+                    auto& profile                  = family.profiles.back();
+                    profile.batch_size             = batch;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.topology_class = planned.topology_class * max_concurrency + batch - 1U;
+                    stage_spec_ple_window(static_cast<std::int32_t>(batch));
+                    if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+                        std::fprintf(stderr, "[spec-cap] capture finish batch=%u\n", batch);
+                        std::fflush(stderr);
+                    }
+                    capture(SpeculativePhase::Finish, profile);
+                    release_spec_ple_window();
+                }
+            }
+            if (!family.profiles.empty()) {
+                instantiate_graph_family(family, "speculative finish", device);
+            }
         }
 
-        // Warm complete transactions: finish consumes persistent outputs of its paired forward.
-        for (auto& topology : speculative_forward_graphs.topologies) {
-            auto& forward     = speculative_forward_graphs.profiles[*topology.installed_profile];
-            auto& finish      = speculative_finish_graphs.select(forward.batch_size,
-                                                                 forward.min_execution_frontier);
-            auto& finish_exec = speculative_finish_graphs.install(finish);
-            prepare_representative(forward.min_execution_frontier, forward.batch_size);
+        // Warm replay of the installed graphs (a dry run with representative inputs; PLE slots are
+        // reset to pristine below, like the ordinary family's warm replays).
+        const auto warm_family = [&](std::vector<DecodeGraphTopology>& topologies,
+                                     DecodeGraphFamily& family) {
+            for (auto& topology : topologies) {
+                const auto& profile = family.profiles[*topology.installed_profile];
+                ::SpecVerifyGraphScope verify_scope;
+                if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
+                    continue;
+                }
+                prepare_representative(profile.min_execution_frontier, profile.batch_size);
+                device.synchronize();
+                stage_spec_ple_window(static_cast<std::int32_t>(profile.batch_size));
+                if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+                    std::fprintf(stderr, "[spec-cap] warm launch batch=%u\n", profile.batch_size);
+                    std::fflush(stderr);
+                }
+                topology.executable.launch(device.stream);
+                device.synchronize();
+                release_spec_ple_window();
+            }
+        };
+        if (mtp) {
+            warm_family(speculative_round_graphs.topologies, speculative_round_graphs);
+        } else {
+            warm_family(speculative_finish_graphs.topologies, speculative_finish_graphs);
+        }
+        if (ple != nullptr && ple->present()) {
+            for (std::uint32_t lane = 0; lane < ple->stage().max_batch(); ++lane) {
+                ple->stage().reset_slot(static_cast<std::int32_t>(lane), device.execution_view());
+            }
             device.synchronize();
-            topology.executable.launch(device.stream);
-            finish_exec.launch(device.stream);
-            device.synchronize();
+        }
+        {
+            const auto& family =
+                mtp ? speculative_round_graphs : speculative_finish_graphs;
+            if (!family.profiles.empty()) {
+                std::fprintf(stderr,
+                             "[graph] speculative family captured: backend=%s mode=%s "
+                             "batch_profiles=%u profiles=%zu families=%s\n",
+                             mtp ? "mtp" : "dflash2", mtp ? "round" : "finish(verify+accept)",
+                             max_concurrency, family.profiles.size(),
+                             mtp ? "round" : "finish");
+                std::fflush(stderr);
+            } else {
+                std::fprintf(stderr,
+                             "[graph] speculative family NOT captured: backend=%s (device placement "
+                             "cannot cover this geometry; all batches run eagerly)\n",
+                             mtp ? "mtp" : "dflash2");
+                std::fflush(stderr);
+            }
         }
     }
-
     clear_stable_controls();
     state_images->zero_all(device.stream);
     if (dflash) {

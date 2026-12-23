@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 
 namespace ninfer::models::text_arch::execution {
 
@@ -89,3 +90,41 @@ struct MtpDraftBlockScope {
     MtpDraftBlockScope(const MtpDraftBlockScope&) = delete;
     MtpDraftBlockScope& operator=(const MtpDraftBlockScope&) = delete;
 };
+
+// task-57 P2: true while a captured speculative verify body (DFlash2 Finish / MTP Round) is being
+// recorded or replayed. split_moe_ffn then places the wide verify routes through the device-only
+// admission/seat/upload kernels (CpuDoorbellRuntime) instead of the host read-back ensure(), which
+// is illegal inside a capture and, for the wide verify rectangle, is the slow path.
+inline std::atomic<bool>& spec_verify_graph_flag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline bool spec_verify_graph() noexcept { return spec_verify_graph_flag().load(); }
+struct SpecVerifyGraphScope {
+    bool previous;
+    explicit SpecVerifyGraphScope(bool on = true) noexcept
+        : previous(spec_verify_graph_flag().load()) {
+        spec_verify_graph_flag().store(on);
+    }
+    ~SpecVerifyGraphScope() { spec_verify_graph_flag().store(previous); }
+    SpecVerifyGraphScope(const SpecVerifyGraphScope&) = delete;
+    SpecVerifyGraphScope& operator=(const SpecVerifyGraphScope&) = delete;
+};
+
+// The device-only verify placement needs the whole service set: the captured doorbell handshake
+// (NINFER_CPU_DOORBELL + NINFER_CPU_DOORBELL_GRAPH) and the three pool kernels (admit/seat/upload).
+// NINFER_SPEC_GRAPH is the master opt-in. A run that asks for speculative graphs without this
+// service stays on the pre-P2 eager path (nothing is captured).
+inline bool spec_verify_device_env_ready() noexcept {
+    static const bool ready = [] {
+        const char* const names[] = {"NINFER_SPEC_GRAPH", "NINFER_CPU_DOORBELL",
+                                     "NINFER_CPU_DOORBELL_GRAPH", "NINFER_POOL_ADMIT",
+                                     "NINFER_POOL_SEAT", "NINFER_POOL_UPLOAD"};
+        for (const char* name : names) {
+            const char* value = std::getenv(name);
+            if (value == nullptr || value[0] == '\0' || value[0] == '0') { return false; }
+        }
+        return true;
+    }();
+    return ready;
+}

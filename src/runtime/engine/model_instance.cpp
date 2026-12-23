@@ -5004,6 +5004,15 @@ void apply_family_decode_defaults(EngineOptions& options,
 }
 
 ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& device) {
+    // task-57 P2: speculative CUDA graph capture is opt-in while it is validated.
+    // NINFER_SPEC_GRAPH=1 keeps the user's graph intent alive for an MTP/DFlash2 run; without it
+    // the blanket eager gate below stays (the pre-P2 behaviour). It is only honoured with the full
+    // device-only verify placement service: CPU doorbell graph + pool admit/seat/upload. Asking for
+    // speculative graphs without that service keeps the eager path instead of capturing a body
+    // whose ensure() would synchronise inside the capture.
+    const auto speculative_graph_enabled = [] {
+        return ::spec_verify_device_env_ready();
+    };
     // 0 = "derive from the context". The serve layer resolves it too (it builds the per-request
     // deadline from its own copy); this covers every other caller, and keeping the rule in one
     // function means the two cannot disagree.
@@ -5018,7 +5027,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // plans the pool already skips the graph; a fully resident plan (q4native) would still capture
     // and fail at the first draft step (cudaErrorStreamCaptureUnsupported). Disable it here, before
     // any plan is built, so the planner never promises a graph the draft path cannot run in.
-    if (options.speculative.backend != SpeculativeBackend::None && options.use_cuda_graph) {
+    // NINFER_SPEC_GRAPH=1 opts the speculative families back in (the blanket eager gate below is
+    // the a52153946 workaround). The capture paths are made capture-safe by their own changes;
+    // this only keeps the user's graph intent alive through planning.
+    if (options.speculative.backend != SpeculativeBackend::None && options.use_cuda_graph &&
+        !speculative_graph_enabled()) {
         std::fprintf(stderr,
                      "[graph] disabled: speculative decoding (%s) runs the draft path eagerly\n",
                      options.speculative.backend == SpeculativeBackend::Mtp ? "mtp" : "dflash2");
@@ -5751,7 +5764,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // DFlash2 drafter both synchronize their stream inside a step, which a capture forbids. On
         // a streamed precision plan the graph was already skipped (the pool cannot hold every
         // layer); on a fully resident q4native plan it is still requested, so disable it here.
-        if (graph_ok && options.speculative.backend != SpeculativeBackend::None) {
+        if (graph_ok && options.speculative.backend != SpeculativeBackend::None &&
+            !speculative_graph_enabled()) {
             std::fprintf(stderr,
                          "[graph] skipped: speculative decoding runs the draft path eagerly (its "
                          "stream syncs are illegal inside a capture)\n");

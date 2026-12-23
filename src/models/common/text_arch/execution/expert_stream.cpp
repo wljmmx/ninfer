@@ -955,6 +955,22 @@ bool ExpertStream::split_seat_snapshot(ExpertMatrixRole role, std::vector<std::i
     return true;
 }
 
+void ExpertStream::resync_split_set_from_seats() {
+    if (!split_banks_ || cache_ == nullptr) { return; }
+    static const ExpertMatrixRole kRoles[3] = {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
+                                               ExpertMatrixRole::Down};
+    for (int r = 0; r < 3; ++r) {
+        const auto role = kRoles[r];
+        auto& set = static_set_[split_index(role)];
+        set.clear();
+        for (std::uint32_t expert = 0; expert < static_cast<std::uint32_t>(count_); ++expert) {
+            if (cache_->expert_slot(split_[split_index(role)].bank, expert).has_value()) {
+                set.push_back(expert);
+            }
+        }
+    }
+}
+
 std::size_t ExpertStream::split_seat_host_upload(ExpertMatrixRole role,
                                                  const std::int32_t* new_slots,
                                                  const std::uint32_t* new_free_slots,
@@ -988,7 +1004,11 @@ std::size_t ExpertStream::split_seat_host_upload(ExpertMatrixRole role,
     // delta alone misses exactly those. The admit kernel saved the route ids in the mirror, so add
     // them here; prepare() skips the ones already ready and uploads the rest.
     if (routed_ids != nullptr) {
-        for (int i = 0; i < routed_values && i < 32; ++i) {
+        // task-57 P2: a verify rectangle routes top_k * columns ids (k12 C4: 416 values). The mirror
+        // now carries the whole admission id block (kAdmitMaxIds), so use all of it: a route admitted
+        // to a seat that changed since the last upload must be refreshed even when it is past the old
+        // 32-id decode cap.
+        for (int i = 0; i < routed_values; ++i) {
             const int raw = routed_ids[i];
             if (raw < 0 || raw >= static_cast<int>(count)) { continue; }
             const std::size_t e = static_cast<std::size_t>(raw);

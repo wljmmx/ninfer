@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace ninfer::models::text_arch::execution {
 class Parameters;
@@ -65,6 +66,15 @@ public:
     // Commits every PLE block by the verifier's I32 [batch] accepted-column counts and closes the
     // window. Returns false when no deferred window was waiting.
     bool commit_verify(const Tensor& accepted, std::size_t layers, CudaExecutionView execution);
+
+    // Capture-safe halves of commit_verify(). A captured accept body can only queue the per-layer
+    // device commits; the host read of the accepted counts, the Host hash-tail advance and the
+    // stage end cannot be recorded, so the engine finishes them after the graph has completed
+    // (finish_verify_after_graph, called with the licensed counts it already read back).
+    bool commit_verify_capture(const Tensor& accepted, std::size_t layers,
+                               CudaExecutionView execution);
+    bool finish_verify_after_graph(std::span<const std::uint32_t> accepted,
+                                   CudaExecutionView execution);
 
     // Ends a window whose acceptance is its live columns (a prefill chunk, the merged prefill
     // rectangle, an ordinary decode step): every block advances by those columns, the hash tail

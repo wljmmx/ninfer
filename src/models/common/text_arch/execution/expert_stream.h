@@ -395,6 +395,11 @@ public:
     // device shadow: expert -> slot (-1 absent, count_ entries) and the per-bank free list (LIFO).
     bool split_seat_snapshot(ExpertMatrixRole role, std::vector<std::int32_t>& slots,
                              std::vector<std::uint32_t>& free_list) const;
+    // task-57 P2: rebuild the host static_set_ of all three runs from the slot table the pool really
+    // holds (every expert with a seat, ascending). The device admission/seat kernels move the seats
+    // without going through ensure_split, so the cached set must be re-derived from the seat state
+    // before it is used to seed the device mirror again (or by a later ensure()).
+    void resync_split_set_from_seats();
     // After a device seat kernel wrote this run's placement word, regenerate its offsets/mask
     // tables on the device (same call publish_split_run's changed branch makes).
     void expand_split_from_device(ExpertMatrixRole role, const std::uint32_t* placement_device,

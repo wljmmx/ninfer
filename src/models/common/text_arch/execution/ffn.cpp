@@ -1761,14 +1761,14 @@ public:
 
     // Host, outside capture. Called from the eager split branch after ensure_split has installed
     // the host static_set_; copies the per-run set + chosen membership into the device state.
-    void admit_seed(std::uint32_t layer, ExpertStream& stream) {
-        if (!graph_enabled_) { return; }
+    [[nodiscard]] bool admit_seed(std::uint32_t layer, ExpertStream& stream) {
+        if (!graph_enabled_) { return false; }
         throw_if_failed();
         static const ExpertMatrixRole kRoles[3] = {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
                                                    ExpertMatrixRole::Down};
         const int count = static_cast<int>(stream.count());
         const std::uint32_t max_ids = static_cast<std::uint32_t>(kAdmitMaxIds);
-        if (count <= 0) { return; }
+        if (count <= 0) { return false; }
         if (admit_layers_.size() <= layer) {
             admit_layers_.resize(layer + 1);
             admit_shadow_.resize(layer + 1);
@@ -1900,6 +1900,7 @@ public:
                 std::fflush(stderr);
             }
         }
+        return entry->valid && entry->seat_valid;
     }
 
     // Called from the captured body: advance the per-run admission state with this step's route
@@ -2309,6 +2310,14 @@ private:
                 const std::size_t layer_slot = idx / 3;
                 const std::size_t run = idx % 3;
                 ExpertStream* const es = seat_upload_streams_[layer_slot];
+                static const bool upload_trace =
+                    std::getenv("NINFER_POOL_UPLOAD_TRACE") != nullptr;
+                if (upload_trace) {
+                    std::fprintf(stderr,
+                                 "[poolupload-t] idx=%zu gen=%u layer_slot=%zu run=%zu es=%p\n",
+                                 idx, gen, layer_slot, run, static_cast<void*>(es));
+                    std::fflush(stderr);
+                }
                 if (es == nullptr) { m[kSeatMirrorDoneWord] = gen; continue; }
                 bool async_done = false;
                 try {
@@ -2321,18 +2330,23 @@ private:
                         reinterpret_cast<const std::int32_t*>(m + kSeatMirrorIdWord);
                     const int mvalues =
                         static_cast<int>(m[kSeatMirrorValuesWord] & 0x3fffffffU);
+                    // task-57 P2: complete each seat upload on the host side. The async completion
+                    // kernel on the side stream was tried first and its write to the mapped done word
+                    // was not observed by the captured wait kernel (the first replay of a verify graph
+                    // hung at layer 0 after the upload service had processed all three runs). The
+                    // service thread is the one waiting either way, so sync the side stream and let the
+                    // host raise done_gen below (the form the O1 prototype proved).
                     void* done_device = nullptr;
-                    if (std::getenv("NINFER_POOL_VERIFY") == nullptr) {
-                        // The completion kernel on the side stream raises done_gen after the copies
-                        // land; the service thread does not block on them (no host sync per mirror).
-                        done_device = static_cast<std::uint8_t*>(seat_mirror_.dev) +
-                                      (idx * kSeatMirrorWords + kSeatMirrorDoneWord) *
-                                          sizeof(std::uint32_t);
-                    }
                     const std::size_t uploaded = es->split_seat_host_upload(
                         role, mslots, mfree, m[3], seat_upload_previous_[idx],
                         seat_upload_side_stream_, mids, mvalues, done_device, gen);
                     async_done = done_device != nullptr;
+                    if (upload_trace) {
+                        std::fprintf(stderr,
+                                     "[poolupload-t] idx=%zu gen=%u uploaded=%zu async=%d mvalues=%d\n",
+                                     idx, gen, uploaded, async_done ? 1 : 0, mvalues);
+                        std::fflush(stderr);
+                    }
                     if (std::getenv("NINFER_O1_DEBUG") != nullptr && uploaded != 0) {
                         std::fprintf(stderr, "[poolupload] idx=%zu gen=%u uploaded=%zu\n", idx, gen,
                                      uploaded);
@@ -3240,7 +3254,46 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 CpuDoorbellRuntime::instance().prepare_graph_slots(hidden, residual, routes, routed);
             }
         }
-        if (!resident && streaming && moe.stream->split_banks() && o1_skip_armed()) {
+        // task-57 P2: device-only verify placement. A captured speculative verify rectangle
+        // (DFlash2 Finish / MTP Round) must not call ensure()'s host read-back: the host pre-stage
+        // seeded the device admission/seat mirror for every routed stream and the CPU upload
+        // service raises the mirrored done word this body waits on. The admission kernel advances
+        // the wanted set from the live router ids, the seat kernel assigns slots, and the masks are
+        // recomputed AFTER the seats moved (moe_split_mask_and3 reads the refreshed device masks,
+        // not the ensure-time host copy).
+        const bool spec_verify_place =
+            !resident && streaming && moe.stream->split_banks() && spec_verify_graph() &&
+            (::verification_pass() || ::mtp_draft_block()) && spec_verify_device_env_ready();
+        if (spec_verify_place) {
+            const int count = static_cast<int>(moe.stream->count());
+            const std::uint32_t layer = moe.stream->split_bank(ExpertMatrixRole::Gate);
+            CpuDoorbellRuntime::instance().admit_launch(
+                layer, *moe.stream, static_cast<const std::int32_t*>(routes.ids.data),
+                top_k * columns, stream);
+            const auto mask_span =
+                workspace.alloc_bytes(static_cast<std::size_t>(count) * sizeof(std::int32_t));
+            const auto* const mask_gate = static_cast<const std::int32_t*>(
+                moe.stream->split_mask_device(ExpertMatrixRole::Gate));
+            const auto* const mask_up = static_cast<const std::int32_t*>(
+                moe.stream->split_mask_device(ExpertMatrixRole::Up));
+            const auto* const mask_down = static_cast<const std::int32_t*>(
+                moe.stream->split_mask_device(ExpertMatrixRole::Down));
+            ops::moe_split_mask_and3(mask_gate, mask_up, mask_down, count, mask_span.data, stream);
+            Tensor mask_device(mask_span.data, execution.device(), DType::I32, {count});
+            ops::routed_swiglu(hidden, routed, experts, routes,
+                               ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, mask_device},
+                               ops::MoeEpilogue::AddResidual, residual, arena, execution);
+            ffn_t_mask = ffn_t_dev = ffn_t_gemm = std::chrono::steady_clock::now();
+            static bool announced = false;
+            if (!announced) {
+                announced = true;
+                std::fprintf(stderr,
+                             "[spec-verify] captured verify split layer: admit->seat->expand->mask3->"
+                             "masked routed_swiglu, bank=%u tokens=%d top_k=%d\n",
+                             layer, columns, top_k);
+                std::fflush(stderr);
+            }
+        } else if (!resident && streaming && moe.stream->split_banks() && o1_skip_armed()) {
             // O1 graph capture / replay on the split (gate/up/down) form. A captured body must not
             // read a route id back - the stream's cudaStreamSynchronize is illegal inside a capture -
             // so nothing here fetches or ensures. The masks published by the last eager ensure()
@@ -3847,7 +3900,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             if (graph_doorbell_on && columns == 1 && std::getenv("NINFER_POOL_ADMIT") != nullptr) {
                 // Eager ensure_split() has just rebuilt the host admission set: seed the device
                 // admission state from it (also the only seed after prefill/rearm eager steps).
-                CpuDoorbellRuntime::instance().admit_seed(
+                (void)CpuDoorbellRuntime::instance().admit_seed(
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
                     *moe.stream);
             }
@@ -5517,6 +5570,90 @@ void graph_pool_admit_check(cudaStream_t stream) {
         return;
     }
     CpuDoorbellRuntime::instance().admit_check(stream);
+}
+
+// ---- task-57 P2: device-only verify placement (host half) --------------------------------
+bool spec_verify_device_columns_covered(const Parameters& parameters, std::int32_t columns) {
+    if (columns <= 0) { return false; }
+    const auto covered = [&](const RoutedMoeParameters& moe) {
+        if (!moe.stream || !moe.stream->split_banks()) { return true; }
+        // The admission kernel keeps the wanted set within the per-run seat capacity and replaces
+        // non-routed tail members; it can cover the rectangle only when the worst-case distinct
+        // route count (values, capped by the expert count) fits that capacity.
+        const auto values = static_cast<std::uint64_t>(moe.profile.routed.top_k) *
+                            static_cast<std::uint64_t>(columns);
+        const std::uint32_t need = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(values, static_cast<std::uint64_t>(moe.stream->count())));
+        for (const auto role : {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
+                                ExpertMatrixRole::Down}) {
+            if (moe.stream->split_resident_capacity(role) < need) { return false; }
+        }
+        return true;
+    };
+    for (const auto& layer : parameters.text.layers) {
+        if (const auto* moe = std::get_if<RoutedMoeParameters>(&layer.ffn)) {
+            if (!covered(*moe)) { return false; }
+        }
+    }
+    if (parameters.mtp.has_value()) {
+        if (const auto* moe = std::get_if<RoutedMoeParameters>(&parameters.mtp->ffn)) {
+            if (!covered(*moe)) { return false; }
+        }
+    }
+    return true;
+}
+
+bool spec_verify_device_prepare(const Parameters& parameters, cudaStream_t stream) {
+    if (!spec_verify_device_env_ready()) { return false; }
+    struct Entry {
+        ExpertStream* stream;
+        std::int32_t top_k;
+    };
+    std::vector<Entry> streams;
+    const auto add = [&](const RoutedMoeParameters& moe) {
+        if (!moe.stream || !moe.stream->split_banks()) { return; }
+        for (const auto& entry : streams) {
+            if (entry.stream == moe.stream.get()) { return; }
+        }
+        streams.push_back(Entry{moe.stream.get(), moe.profile.routed.top_k});
+    };
+    for (const auto& layer : parameters.text.layers) {
+        if (const auto* moe = std::get_if<RoutedMoeParameters>(&layer.ffn)) { add(*moe); }
+    }
+    if (parameters.mtp.has_value()) {
+        if (const auto* moe = std::get_if<RoutedMoeParameters>(&parameters.mtp->ffn)) {
+            add(*moe);
+        }
+    }
+    if (streams.empty()) { return true; }
+    // The device seat kernels move the pool's slots without ensure_split; bring the cached static
+    // sets back in line with what the seats really hold before an ensure() may reuse them.
+    for (const auto& entry : streams) { entry.stream->resync_split_set_from_seats(); }
+    // 1. Arm the permanent pool partition (text layers: host_leg_decode(1) takes the pivot) and the
+    //    fused MTP draft block's planned static set (planned_tier, from the installed seat plan).
+    static const std::int32_t zero_routes[32] = {};
+    for (const auto& entry : streams) {
+        auto* s = entry.stream;
+        bool armed = false;
+        if (s->host_leg_decode(1)) {
+            armed = s->ensure(nullptr, entry.top_k, 1, stream);
+        } else if (s->draft_block()) {
+            // The draft block is not part of the permanent host-leg partition. A synthetic host
+            // route list lets the planned_tier branch build its static set without a device read.
+            armed = s->ensure(nullptr, entry.top_k, 1, stream, zero_routes);
+        }
+        if (!armed) { return false; }
+    }
+    // 2. Re-derive the static sets from the seats the pool holds now and seed the device
+    //    admission/seat mirror (per run, incl. the MTP draft banks 120-122) from that exact state.
+    for (const auto& entry : streams) { entry.stream->resync_split_set_from_seats(); }
+    for (const auto& entry : streams) {
+        if (!CpuDoorbellRuntime::instance().admit_seed(
+                entry.stream->split_bank(ExpertMatrixRole::Gate), *entry.stream)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,
