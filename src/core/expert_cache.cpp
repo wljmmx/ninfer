@@ -3792,13 +3792,25 @@ std::vector<std::uint64_t> bank_generation;
                 }
             }
             // port (sm_89): the pinned host tier is the best source when it holds this expert. It is
-            // the same working set the CPU half reads, already locked, so the copy is a straight DMA
-            // out of pinned memory - and the whole image goes as one operation instead of one per
-            // plane. Falls through to the mapped artifact when the arena does not have it.
+            // the same working set the CPU half reads, already locked. Its slot is not stable while
+            // a fill window is open (fill_parallel writes slot bytes holding only that window), so
+            // take a private snapshot under the tier's writer exclusion and key/owner validation,
+            // then DMA out of the snapshot - never out of the live arena slot. The snapshot lives in
+            // this turn's slice of the pinned staging slab, whose event already keeps it alive until
+            // the copies that read it have landed. Falls through to the mapped artifact when the
+            // arena does not hold (or cannot safely hand over) this expert.
             if (arena_source != nullptr) {
                 std::uint64_t arena_bytes = 0;
-                const auto* arena_image =
-                    arena_source->arena_image(key.bank, key.expert, arena_bytes);
+                const std::byte* arena_image = nullptr;
+                if (staging != nullptr && file->image_bytes <= max_entry_bytes &&
+                    staging_slot <= staging->size() &&
+                    file->image_bytes <= staging->size() - staging_slot) {
+                    auto* snapshot = static_cast<std::byte*>(staging->data()) + staging_slot;
+                    if (arena_source->arena_image_copy(key.bank, key.expert, snapshot,
+                                                       file->image_bytes, arena_bytes)) {
+                        arena_image = snapshot;
+                    }
+                }
                 // Ledger 113: every Nth arena hit USED to be served from the artifact on purpose, so
                 // the cold side of the warm-tier decision kept producing a number while the warm side
                 // won (1y.7 step 3f). That default made the invariant "SSD -> RAM -> VRAM" false by
@@ -3864,72 +3876,21 @@ std::vector<std::uint64_t> bank_generation;
                         usable = false;
                     }
                     if (usable && batch != nullptr) {
-                        // Ledger 116: a pageable tier is not locked memory, so the only path out of it
-                        // is the driver's bounce copy - issued in THIS thread, and it is the whole of
-                        // the upload wait (`[slab]` shows the slab guard never arms, so the wait was
-                        // never a queue-depth problem). Stage the image into the turn's pinned slab
-                        // instead: one pass over the copy pool, then the copy engine leaves from
-                        // pinned memory. Measured on this box: 8.9 GB/s and 4.5 ms a turn through the
-                        // driver, against 0.09 ms of submission from the slab. Same bytes, same
-                        // destination, same turn event; the slab guard now has something to guard.
-                        static const bool stage_pageable = [] {
-                            const char* value = std::getenv("NINFER_UPLOAD_STAGE");
-                            return value == nullptr || std::strcmp(value, "0") != 0;
-                        }();
-                        // P3t: ask the tier PER SLOT, not per block. A prefix-pinned arena is
-                        // registered only up to `pinned_bytes`; every slot inside it can be handed to
-                        // the copy engine as it stands (measured 21.88 GB/s, ledger 129), while the
-                        // pageable tail still has to be staged. The block-wide question answered "no"
-                        // for the whole tier, so the prefix was copied a second time for nothing.
-                        const bool stage_source =
-                            stage_pageable &&
-                            !arena_source->arena_image_dma_ready(key.bank, key.expert) &&
-                            deferred != nullptr &&
-                            staging != nullptr && arena_bytes <= max_entry_bytes &&
-                            staging_slot + max_entry_bytes <= staging->size();
+                        // The snapshot is already in the turn's pinned slab, so it can be named by
+                        // the batch directly. note_staged() makes the slab's completion event cover
+                        // the DMA that reads it, exactly as for an artifact read into the slab.
                         ++stat_push;
-                        if (stage_source) {
-                            auto* host_base =
-                                static_cast<std::byte*>(staging->data()) + staging_slot;
-                            deferred->push_back({host_base, arena_image,
-                                                 static_cast<std::size_t>(arena_bytes)});
-                            // One copy job, one block: the pool attests it when it returns.
-                            if (copy_blocks != nullptr) {
-                                copy_blocks->push_back(std::make_shared<StageBlock>());
-                            }
-                            note_staged();
-                            // Ledger 129 probe: how often two consecutive staged experts are
-                            // ADJACENT in the arena, i.e. how much a merged copy could ever save.
-                            // Observation only, behind NINFER_STAGE_ADJ.
-                            if (std::getenv("NINFER_STAGE_ADJ") != nullptr) {
-                                static const void*   adj_prev_src   = nullptr;
-                                static std::uint64_t adj_prev_bytes = 0;
-                                static std::uint32_t adj_prev_bank  = ~std::uint32_t{0};
-                                static std::uint64_t adj_hits = 0, adj_breaks = 0;
-                                if (adj_prev_src != nullptr && key.bank == adj_prev_bank &&
-                                    arena_image == static_cast<const std::byte*>(adj_prev_src) + adj_prev_bytes) {
-                                    ++adj_hits;
-                                } else {
-                                    ++adj_breaks;
-                                }
-                                adj_prev_src   = arena_image;
-                                adj_prev_bytes = arena_bytes;
-                                adj_prev_bank  = key.bank;
-                                if ((adj_hits + adj_breaks) % 5000 == 0) {
-                                    std::fprintf(stderr, "[stage-adj] adjacent=%llu breaks=%llu\n",
-                                                 (unsigned long long)adj_hits,
-                                                 (unsigned long long)adj_breaks);
-                                }
-                            }
-                            ++stat_staged;
-                            batch->push_back(
-                                {base, host_base, static_cast<std::size_t>(arena_bytes)});
-                        } else {
-                            batch->push_back(
-                                {base, arena_image, static_cast<std::size_t>(arena_bytes)});
-                        }
+                        note_staged();
+                        batch->push_back(
+                            {base, arena_image, static_cast<std::size_t>(arena_bytes)});
                         publish_here();
                         ++stat_arena;
+                        // Keep the old diagnostic's meaning: it counted the pageable-tier reads
+                        // that had to be staged. Every arena read is now a snapshot, but only those
+                        // would have needed a CPU copy under the old split.
+                        if (!arena_source->arena_image_dma_ready(key.bank, key.expert)) {
+                            ++stat_staged;
+                        }
                         // Ledger 110: the RAM leg. The source is the tier's own committed slot, so the
                         // SSD -> RAM -> VRAM order holds and no artifact read is on this path.
                         turn_ram_bytes += banks[key.bank].payload_bytes;

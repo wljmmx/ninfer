@@ -1874,3 +1874,79 @@ draft0,
   arena_bytes == image_bytes).
 - => the pinned arena source handed to upload_one for expert233 looked different from the artifact
   in most uploads; candidate root: arena_image returns wrong/stale bytes for some experts.
+
+## P2bs (task-90): arena_image_copy snapshot fix — root cause closed, C4 graph ABC 12/12 exact
+
+- Root cause fix (shared `HostExpertResidency` / `ExpertCache` layer, generic to every model using
+  the host expert tier):
+  - `src/core/expert_file.h:159`: new `ExpertArenaSource::arena_image_copy(bank, expert, dst,
+    capacity, &bytes)` virtual; the default returns false so a source without validated snapshots
+    keeps the existing artifact fallback.
+  - `src/models/common/text_arch/execution/host_expert_residency.h:1899`: implementation takes
+    `backfill_window_mutex_` **then** `mutex_` (same order as every fill entry point), validates
+    bank/expert/slot range, `slot_of[expert] == slot`, `slot_bank_[slot] == bank`,
+    `slot_expert_[slot] == expert`, image/capacity/slot-stride and arena bounds, records
+    `slot_generation_` before the memcpy and rejects if it changed, then memcpy's into the caller's
+    buffer. It needs no in-flight lease: the bytes are in the caller's buffer before either lock is
+    released. `backfill_window_mutex_` is now mutable only so this const uploader view can take it.
+    The old raw-pointer `arena_image()` is left intact for its other callers.
+  - `src/core/expert_cache.cpp:3809`: `upload_one` snapshots into this turn's slice of the pinned
+    staging slab (same slab + `note_staged()` completion event that already gives artifact reads
+    their lifetime), then pushes `{base, snapshot, arena_bytes}` into the batch. There is no raw
+    arena slot pointer in the upload batch any more. `arena_image_copy` refusal/mismatch falls
+    through to the existing artifact path. `NINFER_ARENA_NO_READ` still forces that fallback.
+- Why this closes the observed drift: the fill path's middle phase (`fill_parallel`) writes slot
+  bytes holding only `backfill_window_mutex_`; `arena_image()` only took `mutex_`, so it could
+  return slot460 for expert233 and the fill could overwrite it with expert231's image before
+  upload_one copied. The snapshot now excludes that writer for the actual memcpy and re-validates
+  the key/owner/slot mapping first. `uploads_settled()`'s wholesale in-flight clear no longer
+  touches this upload path (it is not leased), so it cannot release a slot while upload_one is
+  reading it.
+- Temporary validation-only escape: `.temp/task70/graph_multi_escape.patch` (adds
+  `NINFER_GRAPH_MULTI_PROBE` to `single_request_only`) was applied only for the C4/C2 graph runs
+  below, then reverted and the final build rebuilt clean. Containment (`max_concurrency == 1` for
+  the MTP round graph), graph default off, final5 and R: were not changed. Final source has no
+  escape hatch and `decode.cpp` is unchanged from HEAD.
+- Build: MSVC vcvars64 (`H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat`) + `cmake --build build-win
+  --target ninfer-serve ninfer ninfer-perplexity`, rc=0. Validation (with-escape) serve sha256
+  `6c61bf77…5e02`; final no-escape serve `d5055d75…ebb1`, ninfer `e69f636f…7563`,
+  ninfer-perplexity `afeed3fb…6635`.
+- C4 MTP graph ABC (concurrency 4, chars 13500, max-new 256, draft 3, graph env + escape, all
+  tuned env): three arms all 4/4 responses exact against the eager goldens:
+  - `t90_c4_graph_a` wall 30.63 s: 4034 -> `f3b6713c263e4b9e` (256), 4089 ->
+    `efd884a101edc6c5` (256), 4076 -> `847685d7133dd673` (165), 4059 -> `45837cb946c8289a` (147)
+  - `t90_c4_graph_b` wall 30.97 s: same four hashes (order random).
+  - `t90_c4_graph_c` wall 30.73 s: same four hashes.
+  - Before the fix the same arms drifted almost every run (P2bp/P2br: e.g. 4076 `b9fad789`,
+    4034 `c983e741`); `t70_churnall1_c4_graph` showed full re-upload also makes all 4 exact but cost
+    247.09 s. The snapshot fix is 12/12 exact at ~31 s.
+- C1/C2 (with-escape build unless stated):
+  - C1 graph `t90_c1`: 4034 `f3b6713c263e4b9e`, wall 8.66 s.
+  - C1 two sequential requests `t90_c1seq2`: 4034 `f3b6713c…` and 4089 `efd884a1…`, wall 18.28 s.
+  - C2 graph escape: two pre-ready warmup aborts hit the known pre-existing
+    `cudaErrorLaunchFailure` at a `[pivot] uploads=6221` (error only, not a token mismatch); third
+    run `t90_c2c` passed with 4034 `f3b6713c…` + 4089 `efd884a1…`, wall 17.44 s. With the arena
+    disabled (`NINFER_ARENA_NO_READ=1`) a fourth attempt `t90_c2_escape_noread` was also exact.
+  - C2 containment (no escape) `t90_c2_contain`: both exact, wall 19.26 s (graph round declined
+    for containment, eager body).
+  - Final no-escape C1 graph `t90_final_c1`: 4034 exact, wall 8.84 s; final no-escape C4 with graph
+    env runs the containment eager body (`t90_final_c4_containment`) and is 4/4 exact, wall 34.38 s.
+- Gates on the final no-escape build (clean env):
+  - q4native 24-id exact (`760 1156 682 … 12 18`), PPL `0.161607 / 1.175399` (1441), pass
+    (`source: .temp/task90/gates_t90_final.json`).
+  - precision 24-id exact (`760 1156 369 30506 … 20 33`), PPL `0.163670 / 1.177825` (1441), pass
+    (`.temp/task90/gates_precision.json`; script `.temp/task90/gate_precision.py`, final5 goldens
+    read only).
+  - non-MTP sanity q4native serve `--spec none`, C1 4034 prompt, 64 new tokens: ready/ok, wall
+    2.51 s, content sha16 `336ef2beaed909fb` (`.temp/task54/t90_nomtp_c1.json`).
+- Extra copy cost: `[upload-src]` cum ram per C4 run is 73.3–74.1 GB (the snapshot copy; pre-fix
+  trace233 was 72.1 GB). At the documented 25–35 GB/s host memcpy rate that is ~2.1–3.0 s of CPU
+  copy work per C4 run, inside upload_one's pick loop and under the two locks; observed wall is
+  30.6–31.0 s vs the pre-fix normal C4 band 28–29.3 s (full historical band 25.7–32.7 s). The
+  conservative artifact fallback (`NINFER_ARENA_NO_READ=1`, `t90_c4_noread`) is all 4 exact but
+  slower at 34.77 s; snapshot is still ~4 s faster than that. No 247 s re-upload cost.
+- Scope: applies to every model whose expert uploads go through `ExpertCache::upload_one` with a
+  `HostExpertResidency` host tier (the shared `common/text_arch` path; q4native/precision gates
+  above covered). It does not cover no-host / Strata engines, which do not use this class. Other
+  `arena_image()` users (ring direct feed, probes/preheat) were not converted in this focused fix;
+  `uploads_settled()` wholesale clear still applies to those leases.

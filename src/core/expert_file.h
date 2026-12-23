@@ -151,6 +151,20 @@ public:
     // hold it (or is not the backing for that bank). `bytes` receives the image length.
     virtual const std::byte* arena_image(std::uint32_t bank, std::uint32_t expert,
                                          std::uint64_t& bytes) const = 0;
+    // The safe form of arena_image() for a copy the caller keeps reading after the call returns:
+    // take a private snapshot of the image into `dst` (at most `capacity` bytes) while the tier
+    // excludes its own writers and validates that the slot still names this (bank, expert). True
+    // means one complete image is in `dst` and `bytes` is its length. The default refuses, leaving
+    // the caller's artifact fallback intact.
+    virtual bool arena_image_copy(std::uint32_t bank, std::uint32_t expert, std::byte* dst,
+                                  std::uint64_t capacity, std::uint64_t& bytes) const {
+        (void)bank;
+        (void)expert;
+        (void)dst;
+        (void)capacity;
+        bytes = 0;
+        return false;
+    }
     // Ledger 116: whether a pointer handed out above may be the SOURCE of a Device copy directly, or
     // has to be staged through pinned memory first.
     //

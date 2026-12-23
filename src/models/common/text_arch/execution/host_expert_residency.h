@@ -1889,6 +1889,45 @@ public:
         return arena_ + slot_offset_[slot];
     }
 
+    // The uploader's safe source: a private snapshot taken under BOTH the fill window and the slot
+    // mutex. The fill path's middle phase writes slot bytes while holding only the fill window (see
+    // fill_parallel), so mutex_ alone does not make the bytes below stable - a fill can overwrite the
+    // slot after arena_image() returned its raw pointer and before the uploader copied it. Taking the
+    // window first waits that writer out; the slot is then validated as this key's live occupant
+    // before the copy and the slot generation is checked again after it. No in-flight lease is
+    // needed: the caller owns the bytes before either lock is released.
+    bool arena_image_copy(std::uint32_t bank, std::uint32_t expert, std::byte* dst,
+                          std::uint64_t capacity, std::uint64_t& bytes) const override {
+        bytes = 0;
+        if (dst == nullptr || capacity == 0) { return false; }
+        std::lock_guard<std::mutex> window(backfill_window_mutex_);
+        std::lock_guard<std::mutex> guard(mutex_);
+        static const bool no_read = std::getenv("NINFER_ARENA_NO_READ") != nullptr;
+        if (no_read) { return false; }
+        if (bank >= state_.size() || bank >= files_.size()) { return false; }
+        const auto& s = state_[bank];
+        if (expert >= s.slot_of.size() || expert >= files_[bank].experts.size()) { return false; }
+        const auto slot = s.slot_of[expert];
+        if (slot == kNone || slot >= slot_offset_.size() || slot >= slot_stride_.size()) {
+            return false;
+        }
+        if (slot >= slot_bank_.size() || slot >= slot_expert_.size()) { return false; }
+        if (slot_bank_[slot] != bank || slot_expert_[slot] != expert) { return false; }
+        if (arena_ == nullptr || arena_device_pending_ != nullptr) { return false; }
+        if (!managed_even_in_place() && bank < direct_.size() && direct_[bank]) { return false; }
+        const auto image = files_[bank].experts[expert].image_bytes;
+        if (image == 0 || image > capacity || image > slot_stride_[slot]) { return false; }
+        const auto offset = slot_offset_[slot];
+        if (offset > arena_bytes_ || image > arena_bytes_ - offset) { return false; }
+        const auto generation = slot_generation_;
+        std::memcpy(dst, arena_ + offset, static_cast<std::size_t>(image));
+        if (slot_generation_ != generation) { return false; }
+        // V13-BF: same use evidence the raw-pointer path stamped for the read side's reclaim.
+        if (backfill_enabled()) { slot_last_use_[slot] = ++epoch_; }
+        bytes = image;
+        return true;
+    }
+
     // V13 P3j: the device address of the same resident bytes, for a leg that copies straight out of
     // the tier into VRAM (the ring's direct feed). Answers null exactly where arena_image() would
     // refuse - it is the same slot under the same lease, read through the device alias instead of
@@ -3930,7 +3969,8 @@ private:
     // V13-BF: the exclusive window of a whole fill (claim -> read -> publish), so the read side's
     // backfill never lands between a parallel fill's unlocked claim and its locked publish. Order is
     // always window -> mutex_; no fill entry point holds mutex_ before taking this.
-    std::mutex backfill_window_mutex_;
+    // mutable: arena_image_copy() is the uploader's const view but must take this writer window.
+    mutable std::mutex backfill_window_mutex_;
     // V13-BF: flat expert index base per bank plus the per-expert saturating read counter the re-read
     // gate uses. Both sized once with the slot tables; the counter is atomic because the preparer's
     // read lanes call the gate concurrently. No lock is taken to read them.
