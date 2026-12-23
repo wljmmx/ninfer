@@ -563,3 +563,21 @@ Localization attempts on MTP k3 C1 graph (same env), all reproduce the crash:
   implemented in this pass; remains the only promising k12 lever.
 - Recommendation unchanged: DFlash speculative GRAPH default = k3 (93.4, +32.7% vs no-spec) / k6
   (80.2, +13.9%); k12 stays eager/no-spec (graph 71.7).
+
+## P2k: DFlash2 draft-vs-verify phase split measured (eager k12 C1, existing NINFER_DFLASH_PHASE_TIMER)
+
+`NINFER_DFLASH_PHASE_TIMER=<csv>` on eager DFlash2 k12 C1 (13500 chars / 256 new, 88 rounds):
+- draft phase (prepare_ragged_prefix + append_context_impl + propose_batch_impl + draft D2H +
+  verify-input prep) **mean 1.80 ms/round (4.6%)**, p50 1.68, p95 2.48;
+- target verify (36.9 ms mean, p50 35.7, p95 41.1 = **95.2%**);
+- accept 0.07 ms (0.2%). Sum 3.41 s = decode time ~3.43 s for 256 tokens (74.7 tok/s).
+
+So the audit premise that the eager draft/context/block/head/selector phase dominates the round
+is **not supported on this build**: closing the k12 graph-vs-eager gap (3.57 s vs 3.43 s = ~0.14 s,
+~1.6 ms/round) by capturing only the draft phase has a ceiling of ~4.6% (~0.16 s -> ~78 tok/s,
+about eager parity), not the ~10% the audit implies. The verify rectangle (incl. its device-seat
+upload wait) is 95% of the round. Draft-phase capture (`Forward` is eager, only `Finish` is
+captured) is therefore not the main lever; the split masked GEMM / host-alias route (P2j) remains
+the only path to a k12 win. No code change in this pass; measurement only.
+- Files: `.temp/task54/t57_p2k_phase_eager_k12_c1.*`, `.temp/task54/dflash_phase_eager_k12_c1.csv`,
+  guard `.temp/task57/guard_p2k_phase_eager_k12_c1.json`.
