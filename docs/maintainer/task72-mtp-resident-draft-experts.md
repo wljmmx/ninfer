@@ -1,7 +1,8 @@
 # task-72 — MTP draft experts: private resident store, CPU sizing and design
 
-Status: **CPU sizing/design complete; env-gated runtime implementation WIP, not built or
-validated.**
+Status: **mode 1 (q8_g32/q8_q8) failed exactness; mode 2 (raw GGML Q8_0) is built and passed
+C1/C4 exactness plus 24-id/PPL, but remains default off because the shared text seat geometry
+still regresses.** Mode 2 is a diagnostic/candidate arm, not an adopted default.
 Chosen item: **private resident MTP draft experts**, before QSA draft attention.
 No default, release or `R:` content changed. No graph selection/lifecycle file was edited.
 
@@ -479,3 +480,57 @@ baseline to expose the confound rather than hide it:**
    is isolated as the drift source; if it does not, geometry/placement also contributes.
 4. Confirm the startup log has the mode-2 raw line and no `promoted`/`reserved ... transcode`
    lines. The raw mode must be built and tested before any adoption; it remains default off.
+
+## 12. Mode 2 build/GPU result (2026-12-23): exactness PASS, geometry regression remains
+
+Build from commit `68f700886`:
+
+- parser test: `mtp resident policy: off/1=transcode/2=raw GGML Q8_0` PASS;
+- transcode test: `q8_0 -> q8_g32: codes, scales and padding match the block-layout oracle` PASS;
+- binaries: `ninfer-serve.exe` sha256 `9a780355...`, `ninfer.exe` `86a33ada...`,
+  `ninfer-perplexity.exe` `160e8608...`.
+
+Startup mode-2 log (no `promoted` or `reserved ... transcode` line):
+
+```
+[mtp] NINFER_MTP_RESIDENT_EXPERTS=2: raw GGML_Q8_0 device-resident for 3 bank(s),
+      855638016 bytes (816.0 MiB); no Host copy, transcode or promote
+```
+
+`weights ready` grew from 2.42 GiB (env-off) to 3.22 GiB (mode 2), consistent with the raw
+816 MiB resident block. The shared text geometry was **not pinned** in this diagnostic arm; mode 2
+still reported 120 banks / `slot=786432` / `pool=14800 MiB` / `gpu=19680` seats and after-pivot
+text **19680 device + 11040 host** (env-off: 123 banks, 41 runtime banks, 14677 MiB, 21958 gpu,
+21640 + 9080). C1 free_after was 2036.4 / 2051.3 MiB (mode 2) vs 2348.5 MiB (off); C4 was
+1175.1 / 1179.3 MiB vs 2072.4 MiB. `free_after` is not a clean 816 MiB subtraction because the
+pool geometry and planner choice changed at the same time.
+
+### Correctness
+
+MTP k3, 13500 chars / 256 new, near geometry, C4 four concurrent requests:
+
+| arm | content hashes in request order | completion tokens | accepted (sorted entries) |
+|---|---|---|---|
+| env-off | `f3b6713c`, `efd884a1`, `847685d7`, `45837cb9` | 256,256,165,147 | 84/189, 97/204, 145/328, 158/290 |
+| mode 2 run 1 | same four | same four | same four |
+| mode 2 run 2 | same four | same four | same four |
+
+C1 is likewise exact: both env-off (158/290) and both mode-2 runs (158/290) produce
+`f3b6713c263e4b9e` with 256 completion tokens. This **isolates the previous C4 drift to the
+q8_q8 arithmetic**: raw resident GGML Q8_0 matches env-off despite the same 123→120 bank/text
+geometry that accompanied the failed q8_q8 arm.
+
+24-id and PPL pass both env-off and mode 2 with the same golden sequence and `0.161607 / 1.175399`.
+
+### Observed timing (same build; not an adoption decision)
+
+C1 wall 6.79 / 6.49 s for mode 2 vs 8.10 s env-off; decode 47.7 / 50.1 tok/s vs 46.9 tok/s.
+C4 wall 20.20 / 19.99 s vs 27.58 s env-off. One env-off C4 sample only; these are promising but
+limited samples. The exactness gate is passed; **do not enable by default yet** because the
+text device-seat regression (21640→19680) remains unresolved, and baseline text throughput has not
+been measured in this arm's changed geometry.
+
+Next: pin/restore the old shared expert geometry (or otherwise prove the reduced text seats do
+not regress text throughput), repeat the A/B, then decide whether mode 2 can become a default.
+Mode 1 remains off and must not be adopted. Evidence: `.temp/task72/t72a2_summary.json`,
+`.temp/task54/t72a2_*`, `gates_t72a2_{off,on}.json`.
