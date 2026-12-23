@@ -280,3 +280,23 @@ Remaining CPU blocker: none known in the design/static-review scope. The next re
 is a compiler run of the new core source/test and the load/materializer path, then GPU startup and
 the exactness/headroom gates. The old GGML-slot 864 MiB measurement is not the current
 whole-bank q8_g32 allocation size; do not use it to set the reservation.
+
+## 8. Build/GPU test list
+
+1. **Builder unit:** `ninfer_q8_0_transcode_test` (codes/scales/padding for shapes 3×64, 2×96 and
+   both real 131072×2048 / 524288×512 bank shapes; 285,212,672-byte payload; invalid source
+   rejection). Full compile includes the core/artifact/model-load changes.
+2. **Default-off smoke:** no env, same near geometry: startup and model init match existing
+   behavior; no `[mtp] ... reserved/promoted` lines; no graph/FFN/pool source semantic change.
+3. **Env-on startup/memory:** `NINFER_MTP_RESIDENT_EXPERTS=1`, C1 near 262k: two `[mtp]` lines,
+   the reservation accounts 816 MiB, promoted payload total is 855,638,016 B, text capacity stays
+   21,640 device + 9,080 host, `free_after` remains above the guard, and banks 120–122 no longer
+   appear in the shared draft-stream/pool plan.
+4. **Env-on exactness:** same-build env-off vs env-on C1 and C4, MTP k3 at 262k: identical
+   content hashes, acceptance counts and generated tokens; then 24-id + PPL on rebuilt
+   `ninfer.exe` / `ninfer-perplexity.exe`.
+5. **Env-on performance:** repeated same-build C1/C4 A/B; report decode, phase timing, upload
+   service/waits and memory, not just a single throughput run. No default change from this gate.
+6. **Failure path:** env-on against a non-Q8_0 MTP artifact (or synthetic unsupported geometry)
+   returns the explicit `ArtifactError`; no partial Host-bound model is constructed. Do not
+   weaken the capacity guard to make a too-small reservation pass.
