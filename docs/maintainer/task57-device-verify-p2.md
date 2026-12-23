@@ -1683,3 +1683,15 @@ draft0,
   consistent with one wrong expert contribution hitting exactly the tokens routed to it.
 - Dispatch: missing==0 (addr=values) -> the single `ops::routed_swiglu(... AddResidual, residual)`
   resident-form call (not segmented, ring off); host_leg=1 with differing host placements (seat churn).
+
+## P2be: the 10 differing tokens are EXACTLY the tokens routed to expert 233 (only 10 tokens globally route it)
+
+- Dumped route ids/coefficients (`NINFER_ROUTE_DUMP`, from `t70_routed1_c4_eager`; ids deterministic and
+  equal graph vs eager in earlier probes) for prompt 4034 chunk 4027 and crossed them with the
+  P2bd diff-token set [1065,2224,2303,2510,2945,3179,3203,3251,3496,3924].
+- Expert 233 is routed by exactly those 10 tokens (global token count 10; set equality True).
+  Other common experts cover more tokens: 136 (71 tokens, all 10 in diff), 200 (26, 10 in diff),
+  232 (61, 4), 249 (874, 8), 206 (295, 7), 251 (672, 6), 254 (386, 5).
+- => the wrong contribution is expert 233's route for those tokens (a hot-but-rare expert).
+  Next: inspect expert 233's slot/address/host flag/bytes (validate_slot_bytes) and view offsets in
+  the drift run; whether its seat/address is wrong or its bytes stale.
