@@ -25,6 +25,7 @@ struct LoadPlan::Impl {
     bool experts_per_object      = false;
     ExpertPriorityTable expert_priority;
     std::optional<artifact::ObjectHandle> dflash2_pack;
+    std::vector<artifact::ObjectHandle> mtp_q8_resident_objects;
 };
 
 namespace {
@@ -39,7 +40,11 @@ std::vector<artifact::ObjectHandle> mtp_q8_host_objects(
             continue;
         }
         for (const auto& part : item.reference.binding.parts) {
-            if (!is_q8_0_bank(reader.geometry(part.object))) { continue; }
+            if (!is_q8_0_bank(reader.geometry(part.object))) {
+                throw artifact::ArtifactError(
+                    "NINFER_MTP_RESIDENT_EXPERTS requires MTP expert banks stored as rank-two "
+                    "GGML Q8_0");
+            }
             if (std::find(handles.begin(), handles.end(), part.object) == handles.end()) {
                 handles.push_back(part.object);
             }
@@ -51,15 +56,19 @@ std::vector<artifact::ObjectHandle> mtp_q8_host_objects(
 }
 
 std::uint64_t mtp_q8_promotion_bytes(std::span<const artifact::ObjectHandle> handles,
-                                     const artifact::Reader& reader) {
-    std::uint64_t total = 0;
+                                     const artifact::Reader& reader,
+                                     std::uint64_t existing_capacity) {
+    // Materialize allocates all ordinary device objects first. Its arena cursor is therefore the
+    // existing capacity; reserve from that offset so alignment padding before the first promoted
+    // bank is included in the added capacity.
+    std::uint64_t total = existing_capacity;
     for (const auto handle : handles) {
         const auto target = q8_g32_geometry_from_q8_0(reader.geometry(handle));
         const auto alignment = std::max<std::uint64_t>(1, target.alignment);
         total = (total + alignment - 1) / alignment * alignment;
         total += target.bytes;
     }
-    return total;
+    return total - existing_capacity;
 }
 
 } // namespace
@@ -257,9 +266,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->materialization = std::move(binder).finish();
     const auto mtp_q8_handles =
         mtp_q8_host_objects(out->pending, *out->materialization.source);
+    if (out->config.mtp && loading::mtp_q8_experts_resident() && mtp_q8_handles.empty()) {
+        throw artifact::ArtifactError(
+            "NINFER_MTP_RESIDENT_EXPERTS=1 but the MTP component has no GGML Q8_0 routed expert "
+            "banks");
+    }
+    out->mtp_q8_resident_objects = mtp_q8_handles;
     if (!mtp_q8_handles.empty()) {
-        const auto extra =
-            mtp_q8_promotion_bytes(mtp_q8_handles, *out->materialization.source);
+        const auto extra = mtp_q8_promotion_bytes(
+            mtp_q8_handles, *out->materialization.source,
+            out->materialization.device_capacity_bytes);
         out->materialization.device_capacity_bytes += extra;
         std::fprintf(stderr,
                      "[mtp] NINFER_MTP_RESIDENT_EXPERTS: reserved %llu bytes (%.1f MiB) to "
@@ -280,8 +296,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                          const StartupObserver* observer) {
     if (!plan.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
     auto data    = std::move(plan.impl_);
-    const auto mtp_q8_handles =
-        mtp_q8_host_objects(data->pending, *data->materialization.source);
+    const auto& mtp_q8_handles = data->mtp_q8_resident_objects;
     auto backing = artifact::materialize(*data->materialization.source,
                                          std::move(data->materialization), device, observer);
     if (!mtp_q8_handles.empty()) {

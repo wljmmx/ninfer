@@ -76,6 +76,15 @@ int main() {
     // 64 exercises no column padding; 96 exercises a row padded to 128.
     check_shape(3, 64);
     check_shape(2, 96);
+    // The two real MTP bank shapes must retain the 285,212,672-byte payload of the artifact.
+    for (const auto& shape : {std::array<std::uint64_t, 2>{131072, 2048},
+                              std::array<std::uint64_t, 2>{524288, 512}}) {
+        const auto source =
+            ninfer::weight_geometry(ninfer::QType::GGML_Q8_0, ninfer::QuantLayout::GgmlBlock,
+                                    shape);
+        check(ninfer::q8_g32_geometry_from_q8_0(source).bytes == 285212672,
+              "MTP bank payload size");
+    }
     const std::array<std::uint64_t, 2> contiguous{2, 64};
     const auto plain = ninfer::weight_geometry(ninfer::QType::Q8_G32_FP16,
                                                  ninfer::QuantLayout::Contiguous,

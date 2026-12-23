@@ -496,7 +496,8 @@ void MaterializedArtifact::promote_q8_0_host_objects_to_device(
     }
     if (unique.empty()) { return; }
     if (!arena_) { throw ArtifactError("q8_g32 promotion requires a device arena"); }
-    std::uint64_t needed = 0;
+    const auto start = static_cast<std::uint64_t>(arena_->used());
+    std::uint64_t needed = start;
     std::vector<WeightGeometry> targets;
     targets.reserve(unique.size());
     for (const auto handle : unique) {
@@ -512,7 +513,7 @@ void MaterializedArtifact::promote_q8_0_host_objects_to_device(
         needed += target.bytes;
         targets.push_back(target);
     }
-    if (needed > arena_->capacity() - arena_->used()) {
+    if (needed > arena_->capacity()) {
         throw ArtifactError("q8_g32 promotion exceeds the reserved device arena capacity");
     }
     const cudaStream_t stream = device.stream;
@@ -535,8 +536,8 @@ void MaterializedArtifact::promote_q8_0_host_objects_to_device(
     std::fprintf(stderr,
                  "[mtp] promoted %zu retained Q8_0 expert bank(s) to resident q8_g32 (%llu bytes, "
                  "%.1f MiB)\n",
-                 unique.size(), static_cast<unsigned long long>(needed),
-                 static_cast<double>(needed) / (1024.0 * 1024.0));
+                 unique.size(), static_cast<unsigned long long>(needed - start),
+                 static_cast<double>(needed - start) / (1024.0 * 1024.0));
     std::fflush(stderr);
 }
 

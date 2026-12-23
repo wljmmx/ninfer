@@ -73,6 +73,15 @@ and a 600 MiB minimum-free guard. Their measured `free_after_mib` was:
 Every arithmetic result remains above 600 MiB. This is a CPU budget check, **not** an allocation
 or acceptance result. It must be followed by an actual guarded startup and memory readback.
 
+**Implemented-path correction (q8_g32 transcode):** 864 MiB is the old GGML Q8_0 runtime-slot
+layout. The path now implemented transcodes the three whole-bank objects to `q8_g32` and reserves
+their exact target geometry: 3 × 285,212,672 B = **816.00 MiB**. Thus the current implementation
+adds 816 MiB (plus any 256-byte alignment gap before the first promoted bank), not 864 MiB; the
+table above remains a conservative upper bound. The CPU accounting probe gives C1/C2/C4 free_after
+after -816 MiB as 1870.50 / 1648.60 / 1213.60 MiB, all above the 600 MiB guard. If the pool
+reclaims the old 357.75 MiB of draft seats, the net increase is 458.25 MiB. These remain
+startup-planning arithmetic, not measured run results.
+
 ### Text capacity
 
 The cut does not take a text seat. Today 21,958 resident includes 21,640 text seats plus 318
@@ -244,3 +253,30 @@ behavior remain to be measured under the builder/GPU gate.
 Static review only so far: no compiler, test executable, or GPU run. The next token needed is a
 clean builder slot for the new core source/test registration and the load/materializer paths,
 then the GPU gate in §4. Do not enable the env for release/default before that evidence exists.
+
+## 7. CPU-only review pass (after initial implementation)
+
+- **Reservation alignment fixed.** The materializer allocates ordinary device objects first, so
+  its arena cursor is the original device capacity. `plan_load` now computes promoted alignment
+  from that capacity rather than from zero, and the materializer's capacity check starts from
+  `arena_->used()`. This covers a non-256-aligned pre-existing capacity (the promoted payloads
+  themselves are 256-aligned).
+- **Fail-fast for wrong artifacts.** With the env on, every MTP Host expert binding must be a
+  rank-two GGML Q8_0 bank. An MTP component with no Q8_0 routed bank now throws an explicit
+  `ArtifactError` instead of leaving Host-bound references to the normal MoE builder. The list
+  of promoted handles is computed once in `plan_load` and stored in the plan, so materialization
+  does not re-read the environment or silently change its mind.
+- **No automatic fallback.** A malformed/unsupported artifact or a promotion-capacity mismatch
+  fails the load; it does not continue with partially Host-bound experts. Default-off is the
+  fallback. A retry without the env is deliberate and requires a fresh load plan, because the
+  memory reservation and bind residency must agree.
+- **CPU accounting checked.** The real three objects each transcode from 285,212,672 B to the
+  same 285,212,672 B; reservation is 855,638,016 B (816 MiB) before alignment. The new probe is
+  `.temp/task72/mtp_q8g32_accounting.py/.out`.
+- **CPU transcode checked.** The real-artifact probe and the new C++ test cover block→plane code
+  and scale placement, padding, and both real bank shapes. The test has still not been compiled.
+
+Remaining CPU blocker: none known in the design/static-review scope. The next required evidence
+is a compiler run of the new core source/test and the load/materializer path, then GPU startup and
+the exactness/headroom gates. The old GGML-slot 864 MiB measurement is not the current
+whole-bank q8_g32 allocation size; do not use it to set the reservation.
