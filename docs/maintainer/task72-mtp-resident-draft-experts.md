@@ -107,6 +107,25 @@ C4: free_after=2029.6 -> shrink 1523.35 MiB / no-shrink 1165.60 MiB
 text capacity check: total resident 21958 - 318 draft = 21640 text; text pivot host complement 9080
 ```
 
+The second CPU probe reads the first 1,024 blocks of the real
+`mtp.moe.experts.gate.weight` object and tests the Q8_0→q8_g32 mapping:
+
+```
+python .temp/task72/mtp_q8_transcode_probe.py
+```
+
+Output in `.temp/task72/mtp_q8_transcode_probe.out`:
+
+```
+sample: 1024 Q8_0 blocks -> separate codes/scales -> rebuild identical to source
+mtp.moe.experts.gate.weight: rows=131072 cols=2048 groups/row=64
+Q8_0 bytes=285212672; q8_g32 codes=268435456 (aligned 268435456) + scales=16777216 = 285212672; equal=True
+```
+
+This confirms for the real artifact that the transcode needs no requantisation and does not grow
+the payload. It does not prove the device slab's extra padding or kernel correctness; those need
+the builder/GPU gate.
+
 ## 3. Why the existing code can support it
 
 `routed_moe` already has a resident branch for bank-wide weights:
@@ -119,9 +138,25 @@ text capacity check: total resident 21958 - 318 draft = 21640 text; text pivot h
 - `split_moe_ffn` defines `streaming = moe.stream != nullptr` and chooses the resident form when
   no stream is present (`src/models/common/text_arch/execution/ffn.cpp:3159-3171`). The MTP call
   still passes through the existing split path because `moe.split` is present
-  (`ffn.cpp:5989-5992`); it reaches the existing **q8_q8 `routed_swiglu` resident policy**, not a
-  new kernel and not the q4lite implementation. The separate all-in-one fused Q8 policy can be
-  evaluated later, but that is not required for the first resident-store prototype.
+  (`ffn.cpp:5989-5992`); this gives a resident, no-admission form without a new expert kernel.
+
+### Q8 encoding: one prerequisite for the q8_q8 path
+
+The inspected artifact carries the MTP experts as `ggml_q8_0`. At present the CUDA dispatch sends
+a GGML-block profile to its `ggml_h2048_i512_e256_k8` policy; the q8_q8 policy is selected only
+for `Q8_G32_FP16`
+(`src/ops/moe/routed_swiglu/cuda/dispatch.cpp:13-31`). Therefore the q8_q8 path is **not reachable
+as-is** just by making those `ggml_q8_0` objects device-resident.
+
+The converter already documents the required, non-requantising transcode: Q8_0 and q8_g32 hold
+the same 32-value groups, int8 codes and fp16 scales, only interleaved in Q8_0 and separated into
+aligned planes in q8_g32 (`tools/qwen4exp/convert_gguf_to_ninfer.py:645-681`). A MTP-only
+materializer can perform this transcode and then feed the existing q8_q8 policy; it is a layout
+change, not a new quantisation. The CPU prototype exercises this mapping on artifact bytes and
+checks the code/scale bytes are unchanged. If the first build only implements the raw
+`ggml_q8_0` resident form, that is a useful memory/state experiment but must be reported as the
+GGML policy, not as q8_q8. The all-in-one fused Q8 submit path is a later optimisation; the
+first resident prototype only needs the q8_q8 `routed_swiglu` policy.
 
 What prevents this today is binding residency. `Bindings::stream_experts` is a model-wide choice
 (`src/models/common/text_arch/load.cpp:143`);
