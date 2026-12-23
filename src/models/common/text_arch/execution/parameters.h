@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/model.h"
 #include "ninfer/ops/gated_residual.h"
@@ -368,6 +369,9 @@ private:
     mutable std::mutex vision_device_mutex_;
     mutable bool vision_device_ready_ = false;
     mutable VisionUploadGuard vision_upload_guard_;
+    // Task-75: owned mapped-pinned backing for the token-embedding table. It must outlive every
+    // Weight pointer copied into `text.token_embedding` (and its MTP/DFlash aliases).
+    std::vector<std::unique_ptr<PinnedHostBuffer>> token_embedding_host_buffers_;
 };
 
 } // namespace ninfer::models::text_arch::execution

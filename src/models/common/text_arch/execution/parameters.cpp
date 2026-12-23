@@ -9,6 +9,7 @@
 
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -74,6 +75,91 @@ void require_shape(const WeightView& view, std::uint64_t rows, std::uint64_t col
         refuse(parameter, std::string(role) + " bank is [" + std::to_string(rows) + "," +
                               std::to_string(columns) + "] per expert, not what the config declares");
     }
+}
+
+// Task-75: build a Weight whose host-resident source object is aliased through mapped pinned Host
+// memory. `PinnedHostBuffer(mapped=true)` is the cudaHostAllocMapped path already used by the KV
+// host tier; cudaHostGetDevicePointer is the address the normal embedding gather kernels read. No
+// upload and no device-resident copy of the table exists. The owning Parameters keeps `storage`
+// alive for the pointer's full lifetime. A mixed or already-device view is passed through untouched.
+Weight mapped_host_weight(const Model& model, WeightId id,
+                          std::vector<std::unique_ptr<PinnedHostBuffer>>& storage) {
+    const auto& source = model.weight(id).view;
+    bool any_host      = false;
+    for (const auto& part : source.parts) {
+        if (part.parent != nullptr && part.parent->device.type() == DeviceType::CPU) {
+            any_host = true;
+            break;
+        }
+    }
+    if (!any_host) { return native_weight(source); }
+    int ordinal = 0;
+    CUDA_CHECK(cudaGetDevice(&ordinal));
+    WeightView mapped;
+    mapped.shape = source.shape;
+    mapped.parts.reserve(source.parts.size());
+    // Reserve enough for one aliased parent per part so pointers stored in mapped.parts remain
+    // stable while the view is assembled.
+    std::vector<WeightParent> parents;
+    parents.reserve(source.parts.size());
+    struct ObjectAlias {
+        std::uint64_t object = 0;
+        std::size_t index    = 0;
+    };
+    std::vector<ObjectAlias> aliases;
+    std::size_t pinned_bytes = 0;
+    std::size_t created      = 0;
+    for (const auto& part : source.parts) {
+        if (part.parent == nullptr) {
+            throw std::invalid_argument("mapped host weight has a null parent");
+        }
+        if (part.parent->device.type() != DeviceType::CPU) {
+            mapped.parts.push_back(part);
+            continue;
+        }
+        const auto handle = artifact::ObjectHandle{part.parent->source_object};
+        std::size_t alias_index = parents.size();
+        bool found              = false;
+        for (const auto& known : aliases) {
+            if (known.object == handle.index) {
+                alias_index = known.index;
+                found       = true;
+                break;
+            }
+        }
+        if (!found) {
+            const auto bytes = model.host_bytes(handle);
+            if (bytes.empty()) {
+                throw std::invalid_argument("mapped host weight has no retained Host bytes");
+            }
+            auto buffer = std::make_unique<PinnedHostBuffer>(bytes.size(), true);
+            std::memcpy(buffer->data(), bytes.data(), bytes.size());
+            void* device_address = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&device_address, buffer->data(), 0));
+            WeightParent parent = *part.parent;
+            parent.data         = static_cast<const std::byte*>(device_address);
+            parent.device       = Device::cuda(ordinal);
+            parents.push_back(parent);
+            alias_index = parents.size() - 1;
+            aliases.push_back({handle.index, alias_index});
+            pinned_bytes += bytes.size();
+            ++created;
+            storage.push_back(std::move(buffer));
+        }
+        mapped.parts.push_back({&parents[alias_index], part.begin, part.end});
+    }
+    if (pinned_bytes != 0) {
+        // cudaHostAllocMapped allocations are coherent; this one-time synchronization also makes
+        // the CPU writes visible before the first embedding kernel is submitted.
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::fprintf(stderr,
+                     "[token-embedding] host-resident mapped table: %zu bytes (%.1f MiB) in %zu "
+                     "pinned buffer(s); no device copy\n",
+                     pinned_bytes, static_cast<double>(pinned_bytes) / (1024.0 * 1024.0),
+                     created);
+        std::fflush(stderr);
+    }
+    return native_weight(mapped);
 }
 
 } // namespace
@@ -1095,7 +1181,8 @@ Parameters::Parameters(const Model& source, PleTableBinding ple) : model(source)
     }
     const Prepare prepare(model);
     const auto& w        = model.weights();
-    text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
+    text.token_embedding =
+        mapped_host_weight(model, w.text.token_embedding, token_embedding_host_buffers_);
     text.output_head     = prepare.linear(w.text.output_head_use);
     text.final_norm      = prepare.tensor(w.text.final_norm);
     if (w.text.final_hc) {

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <string>
@@ -21,6 +23,28 @@ const TextBindingRules& family_rules(const TextConfig& config) {
             std::string(::ninfer::models::architecture_name(config.architecture)));
     }
     return *rules;
+}
+
+// Task-75: keep the read-only token table in mapped pinned Host memory instead of the DeviceArena.
+// The default is intentionally scoped to the q4native IQ4_NL table (the first low-risk target);
+// NINFER_TOKEN_EMBEDDING_HOST=1 forces the generic mapped path for another format and =0 restores
+// the ordinary Device binding for A/B. Parameters owns the pinned buffers and maps the Weight to
+// the cudaHostGetDevicePointer alias; no upload and no device copy exist for this table.
+bool token_embedding_host_resident(const Bindings& b) {
+    if (const char* env = std::getenv("NINFER_TOKEN_EMBEDDING_HOST");
+        env != nullptr && *env != '\0') {
+        if (std::strcmp(env, "0") == 0) { return false; }
+        if (std::strcmp(env, "1") == 0) { return true; }
+    }
+    const auto& directory = b.binder.reader().directory();
+    const auto found     = directory.bindings.find("text/token_embedding");
+    if (found == directory.bindings.end() || found->second.parts.empty()) { return false; }
+    for (const auto& part : found->second.parts) {
+        if (b.binder.reader().geometry(part.object).format != QType::GGML_IQ4_NL) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -215,8 +239,10 @@ BlockWeights bind_block(Bindings& b, const TextConfig& config, const std::string
 TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& options,
                       bool masked_draft_head_use) {
     TextWeights out;
-    out.token_embedding =
-        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
+    const auto token_embedding_residency =
+        token_embedding_host_resident(b) ? artifact::Residency::Host : artifact::Residency::Device;
+    out.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size},
+                                      {}, std::nullopt, token_embedding_residency);
     std::vector<std::string> head_inputs{"text/final_hidden"};
     if (masked_draft_head_use && options.speculative != SpeculativeBackend::None &&
         !options.proposal_enabled()) {
