@@ -2064,3 +2064,53 @@ draft0,
 - No default/release/final5/R changes. task-93 may now use `arena_lease_image` /
   `arena_lease_image_device` + per-token `release_leases`; pool tokens using the top bit do not
   collide with ring or legacy tokens.
+
+## P2bv (task-93): lease-backed direct DMA for pinned arena uploads — C4 30.7→27.6 s, exact 12/12
+
+- `NINFER_UPLOAD_ARENA_LEASE=1` (opt-in, default off) lets `upload_one` use the validated
+  `arena_lease_image(bank, expert, token)` host pointer directly as the H2D source for
+  `arena_image_dma_ready()` slots instead of taking the task-90 snapshot copy. Pageable arenas,
+  capture/consumer-stream turns, and any lease refusal keep the existing snapshot path.
+  `NINFER_ARENA_COPY_STATS=1` (window/mutex/memcpy split inside `arena_image_copy`) and
+  `NINFER_ARENA_LEASE_TRACE=1` (`[arena-lease]` count/bytes) are env-gated diagnostics.
+- Token lifecycle (`src/core/expert_cache.cpp`):
+  - One pool owner token per picked `StageTurn`, `(1ULL<<63) | turn->turn` (top bit reserved for
+    pool; ring/legacy tokens stay below 1<<62). The `StageTurn` owns a small `ArenaLeaseToken`
+    RAII guard, so an exception in the pick loop or a picked turn that dies before submit calls
+    `release_leases(token)`.
+  - At submit the guard is disarmed and a local `LeaseReleaseGuard` owns the token until the turn
+    event is recorded and `turn_pending_bits[slab]` is set; any throw before that drains the copy
+    stream and releases. The token is then stored in `turn_lease_token[slab]`.
+  - `wait_for_progress` calls `release_slab_lease(i)` in the same event-query success branch that
+    clears the pending bit; tail-wait, settle-guard, `settled_now`, and slab reuse (after waiting
+    the staging event, which is recorded after the copies) release pool tokens too. ~Impl drains
+    turn events/device before releasing leftover slab tokens; `settled_now` release is pool-only,
+    not a global in-flight clear. No per-slab `ArenaLease` handles are stored: the token registry
+    is authoritative.
+- C4 A/B (same binary, q4native MTP graph, concurrency 4, chars 13500, max-new 256, draft 3,
+  task-54 tuned env + graph env; no containment/escape env; three runs per arm):
+
+| arm | walls (s) | mean (s) | exact responses | `[arena-copy]` | `[arena-lease]` |
+|---|---|---:|---|---|---|
+| snapshot (default) | 30.86 / 30.88 / 30.49 | **30.74** | 12/12 | n=122,880, 72,255–72,316 MiB, avg 0.04 ms/call, 15.0–16.0 GB/s, wait_window 0.01 ms, wait_mutex 0.00 ms | — |
+| `NINFER_UPLOAD_ARENA_LEASE=1` | 27.29 / 27.83 / 27.54 | **27.55** | 12/12 | **no calls** (zero snapshot bytes) | n=122,880, 72,286–72,299 MiB; final `cum ram` 71,277–74,395 MiB, `staged=0` |
+
+  Mean wall improvement **-3.19 s (-10.4%)**; lease arm recovers the pre-fix 28–29 s class and
+  edges below it. All 12 lease-arm responses are exact: 4034 `f3b6713c263e4b9e` (256),
+  4089 `efd884a101edc6c5` (256), 4076 `847685d7133dd673` (165), 4059 `45837cb946c8289a` (147),
+  same in snapshot arms. Snapshot `[upload-src]` final `cum ram` 72,851–73,990 MiB (the full copy
+  volume; ~76–78e9 bytes decimal); lease arms move the same RAM bytes with zero host memcpy.
+  All runs `rc=0`, guard `killed=False`, min free 14,033–14,467 MiB, no "every slot is in flight"
+  or CUDA errors. Instrumentation shows the copy is the cost, not the fill-window wait: at
+  n=122,880 `wait_window=0.01 ms` and `wait_mutex=0.00 ms` per call vs `memcpy=0.04 ms`.
+- Build (MSVC vcvars64, task91+task94 base): ninfer-serve sha256 `4fec0cde…70c6bf`,
+  ninfer `39f03728…8cd934`, ninfer-perplexity `541f7b2d…865f0e`.
+- Gates (both clean default env and with `NINFER_UPLOAD_ARENA_LEASE=1`):
+  - q4native 24-id exact `760 1156 682 … 12 18`, PPL `0.161607 / 1.175399` (1441), pass
+    (`.temp/task93/gates_t93_q4_default.json`, `gates_t93_q4_lease.json`).
+  - precision 24-id exact `760 1156 369 … 20 33`, PPL `0.163670 / 1.177825` (1441), pass
+    (`.temp/task90/gates_precision.json` and `.temp/task93/gates_precision.json`).
+- Evidence: `.temp/task54/t93_c4_{snap,lease}_{1,2,3}.{json,err}`,
+  `.temp/task90/{gate24_t93_q4_default,gate24_t93_q4_lease,gateppl_t93_q4_default,gateppl_t93_q4_lease}.log`,
+  `.temp/task93/gates_precision.json`; guard logs `.temp/task93/guard_*.json`. No default,
+  final5, R, or release changes; only env-gated lease + env-gated instrumentation.

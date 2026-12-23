@@ -1833,10 +1833,19 @@ public:
     // needed: the caller owns the bytes before either lock is released.
     bool arena_image_copy(std::uint32_t bank, std::uint32_t expert, std::byte* dst,
                           std::uint64_t capacity, std::uint64_t& bytes) const override {
+        // task93 probe: split the snapshot cost into fill-window wait, slot-mutex wait, and the
+        // actual memcpy. Gated so the shipped path is unchanged. NINFER_ARENA_COPY_STATS=1.
+        static const bool copy_stats = std::getenv("NINFER_ARENA_COPY_STATS") != nullptr;
+        const auto stats_now = [] { return std::chrono::steady_clock::now(); };
+        std::chrono::steady_clock::time_point stats_t0{}, stats_t1{}, stats_t2{}, stats_t3{},
+            stats_t4{};
+        if (copy_stats) { stats_t0 = stats_now(); }
         bytes = 0;
         if (dst == nullptr || capacity == 0) { return false; }
         std::lock_guard<std::mutex> window(backfill_window_mutex_);
+        if (copy_stats) { stats_t1 = stats_now(); }
         std::lock_guard<std::mutex> guard(mutex_);
+        if (copy_stats) { stats_t2 = stats_now(); }
         static const bool no_read = std::getenv("NINFER_ARENA_NO_READ") != nullptr;
         if (no_read) { return false; }
         if (bank >= state_.size() || bank >= files_.size()) { return false; }
@@ -1855,10 +1864,41 @@ public:
         const auto offset = slot_offset_[slot];
         if (offset > arena_bytes_ || image > arena_bytes_ - offset) { return false; }
         const auto generation = slot_generation_;
+        if (copy_stats) { stats_t3 = stats_now(); }
         std::memcpy(dst, arena_ + offset, static_cast<std::size_t>(image));
+        if (copy_stats) { stats_t4 = stats_now(); }
         if (slot_generation_ != generation) { return false; }
         // V13-BF: same use evidence the raw-pointer path stamped for the read side's reclaim.
         if (backfill_enabled()) { slot_last_use_[slot] = ++epoch_; }
+        if (copy_stats) {
+            using Clock = std::chrono::steady_clock;
+            static std::atomic<std::uint64_t> calls{0}, nbytes{0}, win_ns{0}, mtx_ns{0}, copy_ns{0};
+            const auto ns = [](Clock::time_point a, Clock::time_point b) {
+                return static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+            };
+            const auto n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+            const auto b = nbytes.fetch_add(image, std::memory_order_relaxed) + image;
+            win_ns.fetch_add(ns(stats_t0, stats_t1), std::memory_order_relaxed);
+            mtx_ns.fetch_add(ns(stats_t1, stats_t2), std::memory_order_relaxed);
+            copy_ns.fetch_add(ns(stats_t3, stats_t4), std::memory_order_relaxed);
+            if (n == 1 || n % 8192 == 0) {
+                const auto w = win_ns.load(std::memory_order_relaxed);
+                const auto m = mtx_ns.load(std::memory_order_relaxed);
+                const auto c = copy_ns.load(std::memory_order_relaxed);
+                std::fprintf(stderr,
+                             "[arena-copy] n=%llu bytes=%.2fMB avg=%.0fB wait_window=%.2fms "
+                             "wait_mutex=%.2fms memcpy=%.2fms rate=%.2fGB/s (cumulative)\n",
+                             static_cast<unsigned long long>(n),
+                             static_cast<double>(b) / (1024.0 * 1024.0),
+                             static_cast<double>(b) / static_cast<double>(n),
+                             static_cast<double>(w) / static_cast<double>(n) / 1e6,
+                             static_cast<double>(m) / static_cast<double>(n) / 1e6,
+                             static_cast<double>(c) / static_cast<double>(n) / 1e6,
+                             c > 0 ? static_cast<double>(b) / static_cast<double>(c) : 0.0);
+                std::fflush(stderr);
+            }
+        }
         bytes = image;
         return true;
     }

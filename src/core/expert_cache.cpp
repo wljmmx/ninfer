@@ -375,6 +375,11 @@ struct ExpertCache::Impl {
     const ExpertBlobReader* file_reader = nullptr;
     // Pinned RAM tier to prefer over the artifact mapping, when one is attached and holds the expert.
     const ExpertArenaSource* arena_source = nullptr;
+    // task93: per-slab owner tokens for direct-DMA leases of the pinned host arena. A token is stored
+    // only while that turn's copies may still be reading the arena; release_slab_lease() drops it
+    // once the turn event has landed. The high bit namespaces pool tokens apart from ring leases.
+    static constexpr std::uint64_t kUploadLeaseTokenBit = std::uint64_t{1} << 63;
+    std::vector<std::uint64_t> turn_lease_token;
     // One upload turn carries several experts: the file read is serialised per image anyway, but
     // each image would otherwise pay its own cudaStreamSynchronize (~2.5 ms of WDDM submission on
     // sm_89). The staging buffer therefore holds one slot image per batch position.
@@ -653,6 +658,18 @@ std::vector<std::uint64_t> bank_generation;
             if (failed) { throw std::runtime_error(failure); }
         }
     };
+    // task93: owns one picked turn's pool-arena lease token until it is handed to the per-slab owner
+    // table at submit. If the turn is destroyed before that hand-off (an exception in the pick loop
+    // or a never-submitted turn at teardown), this releases the token; no core caller can strand it.
+    struct ArenaLeaseToken {
+        const ExpertArenaSource* source = nullptr;
+        std::uint64_t token = 0;
+        ~ArenaLeaseToken() {
+            if (source != nullptr && token != 0) {
+                const_cast<ExpertArenaSource*>(source)->release_leases(token);
+            }
+        }
+    };
     struct StageRead {
         const ExpertFileEntry* entry = nullptr;
         std::byte* destination       = nullptr;
@@ -682,6 +699,11 @@ std::vector<std::uint64_t> bank_generation;
         // install can re-seat it), the DMA landed at the old address and the key must not be published
         // ready - a ready key whose bytes are elsewhere is exactly the pumped arm's wrong token.
         std::vector<std::uint32_t> publish_slots;
+        // task93: leases this turn took from the host arena. They are moved to the per-slab owner
+        // table at submit (the guard token is zeroed there) and released when the turn event lands
+        // (release_slab_lease).
+        std::uint64_t arena_token = 0;
+        std::shared_ptr<ArenaLeaseToken> arena_lease;
         std::size_t picked = 0;
         std::uint64_t bytes = 0;
         // Ledger 305: the asynchronous hand-off. `ready_ev` is the read-done signal the PREPARER
@@ -1707,7 +1729,75 @@ std::vector<std::uint64_t> bank_generation;
     void setup_ring();
     int ordinal = 0;
 
+    // task93: opt-in direct-DMA lease of the pinned host arena. Off by default; the task90 snapshot
+    // remains the fallback for pageable tiers, for capture/single-stream turns, and whenever the
+    // source has no lease implementation.
+    static bool upload_arena_lease_enabled() {
+        static const bool value = [] {
+            const char* setting = std::getenv("NINFER_UPLOAD_ARENA_LEASE");
+            return setting != nullptr && *setting != '\0' && setting[0] != '0';
+        }();
+        return value;
+    }
+    // Release the owner token whose copies used this slab. Only call once the event that covers the
+    // copies has landed; releasing early would hand the arena away while the copy engine reads it.
+    void release_slab_lease(std::size_t slab) {
+        if (slab >= turn_lease_token.size()) { return; }
+        const auto token = turn_lease_token[slab];
+        if (token == 0) { return; }
+        turn_lease_token[slab] = 0;
+        if (arena_source != nullptr) {
+            const_cast<ExpertArenaSource*>(arena_source)->release_leases(token);
+        }
+    }
+    void release_all_slab_leases() {
+        for (std::size_t i = 0; i < turn_lease_token.size(); ++i) { release_slab_lease(i); }
+    }
+    void release_pending_turn_leases() {
+        for (auto& turn : stage_inflight) {
+            if (!turn || turn->arena_token == 0) { continue; }
+            if (turn->arena_lease) { turn->arena_lease->token = 0; }
+            if (arena_source != nullptr) {
+                const_cast<ExpertArenaSource*>(arena_source)->release_leases(turn->arena_token);
+            }
+            turn->arena_token = 0;
+        }
+        // Submitted slab tokens may still have copies in flight at teardown. Drain their recorded
+        // events before releasing; a token without an event falls back to a device drain.
+        bool missing_event = false;
+        for (std::size_t i = 0; i < turn_lease_token.size(); ++i) {
+            if (turn_lease_token[i] == 0) { continue; }
+            if (i < turn_event.size() && turn_event[i] != nullptr) {
+                (void)cudaEventSynchronize(turn_event[i]);
+            } else {
+                missing_event = true;
+            }
+        }
+        if (missing_event) { (void)cudaDeviceSynchronize(); }
+        release_all_slab_leases();
+    }
+    // task93: submit-time exception guard. The StageTurn guard is disarmed first and this guard owns
+    // the token until the turn event has been recorded and the per-slab table holds it. Any throw
+    // before that point drains the copies (if they may have been issued) and releases the token.
+    struct LeaseReleaseGuard {
+        Impl* impl = nullptr;
+        std::uint64_t token = 0;
+        cudaStream_t copies = nullptr;
+        bool active = false;
+        ~LeaseReleaseGuard() {
+            if (!active || token == 0) { return; }
+            if (copies != nullptr) { (void)cudaStreamSynchronize(copies); }
+            if (impl != nullptr && impl->arena_source != nullptr) {
+                const_cast<ExpertArenaSource*>(impl->arena_source)->release_leases(token);
+            }
+        }
+    };
+
     ~Impl() {
+        // task93: picked-but-never-submitted turns and any slab whose completion query never ran
+        // must not leave an arena lease behind. A submitted turn whose DMA is still live is left to
+        // the cache teardown order; normal operation releases it from wait_for_progress().
+        release_pending_turn_leases();
         stop_stager();
         stop_watchdog();
         // Ledger 305: the preparer must be gone before its mapped flags are released.
@@ -1789,6 +1879,7 @@ std::vector<std::uint64_t> bank_generation;
         slab_trace.assign(upload_turns, SlabTrace{});
         turn_event.assign(upload_turns, nullptr);
         turn_event_armed.assign(upload_turns, 0);
+        turn_lease_token.assign(upload_turns, std::uint64_t{0});
         // Ledger 305: the read-done ring. One event per turn slot plus a small margin, so a record for
         // a later turn can never satisfy an earlier turn's wait (the ring is only ever N turns ahead).
         {
@@ -3761,7 +3852,8 @@ std::vector<std::uint64_t> bank_generation;
                     std::vector<std::shared_ptr<StageBlock>>* read_blocks = nullptr,
                     std::vector<std::size_t>* slots = nullptr,
                     std::vector<ExpertCacheKey>* publish = nullptr,
-                    std::vector<std::uint32_t>* publish_slots = nullptr) {
+                    std::vector<std::uint32_t>* publish_slots = nullptr,
+                    std::uint64_t arena_token = 0) {
         // Ledger 132 probe: how long ONE upload_one call takes. It runs once per (bank,expert) -
         // about 540 times a layer - so 94 us here would be the whole 76 ms/layer of ffn host time.
         // RAII so every early return is counted. The getenv is hoisted into a static on purpose:
@@ -3870,7 +3962,38 @@ std::vector<std::uint64_t> bank_generation;
             if (arena_source != nullptr) {
                 std::uint64_t arena_bytes = 0;
                 const std::byte* arena_image = nullptr;
-                if (staging != nullptr && file->image_bytes <= max_entry_bytes &&
+                bool arena_leased = false;
+                // task93: a pinned, DMA-ready arena can be the copy engine's source directly as long
+                // as the slot is leased until the turn event lands. The lease is validated under the
+                // same window+mutex as the snapshot, and the lease core refuses any claim/write that
+                // would replace its owner while the count is live. Pageable arenas keep the snapshot.
+                if (batch != nullptr && arena_token != 0 &&
+                    arena_source->arena_image_dma_ready(key.bank, key.expert)) {
+                    auto lease = arena_source->arena_lease_image(key.bank, key.expert, arena_token);
+                    if (lease) {
+                        arena_image = lease->host_ptr;
+                        arena_bytes = lease->bytes;
+                        arena_leased = true;
+                        static const bool lease_trace =
+                            std::getenv("NINFER_ARENA_LEASE_TRACE") != nullptr;
+                        if (lease_trace) {
+                            static std::atomic<std::uint64_t> n_lease{0}, b_lease{0};
+                            const auto n = n_lease.fetch_add(1, std::memory_order_relaxed) + 1;
+                            const auto b =
+                                b_lease.fetch_add(arena_bytes, std::memory_order_relaxed) +
+                                arena_bytes;
+                            if (n == 1 || n % 8192 == 0) {
+                                std::fprintf(stderr,
+                                             "[arena-lease] n=%llu bytes=%.2fMB avg=%.0fB\n",
+                                             static_cast<unsigned long long>(n),
+                                             static_cast<double>(b) / (1024.0 * 1024.0),
+                                             static_cast<double>(b) / static_cast<double>(n));
+                                std::fflush(stderr);
+                            }
+                        }
+                    }
+                }
+                if (!arena_leased && staging != nullptr && file->image_bytes <= max_entry_bytes &&
                     staging_slot <= staging->size() &&
                     file->image_bytes <= staging->size() - staging_slot) {
                     auto* snapshot = static_cast<std::byte*>(staging->data()) + staging_slot;
@@ -6395,6 +6518,29 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
             impl_->slab_trace[slab].waiter = "-";
             impl_->staging_slab_armed[slab] = 0;
         }
+        // task93: a reused slab whose previous turn still carries a lease has just had its copy
+        // event waited above; that event was recorded after the copies, so the source is no longer
+        // being read. If the event never armed, only release when its turn event already completed.
+        if (impl_->turn_lease_token[slab] != 0) {
+            const auto event = impl_->turn_event[slab];
+            const bool event_done =
+                event != nullptr && cudaEventQuery(event) == cudaSuccess;
+            if (slab_armed || event_done) { impl_->release_slab_lease(slab); }
+        }
+        // task93: one owner token per picked turn, not per slab: the slab is reused long before the
+        // turn number is. Pool tokens set the high bit; the ring's tokens stay below it. A slab
+        // whose previous owner could not be released yet falls back to the snapshot path.
+        const bool can_lease =
+            Impl::upload_arena_lease_enabled() && impl_->arena_source != nullptr &&
+            !impl_->capture_active && impl_->copies_for(stream) != stream &&
+            impl_->turn_lease_token[slab] == 0;
+        turn->arena_token =
+            can_lease ? (Impl::kUploadLeaseTokenBit | turn->turn) : std::uint64_t{0};
+        if (turn->arena_token != 0) {
+            turn->arena_lease = std::make_shared<Impl::ArenaLeaseToken>();
+            turn->arena_lease->source = impl_->arena_source;
+            turn->arena_lease->token  = turn->arena_token;
+        }
         impl_->slab_trace[slab].stage = "collecting";
         impl_->slab_trace[slab].turn  = impl_->staging_turn;
         if (std::getenv("NINFER_UPLOAD_TIMING") != nullptr) {
@@ -6435,7 +6581,7 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
             impl_->upload_one({pick_bank[i], pick_expert[i]}, stream, false, pick_staging[i], &batch,
                               cover_base, cover_lo, cover_end, &turn->copies, &turn->copy_blocks,
                               &turn->reads, &turn->read_blocks, &turn->slots, &turn->publish,
-                              &turn->publish_slots);
+                              &turn->publish_slots, turn->arena_token);
             // The bytes this key actually copies: the bank's payload, not its slot stride.
             turn_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
@@ -6611,6 +6757,12 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     const std::size_t staged = staged_turn->picked;
     const std::uint64_t turn_bytes = staged_turn->bytes;
     if (staged == 0) { return 0; }
+    // task93: take ownership of the picked turn's lease token from its StageTurn guard. From here
+    // until the token is installed in the per-slab table below, any throw drains the copy stream and
+    // releases the token (the StageTurn guard would release too early if copies had been issued).
+    Impl::LeaseReleaseGuard lease_guard{impl_.get(), staged_turn->arena_token, nullptr,
+                                        staged_turn->arena_token != 0};
+    if (staged_turn->arena_lease) { staged_turn->arena_lease->token = 0; }
     const auto submit_begin = std::chrono::steady_clock::now();
     // ledger 103: the copies leave the consumer stream here. `copies` is the uploader's own stream in
     // the normal case and the caller's stream when the caller is capturing a graph (see copies_for).
@@ -6622,6 +6774,7 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     // stream and it names one event, so it costs the host nothing and it covers everything the
     // single stream covered: any compute work enqueued before this turn's copies.
     cudaStream_t copies = impl_->copies_for(stream);
+    lease_guard.copies = copies;
     if (copies != stream && !batch.empty()) {
         if (Impl::event_at(impl_->consumer_event)) {
             (void)cudaEventRecord(impl_->consumer_event, stream);
@@ -6745,6 +6898,18 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
             impl_->turn_pending_bits = static_cast<std::uint32_t>(impl_->turn_pending_bits |
                                                                   (1u << slab));
         }
+    }
+    // task93: hand the token to the per-slab owner table only once the turn event that covers the
+    // DMA has been recorded and its pending bit is set. wait_for_progress() releases that token when
+    // it queries the event complete; the pick path also releases it when the slab is reused after a
+    // staging-event wait. If the pending bit is absent (defensive: capture/single-stream), the guard
+    // stays active, drains the copies at scope exit and releases the token.
+    if (staged_turn->arena_token != 0 && !batch.empty() &&
+        impl_->turn_lease_token[slab] == 0 &&
+        (impl_->turn_pending_bits & (1u << slab)) != 0) {
+        impl_->turn_lease_token[slab] = staged_turn->arena_token;
+        staged_turn->arena_token = 0;
+        lease_guard.active = false;
     }
     ++impl_->staging_turn;
     // Ledger 119: the publish. Only now - the copies are on the copy stream and the consumer stream
@@ -6899,6 +7064,9 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
             (void)impl_->wait_for_event(impl_->turn_event[last_slab], "host:tail", last_slab);
             impl_->slab_trace[last_slab].waiter = "-";
             impl_->slab_trace[last_slab].stage  = "landed";
+            // task93: every earlier turn is on the same copy stream, so waiting the last one means
+            // all upload leases have landed; release them per slab token, not by clearing a global.
+            impl_->release_all_slab_leases();
         }
     } else {
         for (std::size_t i = 0; i < impl_->upload_turns; ++i) {
@@ -6906,6 +7074,7 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
             if (impl_->turn_event[i] != nullptr &&
                 cudaEventQuery(impl_->turn_event[i]) == cudaSuccess) {
                 impl_->slab_trace[i].stage = "landed";
+                impl_->release_slab_lease(i);
                 continue;
             }
             pending = static_cast<std::uint32_t>(pending | (1u << i));
@@ -6921,6 +7090,7 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
             (void)impl_->wait_for_event(impl_->turn_event[last_slab], "host:settle-guard", last_slab);
             impl_->slab_trace[last_slab].waiter = "-";
             impl_->slab_trace[last_slab].stage  = "landed";
+            impl_->release_all_slab_leases();
             pending = 0;
         }
     }
@@ -6962,6 +7132,10 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     // wait, stages nothing, and must not dilute a per-layer figure it never paid.
     if (staged_total != 0) { ++stage.layers; }
     impl_->last_staged = static_cast<std::uint32_t>(staged_total);
+    // task93: if every pool turn/ring feed settled, no submitted upload still reads the arena; drop
+    // any pool token whose event query was skipped. This is per-slab pool bookkeeping, not a global
+    // in-flight clear (ring tokens are released above).
+    if (settled_now) { impl_->release_all_slab_leases(); }
     // task-94: there is no wholesale arena settle here. Each ring feed's lease token was released
     // above when its own completion event landed; upload turns release their tokens per event too
     // (task-93 lease arm), so an unrelated later settle can never clear a live slot's lease.
