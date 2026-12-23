@@ -217,7 +217,11 @@ What matters on this host (RTX 4090 24 GiB, 64 GiB RAM):
   omits Q1_0 from the MoE whitelist, and `src/models/deepseek_v41/executor.cpp:3716-3727` gates
   routed matrices on that whitelist. PTQ1_0 kernels are unrelated. Q1_0 is 52 tensors in IQ1_S
   (the first blocks' `ffn_down/gate/up_exps.weight`), so IQ1_S is not loadable in the fork without
-  new kernels. IQ2_XXS uses only IQ1_M/IQ2_XXS/IQ2_XS, all in that whitelist.
+  new kernels. IQ2_XXS uses only IQ1_M/IQ2_XXS/IQ2_XS, all in that whitelist. `q1-0-port` also
+  found that the fork's vendored `third_party/ggml-quants` already contains Q1_0 primitives
+  (`block_q1_0`, `vec_dot_q1_0_q8_1`, `dequantize_q1_0` and MMQ load tiles), so the work is
+  largely bridge/type-registration/converter wiring rather than new arithmetic. The converter
+  still rejects the type (GGUF_FORMATS_BY_TYPE), and no 4090 speed for Q1_0 is measured.
 
 **Recommendation:** use **official ISTA-DASLab IQ2_XXS** for the first functional port. It is the
 smallest official set that the NInfer fork's type support can load, and it also works in Strata.
