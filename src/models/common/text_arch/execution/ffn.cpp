@@ -3291,6 +3291,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // ledger 123: the issue. It costs a submission and returns; the wait is the consumer's, and it
     // is the consumer's own event rather than a drain of the compute stream.
     double ids_issued_ms = -1.0;
+    if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block() && columns == 4) {
+        std::fprintf(stderr, "[spec-mtp] after route-select columns=4\n");
+        std::fflush(stderr);
+    }
     if (!resident && ids_first && ids_pipeline) {
         ids_issued_ms = route_ids_pipeline().issue(routes.ids, stream);
     }
@@ -3324,9 +3328,17 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     }
 
     {
+        if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block() && columns == 4) {
+            std::fprintf(stderr, "[spec-mtp] before routed_swiglu ws alloc columns=4\n");
+            std::fflush(stderr);
+        }
         const auto block = workspace.alloc_bytes(ops::routed_swiglu_workspace_capacity_bytes(
             routed, ops::ExpertSubsetKind::All, DType::BF16, ops::MoeEpilogue::AddResidual, columns,
             columns));
+        if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block() && columns == 4) {
+            std::fprintf(stderr, "[spec-mtp] after routed_swiglu ws alloc columns=4\n");
+            std::fflush(stderr);
+        }
         MemoryArena arena(MemorySpan{block.data, block.bytes, execution.device()});
         const auto& experts = streaming ? moe.stream->experts() : moe.routed;
         // Graph-doorbell mode: the eager decode steps (not capturing) prepare the four dedicated
@@ -3349,6 +3361,14 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         const bool spec_verify_place =
             !resident && streaming && moe.stream->split_banks() && spec_verify_graph() &&
             (::verification_pass() || ::mtp_draft_block()) && spec_verify_device_env_ready();
+        if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block() && columns == 4) {
+            std::fprintf(stderr,
+                         "[spec-mtp] pre-branch columns=%d spec_verify_place=%d o1_skip=%d "
+                         "spec_graph=%d verify_pass=%d\n",
+                         columns, spec_verify_place ? 1 : 0, o1_skip_armed() ? 1 : 0,
+                         spec_verify_graph() ? 1 : 0, ::verification_pass() ? 1 : 0);
+            std::fflush(stderr);
+        }
         if (spec_verify_place) {
             const int count = static_cast<int>(moe.stream->count());
             const std::uint32_t layer = moe.stream->split_bank(ExpertMatrixRole::Gate);
@@ -3596,6 +3616,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // Split layer. The tier's routes are the ones the pool cannot hold: fetch what the CPU
             // half needs first (it syncs), hand the ids to ensure() so the placement costs no second
             // read-back, then let the two halves run concurrently.
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                std::fprintf(stderr, "[spec-mtp] generic split branch enter columns=%d top_k=%d\n",
+                             columns, top_k);
+                std::fflush(stderr);
+            }
             const std::size_t handoff_x    = static_cast<std::size_t>(hidden.ne[0]) * columns;
             const std::size_t handoff_ids  = static_cast<std::size_t>(top_k) * columns;
             static const bool pack_read_back = std::getenv("NINFER_DMA_PACK") == nullptr ||
@@ -3615,6 +3640,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // which is before ensure_split counts the region's hits and before it publishes the
             // tables the GEMM reads.
             moe.stream->prefetch_fill_begin_fetch(stream);
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                std::fprintf(stderr, "[spec-mtp] generic after prefetch_fill_begin_fetch\n");
+                std::fflush(stderr);
+            }
             // port (sm_89): the read-back is two phases, and which one a layer pays for is decided by
             // the placement rather than by a guess about it. Phase one brings down the 32 route ids
             // and synchronises - the placement decision needs nothing else, and the fill drain above
@@ -3805,6 +3834,12 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 }
             }
             if (!devroute_layer) {
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                std::fprintf(stderr,
+                             "[spec-mtp] generic ids fetch begin ids_first=%d ids_pipeline=%d\n",
+                             ids_first ? 1 : 0, ids_pipeline ? 1 : 0);
+                std::fflush(stderr);
+            }
             ninfer::detail::SpanClock clk_ids("route_ids");
     // P1 route-sync (ledger 153): the issue above was armed at the PREVIOUS ffn's end, so its
     // event covered the previous layer's upload DMA and the consume paid it (22-31 ms/layer).
@@ -3828,6 +3863,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             } else {
                 fetch = fetch_host_routed(hidden, routes, residual, stream,
                                  pack_read_back ? pack_span.data : nullptr);
+            }
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
+                std::fprintf(stderr, "[spec-mtp] generic ids fetch done ids=%zu ids0=%d\n",
+                             fetch.ids.size(), fetch.ids.empty() ? -1 : fetch.ids[0]);
+                std::fflush(stderr);
             }
             // Task-11 lightweight route counts on the GGML host-leg/gate-up-down decode path.
             // The ids were already copied to host by the fetch/consume above, so this adds no

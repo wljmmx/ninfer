@@ -814,3 +814,22 @@ Gates on the P2t build (`gates_p2t.json`): 24-id + PPL pass. Traces are env-gate
     (ids_first? mask? doorbell? seat upload wait?) to name the blocking statement.
 - Files changed: expert_stream.h (method), graphs.cpp (restore + warm scope), decode.cpp (scope).
 Gates on the P2u build (`gates_p2u.json`): 24-id + PPL pass.
+
+## P2v: Draft-phase columns=4 hang was missing sync after VerifyAccept graph; MTP k3 graph now COMPLETES
+
+- Traces: hang was after `after route-select columns=4` and before the routed_swiglu workspace
+  alloc: the only code between is `route_ids_pipeline().issue(...)` (first host CUDA API call
+  after the graph launch) — with `device.synchronize()` inserted right after the VerifyAccept graph
+  call, the VerifyAccept graph completes and the Draft body runs.
+- Fix: in decode_mtp_batch, after the VerifyAccept call (round != nullptr) `device.synchronize()`
+  before the eager Draft call (decode.cpp). Kept env-gated traces.
+- MTP k3 C1 graph (no trace): **dec 60.1 tok/s**, accepted 158/290 (54.5%, = eager), hash
+  f3b6713c263e4b9e = eager hash. (eager 51.7 window-on / 48.7 winoff; graph did not run before).
+- MTP k3 C4 graph: completes, 4/4 requests, wall 25.01 s (eager 26.0 s this run), accepted
+  [84/189,151/311,93/234,144/330], hashes b71e4ae9..., 595b40c9..., 3ea60743..., 45837cb9...
+  **BUT eager C4 hashes are f3b6713c..., efd884a1..., 847685d7..., 45837cb9... — 3 of 4 differ and
+  acceptance differs (eager [84/189,145/328,158/290,97/204]). So C4 graph is not yet
+  hash-equivalent to eager; needs investigation (batching/scheduling or a correctness issue).
+- Next: reconcile C4 hashes/acceptance (e.g. compare per-request, check whether graph batching
+  changes lane composition), then rerun gates. No default/R change.
+Gates on the P2v build (`gates_p2v.json`): 24-id + PPL pass. Eager MTP C4 repeat gave the same 4 hashes (deterministic), so the graph C4 hash drift is real.

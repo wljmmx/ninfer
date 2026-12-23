@@ -1846,6 +1846,19 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,
                                             execution::SpeculativePhase::VerifyAccept);
             }
+            if (round != nullptr) {
+                // task-57 P2v: drain the captured verify+accept graph before the eager Draft body
+                // submits its first host-side CUDA API call. Without this the Draft body's
+                // draft-block ffn (columns=4) stopped right after route-select, in
+                // RouteIdsPipeline::issue (the first cudaEventRecord after the graph launch), and
+                // the scheduling pass never returned. With the synchronize here the round completes
+                // (C1: 256 tokens, accepted 158/290 = the eager acceptance).
+                device.synchronize();
+                if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
+                    std::fprintf(stderr, "[spec-mtp] verify-accept graph completed (synced)\n");
+                    std::fflush(stderr);
+                }
+            }
             // task-57 P2u: the draft pass is an eager body, not part of the captured verify: run it
             // outside the verify-graph scope. Inside the scope `spec_verify_place` sent the draft
             // block (banks 120-122) to the device-only admit/seat path, which blocked on the
