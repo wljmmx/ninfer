@@ -697,7 +697,11 @@ void ProgramImpl::prepare_graphs() {
                 }();
                 if (warm_verify_scope) {
                     ::SpecVerifyGraphScope verify_scope;
-                    run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max,
+                    // task-57 P2q: the captured family is verify+accept only; the draft is a second
+                    // eager body call, so warm both halves the same way decode runs them.
+                    run(SpeculativePhase::VerifyAccept, static_cast<std::int32_t>(batch),
+                        code_warm.max, nullptr);
+                    run(SpeculativePhase::Draft, static_cast<std::int32_t>(batch), code_warm.max,
                         nullptr);
                 } else {
                     run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max,
@@ -828,7 +832,10 @@ void ProgramImpl::prepare_graphs() {
                                      batch, planned.min, planned.max);
                         std::fflush(stderr);
                     }
-                    capture(SpeculativePhase::Round, profile);
+                    // task-57 P2q: capture target verify + accept only; alignment/AR draft stays
+                    // eager (Draft phase) to isolate the post-repivot crash and keep draft host
+                    // state (per-round extents, host drafts) out of the capture.
+                    capture(SpeculativePhase::VerifyAccept, profile);
                     release_spec_ple_window();
                 }
             }

@@ -1839,8 +1839,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         }
         {
             ::SpecVerifyGraphScope verify_scope(round != nullptr);
+            // task-57 P2q: target verify + accept is the captured body (VerifyAccept); the
+            // alignment / autoregressive draft pass runs as a second eager body call (Draft) so the
+            // captured family can be the verify+accept alone (P2m isolation experiment).
             execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,
-                                        execution::SpeculativePhase::Round);
+                                        execution::SpeculativePhase::VerifyAccept);
+            // task-57 P2q diagnostic: NINFER_MTP_SKIP_DRAFT=1 drops the eager draft call to see
+            // whether the post-repivot crash lives in the verify+accept half or the draft half.
+            if (std::getenv("NINFER_MTP_SKIP_DRAFT") == nullptr) {
+                execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, nullptr,
+                                            execution::SpeculativePhase::Draft);
+            }
         }
         if (spec_ple_graph) { ple->stage().set_capture_embedding(false); }
         submit_range.reset();

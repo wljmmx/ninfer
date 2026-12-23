@@ -244,7 +244,9 @@ void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
 
 // Executes one exact-B MTP verification/alignment/proposal transaction. Each row may carry a
 // different current and next proposal extent while the model traversal remains batched.
-enum class SpeculativePhase { Forward, Finish, Round };
+// task-57 P2q: VerifyAccept (target verify + accept only) and Draft (alignment/AR proposal only)
+// let the MTP family capture the verify+accept body while the draft runs, as DFlash does.
+enum class SpeculativePhase { Forward, Finish, Round, VerifyAccept, Draft };
 
 void capture_mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                               MtpCausalAttentionEnvelopes envelopes,

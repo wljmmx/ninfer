@@ -145,7 +145,12 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         // ingress copy is shared; a work.reset() between the phases preserves the
         // per-phase workspace footprint the capture was sized for.
         const bool round = phase == SpeculativePhase::Round;
-        if (phase == SpeculativePhase::Forward || round) {
+        // task-57 P2q: verify+accept-only phase (draft stays in a separate eager Draft call) so the
+        // captured family can be the target verify + accept alone. Two new phases:
+        //   VerifyAccept = ingress copy + target verify + target accept, returns before the draft;
+        //   Draft        = the alignment / AR / proposal pass only (no verify, no accept).
+        const bool verify_accept = phase == SpeculativePhase::VerifyAccept;
+        if (phase == SpeculativePhase::Forward || round || verify_accept) {
             core::copy_bytes(frame.ingress.data, &state.host_ingress,
                              sizeof(text_arch::MtpDecodeIngress),
                              core::TransferDirection::HostToDevice,
@@ -266,7 +271,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             }
             return;
         }
-        if (round) {
+        if (round || verify_accept) {
             ops::speculative_prepare_verify_inputs(anchors, current_drafts, frontiers,
                                                    current_extents, verify_ids, target_positions,
                                                    state.execution.device.stream);
@@ -278,7 +283,10 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             // split-phase capture was sized for.
             state.execution.work.reset();
         }
-        target_accept(state.execution, state.continuation_hidden_store, verify);
+        if (phase != SpeculativePhase::Draft) {
+            target_accept(state.execution, state.continuation_hidden_store, verify);
+        }
+        if (verify_accept) { return; }
 
         // NINFER_MTP_ALIGN_PROBE=<tag>: teacher-forced per-column read-out over the first rounds.
         // The alignment pass ran the draft block over the verify window on the TARGET's pre-final

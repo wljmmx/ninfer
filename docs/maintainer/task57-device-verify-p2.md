@@ -706,3 +706,25 @@ k12 win (89.3), needs k3/k6/C4 validation before any default decision.
   (window-on 76.3/77.4); C4 16.19 matches 16.12.
 - Files: `.temp/task54/t57_p0w_*`, guards `.temp/task57/guard_p0w_*`.
 Gates on the P2p scoped-default build: 24-id + PPL pass (`gates_p0w.json`; `ninfer-perplexity.exe` rebuilt).
+
+## P2q: MTP verify+accept-only graph split (P2m experiment) — crash persists, draft block ruled out
+
+- Added `SpeculativePhase::VerifyAccept` (ingress + target verify + target accept, returns before draft)
+  and `SpeculativePhase::Draft` (alignment/AR proposal only, no verify/accept) in mtp.cpp.
+  decode_mtp_batch now launches `mtp_decode_batch(...VerifyAccept...)` (captured family when `round`)
+  then `mtp_decode_batch(...Draft...)` eagerly. graphs.cpp captures
+  `capture_mtp_decode_batch(...VerifyAccept...)` for the MTP family; warm loop warms both halves.
+  Diagnostic `NINFER_MTP_SKIP_DRAFT=1` drops the Draft call (wrong output, crash-location only).
+- Results (MTP k3 C1 graph, same env):
+  - verify+accept-only graph + eager Draft: capture OK (profiles=8), still dies after the
+    post-prefill re-pivot (fast-fail rc 0xC0000409) — same as the merged Round graph.
+  - with `NINFER_MTP_SKIP_DRAFT=1` (no draft call at all): **still dies** at the same point.
+  => the captured **target-verify (+accept) half** — the device-only verify placement path — is the
+  culprit, not the captured draft block (banks 120-122). The eager draft body with verify scope
+  (`spec_verify_place` eager) is not the trigger either.
+- Implication: the next fix must look at the verify path after a post-prefill pivot: the captured
+  verify path (admit -> seat -> expand -> mask3 -> wait -> masked routed_swiglu) crashes where the
+  eager verify (normal ensure_split path) works. Admit-only (SEAT_LAYERS=0) still crashed earlier,
+  so the admit kernel / masked GEMM / captured table state after pivot is the suspect, not the
+  upload service.
+Gates on the P2q build (`ninfer.exe` + rebuilt `ninfer-perplexity.exe`): 24-id + PPL pass (`gates_p2q.json`).
