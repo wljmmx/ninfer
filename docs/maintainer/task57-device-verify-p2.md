@@ -606,3 +606,28 @@ Candidate fix (large): give the device verify the same window semantics (allow p
 grow across class-mates up to the actual union, or a dynamic capacity) so the k12 device set can
 cover 82 with a 256-seat window like eager; or split masked GEMM / host alias (P2j). Not a small
 change; default unchanged. Files: t57_p2l_* (.temp/task54), guards guard_p2l_*.
+
+## P2m: MTP "target-verify-only graph, draft eager" split — code facts / plan (not implemented)
+
+- MTP body phases (`mtp.cpp` `mtp_decode_batch_body`): `Forward` = target verify only (returns at
+  line ~267); `Round` = verify + accept + alignment/AR draft (what the captured family records);
+  `Finish` (neither Forward nor Round) = accept + alignment/AR draft, no verify. decode_mtp_batch
+  submits a single `Round` launch only.
+- DFlash is split: `Forward` = draft only (returns at draft.cpp ~1581); `Finish` = verify + accept
+  and is the captured family. So "verify(+accept)-only graph + eager draft" for MTP means:
+  1. a body stop after `target_accept` for a new captured phase (skip alignment/AR; the draft part
+     then runs in a second eager body call);
+  2. split decode_mtp_batch's single `mtp_decode_batch(..., Round)` into graph verify+accept +
+     eager draft (keep the PLE verify window staging/commit and `o1_take_prefill_rearm` before the
+     eager draft);
+  3. capture the new phase family in graphs.cpp for mtp (currently only "round").
+  Changes land in mtp.cpp, decode.cpp, graphs.cpp (+ execution_context.h phase enum) — moderate,
+  not started in this pass.
+- Why this experiment helps: the last upload trace before the post-prefill crash is the draft-block
+  layer_slot 40 (banks 120-122), and P2f showed even admit-only (SEAT_LAYERS=0) still crashes, so
+  the failure is in the captured body (text verify or draft part). A verify-only graph isolates
+  which half stamps the crash: if it survives the re-pivot, the draft-block capture is the culprit
+  and can stay eager; if not, the text-verify part is.
+- Later (audit): specialize MTP graphs by actual verify width T (draft_conf extents) instead of
+  fixed k; draft-bank private resident experts (106 seats) + grouped kernels; QSA own-KV draft
+  attention; per-step events. No default/R change.
