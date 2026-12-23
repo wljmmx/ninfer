@@ -1,0 +1,179 @@
+# task-72 — MTP draft experts: private resident store, CPU sizing and design
+
+Status: **CPU-only design/prototype complete; runtime change not started or built**.
+Chosen item: **private resident MTP draft experts**, before QSA draft attention.
+No default, release or `R:` content changed. No graph selection/lifecycle file was edited.
+
+## 1. Decision and why this item
+
+The MTP draft FFN is an ordinary `RoutedMoeParameters` with an `ExpertStream`; it occupies expert
+banks 120–122 in the same near-tier pool as the 40 text layers
+(`src/models/common/text_arch/execution/parameters.cpp:729-731`,
+`src/models/common/text_arch/execution/text.cpp:1159`). This caused two concrete costs:
+
+- It consumes 3 × 106 = 318 shared device seats and is subject to route admission/seat/upload.
+  During the task-57 graph work, capture left these seats churned; the following eager MTP AR
+  step found 3/8 routes missing and crashed in the merge path. The temporary restore is at
+  `src/models/common/text_arch/program/graphs.cpp:911-939`.
+- Every draft step has to route through the generic near-tier machinery even though the whole
+  Qwen4 MTP expert set is only 816 MiB on disk and 864 MiB in its runtime slot layout.
+
+The task-70 owner is investigating graph cross-request state. This item can remove the draft
+banks from the shared dynamic expert state **without changing graph selection or lifecycle**.
+It also reuses existing ninfer resident-MoE and Q8 policy paths rather than porting q4lite.
+
+QSA own-KV draft attention remains the next candidate. It was not chosen for this first step:
+it needs a new private MTP QSA/indexer state and sparse attention integration, so it is a larger
+semantic change than making the existing MTP experts resident.
+
+## 2. Grounded sizing
+
+`tools.artifact.inspect` was run offline on `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`
+(CPU only) with `--objects --json`. Its MTP component contains three bank-wide expert objects:
+
+| Object | Artifact format / shape | Bytes | MiB |
+|---|---|---:|---:|
+| `mtp.moe.experts.down.weight` | `ggml_q8_0`, `{524288, 512}` | 285,212,672 | 272.00 |
+| `mtp.moe.experts.gate.weight` | `ggml_q8_0`, `{131072, 2048}` | 285,212,672 | 272.00 |
+| `mtp.moe.experts.up.weight` | `ggml_q8_0`, `{131072, 2048}` | 285,212,672 | 272.00 |
+
+Artifact total: **816.00 MiB**. This is the on-disk quantized representation, not the pool slot
+size. The measured runtime layout is:
+
+- draft-bank stride **1,179,648 B** (`1,152 KiB`) and capacity **106** per bank:
+  `[spec-prepare] ... bank=120 bias=0 stride=1179648 cap=106 set=106` in
+  `.temp/task54/t57_p2f_mtpgraph_c1_bias.err:251`;
+- 256 experts per bank for the 123-bank MTP geometry: 31,488 / 123 = 256
+  (`[pool] per-bank layout over 123 bank(s) ... 21958 of 31488 experts resident` in the near MTP
+  startup logs).
+
+Therefore a private all-resident store reserves:
+
+```
+3 banks × 256 experts × 1,179,648 B = 905,969,664 B = 864.00 MiB
+```
+
+The 318 draft seats currently inside the shared pool occupy
+`3 × 106 × 1,179,648 = 375,128,064 B = 357.75 MiB`. Removing those banks from the pool while
+adding the private store is a **net +530,841,600 B = +506.25 MiB**. If the pool allocation is not
+shrunk, the conservative upper bound is **+864.00 MiB**.
+
+### Current near-tier headroom
+
+Near MTP runs used EC14900 / slots49152 / state1, 123 banks, 21,958 resident, 9,530 unslotted
+and a 600 MiB minimum-free guard. Their measured `free_after_mib` was:
+
+| Concurrency | Measured free_after MiB | After +506.25 MiB | After +864 MiB |
+|---|---:|---:|---:|
+| C1 (`t57_p2ac_mtp_c1_eager`) | 2686.5 | 2180.25 | 1822.50 |
+| C2 (`t57_p2aa_mtp_c2_gate_rep`) | 2464.6 | 1958.35 | 1600.60 |
+| C4 (`t57_p2aa_mtp_c4_gate`) | 2029.6 | 1523.35 | 1165.60 |
+
+Every arithmetic result remains above 600 MiB. This is a CPU budget check, **not** an allocation
+or acceptance result. It must be followed by an actual guarded startup and memory readback.
+
+### Text capacity
+
+The cut does not take a text seat. Today 21,958 resident includes 21,640 text seats plus 318
+draft seats; the text pivot reports `pool=21640 host=9080`. After the change:
+
+- text remains **21,640 device + 9,080 host**;
+- MTP gets its own **768 resident experts**;
+- the shared geometry goes from 123 to 120 banks, and the draft host complement (450 experts)
+  is no longer part of the shared MTP bank plan.
+
+The implementation must still enter these numbers into the memory planner; otherwise it would
+reserve nothing for the private store and risk OOM. No reduction of `--ec`, text seats, or context
+is acceptable as part of this change.
+
+### CPU prototype
+
+The offline prototype reads the artifact inspector output and checks the arithmetic above:
+
+```
+python .temp/task72/mtp_resident_plan.py
+```
+
+Output in `.temp/task72/mtp_resident_plan.out`:
+
+```
+artifact total: 855638016 B (816.00 MiB)
+MTP resident seats: 3 x 256 x 1179648 = 905969664 B (864.00 MiB)
+draft seats in shared pool now: 3 x 106 x 1179648 = 375128064 B (357.75 MiB)
+net +VRAM if those shared seats are removed: 530841600 B (506.25 MiB)
+C1: free_after=2686.5 -> shrink 2180.25 MiB / no-shrink 1822.50 MiB
+C2: free_after=2464.6 -> shrink 1958.35 MiB / no-shrink 1600.60 MiB
+C4: free_after=2029.6 -> shrink 1523.35 MiB / no-shrink 1165.60 MiB
+text capacity check: total resident 21958 - 318 draft = 21640 text; text pivot host complement 9080
+```
+
+## 3. Why the existing code can support it
+
+`routed_moe` already has a resident branch for bank-wide weights:
+
+- the fused form reads direct device banks at
+  `src/models/common/text_arch/execution/parameters.cpp:577-590`;
+- the Qwen4 three-bank form constructs `out.split`, then, if `resident`, installs direct
+  `out.routed` banks and returns without creating an `ExpertStream`
+  (`parameters.cpp:658-710`).
+- `split_moe_ffn` defines `streaming = moe.stream != nullptr` and chooses the resident form when
+  no stream is present (`src/models/common/text_arch/execution/ffn.cpp:3159-3171`). The MTP call
+  still passes through the existing split path because `moe.split` is present
+  (`ffn.cpp:5989-5992`); it reaches the existing **q8_q8 `routed_swiglu` resident policy**, not a
+  new kernel and not the q4lite implementation. The separate all-in-one fused Q8 policy can be
+  evaluated later, but that is not required for the first resident-store prototype.
+
+What prevents this today is binding residency. `Bindings::stream_experts` is a model-wide choice
+(`src/models/common/text_arch/load.cpp:143`);
+`bind_moe` uses it to choose Streamed/Host/Device for every expert object
+(`src/models/common/text_arch/load/text.cpp:106-110`). q4native needs text experts streamed, so
+the MTP banks are also streamed and become banks 120–122. The MTP bind currently calls
+`bind_block(...)` with the shared bindings (`src/models/common/text_arch/load/mtp.cpp:44-53`).
+
+The narrow implementation target is therefore:
+
+1. **Scope residency to the MTP component**, for example a task-72-owned `Bindings` copy or
+   scoped override used only around the MTP block bind, behind an explicit env switch. Do not
+   turn off `stream_experts` for text.
+2. **Materialize the three MTP expert banks through the same conversion/layout path** the stream
+   uses. The artifact stores `ggml_q8_0`, while the runtime slot stride is 1,179,648 B. A raw
+   artifact-to-device copy is not sufficient evidence that the resident Q8 kernel can consume it.
+   This is the main implementation unknown; if the binder's device residency does not perform the
+   conversion, add a narrow MTP conversion/materialization helper rather than changing the text
+   path.
+3. With device parents present, `routed_moe`'s existing resident branch should return no stream.
+   The draft-block mark is only called when a stream exists (`parameters.cpp:729-731`), so there
+   should be no `draft_block()` stream to admit, seat, snapshot or restore. The graph cleanup at
+   `graphs.cpp:911-939` already checks `stream != nullptr`; it becomes a no-op for MTP without
+   editing graph lifecycle files.
+4. Add 864 MiB to the pre-allocation memory plan and remove the 123→120 bank contribution. Keep
+   the private slab address stable for the process lifetime.
+
+Files expected to change later (not changed in this CPU-only step): the MTP bind/model-load hook,
+the memory/budget planner, and possibly a new small materialization helper. Runtime `ffn.cpp`
+dispatch should only need changes if GPU validation shows the resident branch does not cover a
+MTP shape; graph selection/lifecycle remains owned by task-70.
+
+## 4. Gates before enabling anything by default
+
+1. **Builder gate:** clean build for the opt-in switch; no default/release changes.
+2. **Startup/allocation gate:** at the same near geometry, log the private store as 768 experts /
+   864 MiB; verify banks 120–122 are no longer reported as draft shared streams; verify
+   `free_after` remains above the guarded floor. If not, stop and do not reduce text seats.
+3. **Numerical gate:** MTP C1 and C4 at 262k against the same-build eager baseline: exact content
+   hashes, accepted counts and generated tokens; 24-id and PPL on the rebuilt CLI/ppl binaries.
+   The resident path may choose a different Q8 kernel schedule; do not assume bit equality.
+4. **Performance gate:** same-build A/B, repeated, with phase timings; require a MTP improvement
+   on C1 without C4 or text decode regression. Also run multiple sequential requests to see
+   whether removing the shared draft-bank state helps the task-70 phenomenon — but do not claim a
+   task-70 fix from this work.
+5. **Fallback:** env default off until gates pass; the original shared-stream path is retained as
+   the control. If the resident conversion/path cannot be validated, stop at this design rather
+   than copying raw weights or weakening gates.
+
+## 5. What was not done
+
+- No runtime allocation or GPU run; no build.
+- No change to `graphs.cpp`, `decode.cpp`, graph selection/lifecycle, ExpertStream admission,
+  defaults, release binaries, or `R:`.
+- No QSA sparse indexer/attention code.
