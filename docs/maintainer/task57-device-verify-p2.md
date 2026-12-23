@@ -1145,3 +1145,40 @@ draft0,
   request-1 end and request-2 prefill finalize (before/after the final `mtp_prefill_chunk`), and the
   StateImageStore handle identity/epoch at bind + prefill for both requests; compare graph vs eager.
   Until then the candidate code stays default-OFF env-gated; graph env-only EXPERIMENTAL; no R.
+
+## P2ah: finalize-buffer / StateImageStore probes — C4 has two drift flavours (prefill contamination or decode Draft proposals); state handles match eager
+
+- Probes added (env `NINFER_SPEC_STATE_PROBE`, reverted): at the prefill finalize print D2H `io.token`,
+  `io.pos`, `io.rope_pos`, hashes of `xf` (`prefill_hidden` window), `io.mtp->ar_conditioning`,
+  `io.mtp->ar_hidden`, and `io.mtp->draft_tokens` before and after the `prepare_mtp_prompt` block;
+  StateImageStore handle info (descriptor index, content epoch, device/host residency, physical slot,
+  fork flag, store occupancy/capacity) at `install_binding`, and at prefill enter/exit.
+- C4 graph + A+B+C run `t70_y1_c4_ABC_probe2` (order 4059, 4089, 4076, 4034; max_concurrency 4):
+  only the 2nd-in-time request **4089** drifted (`1d4779e7`/256, acc 152/308 vs eager `efd884a1`
+  145/328); others exact (f3b6713c, 847685d7, 45837cb9).
+  - Its **prefill finalize was correct**: finalize-pre `token=2` (its own first token), new `xf`
+    hash; finalize-post `ac=6020e13a…`, drafts `13190,220,17` = eager chain; AR chain correct;
+    prefill-exit drafts correct. The stale `ar_conditioning`/`draft_tokens` left by request 1
+    (4059's `0a4a4d46…`/`1144,310,3150`) were present before its block and fully overwritten -
+    the same leftover pattern eager shows. So this run is NOT the prefill-finalize flavour.
+  - Round-ins matched eager for rel 0-1; first divergence at round rel 2 (3rd draft 18 vs 16, rel 3
+    all differ), while **round-outs (sampled tokens) matched until rel 9**, then diverged. That is a
+    **decode Draft-phase draft-proposal divergence**: the eager Draft phase produces different
+    next-draft proposals for the 2nd-in-time request under graph mode while the target argmax is
+    still the same for several rounds. Next probe: hash `mtp_host_egress->target_hidden` /
+    `target_continuation_hidden` / `next_hidden` per round (graph vs eager) and layer-level verify
+    hidden to find where the hidden difference enters; also whether the draft-block ffn's host/pool
+    placement differs on those rounds.
+- The earlier C4 probe run `t70_x1_c4_ABC_probe` (order 4089, 4034, 4059, 4076) drifted on the
+  2nd-in-time **4034** via the other flavour: its first round-in anchor=2 and drafts
+  `13190,220,16` = request 1's values, AR chain `13190@4034,220@4035,16@4036` = request 1's chain.
+  So the 2nd-in-time request can be hit by (a) full prefill-finalize contamination (previous
+  request's anchor/chain) or (b) a decode Draft-proposal divergence after a correct prefill.
+- StateImageStore handles: every install has read==write, descriptor 0, `dev_resident=1`,
+  `host_resident=0`, slot 0, fork=0; epochs increment monotonically (2,3,4,7,10,13 in one run);
+  occupancy shows 2 states once several requests are admitted (device 1 + host 1-2). During a
+  request's two prefill chunks the descriptor/epoch advances (e.g. desc0/epoch7 -> desc2/epoch8,
+  occ 2 -> 1). **Eager C4 (`t70_y2_c4_eager_probe2`, all four hashes exact) shows the identical
+  descriptor/epoch/occupancy pattern**, so there is no graph-specific StateImageStore handle or
+  epoch anomaly at this granularity. (StateImageStore handle identity is therefore not the cause.)
+- Graph stays env-only EXPERIMENTAL; candidates remain default-OFF env-gated; no R/final5 change.
