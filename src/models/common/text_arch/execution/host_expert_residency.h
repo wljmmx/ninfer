@@ -22,10 +22,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -206,6 +208,9 @@ struct HostArenaOwner {
 // at different byte origins inside that segment, so each plane view carries its own table.
 class HostExpertResidency final : public HostResidency, public ExpertArenaSource {
 public:
+    // Reserved for the compatibility raw-pointer API below; ring tokens stay small and pool
+    // tokens use the top bit, so the three namespaces cannot collide.
+    static constexpr std::uint64_t kLegacyLeaseToken = std::uint64_t{1} << 62;
     HostExpertResidency(std::span<const HostExpertBankDesc> banks,
                         std::span<const ExpertFileBank> files, const ExpertBlobReader* reader,
                         HostWarmBudget budget, HostArenaBlock block = {})
@@ -1806,87 +1811,17 @@ public:
         return slot_offset_[slot] + slot_stride_[slot] <= pinned_bytes_;
     }
 
-    // port (sm_89): the Device uploader takes a pinned copy from here instead of reading the
-    // pageable artifact mapping again. Only banks backed by the arena can answer: a bank addressed
-    // in place has no arena slot, and answering anyway would hand back bytes nobody wrote.
+    // Compatibility raw-pointer form. upload_one and the ring no longer use it: upload_one takes
+    // arena_image_copy() and the ring takes arena_lease_image()/arena_lease_image_device(). This
+    // wrapper still obeys the lease contract under the reserved legacy token; uploads_settled()
+    // releases only that token, never a ring or upload-turn lease.
     const std::byte* arena_image(std::uint32_t bank, std::uint32_t expert,
                                  std::uint64_t& bytes) const override {
         bytes = 0;
-        std::lock_guard<std::mutex> guard(mutex_);
-        // port (sm_89): F1 bisect. With NINFER_ARENA_NO_READ the tier is still filled and its offsets
-        // rewritten, but the uploader is told nothing is there and reads the artifact as before.
-        // Crash gone => the fault is on the read side (the pointer, its lifetime, or when the copy
-        // lands); crash stays => the fill side. Two runs instead of another guess.
-        static const bool no_read = std::getenv("NINFER_ARENA_NO_READ") != nullptr;
-        if (no_read) { return nullptr; }
-        if (bank >= state_.size()) { return nullptr; }
-        // Ledger 110: which rule refused this read, printed once per bank. The upload source is the
-        // invariant's whole subject (SSD -> RAM -> VRAM), so a refused arena must not be silent: four
-        // rules can answer "no slot" and they mean four different things.
-        static const bool trace = std::getenv("NINFER_ARENA_TRACE") != nullptr;
-        static std::vector<std::uint8_t> traced;
-        const auto refuse = [&](const char* why) {
-            // Ledger 113: the reasons the uploader's question is answered "no slot". The once per
-            // bank line above is a bisect aid; this one names every refusal, which is what a leg the
-            // byte counters cannot name has to be diagnosed from.
-            static const bool detail = std::getenv("NINFER_UPLOAD_SRC_DETAIL") != nullptr;
-            if (detail) {
-                std::uint32_t live = 0;
-                if (bank < state_.size()) {
-                    for (const auto s : state_[bank].slot_of) {
-                        if (s != kNone) { ++live; }
-                    }
-                }
-                std::fprintf(stderr, "[arena-miss] bank=%u expert=%u why=%s live=%u\n", bank, expert,
-                             why, live);
-                std::fflush(stderr);
-            }
-            if (trace && bank < 64 && (traced.size() <= bank || traced[bank] == 0)) {
-                if (traced.size() <= bank) { traced.assign(std::size_t{bank} + 1, 0); }
-                traced[bank] = 1;
-                std::fprintf(stderr, "[arena-trace] bank=%u expert=%u refused=%s\n", bank, expert,
-                             why);
-                std::fflush(stderr);
-            }
-            return static_cast<const std::byte*>(nullptr);
-        };
-        if (!managed_even_in_place() && bank < direct_.size() && direct_[bank]) {
-            return refuse("in-place bank");
-        }
-        const auto& s = state_[bank];
-        if (expert >= s.slot_of.size()) { return refuse("expert outside slot table"); }
-        const auto slot = s.slot_of[expert];
-        if (slot == kNone) { return refuse("no slot"); }
-        if (arena_ == nullptr) { return refuse("no arena"); }
-        // A preallocated block exists before the tier's first use, but nothing has been written
-        // through `arena()` yet, so the uploader must see exactly what it saw when the arena did not
-        // exist: nothing. Without this the first layer reads slots the fill path has not committed.
-        if (arena_device_pending_ != nullptr) { return refuse("device alias pending"); }
-        if (bank >= files_.size()) { return refuse("bank outside files"); }
-        const auto& bank_files = files_[bank];
-        if (expert >= bank_files.experts.size()) { return refuse("expert outside bank files"); }
-        const auto image = bank_files.experts[expert].image_bytes;
-        // The slot is priced at its own bank's width: a narrow bank's expert must not be refused
-        // for not filling the widest bank's slot, and must not be read past its own stride either.
-        if (image == 0 || image > slot_stride_[slot]) { return refuse("image exceeds slot stride"); }
-        bytes = image;
-        // Handing out the pointer is when the copy can start: from here until uploads_settled() this
-        // slot must not be evicted.
-        // V13-01: counted once per slot per window. A second pointer to a slot already in flight must
-        // not make the set look bigger than it is, and the peak is kept here because this is the only
-        // place the set actually grows.
-        if (in_flight_[slot] == 0) {
-            ++in_flight_count_;
-            if (in_flight_count_ > peak_slot_in_flight_) { peak_slot_in_flight_ = in_flight_count_; }
-        }
-        in_flight_[slot] = 1;
-        // V13-BF: while the read side is backfilling, this is the tier's only use evidence - decode
-        // runs no fill at all, so without the stamp every seat's age is frozen at its load-time value
-        // and each backfill would evict the coldest-by-load-order seat, i.e. systematically the same
-        // experts the backfill just proved are hot. Stamping makes eviction follow use. Off in the
-        // baseline arm, so the A/B changes one thing.
-        if (backfill_enabled()) { slot_last_use_[slot] = ++epoch_; }
-        return arena_ + slot_offset_[slot];
+        const auto lease = arena_lease_image(bank, expert, kLegacyLeaseToken);
+        if (!lease) { return nullptr; }
+        bytes = lease->bytes;
+        return lease->host_ptr;
     }
 
     // The uploader's safe source: a private snapshot taken under BOTH the fill window and the slot
@@ -1928,34 +1863,105 @@ public:
         return true;
     }
 
-    // V13 P3j: the device address of the same resident bytes, for a leg that copies straight out of
-    // the tier into VRAM (the ring's direct feed). Answers null exactly where arena_image() would
-    // refuse - it is the same slot under the same lease, read through the device alias instead of
-    // the host address - so the caller can fall back to staging without a second policy.
+    // --- task-94: token-owned arena leases ---------------------------------------------------
+    // Both forms validate the same key/owner/generation/range/readiness conditions as
+    // arena_image_copy() under window -> mutex, then take a counted lease on the slot. The slot is
+    // unassignable and unwritable while the count is non-zero; release_leases(owner_token) drops
+    // only this owner's leases after the event that covers its copies has landed.
+    std::optional<ArenaLease> arena_lease_image(std::uint32_t bank, std::uint32_t expert,
+                                                std::uint64_t owner_token) const override {
+        if (owner_token == 0) { return std::nullopt; }
+        std::lock_guard<std::mutex> window(backfill_window_mutex_);
+        std::lock_guard<std::mutex> guard(mutex_);
+        static const bool no_read = std::getenv("NINFER_ARENA_NO_READ") != nullptr;
+        if (no_read) { return std::nullopt; }
+        std::uint32_t slot = kNone;
+        std::uint64_t image = 0;
+        if (!arena_slot_locked(bank, expert, slot, image)) { return std::nullopt; }
+        const auto generation = slot_generation_;
+        std::optional<ArenaLease> lease;
+        lease.emplace();
+        lease->bank        = bank;
+        lease->expert      = expert;
+        lease->slot        = slot;
+        lease->generation  = generation;
+        lease->host_ptr    = arena_ + slot_offset_[slot];
+        lease->bytes       = image;
+        lease->owner_token = owner_token;
+        add_lease_locked(slot, owner_token);
+        if (backfill_enabled()) { slot_last_use_[slot] = ++epoch_; }
+        return lease;
+    }
+
+    // V13 P3j: the device address of the same resident bytes, for the ring's direct feed. The
+    // alias must already be published (arena_device_pending_ is cleared) and the slot must lie in
+    // the DMA-ready pinned prefix; the lease count/peak are updated exactly like the host form.
+    std::optional<ArenaLease> arena_lease_image_device(std::uint32_t bank, std::uint32_t expert,
+                                                       std::uint64_t owner_token) const override {
+        if (owner_token == 0) { return std::nullopt; }
+        std::lock_guard<std::mutex> window(backfill_window_mutex_);
+        std::lock_guard<std::mutex> guard(mutex_);
+        static const bool no_read = std::getenv("NINFER_ARENA_NO_READ") != nullptr;
+        if (no_read) { return std::nullopt; }
+        if (arena_device_ == nullptr || !arena_image_dma_ready(bank, expert)) {
+            return std::nullopt;
+        }
+        std::uint32_t slot = kNone;
+        std::uint64_t image = 0;
+        if (!arena_slot_locked(bank, expert, slot, image)) { return std::nullopt; }
+        const auto generation = slot_generation_;
+        std::optional<ArenaLease> lease;
+        lease.emplace();
+        lease->bank        = bank;
+        lease->expert      = expert;
+        lease->slot        = slot;
+        lease->generation  = generation;
+        lease->device_ptr  = arena_device_ + slot_offset_[slot];
+        lease->bytes       = image;
+        lease->owner_token = owner_token;
+        add_lease_locked(slot, owner_token);
+        if (backfill_enabled()) { slot_last_use_[slot] = ++epoch_; }
+        return lease;
+    }
+
+    // Compatibility device-pointer form for anything outside the converted ring/probe paths.
+    // Checked and counted identically to arena_lease_image_device(); release via uploads_settled().
     const void* arena_image_device(std::uint32_t bank, std::uint32_t expert,
                                    std::uint64_t& bytes) const override {
         bytes = 0;
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (arena_image_dma_ready(bank, expert) == false) { return nullptr; }
-        if (bank >= state_.size()) { return nullptr; }
-        const auto& table = state_[bank].slot_of;
-        if (expert >= table.size()) { return nullptr; }
-        const auto slot = table[expert];
-        if (slot == kNone || arena_device_ == nullptr) { return nullptr; }
-        if (bank >= files_.size() || expert >= files_[bank].experts.size()) { return nullptr; }
-        const auto image = files_[bank].experts[expert].image_bytes;
-        if (image == 0 || image > slot_stride_[slot]) { return nullptr; }
-        bytes = image;
-        in_flight_[slot] = 1;
-        return arena_device_ + slot_offset_[slot];
+        const auto lease = arena_lease_image_device(bank, expert, kLegacyLeaseToken);
+        if (!lease) { return nullptr; }
+        bytes = lease->bytes;
+        return lease->device_ptr;
     }
 
-    // port (sm_89): the copies the uploader handed out have landed (called where the staging events
-    // are waited). Clearing them all is safe by construction: settle means none is reading any more.
-    void uploads_settled() override {
+    // The compatibility raw-pointer forms above are the only holders of this token. All internal
+    // callers have been converted to explicit per-owner tokens; this is never a wholesale clear.
+    void uploads_settled() override { release_leases(kLegacyLeaseToken); }
+
+    void release_leases(std::uint64_t owner_token) override {
+        if (owner_token == 0) { return; }
         std::lock_guard<std::mutex> guard(mutex_);
-        std::fill(in_flight_.begin(), in_flight_.end(), std::uint8_t{0});
-        in_flight_count_ = 0; // V13-01: the set empties with the marks
+        const auto owner = lease_slots_.find(owner_token);
+        if (owner == lease_slots_.end()) { return; }
+        for (const auto slot : owner->second) {
+            if (slot >= in_flight_.size() || in_flight_[slot] == 0) { continue; }
+            if (--in_flight_[slot] == 0 && in_flight_count_ > 0) { --in_flight_count_; }
+        }
+        lease_slots_.erase(owner);
+    }
+
+    // Non-leasing existence probe for startup walks and the mirror-answer check. No lease count,
+    // no in-flight peak, no last-use stamp: a probe must not pin a slot until some later settle.
+    bool arena_probe_image(std::uint32_t bank, std::uint32_t expert,
+                           std::uint64_t& bytes) const override {
+        bytes = 0;
+        std::lock_guard<std::mutex> guard(mutex_);
+        std::uint32_t slot = kNone;
+        std::uint64_t image = 0;
+        if (!arena_slot_locked(bank, expert, slot, image)) { return false; }
+        bytes = image;
+        return true;
     }
 
     // V13-BF: whether the read side keeps what it read.
@@ -2966,6 +2972,9 @@ private:
             if (planned && planned_index_valid(bank, seat_index)) {
                 const auto seat = seat_base_[bank] + seat_index;
                 if (seat < slot_capacity_) {
+                    // A fill writes the slot again even when the owner tag already matches, so a
+                    // leased seat is not handed out; the caller retries on a later layer.
+                    if (in_flight_[seat] != 0) { return kNone; }
                     if (slot_bank_[seat] != bank || slot_expert_[seat] != expert) {
                         if (slot_bank_[seat] != kNone) {
                             auto& other = state_[slot_bank_[seat]].slot_of[slot_expert_[seat]];
@@ -3009,6 +3018,9 @@ private:
                     ++used;
                 }
             }
+            // task-94: a fresh/rewound bump slot may still be leased by a ring or upload DMA.
+            // Skip every leased entry; if the window has none left the eviction scan below decides.
+            while (used < slots_per_bank && in_flight_[base + used] != 0) { ++used; }
             if (used >= slots_per_bank) { /* fall through to the dynamic eviction path */ }
             else {
             const auto slot    = base + used++;
@@ -3306,10 +3318,13 @@ public:
                     seat_index_[b][e] != kAbsentSlot && b < seat_base_.size() &&
                     slot == seat_base_[b] + seat_index_[b][e] && slot_bank_[slot] == b &&
                     slot_expert_[slot] == e;
-                if (!own_seat) { table[e] = kNone; }
+                // task-94: a leased slot keeps its mapping/owner through the pivot. The lease
+                // count makes the fresh/victim paths skip it until its owner releases it.
+                if (!own_seat && in_flight_[slot] == 0) { table[e] = kNone; }
             }
         }
         for (std::uint32_t slot = dyn_lo; slot < dyn_hi; ++slot) {
+            if (in_flight_[slot] != 0) { continue; }
             slot_bank_[slot]   = kNone;
             slot_expert_[slot] = kNone;
         }
@@ -3380,7 +3395,6 @@ public:
                     ensure(ExpertBankId{b}, std::span<const std::int32_t>(all), nullptr);
                     filled += count;
                 }
-                uploads_settled();
                 prefill_full_resident_ = true;
                 const double seconds =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
@@ -3489,6 +3503,9 @@ public:
             held_by_bank.size() != banks_.size()) {
             return false;
         }
+        // Re-seating drops every mapping; never do that while an arena lease (ring/upload DMA) is
+        // live. The runtime state machine applies this at an idle boundary, when all are released.
+        if (in_flight_count_ != 0) { return false; }
         std::array<std::uint32_t, kMaxClasses> class_seats{};
         for (std::size_t b = 0; b < banks_.size(); ++b) {
             const auto count = banks_[b].entry.count;
@@ -3584,6 +3601,7 @@ public:
     void disable_static_seats_runtime() {
         std::lock_guard<std::mutex> guard(mutex_);
         if (!static_seats_) return;
+        if (in_flight_count_ != 0) return; // never drop mappings/bytes under a live lease
         for (std::size_t b = 0; b < banks_.size(); ++b) {
             state_[b].slot_of.assign(banks_[b].entry.count, kNone);
             state_[b].gate_up_offsets.assign(banks_[b].entry.count, 0);
@@ -3643,9 +3661,44 @@ public:
     }
 private:
 
+    // Shared validation for the lease/probe forms: the caller holds mutex_ (and the fill window
+    // where the bytes may be handed out). Requires the live slot key and owner tag to agree with
+    // the expert's mapping, the arena to be published, and the image to fit both its slot and the
+    // allocated arena range.
+    [[nodiscard]] bool arena_slot_locked(std::uint32_t bank, std::uint32_t expert,
+                                         std::uint32_t& slot, std::uint64_t& image) const noexcept {
+        if (bank >= state_.size() || bank >= files_.size()) { return false; }
+        const auto& s = state_[bank];
+        if (expert >= s.slot_of.size() || expert >= files_[bank].experts.size()) { return false; }
+        slot = s.slot_of[expert];
+        if (slot == kNone || slot >= slot_offset_.size() || slot >= slot_stride_.size()) {
+            return false;
+        }
+        if (slot >= slot_bank_.size() || slot >= slot_expert_.size()) { return false; }
+        if (slot_bank_[slot] != bank || slot_expert_[slot] != expert) { return false; }
+        if (arena_ == nullptr || arena_device_pending_ != nullptr) { return false; }
+        if (!managed_even_in_place() && bank < direct_.size() && direct_[bank]) { return false; }
+        image = files_[bank].experts[expert].image_bytes;
+        if (image == 0 || image > slot_stride_[slot]) { return false; }
+        const auto offset = slot_offset_[slot];
+        if (offset > arena_bytes_ || image > arena_bytes_ - offset) { return false; }
+        return true;
+    }
+
+    void add_lease_locked(std::uint32_t slot, std::uint64_t owner_token) const {
+        if (in_flight_[slot] == 0) {
+            ++in_flight_count_;
+            if (in_flight_count_ > peak_slot_in_flight_) { peak_slot_in_flight_ = in_flight_count_; }
+        }
+        ++in_flight_[slot];
+        lease_slots_[owner_token].push_back(slot);
+    }
+
     std::uint32_t promote_second_chance(ExpertBankId bank, std::uint32_t expert, std::uint32_t from) {
         const auto b = bank.index;
         if (slot_bank_.empty() || second_chance_per_bank_ == 0) { return from; }
+        // A promotion rewrites/clears `from` (and possibly a victim); never move a leased source.
+        if (in_flight_[from] != 0) { return from; }
         const auto promoted_use = slot_last_use_[from];
         // The promotion's whole target range is this bank's class run inside D: a promotion into
         // another class would hand the expert a slot narrower than its image, and the swap below
@@ -3657,6 +3710,14 @@ private:
         auto* base              = arena();
         std::uint32_t target    = kNone;
         bool moved_into_from    = false;
+        if (used_dynamic_[cls] < dslots) {
+            // task-94: the bump pointer may name slots a live lease still owns. Skip them; if the
+            // run has no unleased room left, take the exchange path below instead.
+            while (used_dynamic_[cls] < dslots &&
+                   in_flight_[dbase + used_dynamic_[cls]] != 0) {
+                ++used_dynamic_[cls];
+            }
+        }
         if (used_dynamic_[cls] < dslots) {
             target = dbase + used_dynamic_[cls]++;
             // Same reason as demote_second_chance(): a slot this process never filled has no pages
@@ -3941,9 +4002,12 @@ private:
     std::vector<std::uint32_t> slot_bank_, slot_expert_;
     // mutable: arena_image() is const (it is the uploader's view) but V13-BF stamps use there.
     mutable std::vector<std::uint64_t> slot_last_use_;
-    // mutable: arena_image() is const (it is the uploader's view) but handing out a pointer is what
-    // marks the slot in flight.
-    mutable std::vector<std::uint8_t> in_flight_;
+    // Per-slot lease count: how many live arena leases name this slot. mutable because the lease
+    // forms are the uploader's/ring's const view. slot_last_use_ stamps and lease counts are
+    // protected by mutex_.
+    mutable std::vector<std::uint32_t> in_flight_;
+    // Owner token -> the slots it leased (release_leases drops only this owner's counts).
+    mutable std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> lease_slots_;
     // Slots the Device is addressing this layer (Q20 second leg). Kept apart from in_flight_: that
     // one covers a copy the uploader is reading, this one covers a GEMM that has been queued but may
     // not have run. Both make a slot un-evictable; they end at different times.

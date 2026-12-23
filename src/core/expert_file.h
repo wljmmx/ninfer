@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -48,6 +49,28 @@ struct ExpertFileEntry {
 
 struct ExpertFileBank {
     std::vector<ExpertFileEntry> experts;
+};
+
+// A checked, token-owned reference to bytes that may outlive the call which obtained them: a
+// ring DMA or an upload turn holds it until the stream event that covers that copy has landed.
+// The tier keeps a per-slot lease count while the ticket is live, so no fill may reassign or
+// rewrite the slot. Release is by owner token through ExpertArenaSource::release_leases(); the
+// value itself is move-only and does not release on destruction.
+struct ArenaLease {
+    std::uint32_t bank = 0;
+    std::uint32_t expert = 0;
+    std::uint32_t slot = 0;
+    std::uint64_t generation = 0;
+    const std::byte* host_ptr = nullptr;
+    const void* device_ptr = nullptr;
+    std::uint64_t bytes = 0;
+    std::uint64_t owner_token = 0;
+
+    ArenaLease() = default;
+    ArenaLease(const ArenaLease&) = delete;
+    ArenaLease& operator=(const ArenaLease&) = delete;
+    ArenaLease(ArenaLease&&) noexcept = default;
+    ArenaLease& operator=(ArenaLease&&) noexcept = default;
 };
 
 // port (sm_89): one slice of an entry image that a reader can point at in place.
@@ -162,6 +185,40 @@ public:
         (void)expert;
         (void)dst;
         (void)capacity;
+        bytes = 0;
+        return false;
+    }
+    // Explicitly owned forms of the arena image. The implementation validates the slot key/owner,
+    // generation, range and arena readiness under both tier locks, increments a per-slot lease
+    // count and returns a token-owned handle. The slot cannot be reassigned or rewritten until
+    // release_leases(owner_token) is called after the copy that reads these bytes has landed.
+    // "image" is the host address (ring staging / a DMA-ready upload); "image_device" is the
+    // aliased device address for a direct device-to-device ring copy. The defaults refuse.
+    virtual std::optional<ArenaLease> arena_lease_image(std::uint32_t bank, std::uint32_t expert,
+                                                        std::uint64_t owner_token) const {
+        (void)bank;
+        (void)expert;
+        (void)owner_token;
+        return std::nullopt;
+    }
+    virtual std::optional<ArenaLease> arena_lease_image_device(std::uint32_t bank,
+                                                              std::uint32_t expert,
+                                                              std::uint64_t owner_token) const {
+        (void)bank;
+        (void)expert;
+        (void)owner_token;
+        return std::nullopt;
+    }
+    // Releases every slot held by owner_token. Idempotent; other tokens are untouched.
+    virtual void release_leases(std::uint64_t owner_token) {
+        (void)owner_token;
+    }
+    // Existence check for the startup walks and mirror probes: no lease, no use stamp, no slot
+    // state change. `bytes` receives the image length when true.
+    virtual bool arena_probe_image(std::uint32_t bank, std::uint32_t expert,
+                                   std::uint64_t& bytes) const {
+        (void)bank;
+        (void)expert;
         bytes = 0;
         return false;
     }

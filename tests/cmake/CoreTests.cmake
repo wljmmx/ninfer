@@ -117,6 +117,18 @@ ninfer_add_test(ninfer_arena_snapshot_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena_snapshot.cpp"
   LIBRARIES ninfer_core ninfer_artifact)
 
+# task-94: HostExpertResidency arena leases: claim skip while leased, probe non-leasing,
+# token-scoped/idempotent release, legacy-token-only uploads_settled.
+ninfer_add_test(ninfer_host_arena_lease_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_arena_lease.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core ninfer_artifact)
+
+# task-94: synthetic RING2 feed: sync and async/ahead feeds must take token leases and release
+# them only after the recorded completion event (wait_for_progress event query) lands.
+ninfer_add_test(ninfer_expert_cache_ring_lease_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_cache_ring_lease.cpp"
+  LIBRARIES ninfer_core ninfer_artifact)
+
 # Per-bank slot pricing: 40 narrow banks plus one wide one, which is the 35B-A3B MTP shape. Covers the
 # stride/bias arithmetic the Device placement table performs, address disjointness, and the grow /
 # shrink round trip that the artifact-level resize tests cannot reach (they run a 40-bank artifact,

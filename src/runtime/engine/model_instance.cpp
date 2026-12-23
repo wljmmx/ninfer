@@ -1817,19 +1817,15 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 }
                 for (const std::int32_t expert : complement) {
                     std::uint64_t bytes = 0;
-                    if (residency->arena_image(
+                    if (residency->arena_probe_image(
                             static_cast<std::uint32_t>(b),
-                            static_cast<std::uint32_t>(expert), bytes) != nullptr) {
+                            static_cast<std::uint32_t>(expert), bytes)) {
                         ++addressed;
                         filled_bytes += bytes;
                     }
                 }
                 rows += complement.size();
             }
-            // Counting addressable bytes walks arena_image(), and that call leases the slot until
-            // uploads_settled(). Without this the preheat would hold every lease and the first
-            // layer's ensure would raise "every slot is in flight".
-            residency->uploads_settled();
             const std::uint64_t locked = residency->lock_remaining_in_ram();
             // Deliberately NOT closed. Closing makes a miss unfillable, and a miss then falls through
             // to the artifact read instead of back into this arena: the closed arm measured
@@ -1873,7 +1869,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 }
                 for (std::uint32_t e = resident; e < count; ++e) {
                     std::uint64_t bytes = 0;
-                    if (residency->arena_image(static_cast<std::uint32_t>(b), e, bytes) != nullptr) {
+                    if (residency->arena_probe_image(static_cast<std::uint32_t>(b), e, bytes)) {
                         ++addressed;
                     }
                 }

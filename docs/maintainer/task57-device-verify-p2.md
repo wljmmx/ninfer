@@ -1996,3 +1996,71 @@ draft0,
 - Speed status: exact C4 graph now ~31.4 s vs pre-fix 28–29.3 s normal band; task90/93 account
   this to the 73–74 GiB snapshot memcpy (arena-perf task93 is optimizing the lease-backed
   zero-copy path separately). No default/release/final5/R changes; no ninfer processes left.
+
+## P2bu (task-94): residual arena safety — per-token ring/upload leases, async ring settle, non-leasing probes
+
+- Audit (task92) residuals closed in this pass:
+  - `ring_wait_ready()`'s `make_consumer_wait()` branch returned without recording
+    `ring_ready_event` or setting `ring_pending_bits`; ahead-ring arena leases were invisible to
+    `wait_for_progress()` and could be cleared by the old wholesale `uploads_settled()`.
+  - `ffn.cpp` mirror probe and `model_instance.cpp` preheat / ring2 walks called `arena_image()`
+    (accidental leases, no settle for the ring2 walk), and the preheat called `uploads_settled()`.
+  - `arena_image_device()` set `in_flight_` without counting it / without `arena_device_pending_`
+    check; `uploads_settled()` cleared every mark.
+- Lease core:
+  - `src/core/expert_file.h`: `ArenaLease` (move-only ticket: bank/expert/slot/generation/
+    host_ptr/device_ptr/bytes/owner_token) plus virtuals `arena_lease_image`,
+    `arena_lease_image_device`, `release_leases(owner_token)`, and non-leasing
+    `arena_probe_image`. Legacy `arena_image`/`arena_image_device`/`uploads_settled` remain only
+    as compatibility wrappers (below).
+  - `host_expert_residency.h`: `in_flight_` is now a per-slot lease **count**; a token -> slots map
+    makes `release_leases(token)` token-scoped, unknown/already-released-safe, and idempotent.
+    `arena_lease_image` validates under `backfill_window_mutex_` then `mutex_` (same bucket/key/
+    owner/generation/stride/arena/readiness checks as the snapshot) and returns a counted ticket;
+    the device form additionally requires the published alias and per-slot DMA readiness. Both
+    update `in_flight_count_`/peak.
+  - Lease-aware slots: dynamic victim scan (already), static-seat claim returns `kNone` when the
+    seat is leased, fresh/rewound bump slots skip leased entries, promotion refuses a leased
+    source and skips leased room targets, `set_seat_partition` preserves leased dynamic slots
+    through a pivot, and runtime enable/disable static-seat transitions refuse while any lease is
+    live. A routed fill that sees only leased slots refuses instead of waiting.
+  - `uploads_settled()` now releases **only** the reserved legacy token (`1<<62`) used by the
+    legacy raw-pointer wrappers; it never clears ring or task-93 pool-token counts. Internal
+    callers were converted: `expert_cache.cpp` ring feed, `ffn.cpp:5082` mirror probe,
+    `model_instance.cpp` preheat and ring2 walks, and the host prefill-full path no longer call it.
+    Probes now use `arena_probe_image()` (no lease, no peak, no last-use stamp).
+- Ring and settle:
+  - `ring_feed_layer` takes one ring token per feed (low namespace, never the top bit used by
+    task-93 pool tokens), uses `arena_lease_image_device` for direct DMA or `arena_lease_image`
+    for the stager path, and stores the token per layer until `ring_wait_ready`.
+  - `ring_wait_ready`'s sync **and** async consumer-wait branches now record `ring_ready_event`
+    on the copy stream and set `ring_pending_bits`; the token is attached to the event slot.
+    `wait_for_progress` queries that event and calls `release_ring_slot_lease(bit)` only after it
+    lands. `settled_now` now also requires `stage_inflight.empty()` and no un-attached
+    `ring_feed_token`; the wholesale call was removed. `~Impl` device-synchronizes any still
+    pending ring tokens before releasing them (never releases leases before their copies land).
+- Regression tests (all pass on the final build):
+  - `tests/test_host_arena_lease.cpp` / `ninfer_host_arena_lease_test`: synthetic pageable
+    HostExpertResidency, 4 experts, 2 slots. Probes take no lease; lease on the survivor prevents
+    eviction and fill leaves its bytes identical; token-scoped release leaves a second token
+    live; double/unknown release is a no-op; legacy token is released only by
+    `uploads_settled()`. Output: `lease=ok claim_skip=ok probe_nonleasing=ok token_release=ok
+    legacy=ok`.
+  - `tests/test_expert_cache_ring_lease.cpp` / `ninfer_expert_cache_ring_lease_test`: synthetic
+    2-layer x 3-bank RING2 cache (6 banks, 8 experts/bank, 1 seat/bank) with a fake lease arena;
+    sync layer 0 + async/ahead layer 1 each take complement leases (42 total). All are released
+    only after their recorded completion events are queried; output `leases=42 released=42
+    sync=ok async=ok`.
+  - `ninfer_arena_snapshot_test` still passes: `snapshots=2 raw_calls=0 fallback=ok
+    legacy_default=ok`.
+- Gates and MTP regression on final task-94 build: serve sha256 `e234419a…7d2c`, ninfer
+  `910ddc4b…dee1` (see `.temp/task90/gates_t94f_final.json`), ninfer-perplexity
+  `95899b38…356a`; q4native 24-id exact + PPL `0.161607 / 1.175399`; precision 24-id exact +
+  PPL `0.163670 / 1.177825`. Final C4 graph `t94f_final_c4`: all 4 hashes exact, wall 30.90 s;
+  task-94 core build C4 runs 31.42 / 31.19 s exact and C1 8.75 s exact (speed unchanged: the
+  lease-backed upload path is task-93, not yet enabled by default). Direct `NINFER_RING2=1` on
+  q4native is not a usable geometry (its artifact yields one contiguous ring layer -> pre-existing
+  warmup error); ring safety is covered by the synthetic two-layer test above.
+- No default/release/final5/R changes. task-93 may now use `arena_lease_image` /
+  `arena_lease_image_device` + per-token `release_leases`; pool tokens using the top bit do not
+  collide with ring or legacy tokens.

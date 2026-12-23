@@ -876,6 +876,27 @@ std::vector<std::uint64_t> bank_generation;
     std::uint32_t ring_pending_bits = 0;
     bool ring_copy_queued = false;
     cudaEvent_t ring_compute_event = nullptr;
+    // task-94: owner tokens for the arena leases a ring feed takes. A feed stores its token per
+    // layer until ring_wait_ready() moves it to the event slot (layer & 7); that event is recorded
+    // after every DMA of the feed, and release_ring_slot_lease() drops the token only when it has
+    // landed. Ring tokens stay below 1<<62 (legacy) and the pool's top-bit namespace.
+    std::vector<std::uint64_t> ring_feed_token;
+    std::array<std::uint64_t, 8> ring_ready_token{};
+    std::uint64_t ring_lease_seq = 0;
+    std::uint64_t next_ring_lease_token() noexcept {
+        do {
+            ++ring_lease_seq;
+        } while (ring_lease_seq == 0 || ring_lease_seq >= (std::uint64_t{1} << 62));
+        return ring_lease_seq;
+    }
+    void release_ring_slot_lease(std::size_t bit) {
+        if (bit >= ring_ready_token.size()) { return; }
+        const auto token = ring_ready_token[bit];
+        ring_ready_token[bit] = 0;
+        if (token != 0 && arena_source != nullptr) {
+            const_cast<ExpertArenaSource*>(arena_source)->release_leases(token);
+        }
+    }
     std::uint64_t* ring_table_row(std::uint32_t bank) {
         return static_cast<std::uint64_t*>(ring_offset_table) +
                std::size_t(bank) * std::size_t(kRingResident + kRingCompl);
@@ -1402,6 +1423,10 @@ std::vector<std::uint64_t> bank_generation;
         const std::uint32_t bank_count = std::min<std::uint32_t>(3, ring_banks);
         for (std::uint32_t bank = 0; bank < bank_count; ++bank) { ring_require(layer, bank); }
         if (ring_valid.size() != ring_runs.size()) { ring_valid.assign(ring_runs.size(), {}); }
+        const auto ring_layer_count = ring_banks == 0 ? std::size_t{0} : ring_runs.size() / ring_banks;
+        if (ring_feed_token.size() != ring_layer_count) {
+            ring_feed_token.assign(ring_layer_count, 0);
+        }
         for (std::uint32_t bank = 0; bank < bank_count; ++bank) {
             const std::size_t at = std::size_t(layer) * ring_banks + bank;
             ring_valid[at].assign(files[at].experts.size(), 0);
@@ -1453,6 +1478,11 @@ std::vector<std::uint64_t> bank_generation;
         std::size_t keys_seen = 0, miss = 0, pool_held = 0;
         std::vector<RingStager::Job> stage_jobs;
         std::uint64_t stage_capacity = 0;
+        std::uint64_t feed_token = 0;
+        const auto lease_token = [&]() -> std::uint64_t {
+            if (feed_token == 0) { feed_token = next_ring_lease_token(); }
+            return feed_token;
+        };
         const auto begin = std::chrono::steady_clock::now();
         const auto feed_one = [&](std::uint32_t bank_global, std::uint32_t expert,
                                   bool check_pool) {
@@ -1485,21 +1515,32 @@ std::vector<std::uint64_t> bank_generation;
             // image already (a pointer the stager copies), a miss is the artifact entry (read into
             // the stager's buffer). Either way the memcpy out of pageable memory runs on a stage
             // thread, never here.
+            // task-94: the ring takes token-owned arena leases, never a raw pointer without one.
+            // The token is shared by this feed and released when its completion event lands.
+            // Prefer the device alias (direct DMA), otherwise the host pointer (stager memcpy);
+            // both stay protected by the same slot lease.
             std::uint64_t arena_bytes = 0;
-            const std::byte* image =
-                arena_source != nullptr
-                    ? arena_source->arena_image(static_cast<std::uint32_t>(at), expert, arena_bytes)
-                    : nullptr;
-            // V13 P3j: the same bytes as a device address, when the tier says the slot is locked and
-            // device-aliased. Then the copy engine leaves from the tier itself and this job needs no
-            // worker and no staging buffer - the 33 ms/layer the layer thread spent gathering 774 MB
-            // into the staging ring becomes a queue of transfers the GPU runs under its own GEMM.
             std::uint64_t alias_bytes = 0;
+            const std::byte* image = nullptr;
             const void* alias = nullptr;
-            if (image != nullptr && direct_enabled) {
-                alias = arena_source->arena_image_device(static_cast<std::uint32_t>(at), expert,
-                                                         alias_bytes);
+            if (arena_source != nullptr) {
+                if (direct_enabled) {
+                    auto lease = arena_source->arena_lease_image_device(
+                        static_cast<std::uint32_t>(at), expert, lease_token());
+                    if (lease) {
+                        alias = lease->device_ptr;
+                        alias_bytes = lease->bytes;
+                    }
+                }
                 if (alias != nullptr && alias_bytes == 0) { alias = nullptr; }
+                if (alias == nullptr) {
+                    auto lease = arena_source->arena_lease_image(
+                        static_cast<std::uint32_t>(at), expert, lease_token());
+                    if (lease) {
+                        image = lease->host_ptr;
+                        arena_bytes = lease->bytes;
+                    }
+                }
             }
             RingStager::Job job;
             job.ring_offset = ring_offset(layer, bank, expert);
@@ -1564,10 +1605,9 @@ std::vector<std::uint64_t> bank_generation;
         }
         // The copy leg. Workers fill pinned buffers; this thread only queues the DMAs, one per job,
         // in job order. No cudaStreamSynchronize here either: the copies are on the copy stream and
-        // the consumer is ordered after them by ring_wait_ready(). The arena's slots are released by
-        // the existing wait_for_progress() settle, once the event this layer records there (and any
-        // upload turn behind it on the same stream) has landed - and that event is ordered after the
-        // stage memcpys, because each job's DMA is queued only once its buffer is full.
+        // the consumer is ordered after them by ring_wait_ready(). task-94: the arena slots are held
+        // by this feed's token lease and released by wait_for_progress() only when the completion
+        // event (recorded after all DMAs) has landed - not by a wholesale clear.
         // V13 P3j: a direct job is queued here, in job order, on the copies stream. No worker, no
         // staging buffer, no host bytes touched: the engine reads the tier's resident slot itself,
         // and ring_wait_ready()'s own event - recorded on this same stream - already orders the
@@ -1611,7 +1651,13 @@ std::vector<std::uint64_t> bank_generation;
                                            stage_before) /
                        1.0e6;
         }
-        if (queued || direct_queued) { ring_copy_queued = true; }
+        if (queued || direct_queued) {
+            ring_copy_queued = true;
+            if (feed_token != 0) {
+                if (layer < ring_feed_token.size()) { ring_feed_token[layer] = feed_token; }
+                feed_token = 0;
+            }
+        }
         static std::uint64_t feeds = 0, house_arena = 0, house_stage = 0, house_direct = 0;
         ++feeds;
         house_arena += arena_hits;
@@ -1672,6 +1718,28 @@ std::vector<std::uint64_t> bank_generation;
         // Ledger 300: the feed's stager threads own the pinned buffers the ring's last DMAs may
         // still be reading, so they are torn down before the ring itself.
         ring_stager.stop();
+        // task-94: pending ring-feed arena leases may only be released after every DMA that reads
+        // them has landed. The stager is stopped (all DMAs queued), so drain the device once, then
+        // release the ring tokens; legacy-only uploads_settled() is not used here.
+        bool ring_leases_pending = false;
+        for (const auto token : ring_ready_token) {
+            if (token != 0) { ring_leases_pending = true; break; }
+        }
+        if (!ring_leases_pending) {
+            for (const auto token : ring_feed_token) {
+                if (token != 0) { ring_leases_pending = true; break; }
+            }
+        }
+        if (ring_leases_pending) { (void)cudaDeviceSynchronize(); }
+        for (std::size_t bit = 0; bit < ring_ready_token.size(); ++bit) {
+            release_ring_slot_lease(bit);
+        }
+        for (auto& token : ring_feed_token) {
+            if (token != 0 && arena_source != nullptr) {
+                const_cast<ExpertArenaSource*>(arena_source)->release_leases(token);
+            }
+            token = 0;
+        }
         if (ring != nullptr) {
             (void)cudaFree(ring);
             ring = nullptr;
@@ -5865,17 +5933,36 @@ void ExpertCache::ring_wait_ready(std::uint32_t layer_index, cudaStream_t comput
     // V13 P3: an async (ahead) feed is consumed here - join the pump (usually already done, it ran
     // under the previous layer's GEMM) and let the consumer stream wait on its completion event.
     impl_->ring_stager.wait_async();
+    const std::size_t slot = std::size_t(layer_index) & 7U;
+    auto& event = impl_->ring_ready_event[slot];
+    const std::uint64_t feed_token =
+        layer_index < impl_->ring_feed_token.size() ? impl_->ring_feed_token[layer_index] : 0;
     if (impl_->ring_stager.make_consumer_wait(compute_stream)) {
+        // task-94: the ahead feed's completion also gets an event on the copy stream, after the
+        // DMAs the pump queued. wait_for_progress() queries that event and releases this feed's
+        // arena leases by token. Previously this branch returned without recording an event or
+        // setting ring_pending_bits, so those leases were invisible to settle and the old
+        // wholesale clear could free their slots while the direct DMA was still reading.
+        cudaStream_t copies = impl_->copies_for(compute_stream);
+        if (!Impl::event_at(event)) { return; }
+        (void)cudaEventRecord(event, copies);
+        impl_->ring_pending_bits |= (1U << slot);
+        impl_->ring_ready_token[slot] = feed_token;
+        if (layer_index < impl_->ring_feed_token.size()) {
+            impl_->ring_feed_token[layer_index] = 0;
+        }
         impl_->ring_copy_queued = false;
         return;
     }
-    const std::size_t slot = std::size_t(layer_index) & 7U;
-    auto& event = impl_->ring_ready_event[slot];
     if (!Impl::event_at(event)) { return; }
     cudaStream_t copies = impl_->copies_for(compute_stream);
     (void)cudaEventRecord(event, copies);
     if (copies != compute_stream) { (void)cudaStreamWaitEvent(compute_stream, event, 0); }
     impl_->ring_pending_bits |= (1U << slot);
+    impl_->ring_ready_token[slot] = feed_token;
+    if (layer_index < impl_->ring_feed_token.size()) {
+        impl_->ring_feed_token[layer_index] = 0;
+    }
     impl_->ring_copy_queued = false;
 }
 
@@ -6797,11 +6884,9 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     // implies they landed. ledger 104: the host no longer waits for the tail here either - the
     // consumer stream already carries a `cudaStreamWaitEvent` on every turn's completion event, so the
     // GEMM that reads the bytes is ordered after them without the host. What still needs "landed" is
-    // the arena's slots: `uploads_settled()` is the only place the tier is told its bytes are no
-    // longer being read, and the tier evicts coldest-first, so clearing that early hands a DMA a slot
-    // that is being refilled (expert_stream.cpp:6836-6846 records the same hazard for the read-ahead
-    // that was withdrawn for it). That is now a QUERY, not a wait: a turn whose event has not landed
-    // keeps its in-flight marks for another layer, which only makes the tier more conservative.
+    // each ring feed's arena lease: task-94 releases its token when the event covering that feed's
+    // DMAs lands (the ring loop below), never by clearing a shared in-flight set. That is a QUERY,
+    // not a wait: an event that has not landed keeps its leases for another layer.
     std::uint32_t pending = 0;
     // A/B switch: NINFER_UPLOAD_TAIL_WAIT=1 restores the host tail wait this step removes, and settles
     // the arena right after it. The same binary then measures "the host follows the copies" against
@@ -6851,10 +6936,18 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
         const auto event = impl_->ring_ready_event[bit];
         if (event != nullptr && cudaEventQuery(event) == cudaSuccess) {
             ring_pending &= ~mask;
+            // task-94: the event covers every DMA of that ring feed, so its arena lease token can
+            // now be released - exactly this token, never a wholesale in-flight clear.
+            impl_->release_ring_slot_lease(bit);
         }
     }
     impl_->ring_pending_bits = ring_pending;
-    const bool settled_now = impl_->turn_pending_bits == 0 && ring_pending == 0;
+    bool ring_feed_pending = false;
+    for (const auto token : impl_->ring_feed_token) {
+        if (token != 0) { ring_feed_pending = true; break; }
+    }
+    const bool settled_now = impl_->turn_pending_bits == 0 && ring_pending == 0 &&
+                             impl_->stage_inflight.empty() && !ring_feed_pending;
     // Counted as CONSECUTIVE layers: one release resets the deferral, so a run whose copies usually
     // land between layers never pays the guard at all.
     if (settled_now) {
@@ -6869,12 +6962,9 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     // wait, stages nothing, and must not dilute a per-layer figure it never paid.
     if (staged_total != 0) { ++stage.layers; }
     impl_->last_staged = static_cast<std::uint32_t>(staged_total);
-    // port (sm_89): the staging events this loop waits on are the copies' completion, so this is the
-    // moment the arena may reuse the slots it handed out (ExpertArenaSource::uploads_settled). Only
-    // taken when every turn still in flight has landed (ledger 104).
-    if (settled_now && impl_->arena_source != nullptr) {
-        const_cast<ExpertArenaSource*>(impl_->arena_source)->uploads_settled();
-    }
+    // task-94: there is no wholesale arena settle here. Each ring feed's lease token was released
+    // above when its own completion event landed; upload turns release their tokens per event too
+    // (task-93 lease arm), so an unrelated later settle can never clear a live slot's lease.
     if (timing) {
         static std::uint64_t calls       = 0;
         static double ms                 = 0.0;
@@ -7168,9 +7258,3 @@ bool ExpertCache::window_resident(std::uint32_t bank) const noexcept {
 void ExpertCache::preload_all() { impl_->preload_every_layer(); }
 
 } // namespace ninfer
-
-
-
-
-
-

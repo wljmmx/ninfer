@@ -5079,12 +5079,12 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
                 // cannot hand them back"; this one probe separates them.
                 if (moe.stream->bank_index() == 0) {
                     std::uint64_t probe_bytes = 0;
-                    const auto* probe_image = host_tier->arena_image(
+                    const bool probe_slot = host_tier->arena_probe_image(
                         moe.stream->bank_index(), static_cast<std::uint32_t>(warm_list.front()),
                         probe_bytes);
                     static std::uint64_t probes = 0, answered = 0;
                     ++probes;
-                    if (probe_image != nullptr && probe_bytes != 0) { ++answered; }
+                    if (probe_slot && probe_bytes != 0) { ++answered; }
                     if (probes % 40 == 0) {
                         std::fprintf(stderr, "[mirror] tier answers %.0f%% (bytes=%llu)\n",
                                      100.0 * static_cast<double>(answered) / 40.0,
