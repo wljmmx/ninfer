@@ -1474,3 +1474,22 @@ draft0,
 - Next: probe layer0 after its mixer (product/residual after hc_combine, after FFN, post-attn hc
   mix / normalized) for the big chunk to see whether the divergence is layer0's FFN product
   (expert path) or the combine.
+
+## P2at: layer0 stage probe — first difference = layer0 FFN (MoE) product with FFN input/injection equal (mixer/combine equal)
+
+- Probe `probe_layer0_stage.patch` (temp; env NINFER_L0_STAGE_PROBE, layer 0, prefill tokens>8):
+  [l0a] after `hc_combine(product, block.post_attention_norm)` (mixer combine);
+  [l0b] after `hc_mix_into(*block.post_attention_hc)` (FFN input mix);
+  [l0c] after `mlp_tail` (FFN/expert product); [l0d] after the final `hc_combine`.
+- Runs: `t70_l0s1_c4_graph` (C4 graph ABC; order 4034,4089,4076,4059; **drift 4089 `9af8d3c2`**)
+  and `t70_l0s2_c4_eager` (order 4059,4034,4089,4076).
+- Per token count (4082 = prompt 4089's big chunk): l0a equal, l0b equal, **l0c differs in `out`
+  only** (`in`, `inj`, `res`, `norm` equal), l0d differs (res/norm/out) -> downstream.
+  => first corrupted operator = **layer 0's FFN / MoE expert product** in the big chunk; its input
+  and injection are equal, the GDN mixer output (l0a) is equal.
+- This is a different first location than the P2aq run (drift 4059: layer0 fully equal then layer1
+  mixer) - consistent with the run-to-run varying, nondeterministic corruption seen in P2as.
+  In this run the FFN/MoE path is the first to differ (host-expert bytes / routes / placement).
+- Next: probe inside layer0's FFN for the big chunk: route ids / expert placement table / host slot
+  addresses during that FFN (bank 0,1,2), and compare the FFN product against a recomputation or
+  eager; correlate with host-fill/ahead state at that moment.
