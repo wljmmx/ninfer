@@ -1649,3 +1649,16 @@ draft0,
   => the wrong value appears in the routed-expert product (device routed GEMM + CPU half) before the
   shared expert adds anything; the shared stage is not implicated; out-buffer pre-state is zero in
   both.
+
+## P2bc: M1 flags are off in this run env; M4 cudaDeviceSynchronize at initialize_prefill still drifts
+
+- M1: the run json's tuned_env/extra_env contain none of NINFER_PREFILL_SEGMENTED (default off in
+  code), NINFER_EXPERT_RING (nullptr default), NINFER_PREFILL_PLAN (default off). So the layer-0
+  big-chunk FFN runs the single-mask GEMM path (not segmented, no ring, no prefill plan).
+- M4: temporary code at the top of ProgramImpl::initialize_prefill: if NINFER_DEVICE_SYNC ->
+  cudaDeviceSynchronize() and print rc. `t70_devsync1_c4_graph` (C4 graph ABC + escape + env):
+  6 lines `[devsync] initialize_prefill rc=0`; drift persisted: 4034 `19cd4e42` (ctok 256;
+  4089/4059/4076 exact).
+  => a full device synchronize at prefill start does not remove the drift; a device-wide sync would
+  have drained every side stream, so M4 (pending side-stream write at request boundary) is not
+  supported by this arm.
