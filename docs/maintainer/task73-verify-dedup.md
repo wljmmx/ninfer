@@ -20,7 +20,7 @@ columns is therefore a much smaller experiment than porting q4lite's
 
 The shipped threshold, its workspace boundaries and its two shared-expert tile
 settings are left unchanged. The experiment is `NINFER_MOE_GROUPED_FIRST=13`
-(valid 2..47; unset or invalid restores the shipped shape).
+(valid 13..47; unset or invalid restores the shipped shape).
 
 ## CPU evidence
 
@@ -115,7 +115,7 @@ prior SIMT share negative makes that lower-confidence.
 Proposed patch (saved as `.temp/task73/grouped_first.patch`; **not applied**):
 `src/ops/moe/routed_swiglu/cuda/q4_q5/shapes/h2048_i512_e256_k8/dispatch.cpp`:
 
-- `NINFER_MOE_GROUPED_FIRST` (2..47) overrides the per-shape threshold, default
+- `NINFER_MOE_GROUPED_FIRST` (13..47) overrides the per-shape threshold, default
   47. Its `allocation_boundaries` follow the override so workspace sizing prices
   both sides of the transition (otherwise grouped scratch can be under-sized).
 - For grouped calls below 16 tokens, `plan.integer.shared.columns` is 32
@@ -151,3 +151,89 @@ CPU helpers (ignored scratch, not products):
    neutral or worse, stop and move to the next portable item (tree/chain or
    draft-only kernels); do not fund the larger q4lite-style kernel port on the
    strength of load byte counts alone.
+
+## CPU-only readiness review
+
+Follow-up review while task71/task72 hold the builder/GPU:
+
+### Patch correctness checked in source
+
+- **Plan and capacity see the same threshold.** `select_plan` and
+  `allocation_boundaries()` both call the one process-static `grouped_first()`.
+  `interval_capacity` prices `boundary - 1` and `boundary`; with an override of
+  13 it therefore prices both the token plan at 12 and the grouped plan at 13.
+  Without that boundary change a grouped call could be allocated only the
+  token workspace. The default (unset/invalid) array is still `{47, 768}`.
+- **Shared expert below 16 is valid with 32-column tiles.** `with_column_tile`
+  accepts 32 and 64, and 0 throws. `allocate_grouped` sizes
+  `shared_activation` by tokens (two BF16 planes), not by `shared_columns`, so
+  changing 0 to 32 when `grouped && tokens < 16` does not under-allocate.
+  `grouped_q8_gate_up` handles partial `cols` and the paired high/low output
+  planes. For direct layers `group_count_scan` has `info.direct`, and the
+  grouped gate/down/shared/reduce kernels (including reduce) all return early,
+  so only the adaptive token call runs.
+- **Single job per expert at these widths.** With at most 16 assignments per
+  expert and 32-column jobs, every active expert has one job; the adaptive
+  `direct` test is therefore `U * 16 > 7 * assignments`, exactly what the CPU
+  model uses. At width 13 this gives the measured 733/3520 (20.8%) direct
+  layer-steps. No multi-job expert-column splitting is involved at N≤16.
+- **Blast radius is one shape and one env.** Only the q4_q5 H2048/I512/E256/K8
+  policy reads the variable; q4_q6 and H2560 are untouched. The variable is
+  read once at shape-policy initialization, so each A/B arm must be a fresh
+  process. Values outside 13..47 are ignored. Default is 47.
+- **Do not combine first-arm envs.** The A/B should not set
+  `NINFER_MOE_INT8_MMA`, `NINFER_MOE_TOKEN_FAST`, `..._PATHS`, `..._DEDUP` or
+  `..._SHARE`; those change a different plan or rely on token-only storage.
+  Keep the existing P2p/P2n window-off configuration for k12 eager, because
+  that is the baseline whose 30.8 ms verify time this experiment targets.
+
+### Exactness and attribution risks that remain
+
+- The grouped q4/q5 kernels use BF16 MMA, grouped shared/down reductions and
+  the grouped shared Q8 path. The token path uses SIMT `fmaf` and warp
+  reduction. The two are **not expected to be bit-identical**. The prior
+  resident-vs-grouped PPL difference is direct evidence that the arithmetic
+  differs (different code generation/order). This is the main unknown.
+- The 20.8% direct layer-steps take the *adaptive token* path, not the original
+  token plan. That plan uses the same token kernels but `output_rows=4` instead
+  of 2 for down; per-row FMA/reduction order looks preserved in source, but it
+  still needs the exactness gate. Attributing a speed win to grouped kernels
+  without separating these layers is not possible from wall time alone; nsys
+  kernel names or a gated direct-count trace can separate them.
+- **The env is process-global and not spec-only.** Setting it to 13 changes any
+  routed call with 13..46 tokens, including short no-spec prompts/prefill
+  remainders. Therefore:
+  - no-spec 24-id/PPL must pass on the **unset-default** build (unchanged
+    shipped path);
+  - running 24-id/PPL with `NINFER_MOE_GROUPED_FIRST=13` is a diagnostic
+    numeric-drift measurement, not an expected same-result gate;
+  - the spec arm must be gated separately: DFlash k12 hashes and acceptance
+    counts must equal the unset control.
+  If a win requires changing no-spec numerical results, it is not a portable
+  dropdown; scope the switch to the speculative verify call in a later patch.
+- Memory: grouped workspace is larger than the token boundary at 13..46. The
+  boundary fix makes capacity correct, but it can reduce free VRAM at near-tier
+  (`EC14900`) and trigger WDDM/OOM. Record startup/free-after and do not judge
+  speed from an OOM/slow-state arm.
+- C4 may issue 26/39/52-column rounds in other harnesses (P2e says that
+  particular harness did not, but the code can). With env=13 those enter the
+  grouped path too (`jobs` can split at >32); they should be included in the C4
+  hash/acceptance check.
+
+### Pre-registered test matrix
+
+| # | Arm | Purpose / pass condition |
+|---|---|---|
+| T0 | default, no env | Build + default gates: 24-id/PPL and DFlash k12 baseline unchanged. `NINFER_MOE_GROUPED_FIRST` absent means old plan/workspace. |
+| T1 | policy/capacity unit (no GPU if a host test exists) | env=13: `select_plan(13,true)` has grouped=true, adaptive=true, token paths=3, shared.columns=32; policy capacity covers grouped scratch; invalid values (`12`,`48`,`x`) fall back to 47. |
+| T2 | k12 C1 eager, window off; control vs env=13 | Primary A/B. Exact hash/accepted count; phase-timer verify ms; `[split] columns=32 gate_up/down`; nsys/grouped kernel fraction; free VRAM. |
+| T3 | k12 C4 eager; control vs env=13 | 13- and any 26/39/52-column rounds: hashes/acceptance exact; wall/verify; memory. |
+| T4 | k3 (4 cols) and k6 (7 cols), eager and graph, env=13 | They are below 13, so must stay bit-identical in hash, acceptance, and timing; this is the blast-radius control. |
+| T5 | k12 graph, env=13 after T2 | Only if eager passes. Masked subset changes `assignments`; verify direct/grouped mix and exactness. Do not combine with MTP. |
+| T6 | no-spec 24-id/PPL with env=13 | Diagnostic only: record any drift and confirm whether global env can ever be a product switch. Do not waive the default no-env gates. |
+
+Stop conditions: build/capacity mismatch; spec token hash or accepted count
+changes; no-env gates change; near-tier OOM/free-after collapse; or verify time
+is neutral/worse in the primary C1 arm. In any of those cases, do not default or
+write a new kernel; report the numeric or performance stop and move to the next
+portable item.
