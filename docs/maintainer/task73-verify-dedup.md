@@ -264,3 +264,51 @@ confirm the intended HEAD and that no other source change occupies this file.
    speed/exactness gate; T4 is the k3/k6 blast-radius control. The source edit
    is one reversible file, so a failed numeric result is a clean `git apply -R`
    (after preserving the evidence) rather than a merged default change.
+
+## GPU result — STOP (2026-12-23)
+
+Task-73 received the slot after task72. The one-file patch was applied and
+built incrementally with vcvars64/Ninja (`ninfer.exe`, `ninfer-perplexity.exe`,
+`ninfer-serve.exe`). Patched binary snapshot and hashes are in `.temp/task73/`
+(`built/`), with build log `build_vcvars.log`.
+
+### Passed
+
+- **T0 default no-env gates:** 24-id matches and PPL is
+  `overall 1441 0.161607 1.175399`; pass.
+- **T1 policy unit:** compiled `dispatch.cpp` on CPU with a test main.
+  env=13 gives `grouped=1, adaptive=1, token.paths=3, token.rows=4,
+  shared.columns=32`, and boundaries `[13,768]`; unset/47/12/48/garbage give
+  the shipped boundaries `[47,768]` with 13 columns still grouped=0. The
+  policy fields match the plan.
+
+### T2 primary A/B — both exactness and speed fail
+
+Same binary, k12 C1 eager, window-off config, 13,500 chars / 256 new, c=1:
+
+| arm | hash | accepted | decode tok/s | wall s | rounds | verify ms/round | total verify ms |
+|---|---|---|---:|---:|---:|---:|---:|
+| control (env absent) | `aeaae1a5e66a10e6` | 168/1002 (16.8%) | 86.7 | 4.49 | 88 | 31.68 | 2787.5 |
+| `NINFER_MOE_GROUPED_FIRST=13` | `dcfa0fd38470f2ac` | 163/1076 (15.1%) | 76.3 | 4.87 | 93 | 34.15 | 3175.7 |
+
+- Exactness gate fails: content hash and acceptance both drift. Control
+  reproduces the known k12 hash.
+- Speed also regresses: verify is ~7.8% slower per round, and lower acceptance
+  adds five rounds, so wall rises from 4.49 to 4.87 s and decode falls
+  86.7→76.3 tok/s.
+- `NINFER_MOE_SPLIT_TIMING` was not set in this first arm, so it cannot say
+  how much of the regression is grouped vs adaptive-token; the go/no-go does
+  not depend on that attribution.
+
+### Stop action
+
+Per the pre-registered stop rule, I did **not** run T3/T4/T5 or continue
+seeking a speed result. The patch was reverted, the three binaries rebuilt
+from the reverted source, and no ninfer process was left running. The built
+patched binaries, control/arm json/err, phase CSVs, T0/T1 logs and reverted
+baseline binary snapshot are under `.temp/task73/`.
+
+Conclusion: the existing grouped q4/q5 path is not a drop-in verify win for
+k12: its BF16-MMA arithmetic changes tokens and it is slower here. Do not
+pursue a new dedup kernel on the strength of the CPU load-byte model; move to
+the next portable item and keep the default unchanged.
