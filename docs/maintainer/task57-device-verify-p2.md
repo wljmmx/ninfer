@@ -485,3 +485,22 @@ Localization attempts on MTP k3 C1 graph (same env), all reproduce the crash:
   re-pivot (needs a capture entry point from decode) and/or an external sanitizer/driver debugger.
 - Probes committed: `ExpertStream::split_slot_bias/stride`, `[spec-prepare]` line behind
   `NINFER_SEAT_DEBUG`.
+
+## P2g: opt-in actual-union capture bound (experiment, not default, not yet runtime-safe)
+
+- `NINFER_SPEC_VERIFY_UNION_BOUND=<n>` caps the per-stream coverage `need` in
+  `spec_verify_device_columns_covered` at n (default 0 = the old worst-case guard, unchanged;
+  k3/k6 results and hashes unaffected). `NINFER_SPEC_UNION_WATCH=1` prints
+  `[spec-union] ... ROUTE-DROPPED values=N` from the seat service loop when a routed id has no
+  seat after the seat step (host-side observation only).
+- k12 C4 with `--extra-env NINFER_SPEC_VERIFY_UNION_BOUND=96` (+ watch): capture now reports
+  `batch_profiles=4 profiles=24` (all four batch profiles; no refusals), run completes, hashes
+  identical to eager (aeaae1a5…, 92e671ca…, b05c439c…, c06e80a5…), **no ROUTE-DROPPED lines**
+  observed; wall 19.83 s vs 20.34 s for the batch1-only capture (eager 17.96, no-spec 15.66). Still
+  slower than eager; the bound only unlocks capture, it does not change the batch1 round cost.
+- Safety status: the bound is an explicit opt-in risk acceptance. A device-side "routed but not
+  chosen" check and a round snapshot/rollback are still NOT implemented, so an over-capacity
+  round would still silently skip a route. Keep default 0; do not ship the bound without that
+  validation. MTP k3 with the bound was not re-tested (post-repivot crash unchanged).
+- Files: `.temp/task54/t57_p2g_graph_k12_c4_union96.json/.err`,
+  `.temp/task57/guard_p2g_graph_k12_c4_union96.json`.

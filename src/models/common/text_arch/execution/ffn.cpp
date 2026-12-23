@@ -2384,6 +2384,23 @@ private:
                         slots, free_slots, free_count, previous, seat_upload_side_stream_, ids,
                         values, done_device, gen);
                     async_done = done_device != nullptr;
+                    static const bool union_watch =
+                        std::getenv("NINFER_SPEC_UNION_WATCH") != nullptr;
+                    if (union_watch) {
+                        int dropped = 0;
+                        for (int r = 0; r < 3; ++r) {
+                            for (int i = 0; i < values[r]; ++i) {
+                                const int raw = ids[r][i];
+                                if (raw >= 0 && raw < 256 && slots[r][raw] < 0) { ++dropped; }
+                            }
+                        }
+                        if (dropped != 0) {
+                            std::fprintf(stderr,
+                                         "[spec-union] layer_slot=%zu gen=%u ROUTE-DROPPED values=%d\n",
+                                         layer_slot, gen, dropped);
+                            std::fflush(stderr);
+                        }
+                    }
                     if (upload_trace) {
                         std::fprintf(stderr,
                                      "[poolupload-t] layer_slot=%zu gen=%u uploaded=%zu mvalues=%d\n",
@@ -5625,6 +5642,18 @@ void graph_pool_admit_check(cudaStream_t stream) {
 // ---- task-57 P2: device-only verify placement (host half) --------------------------------
 bool spec_verify_device_columns_covered(const Parameters& parameters, std::int32_t columns) {
     if (columns <= 0) { return false; }
+    // task-57 P2g (opt-in, NOT default): the worst-case bound assumes a rectangle's distinct union
+    // equals its route-value count. Measured per-bank verify unions are far lower (k12, 104 values:
+    // max 82 / p95 56; k6, 56 values: max 53 / p95 39), so a caller that has measured a geometry may
+    // allow capture with a capped need. This only admits a captured profile; it does not make an
+    // over-capacity round safe (an admit kernel would still drop a route it cannot seat) -- there is
+    // no device drop check / round rollback yet. Default 0 keeps the worst-case refusal.
+    static const std::uint32_t union_bound = [] {
+        const char* v = std::getenv("NINFER_SPEC_VERIFY_UNION_BOUND");
+        if (v == nullptr || *v == '\0') { return std::uint32_t{0}; }
+        const long n = std::strtol(v, nullptr, 10);
+        return n > 0 ? static_cast<std::uint32_t>(n) : std::uint32_t{0};
+    }();
     const auto covered = [&](const RoutedMoeParameters& moe) {
         if (!moe.stream || !moe.stream->split_banks()) { return true; }
         // The admission kernel keeps the wanted set within the per-run seat capacity and replaces
@@ -5632,8 +5661,11 @@ bool spec_verify_device_columns_covered(const Parameters& parameters, std::int32
         // route count (values, capped by the expert count) fits that capacity.
         const auto values = static_cast<std::uint64_t>(moe.profile.routed.top_k) *
                             static_cast<std::uint64_t>(columns);
-        const std::uint32_t need = static_cast<std::uint32_t>(
+        std::uint32_t need = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(values, static_cast<std::uint64_t>(moe.stream->count())));
+        if (union_bound != 0) {
+            need = std::min(need, std::min(union_bound, moe.stream->count()));
+        }
         for (const auto role : {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
                                 ExpertMatrixRole::Down}) {
             if (moe.stream->split_resident_capacity(role) < need) { return false; }
