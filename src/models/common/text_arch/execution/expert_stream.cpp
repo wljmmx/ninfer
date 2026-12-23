@@ -3413,6 +3413,16 @@ bool ExpertStream::freeze_armed() const noexcept {
 
 void ExpertStream::note_request_begin() {
     if (thaw_on_request_) { thaw(); }
+    // task-70: a new accepted request must not start from the previous request's graph-churned
+    // planned-tier cache. The device seat kernels move the pool's seats every verify round and
+    // resync_split_set_from_seats() copies that list into static_set_; the request's prefill tail
+    // (<= 8 columns, planned-tier branch) would then use it as the seat-plan core and hand routes
+    // that should be pool-resident to the CPU half (measured: 7/40 unaddressable -> request 2
+    // drift, 7d5dbcd7 vs eager efd884a1). Drop the cached set at the request boundary; the next
+    // planned-tier ensure rebuilds it from the installed seat plan.
+    if (split_banks_ && static_host_seats_ && host_ != nullptr && host_->seat_plan_installed()) {
+        for (auto& set : static_set_) { set.clear(); }
+    }
 }
 
 void ExpertStream::thaw() {
@@ -4600,7 +4610,21 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // P4.2a: a prefill keeps the dynamic path and re-arms the pivot. The fixup is cheap and correct
     // for a second request: the next decode step re-installs the fixed sets in front of the tables it
     // publishes, so a prefill that moved the pool cannot leave a stale permanent partition behind.
-    if (!decode_step_) { pivot_reset(); }
+    if (!decode_step_) {
+        pivot_reset();
+        // task-70: a prefill chunk leaves the pool on its own route union, and after a run of
+        // device-seat graph rounds resync_split_set_from_seats() has replaced the cached
+        // planned-tier set with the graph-churned seat list. The next planned-tier ensure (a
+        // prefill tail step at <= 8 columns, or the first decode step) would then treat that
+        // churned list as the seat-plan core; routes to pool-core experts missing from it are in
+        // neither the pool nor the static host seat plan and fall to the CPU half. Drop the
+        // cached set with the pivot so it is rebuilt from the installed seat plan instead.
+        // Gated to the planned-tier form: the legacy static-placement set is ranking-derived and
+        // is deliberately built once.
+        if (static_host_seats_ && host_ != nullptr && host_->seat_plan_installed()) {
+            for (auto& set : static_set_) { set.clear(); }
+        }
+    }
     // ledger 134: observation only, in the body the gate/up/down artifact actually runs. Insertions
     // only - no order, no brace, no return value is touched. NINFER_ENSURE_SPLIT=1.
     struct SplProbe {

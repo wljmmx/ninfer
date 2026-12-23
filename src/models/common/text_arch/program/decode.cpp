@@ -1667,13 +1667,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // admission/seat kernels. A round whose geometry has no captured profile (capacity
             // fallback at capture) or whose host pre-stage cannot present the planned partition
             // runs the eager body for this whole round.
-            // task-57 P2ac: the MTP verify+accept graph is EXPERIMENTAL and only valid for a
-            // single-request process. A second request in the same process drifts nondeterministically
-            // (C2/C4 and even sequential C1: request 2 = 7d5dbcd7 149/312 vs eager efd884a1
-            // 145/328) and with the first-request-only gate it crashes in the eager fallback after
-            // the graph rounds. No per-lane / per-concurrency gate is safe, so the graph stays
-            // behind the explicit research env only (NINFER_SPEC_GRAPH + doorbell/pool service);
-            // the normal engine (no env) is eager.
+            // task-70: the sequential cross-request drift is fixed (the graph-churned static set
+            // is dropped at the request boundary / prefill reset; see expert_stream.cpp), so two
+            // sequential requests at max_concurrency == 1 are exact eager. A second request after
+            // concurrent admission still drifts (C2/C4): its prefill tail is addressable again but
+            // its MTP draft proposals differ from eager, so the graph stays behind the explicit
+            // research env only (NINFER_SPEC_GRAPH + doorbell/pool service); the default is eager.
             if (speculative_round_graphs.covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
@@ -1682,9 +1681,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 if (!mtp_graph_warned) {
                     mtp_graph_warned = true;
                     std::fprintf(stderr,
-                                 "[spec-graph] MTP verify+accept graph is EXPERIMENTAL: "
-                                 "single-request process only (a second request in the same process "
-                                 "drifts/crashes). Do not use as a fallback.\n");
+                                 "[spec-graph] MTP verify+accept graph is EXPERIMENTAL: sequential "
+                                 "max_concurrency=1 requests are exact, but a second request after "
+                                 "concurrent admission (C2/C4) still drifts. Do not use as a "
+                                 "fallback.\n");
                     std::fflush(stderr);
                 }
                 envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
@@ -1901,6 +1901,20 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
                 std::fprintf(stderr, "[spec-mtp] round batch=%zu frontier=%u graph=%d\n",
                              lanes.size(), maximum_frontier, round != nullptr ? 1 : 0);
+                // task-70 probe: the anchor and the drafts this round verifies (first row only),
+                // so a graph-vs-eager trace can tell whether the divergence is in the prefill's
+                // proposal already or in the verify/accept round itself.
+                std::fprintf(stderr,
+                             "[spec-mtp] round-in row0 lane=%u anchor=%d extent=%d "
+                             "drafts=%d,%d,%d,%d state_src=%d state_dst=%d text_row=%d mtp_row=%d\n",
+                             lanes[0],
+                             mtp_host_ingress->anchors[0], mtp_host_ingress->current_extents[0],
+                             mtp_host_ingress->current_drafts[0], mtp_host_ingress->current_drafts[1],
+                             mtp_host_ingress->current_drafts[2], mtp_host_ingress->current_drafts[3],
+                             mtp_host_ingress->state_source_slots[0],
+                             mtp_host_ingress->state_destination_slots[0],
+                             mtp_host_ingress->text_kv_table_rows[0],
+                             mtp_host_ingress->mtp_kv_table_rows[0]);
                 std::fflush(stderr);
             }
             {
@@ -1976,6 +1990,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
+            if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "[spec-mtp] round-out row=%zu frontier=%u count=%d accepted=%d "
+                             "tokens=%d,%d,%d,%d\n",
+                             row, base_E, count_i, accepted_i,
+                             count_i > 0 ? static_cast<int>(row_tokens[0]) : -1,
+                             count_i > 1 ? static_cast<int>(row_tokens[1]) : -1,
+                             count_i > 2 ? static_cast<int>(row_tokens[2]) : -1,
+                             count_i > 3 ? static_cast<int>(row_tokens[3]) : -1);
+                std::fflush(stderr);
+            }
             const std::uint32_t pcur =
                 static_cast<std::uint32_t>(mtp_host_ingress->current_extents[row]);
             if (pcur == 0) {

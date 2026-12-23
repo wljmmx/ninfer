@@ -963,3 +963,87 @@ Gates on the P2ab build (`gates_p2ab.json`): 24-id + PPL pass. Worktree clean; d
   sets, PLE windows, replay maps) not found; subsequent eager after graph rounds crashes after the
   pivot (P2ab).
 Gates on the P2ac build (`gates_p2ac.json`): 24-id + PPL pass. Worktree clean; default/R unchanged.
+
+## P2ad: cross-request root cause found + fixed: graph-churned `static_set_` was treated as the seat-plan core (sequential C1/C2 now exact; C2/C4 concurrent admission still drifts)
+
+- **Root cause.** `spec_verify_device_prepare()` (ffn.cpp) calls `resync_split_set_from_seats()`
+  before and after its arm `ensure()` on every graph round. The device seat kernels churn the pool's
+  seats each round, and resync copies that churned list into `ExpertStream::static_set_`. For the
+  text streams that cache is only consumed by `admit_seed` *during* graph rounds (their arm ensure
+  takes the `host_leg_decode(1)` -> pivot path and never rebuilds static_set_), but it is left
+  churned at the end of the request. The next request's prefill: the big chunk (> 8 columns) is the
+  dynamic path (wanted = its route union), then its tail steps (<= 8 columns) take the
+  `planned_tier` branch. That branch uses a non-empty `static_set_` as the seat-plan core and never
+  rebuilds it, so the tail treats the graph-churned seat list as the planned decode core. Routes to
+  pool-core experts that are absent from that list are in neither the pool nor the host's static
+  seat plan (the host plan seats only the profile complement) -> unaddressable -> the CPU half
+  computes them, changing numerics (and, for the MTP draft block, the next draft proposals). Eager
+  request 1/2 and a request after an eager request have `static_set_` = the seat-plan complement, so
+  their tails are fully addressable.
+- **Evidence (pre-fix, build 3f495ebdb P2ac).** Sequential C1, 2 requests, all-graph
+  (`t70_p1_graph_trace`, also `t70_seq2_graph_base`): request 1 = f3b6713c 158/290, request 2 =
+  7d5dbcd7 149/312 vs eager efd884a1 145/328. `NINFER_SPLIT_LAYER_TRACE=1`: request 2's prefill tail
+  (tokens=5) bank 0 = `wanted=191/191/159 host=1 addr=33/40` (eager: `host=3 addr=40/40`), 39/40
+  text layers had `addr < values`; request 1's tails were all full. New `[spec-mtp] round-in` trace
+  (NINFER_SPEC_TRACE): request 2's first round anchor/drafts had already changed (graph anchor=40
+  drafts 1144,3150,498 vs eager anchor=2 drafts 13190,220,17) -> the divergence is in the request's
+  prefill, before its first verify round. Request 2 under eager decode but after a graph request 1
+  (ordinal probe gate) gave the same 7d5dbcd7 with all `graph=0`, i.e. decode-mode independent.
+- **Fix.** `expert_stream.cpp` only: drop the cached planned-tier `static_set_` (a) in
+  `note_request_begin()` (the accepted-request boundary) and (b) in `ensure_split()` next to
+  `pivot_reset()` when a non-decode (prefill) chunk resets the pivot. Both gated to `split_banks_ &&
+  static_host_seats_ && host_ && host_->seat_plan_installed()` so other placement recipes (legacy
+  static placement / no seat plan) are untouched. The following `planned_tier` ensure then rebuilds
+  the plan complement (membership fixed by the plan; order from the ranking, which only reorders
+  slot assignment). The P2u draft-block `reset_split_planned_set()` after capture/warm stays.
+- **Verified after the fix** (build on HEAD 9ad06f557 incl. task75 default-on q4native host-mapped
+  token embedding and task72's default-off load hook; `ninfer-serve` sha256 95aea5a7231ca746...,
+  468964864 B):
+  - C1 sequential 2 requests, graph env (`NINFER_SPEC_GRAPH=1` + CPU_DOORBELL/GRAPH +
+    POOL_ADMIT/SEAT/UPLOAD), `--max-concurrency 1`: 209/209 rounds graph=1; request 1 = f3b6713c
+    158/290, request 2 = efd884a1 145/328 (== eager) - reproduced twice on the fix build, then a
+    third time on the cleaned HEAD build (`t70_final_c1seq2`, same hashes/acceptance). Request 2
+    prefill tail bank 0 now `host=3 addr=40/40`, 0/150 tail layers with `addr < values`; request 2
+    first round-in anchor=2 drafts=13190,220,17 == eager.
+  - `max_concurrency=2` sequential 2 requests (task54_run_seq `--concurrency 2 --seq-requests 2`):
+    f3b6713c 158/290 + efd884a1 145/328 = eager (`t70_f2_c2seq`).
+  - Eager C2 (2 concurrent, no graph env) with the fix: 145/328 + 158/290 = the eager hashes
+    (`t70_f3_c2_eager_trace`); no eager regression from the boundary reset (it clears only the
+    planned-tier cache; plan membership is rebuilt identically).
+  - C2 concurrent probes (order per run): all-graph request 1 is always exact (whichever prompt runs
+    first); request 2 after concurrent admission still drifts: 4089 second -> 55e68c7d 155/299 /
+    52a8601d 151/311, 4034 second -> fb2cf5cf 115/276 / 4f96db86 102/210 (hashes never equal
+    efd884a1/f3b6713c unless noted). With request 1 eager and request 2 graph (ordinal probe gate,
+    C2 concurrent) both requests are exact (`t70_f6_c2skip3`: f3b6713c + efd884a1, request 2 = 110
+    graph rounds). So the remaining issue needs request 1 to have *decoded with the graph* while
+    request 2 was already admitted concurrently.
+- **Remaining blocker (C2/C4 concurrent admission).** After the fix the concurrent second request's
+  prefill tail is fully addressable again (`addr=40/40`, `t70_f5_c2_lane2`), but its first round-in
+  drafts differ from eager: 4089 second = `[13190,13190,220]` vs eager `[13190,220,17]` (the first
+  draft duplicated / the chain shifted by one), 4034 second = `[1144,310,3150]` vs eager
+  `[1144,264,498]`; sometimes the anchor itself is wrong (2 vs 40). C2 sequential and C1 sequential
+  are exact, so this is not seat addressability: it looks like MTP draft-chain state
+  (`io_.mtp->draft_tokens` / `ar_conditioning`), or per-request state fixed at concurrent admission
+  that the graph request 1 invalidates. Next probes: capture the prefill AR-step draft chain +
+  `io_.mtp` buffers for the second concurrently-admitted request (graph request 1 vs eager request
+  1, same prompt order), and diff the admission-time staging (`initialize_prefill`/plan) against
+  actual prefill time. **No gate/fallback relaxation: the graph stays env-only EXPERIMENTAL; default
+  eager; no R/final5 change.**
+- **P2ab correction.** The P2ab gated run (`request_starts_ == 1`) never became ready: json
+  `ready=false, rc=0xC0000409, requests=0`, and the log ends at the 4th pivot (`uploads=6221`)
+  before `warmup complete` - it crashed in the startup warmup, i.e. the eager warmup flake task71
+  later characterized (last line `[pivot] ... uploads~6213`, warmup complete never prints). The
+  claim "request 2 eager fallback crashes after graph rounds" was therefore not established: with
+  the graph kept on for warmup + request 1 and request 2 eager (max_concurrency 1) request 2 did not
+  crash, it produced the same drifted 7d5dbcd7 as graph request 2 (pre-fix). P2ac's
+  single-request-process warning is updated to: sequential max_concurrency=1 exact, second request
+  after concurrent admission (C2/C4) still drifts.
+- **Probe-only knobs used then removed:** `NINFER_SPEC_GRAPH_SKIP_REQUESTS` /
+  `NINFER_SPEC_GRAPH_MAX_REQUESTS` (with a temporary `request_starts_` counter) were used for the
+  A/B (ordinals: warmup requests 1,2; accepted requests 3,4). Kept: env-gated `[spec-mtp] round-in
+  ... lane/state_src/state_dst/text_row/mtp_row` and `round-out ...` trace lines (NINFER_SPEC_TRACE
+  only; default silent).
+- Gates on the fix build (`gates_t70_fix.json`): 24-id ids exact (760 1156 ... 12 18) and PPL
+  0.161607/1.175399 exact (1441 scored), pass. `ninfer.exe` sha256 72fe9825b730f31a...,
+  `ninfer-perplexity.exe` sha256 377374c86de400b3...
+- No default/R change; worktree: expert_stream.cpp + decode.cpp (trace lines/comment) + this doc.
