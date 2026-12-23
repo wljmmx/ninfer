@@ -1731,3 +1731,23 @@ draft0,
   in each drifting run exactly one expert's token set equals the differing token set.
 - Next: validate_slot_bytes for the found expert in the same run (probe used only slot/flags here),
   and per-route contrib/gate/up isolation for e243.
+
+## P2bh: e243 gate & up seat bytes validate FALSE — the ONLY invalid slots with a seat in the drifting run; down valid; eager all valid
+
+- Same-run probe `probe_rundump_evalall.patch` (rundump + env NINFER_EVALALL_PROBE): after layer-0
+  ensure for each big chunk validate_slot_bytes for ALL 256 experts x 3 roles (plus tok count from
+  fetch.ids, slot, offset), and the routed product dump.
+- `t70_ev1_c4_graph` (order 4059,4034,4089,4076; **drift 4034 97/216**, ctok 169) vs
+  `t70_ev2_c4_eager` (all exact).
+  - routed-product diff: only chunk 4027, diffbits 1652218, 817 tokens = token set of expert 243
+    (exactly one expert again, identical to P2bg).
+  - validate: graph 3840 rows; valid=0 mostly absent (slot=-1). Among rows with a slot>=0:
+    **exactly 2 invalid**: e243 gate slot 7177 valid=0, up slot 6795 valid=0 (hflag 0, hslot 5778 /
+    5780); down slot 435 valid=1. Eager: **0 invalid with slot** (same down slot 435 valid=1;
+    eager gate 6795 / up 6993 valid=1).
+  - the bad slots belong uniquely to e243 (one slot per expert); graph gate 7177 / up 6795 are not
+    any other expert's slot in that role.
+- => e243's gate/up seat bytes are stale/wrong (not its artifact image) in the drifting run; the
+  down seat is right. The 817-token product diff is exactly the tokens routed to e243.
+- Next: identify what image is in slots 7177/6795 (validate against other experts), trace who wrote
+  them (seat restore / upload timing).
