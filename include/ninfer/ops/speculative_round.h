@@ -82,6 +82,23 @@ void speculative_draft_conf_extent(const Tensor& scores, Tensor& extents, std::i
                                    float threshold, cudaStream_t stream);
 
 /**
+ * Op: speculative_draft_conf_extent_probs
+ *
+ * MTP variant of speculative_draft_conf_extent. Its input is already a probability tensor
+ * (the proposal head's top-16 full-vocabulary softmax, [16,K,B], candidate fastest), so the
+ * per-column confidence is the maximum of those 16 probabilities. It must NOT be re-softmaxed:
+ * the producer already normalized over the full vocabulary and other consumers rely on those
+ * values. For each row, the first column whose top-1 probability is below threshold ends the
+ * window (extents[b] = min(extents[b], that column)); threshold 0 keeps every column.
+ *
+ * Logical shapes:
+ *   probs is contiguous FP32 [16,K,B] with K>=1, B>=1; extents is contiguous I32 [B] in [0,K].
+ *   threshold is finite and in [0,1]. Updates extents in place; no workspace, no other state.
+ */
+void speculative_draft_conf_extent_probs(const Tensor& probs, Tensor& extents,
+                                         std::int32_t steps, float threshold, cudaStream_t stream);
+
+/**
  * Op: speculative_accept_greedy_drafts
  *
  * Algorithm:

@@ -296,4 +296,24 @@ void speculative_draft_conf_extent(const Tensor& scores, Tensor& extents, std::i
     }
     detail::speculative_draft_conf_extent_launch(scores, extents, steps, threshold, stream);
 }
+
+void speculative_draft_conf_extent_probs(const Tensor& probs, Tensor& extents,
+                                         std::int32_t steps, float threshold,
+                                         cudaStream_t stream) {
+    if (probs.dtype != DType::FP32 || probs.ne[0] != kSparseCandidates ||
+        probs.ne[1] != steps || steps < 1 || !probs.is_contiguous() || probs.data == nullptr) {
+        throw std::invalid_argument(
+            "speculative_draft_conf_extent_probs: probs must be contiguous FP32 [16,K,B]");
+    }
+    if (extents.dtype != DType::I32 || extents.ne[0] != probs.ne[2] || extents.ne[1] != 1 ||
+        !extents.is_contiguous() || extents.data == nullptr) {
+        throw std::invalid_argument(
+            "speculative_draft_conf_extent_probs: extents must be contiguous I32 [B]");
+    }
+    if (!(threshold >= 0.0F && threshold <= 1.0F)) {
+        throw std::invalid_argument(
+            "speculative_draft_conf_extent_probs: threshold must be in [0,1]");
+    }
+    detail::speculative_draft_conf_extent_probs_launch(probs, extents, steps, threshold, stream);
+}
 } // namespace ninfer::ops

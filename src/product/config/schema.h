@@ -48,6 +48,7 @@ enum class Field {
     WddmBudget,
     SpecBackend,
     DraftTokens,
+    DraftConf,
     ProposalHead,
     MediaCache,
     MediaLive,

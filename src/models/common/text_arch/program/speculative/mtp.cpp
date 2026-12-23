@@ -475,6 +475,17 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                                  core::TransferDirection::DeviceToDevice,
                                  state.execution.device.stream);
             }
+
+            // Draft-confidence pruning for the next round's verify window. MTP's proposal_q is
+            // already the top-16 full-vocabulary softmax probability, so confidence is its
+            // per-column maximum; the new op does NOT softmax it again. The kernel truncates the
+            // prefix at the first unconfident column (next_extents also carries budget/context).
+            // This is a capture-safe kernel on the same stream; threshold is startup-fixed.
+            if (state.execution.draft_conf > 0.0F) {
+                ops::speculative_draft_conf_extent_probs(
+                    proposal_q, next_extents, static_cast<std::int32_t>(k),
+                    state.execution.draft_conf, state.execution.device.stream);
+            }
         }
 
         core::copy_bytes(&state.host_egress, frame.egress.data,

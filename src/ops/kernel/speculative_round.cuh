@@ -52,6 +52,35 @@ __global__ __launch_bounds__(32) void speculative_draft_conf_extent_kernel(
     extents[row] = keep;
 }
 
+// MTP confidence variant: the producer already normalized the top-16 proposal probabilities over
+// the full vocabulary. Confidence is the maximum of that prefix, with no second softmax. The
+// prefix rule is the same as the DFlash2 score kernel: stop at the first column below threshold.
+__global__ __launch_bounds__(32) void speculative_draft_conf_extent_probs_kernel(
+    const float* __restrict__ probs, std::int32_t* __restrict__ extents, std::int32_t steps,
+    std::int32_t candidates, float threshold, int probe) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (threadIdx.x != 0) { return; }
+    int extent = extents[row];
+    extent     = extent < 0 ? 0 : (extent > steps ? steps : extent);
+    int keep   = extent;
+    if (probe != 0 && row == 0) {
+        printf("[conf-probe-probs] extent=%d steps=%d threshold=%.4f\n", extent, steps, threshold);
+    }
+    for (int step = 0; step < extent; ++step) {
+        const float* p = probs + static_cast<std::int64_t>(row * steps + step) * candidates;
+        float top1     = p[0];
+        for (int c = 1; c < candidates; ++c) { top1 = fmaxf(top1, p[c]); }
+        if (probe != 0 && row == 0) {
+            printf("[conf-probe-probs] col=%d top1=%.9f\n", step, top1);
+        }
+        if (!(top1 >= threshold)) {
+            keep = step;
+            break;
+        }
+    }
+    extents[row] = keep;
+}
+
 __global__ void speculative_prepare_verify_inputs_kernel(const std::int32_t* anchors,
                                                          const std::int32_t* drafts,
                                                          const std::int32_t* base_positions,

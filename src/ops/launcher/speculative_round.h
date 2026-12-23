@@ -39,5 +39,8 @@ void proposal_remap_token_ids_launch(Tensor& proposal_tokens, const std::int32_t
 void speculative_draft_conf_extent_launch(const Tensor& proposal_q, Tensor& extents,
                                           std::int32_t steps, float threshold,
                                           cudaStream_t stream);
+void speculative_draft_conf_extent_probs_launch(const Tensor& probs, Tensor& extents,
+                                                std::int32_t steps, float threshold,
+                                                cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

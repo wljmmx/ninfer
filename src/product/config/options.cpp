@@ -445,6 +445,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry) {
         case Field::DraftTokens:
             engine.speculative.draft_tokens = u32();
             break;
+        case Field::DraftConf:
+            engine.speculative.draft_conf = static_cast<float>(real());
+            break;
         case Field::ProposalHead:
             engine.speculative.proposal_head =
                 string() == "optimized" ? ProposalHead::Optimized : ProposalHead::Full;
@@ -609,6 +612,7 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry) {
         validate_speculative_cli_options(engine.speculative);
     } catch (const std::invalid_argument& error) {
         fail(assignment(merged, Field::DraftTokens)    ? Field::DraftTokens
+             : assignment(merged, Field::DraftConf)    ? Field::DraftConf
              : assignment(merged, Field::ProposalHead) ? Field::ProposalHead
                                                        : Field::SpecBackend,
              error.what());

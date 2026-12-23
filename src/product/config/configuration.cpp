@@ -215,6 +215,10 @@ StartupConfigurationView view(const LaunchOptions& launch, const CliOptions* cli
             if (e.speculative.backend == SpeculativeBackend::None) continue;
             value = std::uint64_t{e.speculative.draft_tokens};
             break;
+        case Field::DraftConf:
+            if (e.speculative.backend == SpeculativeBackend::None) continue;
+            value = static_cast<double>(e.speculative.draft_conf);
+            break;
         case Field::ProposalHead:
             value = std::string(e.speculative.proposal_head == ProposalHead::Full ? "full"
                                                                                   : "optimized");

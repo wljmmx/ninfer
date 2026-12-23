@@ -76,6 +76,11 @@ constexpr FieldSpec kFields[] = {
      "Speculative backend."},
     {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "", "", "N",
      "Draft window; requires --spec."},
+    {Field::DraftConf, "speculative.draft_conf", "--draft-conf", "", "", "", "F",
+     "Draft confidence floor in [0,1] (0 disables): stop the draft window at the first column "
+     "whose drafter probability is below it; requires --spec (alias --draft-min-p). DFlash2 "
+     "uses its top-16 renormalized probability, MTP its proposal top-1 probability.",
+     Scope::Common, ConfigurationUnit::None, "speculative.draft_min_p", "--draft-min-p"},
     {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "", "", "full|optimized",
      "Proposal head: full reuses the target output head, optimized loads the artifact's Q4 draft head "
      "(requires --spec; --lm-head-draft is the legacy spelling of optimized).", Scope::Common,
@@ -421,6 +426,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return real(value, command_line, 0, 2);
     case Field::TopP:
     case Field::MinP:
+    case Field::DraftConf:
         return real(value, command_line, 0, 1);
     case Field::PresencePenalty:
     case Field::FrequencyPenalty:

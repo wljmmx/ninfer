@@ -191,4 +191,17 @@ void speculative_draft_conf_extent_launch(const Tensor& scores, Tensor& extents,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void speculative_draft_conf_extent_probs_launch(const Tensor& probs, Tensor& extents,
+                                                std::int32_t steps, float threshold,
+                                                cudaStream_t stream) {
+    const int batch = extents.ne[0];
+    if (batch < 1) { return; }
+    static const int probe = std::getenv("NINFER_DRAFT_CONF_PROBE") != nullptr ? 1 : 0;
+    speculative_draft_conf_extent_probs_kernel<<<static_cast<unsigned int>(batch), 32, 0,
+                                                 stream>>>(
+        static_cast<const float*>(probs.data), static_cast<std::int32_t*>(extents.data), steps,
+        kSparseSpeculativeCandidates, threshold, probe);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

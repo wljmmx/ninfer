@@ -30,12 +30,16 @@ namespace ninfer::product {
 }
 
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
+    if (!(options.draft_conf >= 0.0F && options.draft_conf <= 1.0F)) {
+        throw std::invalid_argument("--draft-conf must be within [0,1]");
+    }
     switch (options.backend) {
     case SpeculativeBackend::None:
-        if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {
+        if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full ||
+            options.draft_conf != 0.0F) {
             throw std::invalid_argument(
-                "--draft-tokens and --proposal-head optimized (legacy --lm-head-draft) require "
-        "--spec mtp|dflash|dflash2");
+                "--draft-tokens, --draft-conf and --proposal-head optimized (legacy "
+                "--lm-head-draft) require --spec mtp|dflash|dflash2");
         }
         return;
     case SpeculativeBackend::Mtp:
