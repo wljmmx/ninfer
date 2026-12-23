@@ -1249,3 +1249,29 @@ draft0,
 - So zeroing the shared MTP scratch at request start and/or synchronizing the device at the request
   boundary does not remove the C4 2nd-in-time drift; both the prefill-AR-chain and the decode-Draft
   flavours remain. Candidate D not committed; A/B/C stay env-gated default-OFF (`b7c6fc794`).
+
+## P2al (CPU-only): analysis after candidate D negative + next hypotheses + containment gate patch
+
+- D reset only io.mtp/io.mtp_decode tensors and the boundary sync; neither flavour can be
+  explained by stale values at request start (d1: AR draft0/1 correct then draft2 wrong ->
+  produced inside the loop; d2: rounds 0-2 exact, divergence at rel3 -> after many rounds).
+- Shared state NOT reset by D: other RoundState fields (io.token/pos/rope_pos/logits/table rows,
+  io.ordinary), persistent prefill_hidden (xf)/hc_.residual/head_sample_output_/work_, **the text
+  and MTP KV cache contents** (AR envelope reads visible=P+i; previous request's valid MTP KV up
+  to its frontier remains), remaining MtpDecodeState fields (target/alignment/proposal/candidate),
+  host ingress/egress arrays, state-image content/host replicas (C4 occ 2-3), host-tier/seat/pivot
+  state, and graph capture/replay state (captured verify graph tables; default-ON
+  PrefillLayerGraphs cache keyed on len + 4 pointers, all four prompts have tail T=2).
+- Top next probe X1: per-AR-step hashes (ar_conditioning/ar_hidden/position/draft output, xf/
+  mtp_ids) + MTP KV slice hash at positions P..P+2 graph vs eager; arm X1b: env-gated zero of the
+  MTP KV row before prefill; cheap arm: NINFER_PREFILL_GRAPH=0. Discriminates: same step inputs
+  but different output -> MTP KV residue; different step input -> mtp_prefill_chunk/xf.
+  X2: repeat hidden-probe run until decode-Draft flavour repeats, compare pre/post at the
+  divergence round; pre-draft equal + post differs -> Draft pass; pre differs -> verify graph.
+  Details in `.temp/task70/D_negative_analysis.md`.
+- Containment patch prepared (not applied): `.temp/task70/containment_graph_single_request.patch`
+  (decode.cpp +21/-2, git apply --check OK): the MTP graph round is only taken when
+  max_concurrency == 1; with a larger admission window the round runs eagerly with a one-time
+  message. Evidence: C1 and sequential C1 seq2 exact at max_concurrency=1; C2 concurrent exact
+  only with ABC envs; C4 concurrent drifted 7/7. Recommendation: apply the gate, keep default
+  eager and graph env-only EXPERIMENTAL; only spend another GPU slot on X1 if still worthwhile.
