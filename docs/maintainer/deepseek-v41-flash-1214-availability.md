@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash-1214: availability, quant choice, and NInfer port path
 
-Date: 2026-12-23 (Asia/Hong_Kong). Task: `task-74`, owner `deepseek-v41-port`.
-Status: **research + downloads in progress**; no GPU run, no model conversion, and no default change yet.
+Date: 2026-12-23 (Asia/Hong_Kong); download completion checked 2026-12-24 07:22 HKT. Task: `task-74`, owner `deepseek-v41-port`.
+Status: **research + official GGUF downloads complete**; no GPU run, no model conversion, and no default change. Per the lead's 2026-12-24 direction, no fork conversion is performed: Strata reads the official GGUF directly.
 
 ## Result first
 
@@ -18,9 +18,10 @@ Status: **research + downloads in progress**; no GPU run, no model conversion, a
   roots plus D:, G:, X: and Z: (patterns `deepseek|dsv41|1214|dspark|engram`) found only unrelated
   code/templates/game files. R: held only Qwen artifacts before the new download directory.
 - Chosen model set: **official ISTA-DASLab GSQ-RCO IQ2_XXS** plus the shared Engram, DSpark-3 and
-  vision companions (240.68 GiB total), delivered to `R:\model\deepseek-v41-flash-1214\`.
-  IQ1_S is also approved and downloading to `...\IQ1_S\`: it is the smallest build but is only
-  loadable after a **Q1_0 kernel port** (see below); `q1-0-port` owns that work.
+  vision companions (240.68 GiB total), downloaded and independently SHA-256 verified in
+  `R:\model\deepseek-v41-flash-1214\`.
+  IQ1_S is also downloaded and verified in `...\IQ1_S\` (208.11 GiB): it is the smallest build but
+  is only loadable after a **Q1_0 kernel port** (see below); `q1-0-port` owns that work.
 - A complete reference implementation exists in the public `iamwavecut/ninfer-all` fork
   (`aa433d3c4a23ddfbb15c5a85f247ef6a00f50c54`, Apache-2.0). It is a prototype/reference, **not**
   our branch and not the official NInfer tree. Its official-ISTA-IQ2 metadata validates, but it
@@ -244,29 +245,29 @@ Network tests (2026-12-23, WSL/Direct when stated):
   script explicitly uses `requests.Session.trust_env=False` and sets/unsets the proxy on the WSL
   command. Do not run it with the default WSL proxy environment.
 
-Current download command (two independent processes; logs under `.temp/task74`):
+Completed download state (checked 2026-12-24 07:22 HKT):
 
-- IQ2_XXS: `R:\model\deepseek-v41-flash-1214\` — README + shard 1 SHA-256 verified; remaining
-  shards, Engram, DSpark and vision in progress.
-- IQ1_S: `R:\model\deepseek-v41-flash-1214\IQ1_S\` — README + shard 1 SHA-256 verified; remaining
-  files in progress.
-- Observed combined rate with both running: about 54–60 MiB/s. At that rate the remaining
-  449 GiB payload is roughly a 2–2.4 hour job from launch (15:44 HKT). Final actual time depends
-  on server throughput.
-- The official `config.json` (3311 B), `tokenizer.json` (6,367,257 B) and `tokenizer_config.json`
-  (801 B) from `deepseek-ai/DeepSeek-V4.1-Flash-1214` are already downloaded and SHA-verified in
-  `...\hf\`. These are needed by the NInfer converter, which expects a HF config/tokenizer rather
-  than only the GGUF metadata.
+- IQ2_XXS: `R:\model\deepseek-v41-flash-1214\` — all 9 manifest files (README, five shards,
+  Engram, DSpark and vision) present and independently SHA-256 verified; model payload 240.68 GiB.
+- IQ1_S: `R:\model\deepseek-v41-flash-1214\IQ1_S\` — all 9 files present and independently
+  SHA-256 verified; payload 208.11 GiB.
+- The interruption left IQ2 shard 4 as a `.part` of 38,847,967,808 / 38,856,356,416 bytes (one
+  8 MiB chunk short) and left root shard 5 and the companions absent; IQ1_S was complete. The
+  resumed 16-way direct/no-proxy range download completed shard 4 and shard 5 at 07:22 HKT;
+  shard 5 averaged about 101 MiB/s in this final pass. No `.part` files remain.
+- Independent verification (`H:\TeleAgentWorks\.temp\task74\verify_model_files.py`) recomputed
+  SHA-256 from the actual bytes, not from prior markers: IQ1_S 9/9 files, 208.11 GiB, 108.3 s;
+  IQ2_XXS 9/9 files, 240.68 GiB, 105.9 s. Final **R: free = 461.68 GiB**.
+- The three shared companions (Engram, DSpark, vision) in the IQ2 root are now hard links to
+  the same inodes as the verified files under `IQ1_S` (same hashes, no duplicate bytes).
+  The official `config.json` (3311 B), `tokenizer.json` (6,367,257 B) and `tokenizer_config.json`
+  (801 B) from `deepseek-ai/DeepSeek-V4.1-Flash-1214` remain in `...\hf\`.
 
-Disk plan (lead-approved): both GGUF sets stay. After both complete, the duplicated shared
-companions (Engram, DSpark, vision; about 112 GiB each copy) can be non-destructively deduplicated
-with hard links inside this new R: directory once each SHA-256 is verified. Then convert
-**IQ2_XXS first**. The fork's 1214 IQ2_XXS `.ninfer` output is model 147,464,226,048 B
-(137.33 GiB) + a table artifact 110,940,717,600 B (103.33 GiB) = 240.66 GiB; that fits in the
-post-download free space. A second conversion must be checked against actual free space before
-running; if it does not fit, stop and report exact needed/free — do not delete/move data without
-approval. (A non-destructive dedupe and a single conversion plan are not yet applied; downloads
-are still running.)
+No fork conversion: the lead's 2026-12-24 direction is to use official Strata, which reads these
+GGUF files directly. The earlier explored `.ninfer` fork conversion and its 240.66 GiB output
+estimate are therefore **not performed and not needed for the Strata baseline**; no
+`R:\model\deepseek-v41-flash-1214\infer\` directory exists. Both GGUF sets, companions and
+the pre-existing R: releases are kept.
 
 ## 5. Is it loadable in our current NInfer?
 
@@ -291,13 +292,13 @@ and engine-core files). This is why the blueprint is a new family/core, not a ch
 
 ### Concrete minimal path to a first token
 
-1. **Standalone baseline** (fastest to evidence; no prebuilt binary):
-   build the fork from reviewed source (it is Apache-2.0; no `.git` in our extracted copy) for
-   `sm_89` with the local CUDA/VS; run its converter on the official IQ2_XXS set. The fork's
-   `docs/deepseek-v41.md:409-453` gives `ninfer-serve <model.ninfer> --ngram-table <table.ninfer>
-   --max-context 32768 --max-concurrency 1 --expert-residency disk`. Our host has 64 GiB RAM, so
-   use disk experts and no DSpark until measured. Capture startup logs, a 1-token/hello response,
-   a short chat and 32K context. Use no prebuilt fork binary.
+1. **Official Strata baseline first** (lead-directed; no fork conversion): official Strata's
+   DSV41 engine reads the five-shard GGUF directly. With a GPU token, launch the official
+   `strata-dsv41` (or `strata launch`) against the IQ2_XXS shard 1 in
+   `R:\model\deepseek-v41-flash-1214\`, with the Engram companion at 32K context. Capture startup
+   logs, a 1-token/hello response, a short chat and a 32K-context request. This is the first real
+   execution check; none has been run yet. If a fork/NInfer baseline is separately approved
+   later, build the reviewed Apache-2.0 source and use its converter rather than a prebuilt binary.
 2. **In-tree port**: add a separate DSV41 family and engine core to `H:\repo-current`:
    `models/deepseek_v41/{config,model,engram,executor,kernels,vision,...}`, its runtime core,
    artifact recipe/convert path (`deepseek_v41_gguf`), DeepSeek frontend/DSML protocol, and
@@ -334,22 +335,21 @@ Done (CPU-only):
 - Strata official checkout fast-forwarded to `715c2c3b...`; family tests pass.
 - Official catalog sizes, RCO histograms, config/tokenizer downloaded and hashed.
 - Official IQ2_XXS shard 1 header parsed; fork converter static `validate()` OK.
-- Download processes launched; shard 1 + README for both sets verified by SHA-256.
-- No GPU calls, no build, no model conversion, no runtime defaults touched.
+- Both official sets complete; all 9 files per set independently SHA-256 verified; shared
+  companions hard-linked (same verified inode); R: free 461.68 GiB; no `.part` files.
+- No GPU calls, no build, no model conversion, no runtime defaults touched. Lead-directed: no
+  fork conversion; Strata reads the official GGUF.
 
-To collect next:
+Next (requires a GPU token / separate decision):
 
-1. Complete both downloads; verify every file SHA-256; record final R: free space and elapsed.
-2. Hard-link shared companions once verified (lead-approved) and re-check hashes.
-3. Convert official IQ2_XXS with the fork source; record the exact command, version, interpreter
-   and any missing Python dependencies. `H:\Anaconda3\envs\openWebUI\python.exe` (torch 2.7.1+cpu,
-   safetensors) can import the recipe; the system Python cannot. Do not substitute an untrusted
-   prebuilt binary.
-4. With a GPU token, run a minimal Strata DSV41 start and a fork baseline, then compare outputs
-   and throughput. Only then fill in measured tok/s, memory and hit rates.
-5. `q1-0-port` adds Q1_0 → IQ1_S can be tried; otherwise IQ1_S stays a Strata-only / later option.
-6. Remaining open issues: stale `docs/DEEPSEEK41.md`; NInfer-all fork's official ISTA 5-shard
-   conversion unexecuted; whether a second conversion fits on R:.
+1. With a GPU token, run the official Strata DSV41 baseline on the official IQ2_XXS GGUF at 32K
+   and capture startup, a 1-token/hello response, a short chat and a 32K-context request. Only
+   then fill in measured tok/s, memory and hit rates. No runtime has been executed yet.
+2. The in-tree NInfer port remains a new DSV41 family + engine core; see section 5. No fork
+   baseline conversion is part of the current direction.
+3. `q1-0-port` adds Q1_0 → IQ1_S can be tried; otherwise IQ1_S stays a Strata-only / later option.
+4. Remaining open issues: stale `docs/DEEPSEEK41.md`; actual GPU runtime unverified; NInfer
+   integration not started; any future `.ninfer` conversion deliberately deferred.
 
 ## References
 
