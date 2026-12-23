@@ -943,3 +943,23 @@ Gates on the P2aa build (`gates_p2aa.json`): 24-id + PPL pass. Worktree clean; d
   multi-request fallback yet; C1 single-request graph remains exact (60.4 tok/s) but must not be
   advertised as a server fallback.
 Gates on the P2ab build (`gates_p2ab.json`): 24-id + PPL pass. Worktree clean; default/R unchanged.
+
+## P2ac: safety revert — no MTP graph gate / fallback claim; graph is env-only EXPERIMENTAL, default stays eager
+
+- Reverted P2aa/P2ab gates: removed `request_starts_` (member + increment) and the
+  max_concurrency==1 / first-request-only conditions from the MTP graph selection. The MTP
+  verify+accept graph is again only reachable behind the explicit research env
+  (NINFER_SPEC_GRAPH + NINFER_CPU_DOORBELL + NINFER_CPU_DOORBELL_GRAPH + NINFER_POOL_ADMIT/SEAT/UPLOAD).
+- On first use the graph now prints a warning:
+  `[spec-graph] MTP verify+accept graph is EXPERIMENTAL: single-request process only (a second
+  request in the same process drifts/crashes). Do not use as a fallback.`
+- Verified: default MTP C1 (no env) -> `[graph] disabled: speculative decoding (mtp) runs the draft
+  path eagerly`, dec 48.5 tok/s, hash f3b6713c, 158/290; graph-env C1 -> 59.4 tok/s, hash f3b6713c,
+  158/290 with the warning line. Gates `gates_p2ac.json` pass.
+- One default MTP C1 run crashed once (cudaErrorLaunchFailure after `[pivot] uploads=6213`) and did
+  not reproduce on the immediate re-run (ok, hash exact) — noted as a possible flake, not tracked.
+- Status: MTP verify+accept graph = EXPERIMENTAL / no-go for multi-request; not a fallback. Root
+  cause of the state left after graph rounds (device admit/seat arrays, done_gen/mirrors, static
+  sets, PLE windows, replay maps) not found; subsequent eager after graph rounds crashes after the
+  pivot (P2ab).
+Gates on the P2ac build (`gates_p2ac.json`): 24-id + PPL pass. Worktree clean; default/R unchanged.

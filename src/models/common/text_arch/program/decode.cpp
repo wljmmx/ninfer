@@ -1667,22 +1667,26 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // admission/seat kernels. A round whose geometry has no captured profile (capacity
             // fallback at capture) or whose host pre-stage cannot present the planned partition
             // runs the eager body for this whole round.
-            // task-57 P2aa: the MTP verify+accept graph is only used when the engine is configured
-            // for a single lane. With max_concurrency > 1 the second request in the process drifts
-            // nondeterministically (C2: request 2 yields 111c0549 / eef438c0 / 7d5dbcd7 / 6e6191b6
-            // across runs vs eager efd884a1; C4 3/4 hashes differ) even with purely sequential
-            // requests, while C1 (max_concurrency == 1) is exact and repeatable (60.1 tok/s,
-            // accepted 158/290, hash f3b6713c). Safe fallback until the cross-request state is
-            // found: wider engines take the eager split-phase path, which is exact.
-            // P2ab: request_starts_ == 1 is required too — a long-lived C1 server serving a second
-            // request in the same process drifts exactly like the sequential two-request test
-            // (max_concurrency 1, no overlap: request 2 = 7d5dbcd7 149/312 vs eager efd884a1
-            // 145/328). Until the cross-request state is found the graph is first-request-only.
-            if (request_starts_ == 1 && max_concurrency == 1 &&
-                speculative_round_graphs.covers(batch, maximum_frontier) &&
+            // task-57 P2ac: the MTP verify+accept graph is EXPERIMENTAL and only valid for a
+            // single-request process. A second request in the same process drifts nondeterministically
+            // (C2/C4 and even sequential C1: request 2 = 7d5dbcd7 149/312 vs eager efd884a1
+            // 145/328) and with the first-request-only gate it crashes in the eager fallback after
+            // the graph rounds. No per-lane / per-concurrency gate is safe, so the graph stays
+            // behind the explicit research env only (NINFER_SPEC_GRAPH + doorbell/pool service);
+            // the normal engine (no env) is eager.
+            if (speculative_round_graphs.covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
                 round         = &speculative_round_graphs.install(profile);
+                static bool mtp_graph_warned = false;
+                if (!mtp_graph_warned) {
+                    mtp_graph_warned = true;
+                    std::fprintf(stderr,
+                                 "[spec-graph] MTP verify+accept graph is EXPERIMENTAL: "
+                                 "single-request process only (a second request in the same process "
+                                 "drifts/crashes). Do not use as a fallback.\n");
+                    std::fflush(stderr);
+                }
                 envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
                                                            draft_window, capacity);
             } else {
