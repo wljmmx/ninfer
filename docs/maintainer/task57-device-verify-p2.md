@@ -1852,3 +1852,12 @@ draft0,
 - Previous run (ownerfix6): e244 gate slot7203 valid=0 owner=244 (match not computed).
 - Next: trace the upload that stamped owner 233 into slot 460: source (arena_image / staging),
   turn/destination/completion order; check whether the source bytes were 231's image.
+
+## P2bq: post-cooldown rerun of the owner-v3 valowner+match_e probe (ownerfix8) and arena-verify arm
+
+- `t70_ownerfix8_c4_graph` (after the flaky crash rerun): drift 4076 b9fad789; one [valowner]
+  line e233 down slot460 valid=0 owner=233 match_e=231 ready=1 (details P2bp).
+- `t70_arenaverify2_c4_graph` (escape, NINFER_ARENA_VERIFY=1, no owner probe): drift 4089 1d4779e7;
+  arena verify only ran 3 checks (first 40 hits, banks 120) all "match", 0 MISMATCH -> not conclusive
+  for e233 down (probe caps at 40 hits).
+- Next: per-key arena source hash for the exact (bank 2, expert 233) upload.
