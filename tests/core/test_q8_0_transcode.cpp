@@ -86,9 +86,8 @@ int main() {
               "MTP bank payload size");
     }
     const std::array<std::uint64_t, 2> contiguous{2, 64};
-    const auto plain = ninfer::weight_geometry(ninfer::QType::Q8_G32_FP16,
-                                                 ninfer::QuantLayout::Contiguous,
-                                                 contiguous);
+    const auto plain = ninfer::weight_geometry(ninfer::QType::BF16,
+                                               ninfer::QuantLayout::Contiguous, contiguous);
     check(!ninfer::is_q8_0_bank(plain), "non-Q8_0 source is refused");
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
