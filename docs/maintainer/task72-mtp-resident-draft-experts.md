@@ -373,3 +373,71 @@ capacity.
 
 Evidence: `.temp/task72/t72_summary.json`, `.temp/task54/t72_env_{off,on}_*`,
 `gates_t72_{off,on}.json`. No default/release/`R:` change.
+
+## 10. Follow-up diagnosis from CPU-only source review
+
+The C4 run changed **two independent things** relative to the env-off control:
+
+1. the MTP draft experts changed from the GGML Q8_0 policy to the q8_q8 policy
+   (`Q8_G32_FP16`); and
+2. the shared expert pool changed from 123 to 120 banks, from `slot=1179648` to `786432`,
+   and text after-pivot device seats from 21640 to 19680.
+
+So that single C4 pair cannot attribute the drift to one of them by itself. Source inspection
+does show that **q8_q8 is not numerically bit-equivalent to the original GGML Q8_0 path**:
+
+- The GGML path quantises the activation to q8_1 inside `ggml_experts.cu`
+  (`native_q8g::store_q8_1` around lines 684-698/745), then uses integer `dp4a` dot products
+  `native_q8g::row_dot<8>` (`ggml_native_q8.cuh:221-229`, `:273-281`). Q8_0 Q8_1 activation
+  rounding is part of its arithmetic.
+- The q8_q8 path decodes each weight to FP32 (`code * half_scale`), keeps the input as BF16/FP32,
+  and accumulates `fmaf` lane products (`token_swiglu.cu:286-322`, `simt.cuh:158-167`, and the
+  down `dot_fp32_rows` path at `simt.cuh:236-249`). It does not quantise the activation to q8_1
+  or reproduce the GGML accumulation order.
+
+That is a sufficient, deterministic source of different draft logits and therefore a sufficient
+explanation for the C1 draft-total change and C4 divergence. It also explains why the transcode
+itself can be byte-exact while the upstream results still differ: the encoding is exact, the dot
+policy is not. The text pool change remains a confound and a real capacity regression in its own
+right. The current evidence does **not** prove that geometry alone was harmless, nor quantify how
+much each contributed.
+
+### Option (a): resident raw GGML Q8_0 — first path to try
+
+This is mechanically simpler than the current transcoding path and preserves the original
+kernel arithmetic:
+
+- Bind only the MTP expert block with `stream_experts=false` (thus Device, not Host); the raw
+  Q8_0 artifacts are then materialized as ordinary device objects, with 816 MiB and no transcode.
+- `parameters.cpp:749` takes its resident branch when the parents are device-backed; the split
+  path has a resident no-stream form at `ffn.cpp:3170` / `3554-3558`.
+- The split path applies the shared expert separately at `ffn.cpp:4456-4460`, so the GGML
+  entry's restriction that its fused shared term is not implemented (`routed_swiglu/cuda/
+  entry.cpp:193-196`) does not block the split MTP form, which passes no term.
+- `routed_swiglu` would select `ggml_h2048_i512_e256_k8` (because the parent format remains
+  `GGML_Q8_0`); `ggml_experts.cu::bank_from` can consume the device codes/stride. No q8_q8 policy
+  and no new kernel would be involved.
+
+The code path exists, but it has not been built or run in this mode. It needs the same exactness
+gate and a performance A/B. If it reproduces the original C4 hashes despite the new pool geometry,
+that would isolate the q8_q8 arithmetic as the cause of the observed drift. If it still differs,
+the geometry/placement change is implicated too and must be separated before blaming only q8_q8.
+
+### Option (b): bit-exact q8_q8 plus seat geometry
+
+- To make q8_q8 bit-exact would require reproducing the original GGML q8_1 activation
+  quantisation and integer accumulation order inside the q8_q8 path—essentially a second
+  arithmetic implementation of the GGML kernel. That is high effort and would give up the current
+  q8_q8 kernel's numerical model; the existing q8_q8 speed must be re-benchmarked afterward.
+- Separately, the pool planner must be anchored to the pre-change 123-bank layout (or an explicit
+  equivalent baseline seat/geometry plan), otherwise enabling the feature silently removes 1960
+  device text seats. Keeping the old geometry only for a diagnostic arm would let the q8_q8
+  arithmetic be tested independently; it is not a substitute for fixing the capacity regression
+  in the adopted path.
+
+**Recommendation:** test option (a) first as an env-gated alternate mode (for example,
+`NINFER_MTP_RESIDENT_POLICY=ggml_q8_0`), without changing defaults. It is the shortest route to
+preserving arithmetic and may retain the residency benefit. Do not invest in a bit-exact q8_q8
+kernel until that control establishes that q8_q8 is the cause and that its speed advantage is
+worth reproducing. In parallel/independently, add a fixed baseline geometry reservation to the
+pool planner before any resident-expert mode is considered for adoption.
