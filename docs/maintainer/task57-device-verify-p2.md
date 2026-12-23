@@ -655,3 +655,33 @@ fund a device-window implementation; per the decision rule the next candidate is
 GEMM (P2j). Side finding (not a default change): `NINFER_EXPERT_LAYER_WINDOW=0` is a large eager
 k12 win (89.3), needs k3/k6/C4 validation before any default decision.
 - Files: `.temp/task54/t57_p0_*`, `p0_eager_win_{on,off}_phase.csv`, guards `guard_p0_*`.
+
+## P2o: NINFER_EXPERT_LAYER_WINDOW=0 validation across k3/k6/k12, C1/C4, no-spec, MTP
+
+| arm | window ON | window OFF | hash |
+|---|---|---|---|
+| C1 k3 eager | 49.4 | 49.1 | 98e931a7f28774ed same |
+| C1 k3 graph | 93.4 | 92.6 | same |
+| C1 k6 eager | 38.1 | 38.2 | f039c95befba5a50 same |
+| C1 k6 graph | 80.2 | 79.9 | same |
+| C1 k12 eager | 76.3 | **89.3** | aeaae1a5e66a10e6 same |
+| C1 k12 graph | 70.6 | 69.5 | same |
+| C4 k3 eager / graph (wall s) | 19.08 / 14.17 | 19.15 / 13.96 | same 4 hashes |
+| C4 k6 eager / graph | 23.19 / 15.01 | 23.18 / 15.11 | same 4 hashes |
+| C4 k12 eager / graph | 17.96 / 20.34 | **16.12** / 19.67 | same 4 hashes |
+| no-spec C1 graph | 70.3 | **84.0** | **a8bbefed690109cf -> 6e423d031a0f1301 (DIFFERS)** |
+| no-spec C4 graph (wall) | 15.47 | 14.37 | **all 4 hashes differ** |
+| MTP k3 eager C1 | 51.7 | 48.7 | f3b6713c263e4b9e same |
+
+- gov 0, free_after > 2.2 GiB in every arm; acceptance lists identical for the spec arms.
+- Gates with `NINFER_EXPERT_LAYER_WINDOW=0` (env set around CLI): 24-id ids match the golden
+  sequence; PPL 0.161607 / 1.175399 match.
+- **No-spec hashes drift** with the window off (C1 a8bbefed... vs 6e423d03...; C4 all four change)
+  although gates pass -> window off is not a no-drift change for the no-spec decode path (likely
+  different placement/CPU-vs-device split). For DFlash2 spec arms the hash/acceptance are exact.
+- Recommendation: the win is **k12 DFlash eager** (C1 76.3->89.3 +17%, C4 17.96->16.12 wall);
+  k3/k6/C4 unaffected; MTP not improved. Do NOT flip the global default now: no-spec numerics
+  drift (hash changes) even though gates pass; a recipe-level setting would need the recipe to
+  accept that drift for no-spec or to scope the switch to DFlash2. One more repeat of k12 eager
+  window-off C1 would confirm variance (measured twice: 89.3; window on 76.3/77.4).
+- Files: `.temp/task54/t57_p0v_*`, guards `.temp/task57/guard_p0v_*`.
