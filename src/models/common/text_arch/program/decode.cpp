@@ -1838,12 +1838,20 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             ple->window_opened(static_cast<std::int32_t>(width), /*deferred=*/true);
         }
         {
-            ::SpecVerifyGraphScope verify_scope(round != nullptr);
             // task-57 P2q: target verify + accept is the captured body (VerifyAccept); the
             // alignment / autoregressive draft pass runs as a second eager body call (Draft) so the
             // captured family can be the verify+accept alone (P2m isolation experiment).
-            execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,
-                                        execution::SpeculativePhase::VerifyAccept);
+            {
+                ::SpecVerifyGraphScope verify_scope(round != nullptr);
+                execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,
+                                            execution::SpeculativePhase::VerifyAccept);
+            }
+            // task-57 P2u: the draft pass is an eager body, not part of the captured verify: run it
+            // outside the verify-graph scope. Inside the scope `spec_verify_place` sent the draft
+            // block (banks 120-122) to the device-only admit/seat path, which blocked on the
+            // seat-upload service (hang in the first decode round after the seat restore); outside
+            // the scope the ordinary eager split path runs, as in the eager (no graph) run and the
+            // prefill AR step.
             // task-57 P2q diagnostic: NINFER_MTP_SKIP_DRAFT=1 drops the eager draft call to see
             // whether the post-repivot crash lives in the verify+accept half or the draft half.
             if (std::getenv("NINFER_MTP_SKIP_DRAFT") == nullptr) {

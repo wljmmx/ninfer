@@ -1,5 +1,6 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/ffn.h"
+#include "models/common/text_arch/execution/expert_stream.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/program/program_impl.h"
@@ -696,11 +697,15 @@ void ProgramImpl::prepare_graphs() {
                     return v == nullptr || v[0] == '\0' || v[0] != '0';
                 }();
                 if (warm_verify_scope) {
-                    ::SpecVerifyGraphScope verify_scope;
                     // task-57 P2q: the captured family is verify+accept only; the draft is a second
                     // eager body call, so warm both halves the same way decode runs them.
-                    run(SpeculativePhase::VerifyAccept, static_cast<std::int32_t>(batch),
-                        code_warm.max, nullptr);
+                    {
+                        ::SpecVerifyGraphScope verify_scope;
+                        run(SpeculativePhase::VerifyAccept, static_cast<std::int32_t>(batch),
+                            code_warm.max, nullptr);
+                    }
+                    // task-57 P2u: the draft body is eager; warm it outside the verify scope the
+                    // same way decode runs it (see decode.cpp).
                     run(SpeculativePhase::Draft, static_cast<std::int32_t>(batch), code_warm.max,
                         nullptr);
                 } else {
@@ -903,6 +908,36 @@ void ProgramImpl::prepare_graphs() {
         };
         if (mtp) {
             warm_family(speculative_round_graphs.topologies, speculative_round_graphs);
+            // task-57 P2u: the capture/warm device seat kernels left the MTP draft banks (120-122)
+            // on a churned seat list (resync_split_set_from_seats copied it into static_set_). The
+            // eager planned-tier ensure of the AR step would reuse that list instead of the seat
+            // plan complement and leave routes unaddressable (missing=3/8 -> CPU doorbell -> merge
+            // crash). Drop the cached set and rebuild/re-seat it from the installed seat plan,
+            // exactly the startup path (static_set_ empty).
+            if (parameters.mtp.has_value()) {
+                if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(
+                        &parameters.mtp->ffn)) {
+                    auto* stream = moe->stream.get();
+                    if (stream != nullptr && stream->split_banks() && stream->draft_block()) {
+                        stream->reset_split_planned_set();
+                        static const std::int32_t zero_routes[32] = {};
+                        if (!stream->ensure(nullptr, moe->profile.routed.top_k, 1, device.stream,
+                                            zero_routes)) {
+                            std::fprintf(stderr,
+                                         "[spec-graph] draft-block seat restore: ensure refused\n");
+                            std::fflush(stderr);
+                        } else {
+                            device.synchronize();
+                            std::fprintf(stderr,
+                                         "[spec-graph] draft-block seat restored from the seat plan "
+                                         "(set=%zu)\n",
+                                         stream->split_set_host(
+                                             execution::ExpertMatrixRole::Gate).size());
+                            std::fflush(stderr);
+                        }
+                    }
+                }
+            }
         } else {
             warm_family(speculative_finish_graphs.topologies, speculative_finish_graphs);
         }

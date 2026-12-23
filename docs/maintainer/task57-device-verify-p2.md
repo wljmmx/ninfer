@@ -793,3 +793,24 @@ MTP k3 C1 graph, AR step 1 (draft block banks 120-122, columns=1, top_k=8):
   after capture's spec_verify_device_prepare + admit_seed; probably restore the draft-block seat state
   after capture or reseed from host), (2) why the doorbell `finish` merge crashes on that path.
 Gates on the P2t build (`gates_p2t.json`): 24-id + PPL pass. Traces are env-gated (NINFER_SPEC_TRACE) and default-silent.
+
+## P2u: draft-block seat restore after capture fixes the AR-step missing=3 -> new blocker: Draft-phase hang
+
+- New `ExpertStream::reset_split_planned_set()` (clears static_set_) + in graphs.cpp after the MTP
+  `warm_family`: clear the draft block's (banks 120-122) cached static set and
+  `ensure(nullptr, top_k, 1, stream, zero_routes)` so the planned-tier branch rebuilds the core from
+  the installed seat plan and re-seats it (startup path). Log: `[spec-graph] draft-block seat
+  restored from the seat plan (set=106)`.
+- Result: AR step now `draft-block missing=0 values=8` (was 3), prefill AR completes, no crash in
+  the merge; the run reaches the first decode round.
+- New blocker: **hang in the first decode round Draft phase** at the draft block columns=4:
+  - with the verify scope around Draft: `split draft-block enter columns=4 bank=120 ... spec_graph=1`
+    -> hang ([hang] no scheduling pass for 20 s, phase=decode round).
+  - moved Draft out of `SpecVerifyGraphScope` (decode.cpp: scope only around VerifyAccept; same in
+    graphs.cpp warm) -> `... spec_graph=0` -> still hangs (no further trace line after the
+    split draft-block enter).
+  - So the P2q VerifyAccept/Draft split's eager Draft body at width 4 stalls in the draft-block
+    ffn (columns=1 AR path works, columns=4 does not). Next: trace the columns=4 branch
+    (ids_first? mask? doorbell? seat upload wait?) to name the blocking statement.
+- Files changed: expert_stream.h (method), graphs.cpp (restore + warm scope), decode.cpp (scope).
+Gates on the P2u build (`gates_p2u.json`): 24-id + PPL pass.

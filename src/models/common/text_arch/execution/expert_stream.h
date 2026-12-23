@@ -400,6 +400,16 @@ public:
     // without going through ensure_split, so the cached set must be re-derived from the seat state
     // before it is used to seed the device mirror again (or by a later ensure()).
     void resync_split_set_from_seats();
+    // task-57 P2u: drop the cached planned-tier static set so the next ensure() rebuilds it from
+    // the installed seat plan's complement (the build path taken when static_set_ is empty). The
+    // speculation capture's device seat kernels leave the MTP draft banks (120-122) on a churned
+    // seat list, which resync_split_set_from_seats() copies into static_set_; the eager planned-tier
+    // ensure would then use that list instead of the plan complement and leave routes unaddressable
+    // (measured missing=3/8 on the AR step -> CPU doorbell path -> merge crash). Called after the
+    // spec capture/warm to put the draft banks back on their startup seat state.
+    void reset_split_planned_set() noexcept {
+        for (auto& set : static_set_) { set.clear(); }
+    }
     // After a device seat kernel wrote this run's placement word, regenerate its offsets/mask
     // tables on the device (same call publish_split_run's changed branch makes).
     void expand_split_from_device(ExpertMatrixRole role, const std::uint32_t* placement_device,
