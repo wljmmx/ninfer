@@ -1751,3 +1751,19 @@ draft0,
   down seat is right. The 817-token product diff is exactly the tokens routed to e243.
 - Next: identify what image is in slots 7177/6795 (validate against other experts), trace who wrote
   them (seat restore / upload timing).
+
+## P2bi: the stale seat holds ANOTHER expert's image — e233 down slot 486 == e249 image, ready=1 queued=0 (drift 4089/4082)
+
+- Probe `probe_inv_match.patch` (env NINFER_INV_PROBE): after layer-0 ensure for the big chunk,
+  validate all slot-bearing experts (per role); for each invalid seat brute-force which other
+  expert's artifact image matches that slot; print ready/queued/entry_off/off.
+- `t70_inv1_c4_graph` (order 4034,4089,4076,4059; **drift 4089 3503f423**, ctok 256) had exactly one
+  `[inv]` line: columns=4082 role=2 (down) e=233 slot=486 valid=0 first=0 got=15 ref=10
+  **match_e=249** ready=1 queued=0 entry_off=507248640 off=507248640.
+  => slot 486 (e233's down seat) contains **expert 249's down image**; the ready bit is 1 so the
+  upload is skipped and the GEMM reads e249's down weights for e233's routes.
+- Earlier run: e243 gate/up invalid (match not computed then). So the invalid seat is always an
+  OTHER expert's image with ready=1 (same-seat ready shortcut) — stale seat content confirmed.
+- Next/fix candidate: invalidate ready whenever a slot's occupant changes on a seat move (seat
+  generation / slot owner generation in ready), or validate-on-publish and re-upload on mismatch;
+  remove the same-seat keep-ready shortcut in restore_seat_state / split_seat_host_upload_layer.
