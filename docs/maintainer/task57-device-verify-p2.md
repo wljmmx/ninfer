@@ -1214,3 +1214,21 @@ draft0,
   request while it still holds (a possibly partial mix of) the previous request's values; the fix
   direction is a proper per-request reset/ownership of that scratch at prefill start (or a
   request-boundary sync that drains before the next prefill finalize), not the verify graph hidden.
+
+## P2aj (CPU-only, not built): candidate D prepared — per-request MTP scratch reset + request-boundary sync
+
+- Patch `.temp/task70/candidate_D_reset_mtp_scratch.patch` against HEAD `b3fb2a372` (git apply --check
+  OK, binding.cpp +40 lines); README `.temp/task70/CANDIDATES.md`. HEAD already has candidates A/B/C
+  (b7c6fc794) env-gated default OFF, so D applies on top of them.
+- Hook `ProgramImpl::initialize_prefill(lane, base)` (called once per request at prefill start):
+  - `NINFER_RESET_MTP_SCRATCH=1`: cudaMemsetAsync(0) the shared MTP scratch at request start:
+    `io.mtp` draft_tokens/ar_hidden/ar_conditioning/position/target_input_ids/target_positions and
+    `io.mtp_decode` ar_hidden/ar_conditioning/next_hidden/ar_positions/ar_rope_positions/
+    ar_valid_columns.
+  - `NINFER_REQUEST_BOUNDARY_SYNC=1`: `device.synchronize()` at the same point before any reset.
+  - Both read the env once (static), default OFF; no default/eager change. No build/GPU run in this
+    pass (GPU slot went to task80).
+- Test plan on the next task70 GPU slot: build with D (+A/B/C envs); C4 concurrent all-graph +
+  A+B+C + NINFER_RESET_MTP_SCRATCH=1 (2-3 runs; compare round-in rel0 vs eager 4076 `1459,248046,2`,
+  4034 `1144,264,498`, 4089 `13190,220,17`, 4059 `1144,310,3150`); then add
+  NINFER_REQUEST_BOUNDARY_SYNC=1; if exact, C2 concurrent, C1 seq2, eager, gates.
