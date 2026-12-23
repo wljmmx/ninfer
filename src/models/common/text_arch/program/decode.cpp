@@ -1667,7 +1667,14 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // admission/seat kernels. A round whose geometry has no captured profile (capacity
             // fallback at capture) or whose host pre-stage cannot present the planned partition
             // runs the eager body for this whole round.
-            if (speculative_round_graphs.covers(batch, maximum_frontier) &&
+            // task-57 P2aa: the MTP verify+accept graph is only used when the engine is configured
+            // for a single lane. With max_concurrency > 1 the second request in the process drifts
+            // nondeterministically (C2: request 2 yields 111c0549 / eef438c0 / 7d5dbcd7 / 6e6191b6
+            // across runs vs eager efd884a1; C4 3/4 hashes differ) even with purely sequential
+            // requests, while C1 (max_concurrency == 1) is exact and repeatable (60.1 tok/s,
+            // accepted 158/290, hash f3b6713c). Safe fallback until the cross-request state is
+            // found: wider engines take the eager split-phase path, which is exact.
+            if (max_concurrency == 1 && speculative_round_graphs.covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
                 round         = &speculative_round_graphs.install(profile);

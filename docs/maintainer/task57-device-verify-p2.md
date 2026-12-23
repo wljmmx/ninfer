@@ -907,3 +907,21 @@ Gates on the P2v build (`gates_p2v.json`): 24-id + PPL pass. Eager MTP C4 repeat
 - Conclusion so far: neither text static_set_ nor the pivot partition state at request start is the
   cause. Remaining: slot tables / seat window state at prefill start; interleaved-lane shared
   device admission state (admit_seed host_set from churned static_set); seat-upload done word gen.
+
+## P2aa: (a) sequential two-request test — drift WITHOUT overlap; (b) safe fallback gate: MTP graph only at max_concurrency == 1
+
+- (a) Wrote `.temp/task54/task54_run_seq.py` (task54_run with the worker loop run sequentially).
+  Two requests, no overlap (ttft 2.9 / 3.0 s): request 1 = f3b6713c 158/290 (exact), request 2 = 7d5dbcd7
+  149/312 != eager efd884a1 145/328. So the drift needs NO lane overlap — it is "second request
+  after a prior request in the same process" (cross-request state).
+- (b) Safe fallback: MTP graph selection now also requires `max_concurrency == 1`
+  (`decode_mtp_batch`, decode.cpp). Wider engines fall back to the eager split-phase path.
+  Results (graph env set):
+  - C1 (max_concurrency 1): graph still used — 60.4 tok/s, hash f3b6713c263e4b9e, accepted 158/290.
+  - C2 (max_concurrency 2): eager fallback — 4034 f3b6713c 158/290, 4089 efd884a1 145/328; repeat
+    run identical; wall 16.27 / 16.25 (eager 16.03).
+  - C4: eager fallback — hashes f3b6713c, efd884a1, 847685d7, 45837cb9 = eager; accepted
+    [97/204, 84/189, 145/328, 158/290] = eager set; wall 26.17 (eager 25.93–26.0).
+- So: C1 MTP graph is usable (exact, 60.4 tok/s); C2/C4 use eager until the cross-request state is
+  found. No default change (graph only when NINFER_SPEC_GRAPH env set).
+Gates on the P2aa build (`gates_p2aa.json`): 24-id + PPL pass. Worktree clean; default/R unchanged.
