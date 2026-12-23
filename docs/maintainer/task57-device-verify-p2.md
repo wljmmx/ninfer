@@ -538,3 +538,28 @@ Localization attempts on MTP k3 C1 graph (same env), all reproduce the crash:
   k12's gap vs eager is the upload wait on the critical path (copies ~35k experts ~= eager's
   35.6k); actual-union capture / device completion / larger pool all tried, no net win.
   No new k12 fix landed in this pass.
+
+## P2j: bounded k12 follow-up — partial host-alias / split masked GEMM: no-go (not implemented)
+
+- **Partial host-alias for the actual misses.** After the pivot the text runs hold a fixed host-leg
+  partition: pool core 164 + host complement 92 (per 256). In the device-verify path
+  `moe_pool_seat_kernel` writes a placement word that encodes only `slot` or
+  `kPoolAdmitAbsentSlot` (`moe_expand_expert_placements` would turn
+  `kExpertPlacementHost|slot` into mask=1 + host offsets/flags, and `routed_swiglu` can read those
+  through the mapped alias). The seat kernel has no host placements, so host-seated non-admitted
+  experts get mask 0. Serving misses by alias therefore means NOT admitting them -> the fixed
+  pool-core + host-complement partition -> exactly the P0-abandoned wide host-leg verify
+  (`host_leg_decode(columns>1)` refused because verify's sparse routes hit PCIe host alias far more
+  often and measured ~3x decode regression). Keeping admission AND alias fallback would need host
+  placements seeded into the seat kernel/placement word; but the host complement is static while
+  device admission churns the core (evicts core members that are not host-seated), so the fraction
+  the alias can serve is unstable. Not a bounded change; no-go.
+- **Split masked GEMM (resident routes compute while misses upload).** Would need a snapshot of the
+  previous round's device mask (`mask_before`), GEMM1 with `mask_before` (no wait), the existing
+  upload wait, GEMM2 with `mask_after & ~mask_before` (second AddResidual pass), plus a diff kernel
+  and extra mask workspace; all inside the captured body. Ceiling is the skip-wait ablation 91.5
+  tok/s -> removing the ~9 ms/round wait gives at best ~78-80 tok/s for k12 (eager 78.8), i.e. a
+  win over no-spec 70.4 but only eager parity, with regression risk to k3/k6 (93.4/80.2). Not
+  implemented in this pass; remains the only promising k12 lever.
+- Recommendation unchanged: DFlash speculative GRAPH default = k3 (93.4, +32.7% vs no-spec) / k6
+  (80.2, +13.9%); k12 stays eager/no-spec (graph 71.7).
