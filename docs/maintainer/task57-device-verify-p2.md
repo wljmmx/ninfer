@@ -1695,3 +1695,20 @@ draft0,
 - => the wrong contribution is expert 233's route for those tokens (a hot-but-rare expert).
   Next: inspect expert 233's slot/address/host flag/bytes (validate_slot_bytes) and view offsets in
   the drift run; whether its seat/address is wrong or its bytes stale.
+
+## P2bf: expert 233 slot bytes validate true (all roles/chunks), host flag 0, 256-aligned; in the run's drifting chunk its slot/offset are identical to eager
+
+- Probe `probe_e233.patch` (env NINFER_E233_PROBE; after layer-0 ensure for the big chunk): for
+  e=233 per role Gate/Up/Down: expert_slot, entry_state, validate_slot_bytes, offsets,
+  view.codes + offset address + alignment, device host flag, host slot snapshot.
+- Runs: `t70_e233a_c4_graph` (order 4089,4059,4034,4076; **drift 4059 130/285**, ctok 225) vs
+  `t70_e233b_c4_eager` (all exact).
+- All 15 rows: ready=1, queued=0, **valid=1** (validate_slot_bytes true), hflag=0, addr aligned 16
+  and 256, stride 655360 (gate/up) / 786432 (down).
+- Drifting chunk columns=4052: expert-233 slot identical graph vs eager (gate 7229, up 6847,
+  down 487), offsets/entry_off/address identical, hflag=0 both.
+- Other chunks: slots differ graph vs eager (seat churn) but valid=1 everywhere.
+- Weight-slice hash did not run (condition off+256 <= code_stride false; off ~5.7e9 >> stride;
+  blen=0) - validate_slot_bytes covers bytes.
+- Caveat: this run's drift prompt is 4059 (chunk 4052), while the P2be e233 token-diff was for
+  prompt 4034 chunk 4027 in an earlier run; but e233's slot bytes validate everywhere anyway.
