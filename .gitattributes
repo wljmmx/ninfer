@@ -2,3 +2,7 @@
 # default whitespace checks.
 /third_party/spdlog/include/** -whitespace
 /third_party/spdlog/src/** -whitespace
+
+# The vendored Strata DSV41 engine is kept byte-identical to the pinned upstream Git blobs.
+# Disable line-ending conversion and whitespace checks for this pristine subtree.
+/engines/strata-dsv41/** -text -whitespace

@@ -43,6 +43,8 @@ endif()
 option(NINFER_BUILD_APPS "Build the NInfer CLI, server and perplexity evaluator" ON)
 option(BUILD_TESTING "Build NInfer tests" OFF)
 option(NINFER_BUILD_BENCHMARKS "Build NInfer benchmarks" OFF)
+option(NINFER_BUILD_STRATA_DSV41
+  "Make the separate Strata DSV41 standalone engine an on-demand build target" OFF)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -132,3 +134,41 @@ if(NINFER_BUILD_BENCHMARKS)
   add_subdirectory(bench)
 endif()
 
+# The vendored Strata DSV41 engine is intentionally not added as a subdirectory. The NInfer root
+# applies C++23 and global NINFER/CUDA compile options, while the upstream standalone target is
+# configured for C++20 with its own per-ISA vector flags. Keep its build in a separate CMake tree.
+# The target is on demand (not ALL), so the existing Qwen build and its outputs are unchanged.
+if(NINFER_BUILD_STRATA_DSV41)
+  set(_ninfer_dsv41_source
+    "${CMAKE_CURRENT_SOURCE_DIR}/engines/strata-dsv41/engine/src/dsv41")
+  set(_ninfer_dsv41_build "${CMAKE_BINARY_DIR}/strata-dsv41")
+  set(_ninfer_dsv41_configure
+    "${CMAKE_COMMAND}" -S "${_ninfer_dsv41_source}" -B "${_ninfer_dsv41_build}"
+    -G "${CMAKE_GENERATOR}"
+    "-DCMAKE_BUILD_TYPE=Release"
+    "-DSTRATA_ENABLE_CUDA=ON"
+    "-DSTRATA_ENABLE_HIP=OFF"
+    "-DSTRATA_BUILD_TESTS=OFF"
+    "-DSTRATA_BUILD_ID=715c2c3b1"
+    "-DCMAKE_CUDA_ARCHITECTURES=${NINFER_CUDA_ARCHITECTURE}")
+  if(CMAKE_GENERATOR_PLATFORM)
+    list(APPEND _ninfer_dsv41_configure -A "${CMAKE_GENERATOR_PLATFORM}")
+  endif()
+  if(CMAKE_GENERATOR_TOOLSET)
+    list(APPEND _ninfer_dsv41_configure -T "${CMAKE_GENERATOR_TOOLSET}")
+  endif()
+  if(CMAKE_CUDA_COMPILER)
+    list(APPEND _ninfer_dsv41_configure "-DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}")
+  endif()
+  if(CMAKE_CXX_COMPILER)
+    list(APPEND _ninfer_dsv41_configure "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")
+  endif()
+  add_custom_target(strata-dsv41
+    COMMAND ${_ninfer_dsv41_configure}
+    COMMAND "${CMAKE_COMMAND}" --build "${_ninfer_dsv41_build}"
+            --config "$<CONFIG>" --target strata-dsv41 --parallel
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Building the vendored Strata DSV41 engine in its isolated C++20 build tree"
+    VERBATIM
+    USES_TERMINAL)
+endif()
