@@ -891,3 +891,19 @@ Gates on the P2v build (`gates_p2v.json`): 24-id + PPL pass. Eager MTP C4 repeat
   **prefill**, which runs on the churned seat state left by request 1's graph rounds. Next: move
   the restore to before the prefill (request start), or dump state at prefill start and see which
   ensure path (seat_window) differs; also compare seat slot tables (not just sets).
+
+## P2z: request-start repivot (before prefill) also does NOT fix request 2
+
+- Tried the "before prefill" restore: in `initialize_prefill` (binding.cpp), when
+  speculative_backend == Mtp and NINFER_SPEC_GRAPH is set, call
+  `execution::repivot_experts_for_decode(device.stream)` (pivot_reset + pivot_install, rebuilds
+  static_set_ = seat-plan complement and republishes). Log shows 9 [pivot] lines (extra installs
+  at request start, uploads 536/73/2450/2590 etc).
+- Result C2 graph: request 1 = f3b6713c 158/290 (exact), request 2 = 6e6191b6 144/329 — still not
+  eager efd884a1 145/328. Request 2 keeps coming out differently every run (111c0549, eef438c0,
+  7d5dbcd7, 6e6191b6 ...). Reverted the repivot call (negative; keep tree clean).
+- Also: one run (stale P2y exe while the build failed) gave request 1 = 464bb5a4 / 145/328 — so the
+  nondeterminism can hit request 1 too once two lanes overlap; C1 (single request) stays exact.
+- Conclusion so far: neither text static_set_ nor the pivot partition state at request start is the
+  cause. Remaining: slot tables / seat window state at prefill start; interleaved-lane shared
+  device admission state (admit_seed host_set from churned static_set); seat-upload done word gen.
