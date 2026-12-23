@@ -534,3 +534,46 @@ Next: pin/restore the old shared expert geometry (or otherwise prove the reduced
 not regress text throughput), repeat the A/B, then decide whether mode 2 can become a default.
 Mode 1 remains off and must not be adopted. Evidence: `.temp/task72/t72a2_summary.json`,
 `.temp/task54/t72a2_*`, `gates_t72a2_{off,on}.json`.
+
+## 13. Current arena-lease HEAD validation and geometry decision (2026-12-24)
+
+Validated on HEAD `31b119c52` (task-90/93/94/95 arena-lease line), clean rebuild with the VS
+developer environment. `ninfer_mtp_resident_policy_test` and `ninfer_q8_0_transcode_test` pass.
+Binary hashes: `ninfer-serve.exe` `d9bd4206...`, `ninfer.exe` `5982d798...`,
+`ninfer-perplexity.exe` `89daf3fb...`.
+
+Mode 2 remains exactly equal to same-build env-off on C1, C4, and the text-heavy MTP k1 arm:
+
+| arm | env-off hashes / tokens | mode 2 hashes / tokens | wall off → mode 2 |
+|---|---|---|---|
+| C1 k3 | `f3b6713c`, 256 | same | 9.75 → 7.65 s |
+| C4 k3 | `f3b6713c`, `efd884a1`, `847685d7`, `45837cb9`; 256,256,165,147 | same | 32.29 → 21.71 s |
+| C4 k1 | `32bc6f05`, `e5ff090a`, `3847040b`, `d1689964`; 256,256,148,113 | same | 28.85 → 19.00 s |
+
+C1/C4 k3 acceptance entries also match the env-off arms. Both 24-id and PPL pass env-off and
+mode 2 with the same golden result (`0.161607 / 1.175399`). One env-off C1 attempt crashed after
+the second pivot with `cudaErrorLaunchFailure`; an immediate env-off retry passed with the expected
+hash. This is the known task-71-tracked eager baseline flake, not a mode-2 run and not a task-72
+change.
+
+### Geometry decision: do not pin; measure and accept
+
+The apparent 21640→19680 "text regression" is not a text-only regression:
+
+- A **no-spec** C4 run on the same HEAD (no MTP component loaded, so no env involved) already
+  reports the exact same text geometry as mode 2: 40 runtime banks, `slot=786432`, pool 14800 MiB,
+  `gpu=19680`, and after pivot `pool=19680 host=11040`. Its C4 wall was 17.62 s. The `123`-bank /
+  21640-seat arrangement exists only while the 3 MTP-wide banks are occupying the shared pool.
+- Under MTP, mode 2 remains faster in both the k3 and the more text-heavy k1 workloads, with exact
+  outputs and acceptance as shown above. Thus the seat change costs less than the removed draft
+  pool churn. C4 free_after was 2032.2 MiB (off) vs 1109.1 MiB (mode 2), still above the 600 MiB
+  guard.
+- One mode-2 k1 run recorded `governor_enter=1` and free 1063.5 MiB (off: 2041.9 MiB, no governor);
+  this is a headroom warning for long/multi-request runs, not an exactness failure. Keep the guard
+  and recheck before enabling a default.
+
+Decision: **no geometry pin is required for adoption of mode 2.** Text-only uses the 120-bank
+geometry normally; mode 2 removes the exceptional 3-wide-bank overhead while improving
+MTP C1/C4/k1 throughput. Keep the env **OFF by default** until the lead approves the default
+change; mode 1 stays rejected. Evidence: `.temp/task72/t72b_summary.json`,
+`.temp/task54/t72b_*`, `gates_t72b_{off,on}.json`.
