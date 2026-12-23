@@ -925,3 +925,21 @@ Gates on the P2v build (`gates_p2v.json`): 24-id + PPL pass. Eager MTP C4 repeat
 - So: C1 MTP graph is usable (exact, 60.4 tok/s); C2/C4 use eager until the cross-request state is
   found. No default change (graph only when NINFER_SPEC_GRAPH env set).
 Gates on the P2aa build (`gates_p2aa.json`): 24-id + PPL pass. Worktree clean; default/R unchanged.
+
+## P2ab: gate hole confirmed — max_concurrency==1 + two sequential requests drifts; tightening to first-request-only makes request 2 crash in the eager fallback
+
+- Test (gate P2aa build, --max-concurrency 1, two sequential requests via task54_run_seq.py
+  --seq-requests 2, no overlap ttft 2.9/3.0 s): request 1 = f3b6713c 158/290 (exact), request 2 =
+  **7d5dbcd7 149/312** != eager efd884a1 145/328. The max_concurrency==1 gate is NOT safe for a
+  long-lived C1 server.
+- Tightened: new ProgramImpl member `request_starts_` (incremented in initialize_prefill) and the
+  MTP graph gate now requires `request_starts_ == 1 && max_concurrency == 1`.
+- Result: request 1 graph normal; **request 2 (now eager fallback after graph rounds) crashes**:
+  `CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorLaunchFailure` right after
+  `[pivot] ... uploads=6221` (the old P2b-style post-pivot crash: state left by request 1's graph
+  rounds is incompatible with the eager path). Run rc 0xC0000409 "not ready".
+- So after the request-1 graph rounds, neither the graph (drift) nor the eager path (crash) works
+  for request 2 -> the cross-request state is the blocker for any multi-request use. No usable
+  multi-request fallback yet; C1 single-request graph remains exact (60.4 tok/s) but must not be
+  advertised as a server fallback.
+Gates on the P2ab build (`gates_p2ab.json`): 24-id + PPL pass. Worktree clean; default/R unchanged.

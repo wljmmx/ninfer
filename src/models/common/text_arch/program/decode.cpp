@@ -1674,7 +1674,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // requests, while C1 (max_concurrency == 1) is exact and repeatable (60.1 tok/s,
             // accepted 158/290, hash f3b6713c). Safe fallback until the cross-request state is
             // found: wider engines take the eager split-phase path, which is exact.
-            if (max_concurrency == 1 && speculative_round_graphs.covers(batch, maximum_frontier) &&
+            // P2ab: request_starts_ == 1 is required too — a long-lived C1 server serving a second
+            // request in the same process drifts exactly like the sequential two-request test
+            // (max_concurrency 1, no overlap: request 2 = 7d5dbcd7 149/312 vs eager efd884a1
+            // 145/328). Until the cross-request state is found the graph is first-request-only.
+            if (request_starts_ == 1 && max_concurrency == 1 &&
+                speculative_round_graphs.covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
                 round         = &speculative_round_graphs.install(profile);

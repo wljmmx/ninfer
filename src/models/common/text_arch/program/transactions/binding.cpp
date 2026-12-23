@@ -142,6 +142,7 @@ void ProgramImpl::initialize_captures(std::uint32_t lane, std::uint32_t from,
 }
 
 void ProgramImpl::initialize_prefill(std::uint32_t lane, std::uint32_t base) {
+    ++request_starts_; // task-57 P2ab: the MTP graph gate is first-request-only
     auto& request    = requests[lane];
     const auto& plan = *request.base;
     auto& staged     = request.prefill.emplace();

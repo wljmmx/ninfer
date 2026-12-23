@@ -821,6 +821,11 @@ public:
     // split families submit twice and the second WDDM submission stalls the GPU
     // ~2.5 ms/round on sm_89). Preferred over the split families when present.
     DecodeGraphFamily speculative_round_graphs;
+    // task-57 P2ab: how many requests have started in this process (incremented in
+    // initialize_prefill). The MTP verify+accept graph is only exact for the first request; a
+    // second request in the same process drifts nondeterministically even at max_concurrency 1
+    // and with no overlap, so the graph is gated to request_starts_ == 1 until that state is found.
+    std::uint64_t request_starts_ = 0;
 
     [[nodiscard]] std::uint32_t initial_mtp_extent(const RequestBasePlanImpl&) const;
     [[nodiscard]] UnitDemand prefill_unit(std::uint32_t prompt, std::uint32_t cursor,
