@@ -1,0 +1,153 @@
+# task-73 — DFlash2 target verify: expert-deduplicated N≤16 path
+
+Status: **CPU-only initial prototype/benchmark**. No build, GPU run, default, or
+release change yet. The env-gated dispatch patch and the CPU scripts are ready
+for a builder/GPU slot. The patch is kept out of the shared tree for now so
+other task probe builds are not exposed to an unbuilt change.
+
+## Decision
+
+Do not start by writing a q4lite-style new verify kernel. First reuse the
+**existing q4native expert-grouped q4/q5 path at speculative-verify widths**.
+
+The current q4/q5 shape uses its token kernels below `kGroupedFirst = 47`:
+for 13 columns (k12) that is the route-major `token_swiglu` path. The grouped path
+already buckets active routes by expert and shares each expert's Q4 gate/up and
+Q5 down weight rows; it also has grouped shared-expert handling, masked-subset
+plumbing, BF16 MMA, and the prefill/down reduction path. Enabling it at 13
+columns is therefore a much smaller experiment than porting q4lite's
+`m16n8k32` kernels or writing another SIMT weight-sharing kernel.
+
+The shipped threshold, its workspace boundaries and its two shared-expert tile
+settings are left unchanged. The experiment is `NINFER_MOE_GROUPED_FIRST=13`
+(valid 2..47; unset or invalid restores the shipped shape).
+
+## CPU evidence
+
+Measured per-bank `distinct` from the existing P2n/P2d verify traces:
+
+| trace | routes R | mean distinct U | unique/routes | routes per unique | p95 U | max U |
+|---|---:|---:|---:|---:|---:|---:|
+| k12 C1, tokens 13 (`t57_p0_eager_win_off_c1.err`) | 104 | 38.73 | 0.372 | 2.69× | 54 | 82 |
+| k12 C4, tokens 13 (`t57_p2d_distinct_eager_k12_c4.err`) | 104 | 40.05 | 0.385 | 2.60× | 56 | 82 |
+| k6 C4, tokens 7 (`t57_p2d_distinct_eager_k6_c4.err`) | 56 | 28.72 | 0.513 | 1.95× | 39 | 53 |
+
+These are measured route counts, not a synthetic workload. They say that the
+current k12 token path issues about **2.69×** the routed weight-row loads that
+the distinct experts in the layer need.
+
+q4native storage geometry (Qwen4-35B-A3B, H=2048, I=512, E=256, K=8):
+
+- q4_g64 row = H/2 + H/32 = 1088 B; one expert's gate+up = 1,114,112 B.
+- q5_g64 row = I/2 + I/8 + I/32 = 336 B; one expert's down = 688,128 B.
+- q8_g32 row = I + I/16 (32-wide groups); shared gate+up+down = 3,342,336 B.
+- one routed expert gate+up+down = 1,802,240 B.
+
+The CPU model (`verify_dedup_model.py`) counts **issued weight-row load bytes**
+and **launched CTAs**, not time:
+
+| k12 C1, 88 rounds × 40 layers | MiB/layer | total | reduction vs token |
+|---|---:|---:|---:|
+| current token path | 220.19 | 812.71 GB | — |
+| full expert-dedup (ideal) | 69.76 | 257.48 GB | −68.3% |
+| grouped-first hybrid (adaptive rule below) | 96.61 | 356.59 GB | −56.1% |
+
+The routed-only part is 178.75 → 66.57 MiB/layer (−62.8%). The shared expert is
+13 × 3.34 MiB/layer in the token path versus once with the grouped 32-column
+shared tile, 41.44 → 3.19 MiB/layer, which is why the shared term matters.
+
+### Existing grouped adaptive rule
+
+The grouped path is adaptive below 128 tokens. `GroupCountScan` sets
+`direct=1` when `jobs * 16 > 7 * assignments`; then the adaptive token path
+runs instead of grouped kernels. With 32-column jobs and at most 16 routed
+assignments per expert, `jobs == distinct experts` for our N≤16 widths. For
+k12 (104 assignments) the threshold is U > 45.5. On the 3520 measured layer
+steps, **2787 (79.2%) have U≤45 and take the grouped kernels; 733 (20.8%) take
+the adaptive token path.** The grouped layers have mean U=35.4. Thus the first
+experiment is a hybrid, not full dedup, and the model applies the same rule.
+
+CTA launch counts from the current dispatch (SM=128, queued 32/SM):
+
+- current token, N=13 with shared: gate-up 19,968 CTAs + down 13,312 = 33,280.
+- grouped-first hybrid mean: gate-up 3,789 + down 3,801 = 7,590.
+- ratio 4.38× fewer launched CTAs. (For grouped layers many launched CTAs exit
+  when `blockIdx.x >= actual work`; this is a schedule count, not occupancy.)
+
+### Prior negative evidence that bounds the conclusion
+
+This is not the first weight-sharing attempt:
+
+- `NINFER_MOE_TOKEN_SHARE` (Q4-only, gate/up only, 2-warp block, no shared/mask,
+  no down) was **not faster**: C8 4k nsys gate-up 6.12 vs 5.88 ms; 262k C8
+  decode 35.7–37.9 vs 48.5–51.6 tok/s FAST(P8). See the maintainer ledger
+  sections 165–167.
+- The existing grouped BF16-MMA path is a different mechanism: it covers gate,
+  up, down and the shared term, uses persistent CTAs and TC, and has already
+  been used at ≥47 tokens. Still, issued load-byte reduction is not a runtime
+  prediction: duplicate loads can hit L2, and ALU/occupancy/latency are not
+  modelled.
+
+## Exactness constraint (must gate on GPU)
+
+The grouped q4/q5 path is **not bit-identical** to the token path: grouped uses
+BF16 MMA and grouped reductions; token uses SIMT FMA/warp reductions. Existing
+ledger §102 measured grouped vs resident token PPL differences in an earlier
+q4native kernel generation. Therefore enabling grouped at 13 columns may change
+spec acceptance/hashes and possibly 24-id/PPL on any short-batch call.
+
+No claim of exactness is made from the CPU model. The CPU bit-exact prototype
+only checks a *different*, route-major-vs-expert-major scalar schedule that
+keeps each route's dot and the down reduction order — it is not the existing
+MMA grouped kernel. Before any default, require:
+
+- no-spec 24-id and PPL golden;
+- DFlash k12 C1/C4 spec hashes and acceptance identical to the pre-change arm;
+- if acceptance differs, stop and treat it as a numerical contract change, not
+  a free optimization.
+
+If strict bit-exactness is mandatory and the grouped MMA path drifts, the
+follow-up is a route-major-identical expert-major SIMT kernel (or no-go). The
+prior SIMT share negative makes that lower-confidence.
+
+## Prototype changes
+
+Proposed patch (saved as `.temp/task73/grouped_first.patch`; **not applied**):
+`src/ops/moe/routed_swiglu/cuda/q4_q5/shapes/h2048_i512_e256_k8/dispatch.cpp`:
+
+- `NINFER_MOE_GROUPED_FIRST` (2..47) overrides the per-shape threshold, default
+  47. Its `allocation_boundaries` follow the override so workspace sizing prices
+  both sides of the transition (otherwise grouped scratch can be under-sized).
+- For grouped calls below 16 tokens, `plan.integer.shared.columns` is 32
+  instead of 0. `with_column_tile` already supports 32; 0 throws.
+- No kernel source changed. No default enabled. Only the q4_q5 H2048 shape is
+  touched (not the 35B q4_q6 or the Qwen4Exp widths).
+- The patch touches only this dispatch file; it has not been built here.
+
+CPU helpers (ignored scratch, not products):
+
+- `.temp/task73/verify_dedup_model.py`: parses the measured logs and prints the
+  tables above.
+- `.temp/task73/dedup_schedule_prototype.cpp`: scalar bitwise route-major vs
+  expert-major regroup check. Result: PASS, 104 routes, 94 active, 16 expert
+  groups; metadata bucketing ~1.8 µs per layer on this CPU. This validates the
+  grouping/reduction-order idea only, not a GPU implementation.
+
+## GPU/builder plan
+
+1. Builder builds the env-gated dispatch; no default changes.
+2. k12 C1 eager, no CUDA graph, `NINFER_EXPERT_LAYER_WINDOW=0` as in P2n/P2p:
+   control vs `NINFER_MOE_GROUPED_FIRST=13`. Use `NINFER_DFLASH_PHASE_TIMER`,
+   `NINFER_SPLIT_TIMING`, `NINFER_MOE_SPLIT_TIMING` to read verify ms, gate-up,
+   down and `[split] columns=32`. Record startup/free VRAM and WDDM.
+3. Exactness first: 24-id/PPL, k12 hash/acceptance, then k12 C1/C4 and k3/k6
+   (4/7 columns should not enter the grouped path because 4,7 < 13). C4's
+   26-column rounds will enter grouped; test them too.
+4. If control/hash equal and verify time drops, scope grouped-first to
+   speculative verify rather than leaving a global q4/q5 threshold env for all
+   short prefill/decode calls. That scoping is a separate change and needs its
+   own gates.
+5. If hash/acceptance differs, stop for numeric-contract decision. If speed is
+   neutral or worse, stop and move to the next portable item (tree/chain or
+   draft-only kernels); do not fund the larger q4lite-style kernel port on the
+   strength of load byte counts alone.
