@@ -1,5 +1,119 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-24 — final7 release: task112 controller/default wiring (DFlash2 pack-block graph + arena lease), full env audit, console copy
+
+Runtime code HEAD: **`dbfb77af4ecbcf58ebccb537956b1d5688de774d`** (task112 on top of final6 runtime `53377caee`; final6 remains on disk untouched **by task113/final7** at `R:\infer-a3b-release-20261224-final6`, manifest `47223c82…0249`; a separately running pre-existing final6 console wrote its own `console.log` there, which final7 excludes). Final7 exes rebuilt from the frozen task112 tree at 2026-12-24 20:30:26–41 +08:00 (31-step incremental build after task112's source build; log `.temp/release_final/build_final7.log`). Release folder: **`R:\infer-a3b-release-20261224-final7`**.
+
+| program | bytes | mtime +08 | SHA-256 |
+|---|---:|---|---|
+| `ninfer.exe` | 467,438,080 | 20:30:26 | `97e405ddc9bc075d3bcd0595f186706503f9505356aa035a7b7323d53503adf7` |
+| `ninfer-serve.exe` | 469,214,720 | 20:30:32 | `27146745e357830b214e37692a4744b14143b0f6f734e73572899e914bacd15c` |
+| `ninfer-perplexity.exe` | 465,540,096 | 20:30:36 | `062c7491c72db2c919dbb1e23023a5096099622501417bcc501789556f43ae97` |
+| `ninfer_bench.exe` | 466,795,520 | 20:30:41 | `51ed533e06227350e88cc946295ef340429689aba5dbf326657a7a37a64aa1dd` |
+
+### What changed since final6 — task112 env audit and controller defaults
+
+Task112 audited every direct `NINFER_*` read/default call site in `src/` (764 distinct names;
+machine inventory [task112-env-inventory.tsv](task112-env-inventory.tsv), triage/plan
+[task112-env-audit.md](task112-env-audit.md), both packaged). Classification: controller-recipe
+env 31, new default/controller policy 2, diagnostics/probes/timing 180, family/geometry knobs 65,
+experimental MTP/spec graph 8, QSA/no-go 60, numeric/experiment/geometry 413, proven policy
+default (Q5 tile24 narrow) 1, tuned/controller-wire candidate (MTP mode2) 1, tuned console env 3.
+Only evidence-backed defaults were promoted; experimental/numeric/QSA knobs stay opt-in/diagnostic.
+
+- **`NINFER_DFLASH2_PACK_GRAPH` is now ON by default for every normal DFlash2 run** (task112):
+  the draft-only pack-block CUDA graph is set by `normalize_engine_options` independent of the
+  opt-in recipe gate, recorded by controller recipe env defaults in all controller modes
+  (auto/performance/stable), and recorded by the tuned console DFlash2 recipe. Explicit
+  `NINFER_DFLASH2_PACK_GRAPH=0` remains the debug opt-out and is not overwritten by console
+  defaults. It is draft-only; DFlash2 target/spec decode stays eager (`engine.cuda_graph=false`).
+  Evidence: task101 k12 C1 exact hashes/acceptance with mean draft −15.6%, decode +3.1%,
+  wall −2.6%; task112 and final7 verified `[pack-graph] captured seq=0 rows=16` for k12
+  (C1/C4) and `rows=8` for k6 C1; default vs `=0` content hash and acceptance exact.
+- **`NINFER_UPLOAD_ARENA_LEASE` is now ON by default for all modes/backends** (task112; was
+  q4native-tuned precision/recipe only). Snapshot fallback is retained; explicit `=0` opt-out.
+  Task95 exact 12/12 and C4 mean 30.74→27.55 s remain the perf evidence; final7 DFlash2 k6
+  C1 with `NINFER_ARENA_LEASE_TRACE=1` logged 6 `[arena-lease]` lines (default active).
+- **Q5 draft-head tile24 narrow (columns 9..24) was already the unconditional default**
+  (`linear_topk.cpp`; `NINFER_LINEAR_TOPK_Q5_TILE` override only) — confirmed, no change.
+- **Not defaulted:** MTP mode2 (`NINFER_MTP_RESIDENT_EXPERTS=2`) remains tuned-console-only
+  (needs Q8_0 banks + 816 MiB geometry; task112 P1 candidate); MTP/spec 9-key graph stays
+  experimental env-only (tuned q4native `--spec mtp` recipe only); QSA own-KV/offload stays
+  default OFF; diagnostics/timing/probe and numeric GEMM/attention experiments stay debug-only.
+- Console tuned DFlash2 env now records `NINFER_DFLASH2_PACK_GRAPH=1` (explicit operator `0`
+  wins; tuned MTP does not get the DFlash2 env). Console README/log-note copy documents the new
+  defaults (and that arena lease is engine-default, not only tuned). DFlash2 pack graph stays
+  scoped to DFlash2 in the console; normal untuned DFlash2 gets it from the engine default.
+- Final6 features/gates (task111 vision fix, MTP graph/mode2 tuned recipe, DSV41 standalone
+  service + console sidecar) carry forward; see final6 section below. No DSV41 package changes.
+
+### Final7 gates on the task112 exes
+
+- **24-id/PPL exact again** (q4native/precision/e2; guard min_free14015.6 MiB, killed=false,
+  94.1 s): q4native `1441 0.161607 1.175399`; precision `1441 0.163670 1.177825`; e2
+  `1441 0.161579 1.175366`; 24-id lists unchanged (`.temp/release_final/
+  final7_variant_gates.out`).
+- **Vision+MTP regression PASS** for untuned 8192/C1 fp8, 4096/C1 fp8, 8192 nolease, tuned
+  262144/C4 rk4v4: all 5-request sequences exact — image1 `white` cache0 → text OK → same
+  image `white` **cache96** → red ` red` **cache0** → text-after OK (cached21); guard min_free
+  21093.0 / 21225.7 / 20938.5 / 15342.6 MiB, no kill. Tuned log: mode2
+  `NINFER_MTP_RESIDENT_EXPERTS=2`, `[spec-graph] ... EXPERIMENTAL`, reclaim shrink
+  14800.5→13776.0, upload allowed/promoted, graphs eager after static replan.
+- **DFlash2 pack-graph default matrix PASS** (task54 q4native 262k tuned scene, `--eager`
+  target graph, `NINFER_EXPERT_LAYER_WINDOW=0`; guard floor8000):
+  k12 C1 default hash `8fa33f12e1098a5e`, accepted 159/1127, capture rows16 vs `=0` same
+  hash/acceptance, no capture (wall 4.513 vs 4.415, single-run noise; decode 84.2 vs 84.1).
+  k12 C4 default all four content hashes identical to off (`8fa33f12…`, `1e84f30d…`,
+  `3ff39d7b…`, `d5d9da31…`) and same acceptance multiset (161/1097, 192/749, 159/1127,
+  171/993 in completion order), capture rows16 vs off none; wall_total 16.14 vs 16.24.
+  k6 C1 default hash `acf2262d4b574bc3`, accepted 74/258, rows8 vs off same hash/acceptance,
+  no capture (wall 2.679 vs 2.674). Single sample decode/wall deltas are noise and not claimed
+  as a speed win; default capture/exactness and task101/task112 evidence are.
+- **Unit/console:** `ninfer_controller_recipe_test` `controller recipe: ok`;
+  `ninfer_host_arena_lease_test` rc0 (`lease=ok claim_skip=ok probe_nonleasing=ok token_release=ok
+  legacy=ok`); `ninfer_arena_snapshot_test` rc0 (snapshots2 fallback/legacy ok);
+  `ninfer_expert_cache_ring_lease_test` rc0 (leases42 sync/async ok); `ninfer_mtp_resident_policy_test`
+  rc0 (off/1/2 modes); console loop/state/env tests ok (env includes DFlash2 pack=1, explicit 0
+  opt-out, mtp env no pack, untuned {}); sidecar 8 tests OK; inline scripts syntax 3; DSV41
+  service 80 tests OK (unchanged).
+- **Packaged final7 console / DSV41 sidecar smoke — PASS.** From the frozen release
+  `R:\infer-a3b-release-20261224-final7\console` (`--engine none`; task105 venv as interpreter),
+  `GET /api/dsv41/status.json` auto-detected release app `apps\strata-dsv41-service`, engine
+  `build-strata-dsv41\strata-dsv41.exe`, IQ1_S model, Engram and CUDA v13.5, and all safe
+  defaults were true (port 18441, 32768, parallel1, guard on, DSpark/vision off). Page HTTP200
+  had `d41Card` and safe 32K field. `POST /api/dsv41/start {"port":63091}` → HTTP200; health
+  200, service PID74224, engine PID63908 (port 63091); while running `/api/launch` returned
+  `{"ok":false,"error":"DSV41 sidecar is running; stop it before starting ninfer-serve"}`;
+  `POST /api/dsv41/stop` → HTTP200 `stopped:true`, `health_down:true` in 0.53 s; next status
+  running false. The immediate end-of-script process snapshot still showed engine PID63908
+  terminating; a fresh check after ~10 s showed no `strata-dsv41.exe` and no `ninfer`/`strata`
+  process. Outer guard killed=false, min_free 42456.9 MiB, elapsed16.3 s (summary
+  `.temp/release_final/final7_sidecar_smoke/summary_console_smoke.json`). Packaged
+  `--dsv41-disable`: status `enabled:false`, start HTTP503; invalid `app_dir` → HTTP400
+  `service directory is not a DSV41 app checkout: C:\__definitely_missing_dsv41_app__`; both
+  leave no process.
+- **Final7 package verification.** 73 files (4 programs, 13 runtime DLLs, `console/` 7 files,
+  `docs/` 14: release notes + canonical + updated final-audit + 9 DSV41 docs +
+  task112-env-audit + task112-env-inventory, `apps/strata-dsv41-service`, packages wheel,
+  build-strata-dsv41 engine, profile, LICENSE, manifest, SHA256SUMS); 72 checksummed entries
+  all verify. Wheel 77,141 B `fa5bd...3c1470`; engine 29,425,152 B `5ce387...ba22` unchanged.
+  Manifest SHA-256 **`67a18f6cc26ccf5df79ce8b3964dcaa9c38c852d4deebacef971879211735637`**.
+  Smoke-generated `console/dsv41-service.log` and app `__pycache__` were removed before final
+  checksum; no unlisted files remain. Final report:
+  `docs/maintainer/final-report-2026-12-24-final7.md`.
+
+### Limits / non-claims
+
+- DFlash2 pack-block graph default is exact and capture-confirmed but this release's single
+  wall/decode samples show noise (one C4 off sample faster); rely on task101/task112 multi-run
+  evidence, not a new speed claim. DFlash2 target graph remains eager; MTP graph stays
+  experimental/tuned-mtp-only; MTP mode2 stays tuned-only; QSA remains off.
+- Task111 vision validation remains scoped to the four listed configs; no exact full-1M vision,
+  no new DFlash2+vision run in final7. No new canonical benchmark is claimed for final7.
+- DSV41 task108/110 non-claims carry forward unchanged (unsigned, Task Scheduler not SCM,
+  dependencies not vendored, bounded quality/soak/long-context, exact full-1M chat not run,
+  DSpark no speed win, Anthropic/vision gaps). Final6 release directory is preserved untouched.
+
 ## 2026-12-24 — final6 release: task111 vision+MTP fix, MTP graph/arena-lease tuned recipe, DSV41 production service + standalone console sidecar
 
 Runtime/packaging code HEAD: **`53377caee51ffdebb7d67d01cbe712d856830d65`** (task111 vision fix on top of task110 `d3cf5b621` / task108 `2661a229d` / task95+98+102 tuned-env and task70–104 work; worktree clean). Final six rebuild after task111: 97-step incremental build from the frozen tree, exes linked 2026-12-24 18:19:14–18:19:29 +08:00 (log `.temp/release_final/build_final6_fixed.log`). Release folder: **`R:\infer-a3b-release-20261224-final6`**; final5 (`...-20261223-final5`) is kept untouched and intact.

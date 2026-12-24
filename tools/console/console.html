@@ -537,7 +537,7 @@ th.c,td.c{text-align:center}
   <div class="lrow"><label style="flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:12.5px"><input type="checkbox" id="lLmcache"> 接入 LMCache<span id="lLmcacheCost" style="color:#e0a030;font-size:11px"></span></label>
     <button id="lStart" class="primary">启动</button><button id="lStop">停止</button><span class="sub" id="lState">—</span></div>
   <pre id="lLog" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
-  <div class="note">日志提示：[vision] host-resident 是权重主机常驻；首图上传的 [vision-reclaim] … no shrink / shrink … upload allowed 是显存保护（非错误）；[graph] disabled: speculative decoding … 表示引擎走了 draft eager（未调优/其他模型/DFlash2）；只有旧 q4native 262k/C4 调优预设 + --spec mtp 会启用实验性 MTP graph（日志 [spec-graph] … EXPERIMENTAL）——控制台从不自动加 --no-cuda-graph。task65 vision-span 复用已默认重新启用（NINFER_VISION_PREFIX_REUSE=0 可回退旧拒绝），见实例页。</div>
+  <div class="note">日志提示：[vision] host-resident 是权重主机常驻；首图上传的 [vision-reclaim] … no shrink / shrink … upload allowed 是显存保护（非错误）；[graph] disabled: speculative decoding … 表示 target/spec graph 仍走 eager（DFlash2 target 仍 eager）；DFlash2 专用 draft-only pack-block graph 自 task112 起默认开启（日志 [pack-graph] captured seq=… rows=16/8；NINFER_DFLASH2_PACK_GRAPH=0 仅调试 opt-out）；只有旧 q4native 262k/C4 调优预设 + --spec mtp 会启用实验性 MTP graph（日志 [spec-graph] … EXPERIMENTAL）——控制台从不自动加 --no-cuda-graph。task65 vision-span 复用已默认重新启用（NINFER_VISION_PREFIX_REUSE=0 可回退旧拒绝），见实例页。</div>
 </div>
 <style>
   #d41Card{grid-column:1/-1}

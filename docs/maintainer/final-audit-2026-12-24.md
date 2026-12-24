@@ -1,5 +1,12 @@
 # 2026-12-24 最终审计报告：MTP / DFlash2 / Strata DSV41 与性能收尾
 
+> **任务112更新（20:30）：** `NINFER_DFLASH2_PACK_GRAPH` 已接入 engine 正常 DFlash2 默认（所有
+> controller 模式，显式 `=0` 仅调试 override），`NINFER_UPLOAD_ARENA_LEASE` 已设为所有模式默认；
+> 详见 [task112-env-audit.md](task112-env-audit.md) 与 inventory。本文下方关于 pack-block graph
+> “default OFF / env-gated only”、arena lease 仅 tuned/仅 precision 的叙述是任务112之前的历史记录，
+> 由该更新和 final7 release notes 覆盖。MTP mode2 仍 tuned-only；MTP graph 仍 experimental；
+> QSA 保持 off。
+
 ## 0. 审计结论（先看这段）
 
 **本轮高收益、低风险工作已经完成，不建议在当前证据下继续投入默认路径的 MTP/DFlash2 内核大改。**
