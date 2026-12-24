@@ -179,6 +179,11 @@ reports. A valid write can leave the state unchanged when that artifact has no a
   for k6); `NINFER_DFLASH2_PACK_GRAPH=0` is the debug opt-out. The tuned console DFlash2 recipe
   records `=1` explicitly and an explicit operator `=0` still wins. After a vision pool replan
   graphs stay eager until restart.
+  The state area also reads `speculative.backend` and labels the two scopes explicitly
+  (task122): a DFlash2 `engine.cuda_graph=false` is **whole-step target/spec eager** while the
+  separate pack-block draft graph stays default-on; for MTP the spec verify+accept graph is
+  marked experimental and points at the old tuned preset + `NINFER_SPEC_GRAPH=1`. A bare
+  `off` no longer implies there is no CUDA graph in the process.
 * **Vision weights are host-resident by default** and are promoted to device on the first image
   request (singleflight, no promotion for text-only requests). The startup log shows
   `[vision] host-resident weights: ... device upload deferred to first image request`; the first

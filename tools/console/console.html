@@ -48,6 +48,7 @@
   .row:last-child{border-bottom:none}
   .row b{font-family:var(--mono);font-weight:600;text-align:right;color:#cfe3ff}
   #ctrlStateCard .row b{font-size:11px;max-width:68%;overflow-wrap:anywhere;white-space:normal}
+  #p-graph,#d-graph{max-width:76%;overflow-wrap:anywhere;white-space:normal}
   #ctrlStateCard code{font-family:var(--mono);font-size:11px}
   .bar{height:6px;border-radius:4px;background:#1e2632;overflow:hidden;margin-top:6px;display:flex}
   .bar > i{height:100%;display:block}
@@ -1059,6 +1060,46 @@ function lastCompletedText(events){
 function engineCudaGraphFromInfo(){
   const c = (ENGINE.info && ENGINE.info.configuration) || {};
   return (typeof c['engine.cuda_graph'] === 'boolean') ? c['engine.cuda_graph'] : null;
+}
+function engineSpecBackendFromInfo(){
+  const c = (ENGINE.info && ENGINE.info.configuration) || {};
+  const backend = c['speculative.backend'];
+  return (typeof backend === 'string' && backend.trim()) ? backend.trim().toLowerCase() : null;
+}
+/* engine.cuda_graph is the whole-step/target graph. DFlash2 normally runs that eagerly but has a
+   separate draft-only pack-block CUDA graph that is on by default (task112). MTP's spec verify+accept
+   graph is experimental and opt-in. Say which graph the boolean describes instead of showing a bare
+   "off" that reads as "no CUDA graph anywhere". */
+function engineGraphDisplayFromInfo(){
+  const graphCfg = engineCudaGraphFromInfo();
+  const backend = engineSpecBackendFromInfo();
+  if (graphCfg == null) return { state: '未发布', detail: 'engine.cuda_graph 未发布' };
+  const base = 'engine.cuda_graph=' + (graphCfg ? 'on' : 'off');
+  if (backend === 'dflash2') {
+    return {
+      state: graphCfg
+        ? '开（整步）· DFlash2 pack 图默认开'
+        : '关（仅整步 eager）· DFlash2 pack 图默认开',
+      detail: base + ' · ' + (graphCfg
+        ? '整步 target graph 已开'
+        : '整步 target/spec graph eager') +
+        '；DFlash2 pack-block 草稿图默认开（NINFER_DFLASH2_PACK_GRAPH=1；=0 仅调试关闭）',
+    };
+  }
+  if (backend === 'mtp') {
+    return {
+      state: graphCfg
+        ? '开（整步 · MTP spec 图实验性）'
+        : '关（整步 eager · MTP spec 图实验性）',
+      detail: base + (graphCfg
+        ? ' · MTP verify+accept graph 实验性开启'
+        : ' · MTP target/spec graph eager；实验性 spec 图需旧调优预设 + --spec mtp + NINFER_SPEC_GRAPH=1'),
+    };
+  }
+  return {
+    state: graphCfg ? '开（engine.cuda_graph）' : '关（engine.cuda_graph）',
+    detail: base + (backend ? ' · backend=' + backend : ''),
+  };
 }
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
@@ -2145,14 +2186,14 @@ function renderInstanceLive(){
   $('p-conc').textContent = 'C=' + fmtInt(m.max_concurrency) + '（/monitor/info 启动配置）';
   $('p-freeze').textContent = freezeText(ctl);
   $('p-pf').innerHTML = NOT_PUBLISHED;
-  const graphCfg = engineCudaGraphFromInfo();
-  $('p-graph').textContent = graphCfg == null ? '未发布' : (graphCfg ? '开' : '关') + '（engine.cuda_graph）';
+  const graphDisplay = engineGraphDisplayFromInfo();
+  $('p-graph').textContent = graphDisplay.state;
   $('p-sc').innerHTML = NOT_PUBLISHED;
 
   $('d-conc').textContent = '判据只在 [ctl] 日志（引擎未发布）';
   $('d-freeze').textContent = ctl ? freezeText(ctl) : '引擎未发布';
   $('d-pf').textContent = '判据只在 [ctl] 日志（引擎未发布）';
-  $('d-graph').textContent = graphCfg == null ? '未发布' : ('engine.cuda_graph=' + (graphCfg ? 'on' : 'off'));
+  $('d-graph').textContent = graphDisplay.detail;
   $('d-feed').innerHTML = feedHtml(4);
 
   $('wband').innerHTML = '';

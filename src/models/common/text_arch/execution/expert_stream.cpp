@@ -1594,11 +1594,50 @@ void ExpertStream::note_slot_space(std::uint32_t bank, ops::RouteTableKind kind,
     }
 }
 
+namespace {
+// [pf-mirror] is a diagnostic summary of the device slot mirrors. It used to read the two device
+// miss counters back and print once every 8 gh1_report() calls, on every run. The slot-mirror
+// synchronization below is part of the data path and must stay unconditional; only the read-back
+// and summary are opt-in, with both a call-count stride and a wall-clock rate limit so a long run
+// cannot flood the log.
+struct PfMirrorLogPolicy {
+    bool enabled = false;
+    std::uint64_t every = 64;
+    std::chrono::milliseconds min_interval{1000};
+};
+
+PfMirrorLogPolicy pf_mirror_log_policy() noexcept {
+    PfMirrorLogPolicy out;
+    const char* enabled = std::getenv("NINFER_PF_MIRROR_LOG");
+    out.enabled = enabled != nullptr && *enabled != '\0' && std::strcmp(enabled, "0") != 0;
+    if (!out.enabled) return out;
+    const auto read_u64 = [](const char* name, std::uint64_t fallback) {
+        const char* value = std::getenv(name);
+        if (value == nullptr || *value == '\0') return fallback;
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(value, &end, 10);
+        return end != value ? static_cast<std::uint64_t>(parsed) : fallback;
+    };
+    out.every = std::max<std::uint64_t>(1, read_u64("NINFER_PF_MIRROR_LOG_EVERY", 64));
+    out.min_interval = std::chrono::milliseconds(
+        static_cast<std::int64_t>(read_u64("NINFER_PF_MIRROR_LOG_MIN_MS", 1000)));
+    return out;
+}
+} // namespace
+
 void ExpertStream::gh1_report(cudaStream_t stream) {
     sync_slot_mirror(stream);
     {
+        static const PfMirrorLogPolicy policy = pf_mirror_log_policy();
         static std::uint64_t reported = 0;
-        if (++reported % 8 == 0) {
+        static std::chrono::steady_clock::time_point last_log{};
+        const auto now = std::chrono::steady_clock::now();
+        const bool count_due = policy.enabled && (++reported % policy.every == 0);
+        const bool time_due = policy.min_interval.count() == 0 ||
+                              last_log.time_since_epoch().count() == 0 ||
+                              now - last_log >= policy.min_interval;
+        if (count_due && time_due) {
+            last_log = now;
             // The id->slot misses are counted where they happen (an atomic add in the kernel), so the
             // only read-back is here, once per print. Nothing else touches this counter.
             std::uint32_t lookup_misses = 0;

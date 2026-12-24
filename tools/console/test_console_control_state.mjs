@@ -121,8 +121,9 @@ const hsButtons = [{ disabled: false }, { disabled: false }, { disabled: false }
 globalThis.document.querySelectorAll = sel => (sel === '[data-hs-btn]' ? hsButtons : []);
 
 const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile,
-  rateBasisText, lastCompletedText, engineCudaGraphFromInfo } =
-  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile, rateBasisText, lastCompletedText, engineCudaGraphFromInfo };')();
+  rateBasisText, lastCompletedText, engineCudaGraphFromInfo, engineSpecBackendFromInfo,
+  engineGraphDisplayFromInfo } =
+  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile, rateBasisText, lastCompletedText, engineCudaGraphFromInfo, engineSpecBackendFromInfo, engineGraphDisplayFromInfo };')();
 
 await refreshLoopState();
 assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
@@ -279,5 +280,46 @@ globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': true } };
 assert.equal(engineCudaGraphFromInfo(), true);
 globalThis.ENGINE.info = { configuration: {} };
 assert.equal(engineCudaGraphFromInfo(), null);
+
+// engine.cuda_graph is only the whole-step/target graph. The display must not read a bare "off"
+// as "no CUDA graph anywhere": DFlash2 has a default-on pack-block draft graph, MTP's spec graph
+// is experimental. Drive all three cases through the pure helper.
+globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': false, 'speculative.backend': 'dflash2' } };
+assert.equal(engineSpecBackendFromInfo(), 'dflash2');
+let graphDisplay = engineGraphDisplayFromInfo();
+assert.equal(graphDisplay.state, '关（仅整步 eager）· DFlash2 pack 图默认开');
+assert.match(graphDisplay.detail, /engine\.cuda_graph=off/);
+assert.match(graphDisplay.detail, /DFlash2 pack-block 草稿图默认开/);
+assert.match(graphDisplay.detail, /NINFER_DFLASH2_PACK_GRAPH=1/);
+assert.match(graphDisplay.detail, /仅调试关闭/);
+
+globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': false, 'speculative.backend': 'mtp' } };
+graphDisplay = engineGraphDisplayFromInfo();
+assert.equal(graphDisplay.state, '关（整步 eager · MTP spec 图实验性）');
+assert.match(graphDisplay.detail, /engine\.cuda_graph=off/);
+assert.match(graphDisplay.detail, /MTP target\/spec graph eager/);
+assert.match(graphDisplay.detail, /NINFER_SPEC_GRAPH=1/);
+assert.match(graphDisplay.detail, /实验性/);
+
+globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': true, 'speculative.backend': 'mtp' } };
+graphDisplay = engineGraphDisplayFromInfo();
+assert.match(graphDisplay.state, /MTP spec 图实验性/);
+assert.match(graphDisplay.detail, /engine\.cuda_graph=on/);
+assert.match(graphDisplay.detail, /实验性开启/);
+
+globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': false, 'speculative.backend': 'none' } };
+graphDisplay = engineGraphDisplayFromInfo();
+assert.equal(graphDisplay.state, '关（engine.cuda_graph）');
+assert.match(graphDisplay.detail, /backend=none/);
+
+globalThis.ENGINE.info = { configuration: { 'engine.cuda_graph': false } };
+graphDisplay = engineGraphDisplayFromInfo();
+assert.equal(graphDisplay.state, '关（engine.cuda_graph）');
+assert.equal(graphDisplay.detail, 'engine.cuda_graph=off');
+
+// The live renderer must use the explanatory display for both graph cells, not the bare boolean.
+assert.match(html, /engineGraphDisplayFromInfo\(\)/);
+assert.match(html, /\$\('p-graph'\)\.textContent = graphDisplay\.state/);
+assert.match(html, /\$\('d-graph'\)\.textContent = graphDisplay\.detail/);
 
 console.log('console recipe/hot_set state: ok');
