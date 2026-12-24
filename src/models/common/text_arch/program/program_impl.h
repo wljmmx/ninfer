@@ -602,6 +602,10 @@ public:
     // were released to free Device memory; decode takes the eager path for the rest of the
     // process. Set only under the idle contract, so no graph is destroyed under a live launch.
     bool decode_graphs_released = false;
+    // A vision pool shrink replans the static host-seat table while decode graphs are released.
+    // Recapturing whole-step families against that replanned partition has been observed to fault
+    // during capture; keep the released graphs eager for the rest of this process.
+    bool graph_recapture_disabled = false;
     const bool causal_scoring;
     const std::size_t kv_payload_bytes;
     // port (sm_89): the residency split this Program was built with. `kv_resident_page_groups` is the

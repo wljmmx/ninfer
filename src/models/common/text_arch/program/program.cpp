@@ -514,8 +514,17 @@ bool Program::decode_graphs_released() const noexcept {
     return impl_ && impl_->decode_graphs_released;
 }
 
+void Program::disable_decode_graph_recapture() noexcept {
+    if (impl_) impl_->graph_recapture_disabled = true;
+}
+
+bool Program::decode_graph_recapture_disabled() const noexcept {
+    return impl_ && impl_->graph_recapture_disabled;
+}
+
 bool Program::recapture_decode_graphs_for_memory() noexcept {
     if (!impl_ || !impl_->use_cuda_graph) return false;
+    if (impl_->graph_recapture_disabled) return false;
     if (!impl_->decode_graphs_released && !impl_->ordinary_graphs.profiles.empty()) {
         return true; // already captured for the current plan
     }

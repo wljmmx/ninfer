@@ -2748,6 +2748,14 @@ public:
 
     void apply_pending_vision_recapture() {
         if (!vision_recapture_pending_.load(std::memory_order_acquire)) { return; }
+        if (instance_.program && instance_.program->decode_graph_recapture_disabled()) {
+            vision_recapture_pending_.store(false, std::memory_order_release);
+            std::fprintf(stderr,
+                         "[vision-reclaim] deferred graph recapture skipped: static host seats "
+                         "were replanned for the smaller pool; decode stays eager until restart\n");
+            std::fflush(stderr);
+            return;
+        }
         try {
             // Re-enter the normal idle pool-resize contract with the current target: this
             // repivots and recaptures under execution+queue locks after proving outstanding==0.

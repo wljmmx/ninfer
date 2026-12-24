@@ -807,6 +807,10 @@ public:
     // offset plan. Returns true when graphs are installed again. On failure decode stays eager
     // (one-way fallback logged) until restart.
     [[nodiscard]] bool recapture_decode_graphs_for_memory() noexcept;
+    // A vision-triggered static-seat replan cannot safely recapture the whole-step families:
+    // keep decode eager for the rest of this process. Idempotent and one-way.
+    void disable_decode_graph_recapture() noexcept;
+    [[nodiscard]] bool decode_graph_recapture_disabled() const noexcept;
     // The expert pool just moved (WDDM idle shrink): rebuild/materialise the static seat and
     // host-leg tables for the new pool even when this variant has no whole-step graphs (precision
     // GGML host-leg). Safe no-op when static placement is off.

@@ -30,6 +30,7 @@
 #include "models/registry.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2920,6 +2921,10 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
             std::fflush(stderr);
             return 0;
         }
+        // The replanned static host-seat table cannot be recaptured safely: recapture has faulted
+        // (cudaErrorIllegalAddress) in this path even after the eager requests succeeded. Keep
+        // decode eager for this process; the released graphs are already the documented fallback.
+        program->disable_decode_graph_recapture();
         expert_pool_pinned = false;
     }
     const auto after = expert_cache->resize(target_bytes);
@@ -2956,13 +2961,13 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
     if (program) {
         program->repivot_experts_for_pool_resize();
     }
-    // Recapture is intentionally deferred: this runs inside the request-binding path where other
-    // lanes can still be active, and prepare_graphs() resets PLE/KV/state tables that assume no
-    // request exists. The released graphs stay eager until EngineCore's real idle scheduling point.
+    // Recapture is disabled: this runs inside the request-binding path where other lanes can still
+    // be active, and after the static-seat replan recapturing the families has faulted even once
+    // the eager requests succeeded. The released graphs stay eager for this process.
     expert_pool_pinned = false;
     std::fprintf(stderr,
                  "[vision-reclaim] expert pool %.1f -> %.1f MiB, static_host_seats=%s, "
-                 "graphs=eager (recapture deferred to idle), target=%.1f MiB\n",
+                 "graphs=eager (recapture disabled after static replan), target=%.1f MiB\n",
                  static_cast<double>(before) / 1048576.0,
                  static_cast<double>(after) / 1048576.0,
                  replanned ? "replanned" : "dynamic-fallback",
@@ -6168,6 +6173,71 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         }
     }
     instance->kv_capacity_resolution.free_after_startup_bytes = current_free_device_bytes(options.wddm_evictable_budget);
+    if (options.enable_vision && options.expert_cache_bytes == 0 && !options.expert_host_copy) {
+        // A fully resident plan has no expert pool left to shrink later. The new host-mapped token
+        // embedding saves enough Device memory that a KV plan which used to fail now starts with a
+        // post-startup free count below the hard floor for the deferred vision upload (need +
+        // max(min_free, WDDM low)). Give up this plan here, before the engine is published, and
+        // let construct_model's existing routed-experts-to-host fallback retry with real room.
+        std::uint64_t vision_bytes = 0;
+        std::vector<const void*> seen;
+        for (const auto& weight : instance->model->weight_data()) {
+            if (weight.name.rfind("vision/", 0) != 0) { continue; }
+            for (const auto& part : weight.view.parts) {
+                if (part.parent == nullptr || part.parent->device.type() != DeviceType::CPU) {
+                    continue;
+                }
+                const void* parent = static_cast<const void*>(part.parent);
+                bool known = false;
+                for (const auto* previous : seen) {
+                    if (previous == parent) { known = true; break; }
+                }
+                if (known) { continue; }
+                seen.push_back(parent);
+                vision_bytes += part.parent->geometry.bytes;
+            }
+        }
+        if (vision_bytes != 0) {
+            const auto env_positive = [](const char* name, double fallback) {
+                const char* value = std::getenv(name);
+                if (value == nullptr || *value == '\0') return fallback;
+                char* end = nullptr;
+                const double parsed = std::strtod(value, &end);
+                return end != value && parsed > 0.0 ? parsed : fallback;
+            };
+            const double min_free_mib = env_positive("NINFER_MIN_FREE_AFTER_MIB", 600.0);
+            bool wddm_governor_active = ninfer::controller_wddm_governor_enabled();
+            if (wddm_governor_active && ninfer::controller_recipe_enabled() &&
+                !ninfer::controller_recipe_startup().applied) {
+                wddm_governor_active = false;
+            }
+            const double wddm_low_mib =
+                wddm_governor_active
+                    ? env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 700.0)
+                    : env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 0.0);
+            const double floor_mib = std::max(min_free_mib, wddm_low_mib);
+            const std::uint64_t required_bytes =
+                vision_bytes + static_cast<std::uint64_t>(std::ceil(floor_mib * 1048576.0));
+            std::size_t free_bytes = 0, total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                throw std::runtime_error(
+                    "[vision-preflight] cudaMemGetInfo failed; refusing resident vision plan");
+            }
+            if (free_bytes < required_bytes) {
+                std::fprintf(stderr,
+                             "[vision-preflight] free=%.1f MiB need=%.1f + floor=%.1f MiB "
+                             "(required %.1f) for a resident plan with no shrinkable expert pool; "
+                             "falling back to routed experts on host\n",
+                             static_cast<double>(free_bytes) / 1048576.0,
+                             static_cast<double>(vision_bytes) / 1048576.0, floor_mib,
+                             static_cast<double>(required_bytes) / 1048576.0);
+                std::fflush(stderr);
+                throw std::invalid_argument(
+                    "vision upload headroom requires more free Device memory than the resident "
+                    "plan leaves after startup");
+            }
+        }
+    }
     // port (sm_89): the two KV tiers, itemised in the same ledger the expert tiers use. Device holds
     // the resident page groups; the Host tier holds the payload of every logical page that is not
     // resident. Reported only for a tiered plan - a fully resident engine has one tier and the old
@@ -6247,6 +6317,12 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     return what != nullptr && std::strstr(what, "Engine runtime reservation requires") != nullptr;
 }
 
+[[nodiscard]] bool vision_headroom_shortage(const std::invalid_argument& error) noexcept {
+    const char* what = error.what();
+    return what != nullptr &&
+           std::strstr(what, "vision upload headroom requires more free Device memory") != nullptr;
+}
+
 // port (sm_89): an artifact that gives every expert its own object cannot be loaded as resident
 // weights - a bank-wide row region runs past a parent that holds one expert. The loader says so,
 // and the same artifact runs fine as a streamed tier, so treat it as a request to stream instead of
@@ -6280,7 +6356,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
             return constructed;
         }
         if (options.expert_cache_bytes != 0 || options.expert_host_copy ||
-            !kv_capacity_shortage(error) || std::getenv("NINFER_NO_EXPERT_FALLBACK") != nullptr) {
+            (!kv_capacity_shortage(error) && !vision_headroom_shortage(error)) ||
+            std::getenv("NINFER_NO_EXPERT_FALLBACK") != nullptr) {
             throw;
         }
         // The routed experts can live in host RAM or be read from the artifact on demand. RAM is

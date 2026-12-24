@@ -3350,6 +3350,7 @@ std::vector<std::uint64_t> bank_generation;
                 entries[first[b] + e].queued = false;
             }
         }
+        prune_required_to_live_slots();
         // A moved layout cannot preserve the old prediction/ring slot ids. WDDM shrink is idle,
         // so drop the prediction region and let dynamic admission use the whole live run.
         prefetch_per_bank = 0;
@@ -3389,6 +3390,19 @@ std::vector<std::uint64_t> bank_generation;
     // Hands device memory back to (or takes it from) the driver. Slots above the new count are
     // dropped, so their experts stream again; the caller must be at a layer boundary because an
     // unmapped slot that a kernel still reads is a use-after-free.
+    // A resize is idle-only and may drop slots an old layer's `required` list still names.
+    // `wait_for_progress` can never publish a key with no slot, so prune those names before the
+    // next drain. Live keys keep their upload state.
+    void prune_required_to_live_slots() {
+        std::erase_if(required, [&](const ExpertCacheKey& key) {
+            if (key.bank >= slot_of.size() || key.expert >= slot_of[key.bank].size()) {
+                return true;
+            }
+            const auto slot = slot_of[key.bank][key.expert];
+            return slot == kAbsentSlot || slot >= slots_live;
+        });
+    }
+
     std::uint64_t resize(std::uint64_t target_bytes) {
         if (!pool) { return 0; }
         if (per_bank_layout && target_bytes < live_bytes()) {
@@ -3414,6 +3428,7 @@ std::vector<std::uint64_t> bank_generation;
                 (wanted * slot_bytes + kSegmentBytes - 1) / kSegmentBytes * kSegmentBytes);
         }
         if (wanted == slots_live) { return live_bytes(); }
+        const bool shrank = wanted < slots_live;
         DeviceScope scope(Device::cuda(ordinal));
         const auto settled = cudaDeviceSynchronize();
         if (settled != cudaSuccess) {
@@ -3465,6 +3480,7 @@ std::vector<std::uint64_t> bank_generation;
             pool->acquire(keep - pool->mapped());
         }
         slots_live = wanted;
+        prune_required_to_live_slots();
         if (per_bank_layout) {
             std::fill(bank_slot_live.begin(), bank_slot_live.end(), 0);
             for (std::uint64_t slot = 0; slot < wanted; ++slot) {
@@ -3474,6 +3490,53 @@ std::vector<std::uint64_t> bank_generation;
             for (std::size_t b = 0; b < banks.size(); ++b) {
                 if (banks[b].resident) { continue; }
                 slot_cap = std::max<std::uint64_t>(slot_cap, bank_slot_live[b]);
+            }
+        } else {
+            // Shared-slot pools have one `slot_cap` hint for every bank; after a shrink the old
+            // per-bank cap can exceed the new fair share (e.g. 19680 -> 19050 slots over 120
+            // banks). Static-seat replanning reads resident_capacity(bank), so a stale 164
+            // instead of 158 asks the pool for 630 experts that do not exist and the pivot
+            // evicts an earlier bank. Recompute the constructor's cap from the live pool.
+            std::size_t active_banks = 0;
+            for (const auto& bank : banks) {
+                if (!bank.resident) { ++active_banks; }
+            }
+            if (active_banks != 0) {
+                slot_cap = std::min<std::uint64_t>(slot_cap, slots_live / active_banks);
+            }
+            // A shared-slot shrink leaves the old resident mappings below the new edge. They
+            // occupy the one global free list while a static-seat replan asks every bank to
+            // re-install its (new) pool set in order; early banks can then take slots the late
+            // banks still own and the final pivot loses an expert. At this idle boundary drop every
+            // mapping and rebuild the free list over the new live range, exactly as the per-bank
+            // uniform path does. Ring and prediction regions own slots outside the bank sets, so
+            // leave the old partial-shrink behaviour in place when either is armed.
+            bool ring_free = true;
+            for (const auto& owned : ring_slots) {
+                if (!owned.empty()) { ring_free = false; break; }
+            }
+            if (shrank && ring_free && prefetch_per_bank == 0) {
+                for (std::uint32_t b = 0; b < banks.size(); ++b) {
+                    if (banks[b].resident) { continue; }
+                    slot_of[b].assign(banks[b].count, kAbsentSlot);
+                    resident_count[b] = 0;
+                    for (std::uint32_t e = 0; e < banks[b].count; ++e) {
+                        entries[first[b] + e].ready = false;
+                        entries[first[b] + e].queued = false;
+                    }
+                }
+                free_slots.clear();
+                free_slots.reserve(static_cast<std::size_t>(slots_live));
+                for (std::uint64_t slot = slots_live; slot > 0; --slot) {
+                    free_slots.push_back(static_cast<std::uint32_t>(slot - 1));
+                }
+                std::fill(slot_role.begin(), slot_role.end(), kRoleNone);
+                prefetch_slots.clear();
+                prefetch_owner.clear();
+                prefetch_cursor.clear();
+                static_set.assign(banks.size(), {});
+                static_ready.assign(banks.size(), 0);
+                required.clear();
             }
         }
         if (slot_role.size() < wanted) { slot_role.resize(wanted, kRoleNone); }
