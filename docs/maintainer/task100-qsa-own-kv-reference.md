@@ -19,24 +19,41 @@ Qwen4 contract:
 - a speculative window accepts only an initial prefix; rejected rows are removed before the
   next selection, so a previously unfinished group can become complete later.
 
+`prepared_indexer_group_scores(q_heads, group_keys)` covers the last score stage: four query
+indexer heads sharing one key per group, `sum_h relu(dot(q_h, k_group))`. It is checked on a
+hand-computed vector. The helper expects the q/k values after QSA prepare (normalization/RoPE);
+it does not reproduce projection, 4-token pooling, RMSNorm gamma or RoPE yet.
+
 Run the self-test:
 
 ```
 python tools/qsa_reference/qsa_own_kv_reference.py
 ```
 
-Result: `qsa own-KV reference: width, boundary, tail, topk and rollback checks passed`.
+Result: `qsa own-KV reference: width, boundary, tail, topk, score-stage and rollback checks passed`.
 The checks include every `n_kv` from 0 through 2051 selecting all tokens (dense equivalence),
 the exact 2052 boundary dropping the lowest complete group, the 2054 case keeping an unfinished
 tail while dropping a complete group, top-512 selection at 262144/262147, and a two-step
-speculative window rollback crossing the group boundary.
+speculative window rollback crossing the group boundary. The score-stage helper has its own
+hand-computed four-head ReLU-sum vector test.
+
+### CUDA selection-test attempt (this pass)
+
+Building the existing `ninfer_qsa_indexer_test` for a GPU selection check hit a pre-existing
+test-link issue: `ninfer_core.lib(decode_graph.cpp.obj)` references `ninfer_layer_gpu_report`,
+which is only defined in the model runtime's `text.cpp`, while the QSA op test links only
+`ninfer_ops` (+ its core dependencies). Link failed with LNK2019 before any GPU run. This is not
+a QSA-selection failure and was not patched here. Before the next token, either link the test
+with the runtime library that owns that symbol or give the test a local no-op definition; then
+run the existing indexer test (it already has exact Top512 histories at 2047–2053 and 262144)
+or add the MTP-specific boundary/tail vector test against this reference.
 
 ## What is intentionally not claimed
 
-- The reference starts at **precomputed complete-group scores**. It does not reproduce the
-  indexer score producer (projection, norm gammas, RoPE, 4-token mean, ReLU sum), cache layout,
-  quantization, or GQA attention/gate output. Those need a separate numeric oracle before any
-  GPU kernel comparison.
+- Selection starts at **precomputed complete-group scores**; the score-stage helper starts at
+  prepared q/k. Neither reproduces the full indexer producer (projection, 4-token mean, RMSNorm
+  gamma, RoPE), cache layout, quantization, or GQA attention/gate output. Those need a separate
+  numeric oracle before any GPU kernel comparison.
 - Equal-score tie order in the Python sort (lower group id first) is a deterministic reference
   convention, not a claim about CUDA radix top-k ties. Kernel test vectors should use unique
   scores or fixed explicit ties measured against the target indexer.

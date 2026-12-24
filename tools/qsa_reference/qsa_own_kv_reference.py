@@ -12,7 +12,10 @@ It captures the selection layer that separates q4lite/HF Qwen4 QSA from dense at
     the next selection, so a formerly-tail group can become complete later.
 
 The score producer (indexer q/k norm, RoPE, 4-token mean, relu-sum) is deliberately outside
-this first reference. Its numeric contract must be checked separately against an upstream oracle.
+the first selection reference. `prepared_indexer_group_scores` covers only the final score stage:
+the sum over the four query indexer heads of relu(q_h . k_group), assuming q/k are already
+normalized/rotated by the existing QSA prepare stage. Projection, 4-token mean, RMSNorm gamma
+and RoPE must still be checked against an upstream oracle.
 The synthetic tie rule here (higher score, then lower group id) is a reference convention, not
 a claim about any CUDA radix tie order; test vectors for kernel comparisons should use unique
 scores.
@@ -86,6 +89,29 @@ def select_own_kv(n_kv: int, complete_group_scores: Sequence[float],
     if len(selection.selected_tokens()) != width:
         raise AssertionError("selection token count differs from width")
     return selection
+
+
+def prepared_indexer_group_scores(query_heads: Sequence[Sequence[float]],
+                                  group_keys: Sequence[Sequence[float]]) -> tuple[float, ...]:
+    """Score complete groups from prepared indexer q/k vectors.
+
+    q is [4 heads][head_dim]; every complete group has one shared key (indexer_kv_heads=1) and
+    contributes sum_heads relu(dot(q_head, key_group)). "Prepared" means the q/k values have
+    already passed the QSA prepare stage (norm + RoPE); this function is the score aggregation
+    reference only, not the projection/normalization producer.
+    """
+    if len(query_heads) != 4:
+        raise ValueError("Qwen4 indexer q must have four heads")
+    dim = len(query_heads[0])
+    if dim == 0 or any(len(q) != dim for q in query_heads):
+        raise ValueError("indexer query heads have inconsistent dimensions")
+    scores = []
+    for key in group_keys:
+        if len(key) != dim:
+            raise ValueError("indexer key dimension differs from the query")
+        scores.append(math.fsum(max(0.0, math.fsum(
+            query[d] * key[d] for d in range(dim))) for query in query_heads))
+    return tuple(scores)
 
 
 class OwnKvCursor:
@@ -163,6 +189,14 @@ def _self_test() -> None:
     _check(sel.width == 2051 and sel.tail_tokens == (262144, 262145, 262146),
            "262147 tail")
 
+    # Qwen4 indexer score stage: four query heads share one key per complete group.
+    q_heads = ((1.0, 2.0), (-1.0, 1.0), (2.0, 0.0), (0.0, -1.0))
+    group_keys = ((3.0, 4.0), (-2.0, 1.0), (1.0, -5.0), (0.0, 0.0))
+    scores = prepared_indexer_group_scores(q_heads, group_keys)
+    _check(scores == (18.0, 3.0, 7.0, 0.0), "four-head relu score aggregation")
+    sel = select_own_kv(16, scores)
+    _check(sel.kept_groups == (0, 1, 2, 3), "scores select all four complete groups")
+
     # Window rollback: after 4 speculative rows only keep=2 remains visible. The next window
     # starts at group 512/513 boundary, then rejects its suffix again.
     cursor = OwnKvCursor(2048)
@@ -187,4 +221,4 @@ def _self_test() -> None:
 
 if __name__ == "__main__":
     _self_test()
-    print("qsa own-KV reference: width, boundary, tail, topk and rollback checks passed")
+    print("qsa own-KV reference: width, boundary, tail, topk, score-stage and rollback checks passed")
