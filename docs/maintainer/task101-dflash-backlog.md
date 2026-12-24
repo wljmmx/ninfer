@@ -1,8 +1,9 @@
 # task-101 — DFlash/DFlash2 Strata backlog after task-73
 
-Status: **first candidate implemented and GPU-tested, env-gated only** (default
-off, no release/R change). The source edit is in `src/ops/dflash2/pack_drafter.cu`;
-CPU audit/backlog below was prepared before the GPU slot.
+Status: **block-graph win kept env-gated; subphase profiling done; split
+attention rejected**. Default/R unchanged. Source edits are in
+`src/ops/dflash2/pack_drafter.cu` and the env-gated timing probe in
+`src/models/common/text_arch/execution/draft.cpp`.
 
 ## GPU result (2026-12-24) — pack-block graph PASSES, env-gated only
 
@@ -33,6 +34,55 @@ The measured win is draft-only and below the 4.6% phase ceiling; it does not
 change the target verify path. The env-gated patch is kept applied for
 follow-up, not defaulted. Evidence is under `.temp/task101/` (`built/`,
 `ab_summary.*`, `phase_summary.*`, k12/k6 json/err, phase CSVs, logs).
+
+## Draft subphase profile (2026-12-24, graph-block arm)
+
+Env `NINFER_DFLASH2_SUBPHASE_TIMER=<csv>` (requires the existing
+`NINFER_DFLASH_PHASE_TIMER` too; eager C1 only; batch>1 is deliberately not
+armed) records: prep, context, proposal total, block, head, select, proposal-
+other, D2H, verify-input prep. The probe is compiled out of the default behavior
+by env; the existing phase timer's accept sync supplies the final
+synchronization. k12 C1, graph capture on, medians excluding the capture round:
+
+| draft piece | median ms/round | share of draft |
+|---|---:|---:|
+| block (pack drafter, graph replay) | 0.641 | 42.9% |
+| head (`ops::linear_topk` A16, Q5 full head) | 0.585 | 39.2% |
+| context append | 0.141 | 9.4% |
+| select / proposal-other / D2H / prep | 0.109 | remainder |
+| **draft total** | **1.494** | 100% |
+
+Mean totals (including occasional outliers): block 0.644, head 0.660, context
+0.153, total 1.577 ms. So **head and block are co-dominant**; context is only
+~0.14 ms. A draft-only change to attention or context cannot deliver the
+remaining upside alone.
+
+### 65-chunk attention split + fast merge: rejected
+
+Backported upstream's `attn_part_tc_single32_kernel` / `attn_merge_fast_kernel`
+behind `STRATA_DF2_ATTN_SPLIT=1` (65 x 32-key chunks; 65-chunk part buffer).
+Compiled; 24-id/PPL default gates passed. On k12 C1 (graph block on), split
+attention:
+
+- changed the content hash `aeaae1a5e66a10e6` → `7a2770e54f5cd082` and acceptance
+  168/1002 → 164/1071; exactness gate failed;
+- block median barely moved 0.645 → 0.635 ms (about 0.01 ms, ~1.6%) and decode
+  was 89.3 → 87.8 tok/s. No benefit.
+
+The split-attention source and allocation changes were reverted (attempt saved
+at `.temp/task101/attn_split_attempt.patch`); the binaries were rebuilt with
+the block graph + timing probe only. Do not pursue 65-chunk attention further.
+
+### Next candidate after profile
+
+The **draft head is now the next largest draft-only target** (~0.59–0.66 ms out
+of 1.49–1.58 ms): it reads the full 248,320-row Q5_G64 output head (333.7 MB)
+once per round. The artifact also has a full-vocab q4_g64 `proposal.head`
+(270.2 MB) but using it would be a numeric substitution, not an exact
+optimization. Next CPU step if funded: q5-g64 exact/bit-plane top-k PoC (or
+demonstrate it cannot beat the current A16 head); keep q4lite vhead excluded.
+KV fuse is below head/block in anticipated payoff because context is only
+~0.15 ms.
 
 ## What is already decided
 

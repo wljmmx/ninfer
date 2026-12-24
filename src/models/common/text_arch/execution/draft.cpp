@@ -148,6 +148,101 @@ private:
     std::array<int, kMaxMarks> interval_category_{};
 };
 
+// task-101 diagnostic: split the pack-native draft round into its actual pieces. Events are
+// recorded only on an already-eager Forward (the caller checks !capturing) and only when both this
+// timer and the existing phase timer are enabled; finish() piggybacks on the phase timer's accept
+// synchronization. C1 only: batch>1 would overwrite the same marks once per lane.
+class PackSubphaseTiming {
+public:
+    enum Event : int {
+        kStart = 0,
+        kPrep,
+        kContext,
+        kProposeStart,
+        kBlockStart,
+        kBlockDone,
+        kHeadStart,
+        kHeadDone,
+        kSelectDone,
+        kProposeEnd,
+        kD2H,
+        kEnd,
+        kCount,
+    };
+
+    PackSubphaseTiming() {
+        const char* path = std::getenv("NINFER_DFLASH2_SUBPHASE_TIMER");
+        if (path == nullptr || *path == '\0') { return; }
+        file_ = std::fopen(path, "wb");
+        if (file_ == nullptr) { return; }
+        for (cudaEvent_t& event : events_) {
+            if (cudaEventCreate(&event) != cudaSuccess) { return; }
+        }
+        active_ = true;
+    }
+
+    [[nodiscard]] bool active() const { return active_; }
+
+    void begin(cudaStream_t stream, int k, int batch, int width) {
+        if (!active_ || batch != 1) { return; }
+        k_ = k;
+        batch_ = batch;
+        width_ = width;
+        armed_ = cudaEventRecord(events_[kStart], stream) == cudaSuccess;
+    }
+
+    void mark(Event event, cudaStream_t stream) {
+        if (!active_ || !armed_) { return; }
+        (void)cudaEventRecord(events_[event], stream);
+    }
+
+    void finish() {
+        if (!active_ || !armed_) { return; }
+        float ms[kCount] = {};
+        for (int i = 0; i + 1 < kCount; ++i) {
+            if (cudaEventElapsedTime(&ms[i], events_[i], events_[i + 1]) != cudaSuccess) {
+                (void)cudaGetLastError();
+                armed_ = false;
+                return;
+            }
+        }
+        const double prep = ms[kStart];
+        const double context = ms[kPrep];
+        const double proposal = ms[kProposeStart] + ms[kBlockStart] + ms[kBlockDone] +
+                                ms[kHeadStart] + ms[kHeadDone] + ms[kSelectDone];
+        const double block = ms[kBlockStart];
+        const double head = ms[kHeadStart];
+        const double select = ms[kHeadDone];
+        const double proposal_other = proposal - block - head - select;
+        const double d2h = ms[kProposeEnd];
+        const double verify_prep = ms[kD2H];
+        double total = 0.0;
+        for (int i = 0; i + 1 < kCount; ++i) { total += ms[i]; }
+        std::fprintf(file_,
+                     "%llu,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                     static_cast<unsigned long long>(round_), k_, batch_, width_, prep, context,
+                     proposal, block, head, select, proposal_other, d2h, verify_prep, total);
+        std::fflush(file_);
+        ++round_;
+        armed_ = false;
+    }
+
+private:
+    std::FILE* file_ = nullptr;
+    cudaEvent_t events_[kCount] = {};
+    bool active_ = false;
+    bool armed_ = false;
+    int k_ = 0;
+    int batch_ = 0;
+    int width_ = 0;
+    std::uint64_t round_ = 0;
+};
+
+PackSubphaseTiming& pack_subphase_timing() {
+    static PackSubphaseTiming timing;
+    return timing;
+}
+
 void require_dflash_state(const PrefillContext& state) {
     const auto& draft = state.execution.parameters.model.config().draft;
     const bool pack_native = draft && draft->pack_native;
@@ -1130,11 +1225,13 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
     Tensor embedded = work.alloc(DType::BF16, {hidden, block_rows});
     ops::embedding(ids, state.execution.parameters.text.token_embedding, embedded, stream);
     std::string error;
+    pack_subphase_timing().mark(PackSubphaseTiming::kBlockStart, stream);
     if (!drafter->block(static_cast<const std::int32_t*>(anchors.data),
                         static_cast<const std::int32_t*>(frontiers.data), mask_token,
                         embedded.data, block_rows, stream, error)) {
         throw std::runtime_error("DFlash2 pack block failed: " + error);
     }
+    pack_subphase_timing().mark(PackSubphaseTiming::kBlockDone, stream);
     if (pack_probe) { std::fprintf(stderr, "[pack-probe] block ok\n"); std::fflush(stderr); }
     // The head and the selector walk: the drafter's final-normed mask rows in our layout, then the
     // artifact's Q5 head, on the block's real rectangle only. The default head is our A16
@@ -1154,11 +1251,13 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
     Tensor score_real;
     Tensor q_real = work.alloc(DType::FP32, {top_k, real_columns});
     Tensor drafts_all = frame.draft_tokens.slice(1, 0, batch).view({mask_columns});
+    pack_subphase_timing().mark(PackSubphaseTiming::kHeadStart, stream);
     if (!linear_head) {
         candidate_real = work.alloc(DType::I32, {top_k, real_columns});
         score_real     = work.alloc(DType::FP32, {top_k, real_columns});
         ops::linear_topk(head_input, state.execution.parameters.text.output_head.weight, vocab_rows,
                          candidate_real, score_real, work, stream);
+        pack_subphase_timing().mark(PackSubphaseTiming::kHeadDone, stream);
         if (pack_probe) { std::fprintf(stderr, "[pack-probe] topk(a16) ok\n"); std::fflush(stderr); }
         if (!drafter->select(static_cast<const float*>(score_real.data),
                              static_cast<const std::int32_t*>(candidate_real.data), real_columns,
@@ -1187,6 +1286,7 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                                        static_cast<float*>(score_real.data), stream, error)) {
             throw std::runtime_error("DFlash2 pack reference head failed: " + error);
         }
+        pack_subphase_timing().mark(PackSubphaseTiming::kHeadDone, stream);
         if (pack_probe) { std::fprintf(stderr, "[pack-probe] topk(ref) ok\n"); std::fflush(stderr); }
         if (!drafter->select(static_cast<const float*>(score_real.data),
                              static_cast<const std::int32_t*>(candidate_real.data), real_columns,
@@ -1197,6 +1297,7 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
             throw std::runtime_error("DFlash2 pack selector failed: " + error);
         }
     }
+    pack_subphase_timing().mark(PackSubphaseTiming::kSelectDone, stream);
     // Land the real rectangle in the round's tensors (both are [candidate][column] with the same
     // candidate-fastest per-column order, so the real prefix is one contiguous copy) and fill the
     // columns the block has no rows for.
@@ -1540,6 +1641,13 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         }
 
         if (phase == SpeculativePhase::Forward) {
+            if (timing) {
+                const auto& timing_config = state.execution.parameters.model.config();
+                if (timing_config.draft && timing_config.draft->pack_native) {
+                    pack_subphase_timing().begin(state.execution.device.stream, static_cast<int>(k),
+                                                 batch_size, static_cast<int>(width));
+                }
+            }
             state.execution.work.reset();
             // The append's tap-row width: the bound draft projection's K, or the pack's own tap
             // count x hidden when the artifact carries its drafter as the upstream DF2P pack.
@@ -1556,10 +1664,14 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             ops::prepare_ragged_prefix(
                 dflash_state(state).pending_features, active_lanes, context_starts, frontiers,
                 compact_features, append_positions, append_counts, state.execution.device.stream);
+            pack_subphase_timing().mark(PackSubphaseTiming::kPrep, state.execution.device.stream);
             append_context_impl(state, compact_features, append_positions, append_counts,
                                 state_destinations, dflash_rows, envelopes.append);
+            pack_subphase_timing().mark(PackSubphaseTiming::kContext, state.execution.device.stream);
 
+            pack_subphase_timing().mark(PackSubphaseTiming::kProposeStart, state.execution.device.stream);
             propose_batch_impl(state, frame, batch_size, k, envelopes);
+            pack_subphase_timing().mark(PackSubphaseTiming::kProposeEnd, state.execution.device.stream);
             const auto draft_count = static_cast<std::size_t>(k) * batch_size;
             if (state.host_drafts.size() < draft_count) {
                 throw std::logic_error("DFlash host draft buffer is too small");
@@ -1567,6 +1679,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             core::copy_bytes(state.host_drafts.data(), drafts.data, draft_count * sizeof(TokenId),
                              core::TransferDirection::DeviceToHost,
                              state.execution.device.stream);
+            pack_subphase_timing().mark(PackSubphaseTiming::kD2H, state.execution.device.stream);
             if (capturing) {
                 state.drafts_ready.record_external(state.execution.device.stream);
             } else {
@@ -1574,6 +1687,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             }
             ops::speculative_prepare_verify_inputs(anchors, drafts, frontiers, extents, verify_ids,
                                                    target_positions, state.execution.device.stream);
+            pack_subphase_timing().mark(PackSubphaseTiming::kEnd, state.execution.device.stream);
             if (timing) CUDA_CHECK(cudaEventRecord(timer.split, state.execution.device.stream));
             // P4.2d: Forward is the draft phase only. The target verify (which needs the PLE verify
             // window, staged by the engine from these host drafts) and the accept run in Finish, so
@@ -1677,6 +1791,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                              static_cast<std::int32_t>(width), double(draft_ms), double(verify_ms),
                              double(accept_ms));
                 std::fflush(timer.file);
+                pack_subphase_timing().finish();
                 ++timer.round;
             }
             if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
