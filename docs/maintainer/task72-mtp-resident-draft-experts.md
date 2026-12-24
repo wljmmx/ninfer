@@ -603,8 +603,10 @@ text geometry (19,680 device + 11,040 host). Opt-out logs show no raw-mode line 
 C2 1944.5 vs 2643.1; C4 1366.5 vs 2068.8 (all above the 600 MiB guard). `governor_enter` was 0
 in all six runs. Mode-1 was not used.
 
-24-id and PPL pass on the current task-96 build for both opt-out and mode 2
-(`0.161607 / 1.175399`). The task72 parser, Q8 transcode, and console env tests all pass.
+24-id and PPL pass on the current task-96 build for both opt-out and mode 2:
+`q4native` `0.161607 / 1.175399`; precision `qwen4_35b_a3b.ninfer` golden ids and
+`0.163670 / 1.177825` both match as well. The task72 parser, Q8 transcode, and console env tests
+all pass.
 Binaries: `ninfer-serve.exe` `e0523554...`, `ninfer.exe` `24f40154...`,
 `ninfer-perplexity.exe` `5c3c8959...`.
 
