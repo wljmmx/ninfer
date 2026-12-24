@@ -279,7 +279,7 @@ __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, 
     }
     if constexpr (Storage == KvCacheStorage::BFloat16) {
         prepare_head<256>(raw_key, a.wk, reinterpret_cast<__nv_bfloat16*>(key), a.epsilon, sc,
-                          lane);
+                          lane, a.norm_unit_offset);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
             reinterpret_cast<__half*>(value)[lane + 32 * j] =
@@ -288,7 +288,7 @@ __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, 
         float values[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) values[j] = __bfloat162float(raw_key[lane + 32 * j]);
-        norm_rotate<256>(values, a.wk, a.epsilon, sc, lane);
+        norm_rotate<256>(values, a.wk, a.epsilon, sc, lane, a.norm_unit_offset);
         // The transformed FP32 key enters the codec directly, without a BF16 intermediate.
         normalized_hadamard_d256_inplace(values, lane);
         constexpr auto key_storage =
@@ -385,7 +385,7 @@ __device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, i
     if constexpr (Storage == KvCacheStorage::BFloat16) {
         const auto write = [&](std::uint8_t* base) {
             prepare_head<256>(raw_key, a.wk, reinterpret_cast<__nv_bfloat16*>(key_at(base)),
-                              a.epsilon, sc, lane);
+                              a.epsilon, sc, lane, a.norm_unit_offset);
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 reinterpret_cast<__half*>(value_at(base))[lane + 32 * j] =
@@ -397,7 +397,7 @@ __device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, i
         float values[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) values[j] = __bfloat162float(raw_key[lane + 32 * j]);
-        norm_rotate<256>(values, a.wk, a.epsilon, sc, lane);
+        norm_rotate<256>(values, a.wk, a.epsilon, sc, lane, a.norm_unit_offset);
         normalized_hadamard_d256_inplace(values, lane);
         constexpr auto key_storage =
             Storage == KvCacheStorage::Fp8KeyNvfp4Value ? KvCacheStorage::Fp8E4M3Row256 : Storage;

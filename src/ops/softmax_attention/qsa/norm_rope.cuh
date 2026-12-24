@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/cuda/reduce.cuh"
+#include "ops/softmax_attention/qsa/norm_gain.h"
 
 #include <cuda_bf16.h>
 #include <cmath>
@@ -61,11 +62,12 @@ __device__ __forceinline__ float rms_inverse(float (&x)[D / 32], float epsilon) 
 
 template <int D>
 __device__ __forceinline__ void norm_rotate(float (&x)[D / 32], const __nv_bfloat16* weight,
-                                            float epsilon, float2 sc, int lane) {
+                                            float epsilon, float2 sc, int lane, bool unit_offset) {
     const float inverse = rms_inverse<D>(x, epsilon);
 #pragma unroll
     for (int j = 0; j < D / 32; ++j)
-        x[j] = (x[j] * inverse) * (1.0F + __bfloat162float(weight[lane + 32 * j]));
+        x[j] = (x[j] * inverse) *
+               qsa_norm_gain(__bfloat162float(weight[lane + 32 * j]), unit_offset);
     const float first = x[0], second = x[1];
     x[0] = first * sc.y - second * sc.x;
     x[1] = second * sc.y + first * sc.x;
@@ -74,11 +76,12 @@ __device__ __forceinline__ void norm_rotate(float (&x)[D / 32], const __nv_bfloa
 template <int D>
 __device__ __forceinline__ void prepare_head(const __nv_bfloat16* input,
                                              const __nv_bfloat16* weight, __nv_bfloat16* out,
-                                             float epsilon, float2 sc, int lane) {
+                                             float epsilon, float2 sc, int lane,
+                                             bool unit_offset) {
     float x[D / 32];
 #pragma unroll
     for (int j = 0; j < D / 32; ++j) x[j] = __bfloat162float(input[lane + 32 * j]);
-    norm_rotate<D>(x, weight, epsilon, sc, lane);
+    norm_rotate<D>(x, weight, epsilon, sc, lane, unit_offset);
 #pragma unroll
     for (int j = 0; j < D / 32; ++j) out[lane + 32 * j] = __float2bfloat16_rn(x[j]);
 }
@@ -86,7 +89,8 @@ __device__ __forceinline__ void prepare_head(const __nv_bfloat16* input,
 template <int D, bool VectorWeights>
 __device__ __forceinline__ void vector_head(const __nv_bfloat16* input, const __nv_bfloat16* weight,
                                             __nv_bfloat16* output, float epsilon,
-                                            const float2* coefficients, int lane, bool live) {
+                                            const float2* coefficients, int lane, bool live,
+                                            bool unit_offset) {
     constexpr int N = D / 32;
     unsigned words[N / 2]{};
     if (live) {
@@ -127,7 +131,7 @@ __device__ __forceinline__ void vector_head(const __nv_bfloat16* input, const __
                 w = __uint_as_float(((weight_words[j / 2] >> (16 * (j % 2))) & 0xffff) << 16);
             else
                 w = __bfloat162float(weight[lane * N + j]);
-            x[j] = (x[j] * inverse) * (1 + w);
+            x[j] = (x[j] * inverse) * qsa_norm_gain(w, unit_offset);
         }
 #pragma unroll
         for (int j = 0; j < N; ++j) {

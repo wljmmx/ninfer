@@ -1318,6 +1318,21 @@ void TextContext::mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& po
     ops::rmsnorm(x, mtp_->final_norm, config_.rms_norm_eps, true, flat_mtp_hidden, s);
 }
 
+ops::QsaPrepareParameters TextContext::mtp_qsa_prepare_parameters() const {
+    if (mtp_ == nullptr || !mtp_->indexer || !config_.rope_parameters) {
+        throw std::logic_error("MTP QSA prepare parameters need an indexed draft layer");
+    }
+    return ops::QsaPrepareParameters{
+        mtp_->query_norm,
+        mtp_->key_norm,
+        mtp_->indexer->query_norm,
+        mtp_->indexer->key_norm,
+        static_cast<float>(config_.rms_norm_eps),
+        config_.rope_parameters->rope_theta,
+        mtp_->norm_unit_offset,
+    };
+}
+
 void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
                                    const Tensor& rope_positions,
                                    ops::CausalAttentionExecutionEnvelope envelope,

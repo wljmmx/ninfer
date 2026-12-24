@@ -87,6 +87,7 @@ PrepareArguments prepare_arguments(const QsaProjectionView& p, const QsaPrepareP
         a.frequency[i] = params.rope_theta == 1e7F
                              ? default_frequency[i]
                              : std::pow(double(params.rope_theta), -double(i) / 32);
+    a.norm_unit_offset = params.norm_unit_offset;
     // The filters apply to both exports: the device printf form (NINFER_QSA_E8_DUMP) and the
     // record-buffer form (NINFER_QSA_E8_TRACE), and the latter enables the trace from the launcher.
     if (const char* row = std::getenv("NINFER_QSA_E8_ROW"); row != nullptr) {
@@ -145,6 +146,7 @@ PrepareArguments prepare_stream_arguments(const QsaProjectionView& p,
     a.kv_heads = p.key.ne[1];
     a.query_heads = p.query.ne[1];
     a.epsilon = params.rms_epsilon;
+    a.norm_unit_offset = params.norm_unit_offset;
     for (int i = 0; i < 32; ++i)
         a.frequency[i] = std::pow(double(params.rope_theta), -double(i) / 32);
     a.e8_dump_row = -1;

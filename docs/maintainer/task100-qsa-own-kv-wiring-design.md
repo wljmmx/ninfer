@@ -24,6 +24,9 @@ found during the CPU pass so the next implementation does not guess at them.
 - `workspace::mtp_index_projection(...)` and `MtpIndexProjectionRoots` allocate the MTP
   index-query/index-key BF16 matrices on demand (returns empty without an indexer). The MTP
   attention tails do not call it yet.
+- `QsaPrepareParameters::norm_unit_offset` (default true) carries the folded vs raw norm
+  convention through the QSA prepare kernel; `mtp_qsa_prepare_parameters()` exposes the MTP
+  raw convention but is not called by an MTP prepare site yet.
 
 ## Main blocker: the MTP cache is still a dense-only path
 
@@ -43,7 +46,7 @@ storage table admits BF16 plus the quantized int8/fp8/nvfp4/rk variants (rk4v4 i
 recipe's family), so MTP's existing storage may already be usable; still check the runtime
 predicate and the hardware-qualified arm rather than assuming it.
 
-### Index norm gamma convention — needs a decision before qsa_prepare
+### Index norm gamma convention — option A implemented (unit/CPU checks; GPU gate pending)
 
 `ops::QsaPrepareParameters` documents and its kernel hardcodes `gain = 1 + FP32(weight)` for all
 four norms (`norm_rope.cuh` `norm_rotate`). The Qwen4 MTP sidecar sets
@@ -53,12 +56,21 @@ indexer norms unchanged without either:
 
 * adding a unit-offset=false option to `QsaPrepareParameters`/the prepare kernel (touches the
   QSA kernel family and needs its own GPU exactness gate), or
-* materialising folded `1 + raw` BF16 indexer norm copies for the MTP layer at load/startup
-  (small tensors, but needs a device-side add and lifetime in the parameter tree).
+* materialising folded `1 + raw` BF16 indexer norm copies for the MTP layer at load/startup.
 
-This is unresolved and is the next blocker after egress/workspace. Do not call `qsa_prepare` with
-the raw MTP indexer norms by accident: it would silently shift every index score. The main
-MTP query/key norms likewise take the existing `unit_norm` branch; the index path must match.
+**Decision: option A.** `QsaPrepareParameters::norm_unit_offset` defaults to `true` (existing
+callers unchanged). `PrepareArguments` carries the same bit through both the paged and streamed
+prepare launchers; `qsa_norm_gain()` (`norm_gain.h`) selects `1 + weight` or raw `weight` and is
+used by `norm_rotate`, `prepare_head`, and `vector_head`. The CPU norm checks pass for both
+conventions. `TextContext::mtp_qsa_prepare_parameters()` builds the MTP parameter set from
+`mtp_->query_norm/key_norm/indexer norms` with `mtp_->norm_unit_offset` (false on Qwen4), ready
+for the MTP `qsa_prepare` call sites. No folded weight copies were added.
+
+`tests/ops/softmax_attention/qsa/test_prepare.cpp` now has a `norm_convention` arm that runs
+the QSA prepare Op with both conventions against the updated oracle (oracle uses raw weight
+when false). It compiles, but the GPU run is still pending: this op test target has the
+pre-existing `ninfer_layer_gpu_report` link gap unless a temporary test-local no-op definition
+is supplied. This is the next GPU exactness gate before using the raw convention in MTP.
 
 ## Slot mapping and persistence
 

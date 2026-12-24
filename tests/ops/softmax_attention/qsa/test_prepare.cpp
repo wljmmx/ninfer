@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 using namespace ninfer;
 using namespace ninfer::test;
@@ -29,7 +30,9 @@ Ideal oracle(const std::vector<double>& raw, const Buffer<std::uint16_t>& weight
     const double inverse = 1 / std::sqrt(sum / d + double(params.rms_epsilon));
     Ideal out{std::vector<double>(d), std::vector<double>(d)};
     for (int c = 0; c < d; ++c) {
-        out.values[c] = raw[c] * inverse * (1 + double(bf16_to_f32(weight.at(c))));
+        const double w = double(bf16_to_f32(weight.at(c)));
+        out.values[c] =
+            raw[c] * inverse * (params.norm_unit_offset ? 1.0 + w : w);
         out.scales[c] = std::abs(out.values[c]);
     }
     for (int i = 0; i < 32; ++i) {
@@ -601,6 +604,19 @@ int scale_edges(DeviceContext& device, KvCacheStorage storage) {
     return verify(f, "scale zero/underflow/saturation");
 }
 
+int norm_convention(DeviceContext& device) {
+    Fixture f(9, 8, 3, 0, 0);
+    int failures = 0;
+    for (const bool unit : {true, false}) {
+        f.parameters.norm_unit_offset = unit;
+        f.reset(0);
+        f.launch(device.execution_view());
+        device.synchronize();
+        failures += verify(f, std::string("norm convention unit=") + (unit ? "1" : "0"));
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -623,7 +639,8 @@ int main() {
         failures += run(device, 41, 8, 3, 0, 2, 0, KvCacheStorage::BFloat16, 12);
         failures += run(device, 65, 1, 3, 0, 0, 0, KvCacheStorage::Nvfp4Group16, 12);
         failures += epsilon_range(device) + coordinate_handoff(device) +
-                    norm_alignment_and_phase(device) + continuation(device) + chunking(device) +
+                    norm_convention(device) + norm_alignment_and_phase(device) +
+                    continuation(device) + chunking(device) +
                     numerical_edges(device, true) + numerical_edges(device, false) +
                     read_footprint(device) + validation(device);
         for (auto storage : {KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,

@@ -86,5 +86,8 @@ struct PrepareArguments {
     float* stream_coarse_index_scales = nullptr;
     std::int64_t stream_blocks_per_row = 0;
     SparseGqaStreamLayout stream_layout{};
+    // true: folded gain-1 weights, effective gain = 1 + weight (Qwen3.8 text QSA artifacts).
+    // false: raw checkpoint gammas, effective gain = weight (Qwen4 MTP sidecar).
+    bool norm_unit_offset = true;
 };
 } // namespace ninfer::ops::detail::qsa

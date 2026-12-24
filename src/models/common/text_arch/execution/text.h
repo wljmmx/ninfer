@@ -388,6 +388,10 @@ private:
                      const Tensor& rope_positions,
                      ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden,
                      Tensor* conditioning);
+    // QSA prepare parameters for the MTP draft layer. The Qwen4 MTP sidecar stores raw norm
+    // gammas (`MtpWeights::norm_unit_offset=false`); passing that convention is mandatory or
+    // the QSA prepare kernel silently adds 1 to every indexer norm weight.
+    [[nodiscard]] ops::QsaPrepareParameters mtp_qsa_prepare_parameters() const;
     void mtp_forward_core(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden,

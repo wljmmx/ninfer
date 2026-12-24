@@ -38,7 +38,7 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     const int rho =
         first < base ? *a.first_rope.at(axis, slot) : coordinate(a, first - base, b, axis);
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
-    norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane);
+    norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane, a.norm_unit_offset);
     if constexpr (Streamed) {
         const std::int64_t block =
             std::int64_t(a.table_rows[b]) * a.stream_blocks_per_row + (p / 4);
@@ -122,7 +122,8 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
                         : coordinate(a, coarse_first - base, b, lane % 3);
                 const float2 coarse_trig =
                     prepare_sincos<BoundedPhase>(a.frequency[lane], coarse_rho);
-                norm_rotate<128>(coarse_pooled, a.wik, a.epsilon, coarse_trig, lane);
+                norm_rotate<128>(coarse_pooled, a.wik, a.epsilon, coarse_trig, lane,
+                                 a.norm_unit_offset);
                 float coarse_amax = 0.0F;
 #pragma unroll
                 for (int c = 0; c < 4; ++c)
@@ -193,11 +194,11 @@ __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ Pr
     if (task < Geometry::query_heads) {
         const auto offset = (m * Geometry::query_heads + task) * 256;
         vector_head<256, VectorWeights>(a.q + offset, a.wq, a.out_q + offset, a.epsilon,
-                                        coefficients, lane, live);
+                                        coefficients, lane, live, a.norm_unit_offset);
     } else if (task < Geometry::key_task) {
         const auto offset = (m * 4 + task - Geometry::query_heads) * 128;
         vector_head<128, VectorWeights>(a.iq + offset, a.wiq, a.out_iq + offset, a.epsilon,
-                                        coefficients, lane, live);
+                                        coefficients, lane, live, a.norm_unit_offset);
     } else if (live && task < Geometry::raw_task) {
         if constexpr (Streamed) {
             if constexpr (Storage == KvCacheStorage::Nvfp4Group16 ||

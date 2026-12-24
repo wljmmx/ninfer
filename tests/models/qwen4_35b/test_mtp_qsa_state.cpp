@@ -1,6 +1,8 @@
 #include "core/layout.h"
 #include "models/common/text_arch/state/decoder_state.h"
 #include "models/common/text_arch/state/qsa_own_kv_state.h"
+#include "ninfer/ops/qsa.h"
+#include "ops/softmax_attention/qsa/norm_gain.h"
 
 #include <array>
 #include <cstdint>
@@ -210,6 +212,20 @@ void test_lane_snapshot_rollback() {
     expect(old_after_reset, "reset_to invalidates snapshots taken before hydration");
 }
 
+void test_qsa_prepare_norm_conventions() {
+    using ninfer::ops::detail::qsa::qsa_norm_gain;
+    expect(qsa_norm_gain(0.25F, true) == 1.25F,
+           "folded QSA norm convention applies gain 1 + weight");
+    expect(qsa_norm_gain(0.25F, false) == 0.25F,
+           "raw Qwen4 MTP norm convention applies weight directly");
+    ninfer::ops::QsaPrepareParameters defaults{};
+    expect(defaults.norm_unit_offset,
+           "QsaPrepareParameters defaults to the existing unit-offset convention");
+    const ninfer::ops::QsaPrepareParameters raw{
+        .rms_epsilon = 1e-6F, .rope_theta = 1e7F, .norm_unit_offset = false};
+    expect(!raw.norm_unit_offset, "QsaPrepareParameters can carry the raw MTP convention");
+}
+
 } // namespace
 
 int main() {
@@ -217,6 +233,7 @@ int main() {
     test_mtp_qsa_requires_mtp();
     test_mtp_qsa_not_streamed_at_large_context();
     test_lane_snapshot_rollback();
+    test_qsa_prepare_norm_conventions();
     if (failures != 0) {
         std::cerr << "MTP QSA state: " << failures << " failure(s)\n";
         return 1;

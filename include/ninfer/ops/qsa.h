@@ -115,6 +115,9 @@ struct QsaPrepareParameters {
     Tensor index_key_norm;   // BF16 [128].
     float rms_epsilon = 1e-6F;
     float rope_theta  = 1e7F;
+    // true (default): folded gain-1 weights, effective RMSNorm gain = 1 + weight.
+    // false: raw checkpoint gammas, effective gain = weight (used by the Qwen4 MTP sidecar).
+    bool norm_unit_offset = true;
 };
 
 struct QsaIndexCacheView {
