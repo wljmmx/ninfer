@@ -1,7 +1,7 @@
 # task-101 — scoping note for a new exact DFlash kernel (CPU-only, 2026-12-24)
 
-Status: **scoping only, no rewrite started, no build/GPU in this pass.** Token is
-elsewhere; task101 remains parked.
+Status: **C1 CPU spike complete: not profitable; task101 parked.** No rewrite
+started, no build/GPU in this pass. Token is elsewhere.
 
 ## Baseline and global ceilings (k12 C1 eager, pack graph, window-off)
 
@@ -43,15 +43,24 @@ context subphase and its ceiling is ~0.4% overall.
 
 ## Candidate scoping (ordered by value/risk; none approved here)
 
-### C1 — template-specialize the already-hot block Q4 kernel (small spike, low risk)
+### C1 — fixed-width Q4 kernel CPU spike — **closed, not profitable**
 
-`gemm4_rows_kernel<W=2,R=2,U=2>` is selected by `DF2_Q4_AUTO(rows)=17` for
-every steady block GEMM. A fixed-ncols (8) template specialization or
-removal of the dynamic predicates/loop in `gemm4_rows_kernel` keeps the same
-MMA/reduction order (bitwise identical hypothesis). Expected gain: maybe
-0–20% of 0.18 ms = **0–0.036 ms/round** (≈0–0.1% end-to-end). Effort: one
-kernel template + A/B; no new table/memory. Only worth a slot if the lead is
-happy with sub-0.1% expected upside; verify exact hash and block subphase.
+Inspected `gemm4_rows_kernel<WARPS=2,R=2,UNR=2>` (the auto variant 17 used for
+every steady block GEMM) line by line. The main loop **always computes all 8
+columns** (`for c=0..7`, fully unrolled); `WARPS`, `R` and `UNR` are already
+compile-time template parameters; `ncols` appears only in the epilogue helper
+`df2_reduce_store_cols` (`if (c >= ncols) break;`). The mainloop has no
+predicate, loop trip count or work item depending on ncols to remove.
+
+Therefore a fixed-ncols(8) specialization would remove only a few epilogue
+branch instructions, not any GEMM work. Expected gain is effectively **zero**
+(far below the already tiny 0–0.1% end-to-end bound); it is not clean or
+profitable enough to justify a template duplicate, build and GPU A/B. A
+fixed-K(2048) template would likewise only replace `steps=nb/16` runtime
+arithmetic and add instances per input width; the loop is already
+`#pragma unroll 2` over 4 steps, so the best case is still well under 0.1%
+overall and requires a larger dispatch change. **C1 closed without a source
+change.** C2–C5 remain parked rewrites, not approved.
 
 ### C2 — new steady block Q4 GEMM design (medium rewrite, park)
 
@@ -90,9 +99,10 @@ taken. A medium effort for small upside.
 **Do not start a large `gemm_tc_kernel`/GEMM rewrite without a new approval.**
 The CPU audit also corrects the target: steady block Q4 GEMM is
 `gemm4_rows_kernel<2,2,2>` (~0.18 ms), while `gemm_tc` is prompt-context
-construction (~0.14 ms context budget). The only next low-risk experiment is
-**C1** (fixed-width specialization of the 28-per-round Q4 GEMM) with a hard
-go/no-go on block subphase; expected end-to-end upside is below 0.1–0.2% at
-best. If the lead wants meaningful decode gains, a different (non-draft-only)
-scope is needed; otherwise park task101 after recording the ceilings and the
-attribution correction. No bit-plane work remains.
+construction (~0.14 ms context budget). **C1 is now closed after CPU
+inspection**: its mainloop already computes the full fixed 8 columns and is
+fully unrolled, so fixed-width specialization has effectively zero upside.
+With C1 closed, **task101 is parked/closed with no active draft-optimization
+item**; larger rewrites (C2–C5) need a separate approved scope. If the lead
+wants meaningful decode gains, a different non-draft-only scope is needed. No
+bit-plane work remains.

@@ -1,11 +1,10 @@
 # task-101 — DFlash/DFlash2 Strata backlog after task-73
 
-Status: **block-graph win kept env-gated; subphase profiling done; split
-attention and bit-plane heads rejected; Q5 top-k tile24 narrow default (columns
-9..24) enabled after exact C1/C4 gates**. Release/R unchanged. Source edits are in
-`src/ops/dflash2/pack_drafter.cu`, the env-gated timing/dump probe in
-`src/models/common/text_arch/execution/draft.cpp`, and the env-gated Q5 tile in
-`src/ops/linear_topk/linear_topk.cpp`.
+Status: **PARKED / closed — no active draft-optimization item.** Low-risk wins
+delivered: pack-block CUDA graph (env-gated) and Q5 top-k tile24 narrow default
+(columns 9..24, exact C1/C4/width gates). Split attention, bit-plane head,
+block env knobs and fixed-width Q4 GEMM were rejected/not profitable. Large
+rewrites (C2–C5) parked without approval. Release/R unchanged.
 
 ## GPU result (2026-12-24) — pack-block graph PASSES, env-gated only
 
@@ -226,3 +225,17 @@ exact win (`GEMM_TC=1` changed the hash); no source/default change was made.
 Details: [task101-dflash-block-gemm-profile.md](task101-dflash-block-gemm-profile.md)
 and the next-candidate scoping note
 [task101-next-gemm-scope.md](task101-next-gemm-scope.md).
+
+## Closing summary (2026-12-24) — task101 parked
+
+C1 CPU spike closed: `gemm4_rows_kernel<2,2,2>` already computes all 8 columns
+with fully unrolled loops; `ncols` is used only in the epilogue store branch,
+so fixed-width specialization has effectively zero upside (<0.1% overall at
+best, not worth a build/GPU slot). No source change.
+
+Final accounting: draft is ~4.1% of a k12 C1 round; block ceiling ~1.9%,
+steady Q4 GEMM ~0.18 ms (~0.53% ceiling), head ~0.47 ms (~1.4%), context ~0.14
+ms (~0.42%). With the easy wins already taken, no remaining low-risk
+draft-only item has meaningful end-to-end upside. **Task101 is parked with no
+active item; larger exact kernel/fusion rewrites require separate lead
+approval and a non-draft-only scope is needed for material decode gains.**
