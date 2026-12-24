@@ -184,6 +184,32 @@ were produced while this truncation bug was active and are **superseded**. The e
 small-context (354-token) differential used the FullPrefix kernel, not the small-chain kernel,
 and remains valid. Default stays OFF pending the lead's parity/default decision.
 
+### task-104 follow-up: oracle coverage, selection trace, QSA/dense decision data
+
+- **Full `ninfer_qsa_sparse_gqa_test` now passes all ten formats**: bf16, rk4v4, fp8, int8,
+  nvfp4, k8v4, rk8v4, rk4v4-e8, rk2v4-e8, rk4v2-e8 (all exit 0, `QSA Sparse GQA: PASS`).
+  The prior indexer oracle (histories 2047–2053, 262144) still passes.
+- **Real MTP long-context selection trace** (`NINFER_MTP_QSA_SELECT_TRACE=1`, added in
+  `mtp_qsa_attention`): for every traced long prompt pass, `block_counts` equals the q4lite
+  rule `min(512, (position+1)/4)` for every query — `T=4096 last_pos=4095 count=512`,
+  `T=486 last_pos=4581 count=512`, `T=4027 last_pos=4026 count=512`, all mismatches 0.
+  Together with the indexer top-512 oracle and the sparse-GQA attention oracle this covers
+  long-context selection/attention semantics; it is not an end-to-end upstream logits dump.
+- **Post-fix QSA vs dense decision data (same fixture/build)**:
+  - C1 dense mean wall 4.21 s vs QSA 5.14 s (**+22%**); acceptance 46.4% vs 47.2%.
+  - C4 eager dense mean 25.76 s vs QSA 26.71 s (**+3.7%**); C4 + graph dense mean 17.70 s
+    vs QSA 17.70 s (**parity**).
+  - C4 accepted/total: dense 631/1159 (54.4%), QSA 635/1147 (55.4%): only marginal quality
+    gain, within the noise of this fixture. QSA free_after is ~60–130 MiB lower at C4
+    (run-to-run); no governor entries.
+  - Final hashes differ on C1 and two of four C4 lanes; this is verify-batching rounding, not
+    an exactness oracle. The q4lite semantic oracle coverage above is the correctness gate.
+
+**Recommendation:** keep QSA **OFF** by default. The semantic oracle now passes, but QSA shows
+no meaningful acceptance-quality gain and is slower at C1 (+22%) and C4 eager (+3.7%), with
+graph C4 only at parity and slightly less free memory. Treat it as an experimental opt-in
+(`NINFER_MTP_QSA=1`) until a concrete workload benefits.
+
 ## Main blocker: the MTP cache is still a dense-only path
 
 The MTP draft block has its own cache and dense attention. All of these paths need a QSA-aware

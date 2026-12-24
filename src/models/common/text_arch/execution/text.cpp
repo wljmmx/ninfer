@@ -1466,6 +1466,39 @@ Tensor TextContext::mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
                                              batch_mtp_kv_->qsa_index_layer(0),
                                              main_cache.block_tables},
                      qsa_batch, indexer_envelope, work_, selected, exec_view);
+    static const bool select_trace =
+        std::getenv("NINFER_MTP_QSA_SELECT_TRACE") != nullptr;
+    if (select_trace && batch == 1 && width > 256) {
+        std::vector<std::int32_t> counts(static_cast<std::size_t>(T));
+        std::vector<std::int32_t> host_positions(static_cast<std::size_t>(T));
+        CUDA_CHECK(cudaMemcpyAsync(counts.data(), qsa.block_counts.data,
+                                   counts.size() * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(host_positions.data(), positions.data,
+                                   host_positions.size() * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        int mismatches = 0, first_t = -1, first_count = 0, first_expected = 0;
+        for (int t = 0; t < T; ++t) {
+            const int expected =
+                std::min(selection_blocks, (host_positions[static_cast<std::size_t>(t)] + 1) / 4);
+            const int got = counts[static_cast<std::size_t>(t)];
+            if (got != expected) {
+                if (first_t < 0) {
+                    first_t = t;
+                    first_count = got;
+                    first_expected = expected;
+                }
+                ++mismatches;
+            }
+        }
+        std::fprintf(stderr,
+                     "[mtp-qsa-select-trace] T=%d mismatches=%d first_t=%d got=%d expected=%d "
+                     "last_count=%d last_pos=%d\n",
+                     T, mismatches, first_t, first_count, first_expected,
+                     counts[static_cast<std::size_t>(T - 1)],
+                     host_positions[static_cast<std::size_t>(T - 1)]);
+    }
     Tensor qsa_attention = qsa.attention.view({head_dim, query_hd, width, batch});
     ops::qsa_sparse_gqa(prepared_query, gate_flat.view({head_dim, query_hd, width, batch}),
                         main_cache, qsa_batch, selected, gqa_envelope, work_, qsa_attention,
