@@ -147,7 +147,9 @@ Model GGUF declares `deepseek41.context_length=1048576`; starting the
 service with `--max-context 1048576` reached health 200 in 7.43 s and the
 engine INFO reported `context=1048576 kv=fp4 kv_resident=1048576`.  A short
 chat under that configuration returned 200 `Hello!`; graceful shutdown exit
-0 in 2.3 s; no orphan.  **No 1M-token prompt/prefill/decode was attempted**,
+0 in 2.3 s; no orphan.  (Task-106 later measured an actual 1,048,508-token
+HTTP `/v1/completions` prompt at 1M under a multi-resource watchdog; see
+[dsv41-context-and-memory-guard.md](dsv41-context-and-memory-guard.md).)  **No 1M-token prompt/prefill/decode was attempted in this phase-2 run**,
 and no claim is made about its memory, SSD, latency or correctness.  The
 near-32K gate above is the only measured long-context prefill.
 

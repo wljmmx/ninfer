@@ -7,9 +7,12 @@ Status: **phase 0 implementation; phase-1 and phase-2 GPU smoke gates passed
 [dsv41-phase2-service-validation.md](dsv41-phase2-service-validation.md).
 Anthropic `/v1/messages`, OpenAI vision `image_url`, DSpark+vision joint,
 IQ2_XXS+DSpark, a 29,999-token prompt, 1M-config startup and a 2-prompt greedy
-parity check are recorded there.  **No production-readiness claim:** quality/
-parity is limited, 1M was config+short-chat only, and release packaging/SLA/
-soak/stress testing remains.  No file under `engines/strata-dsv41/` was
+parity check are recorded there.  Task-106 then measured the memory-safe
+context ladder through an actual 1,048,508-token HTTP prompt at 1M
+(16.2 min prefill, guard never fired); see
+[dsv41-context-and-memory-guard.md](dsv41-context-and-memory-guard.md).
+**No production-readiness claim:** quality/parity is limited, 1M chat/quality
+was not measured, and release packaging/SLA/soak/stress testing remains.  No file under `engines/strata-dsv41/` was
 changed.  No `ninfer` / `ninfer-serve` default, artifact or route was touched.
 
 ## Result first

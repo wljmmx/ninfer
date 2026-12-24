@@ -14,8 +14,9 @@ documented stdin/stdout boundary and puts the production wrapper **outside**
   restarts, `--parallel N` permits, rid routing, `STOP` on client disconnect,
   `QUIT` on graceful shutdown;
 - HTTP surface: `/health`, `/metrics`, `/v1/models`, `/v1/models/{id}`,
-  `/v1/completions`, `/v1/chat/completions` with JSON and SSE streaming,
-  tool calling (DSML), thinking/reasoning split, stop strings.
+  `/v1/completions`, `/v1/chat/completions`, Anthropic `/v1/messages` +
+  `/v1/messages/count_tokens`, with JSON and SSE streaming, tool calling
+  (DSML), thinking/reasoning split and stop strings.
 
 **Status: phase 0/1/2 implementation and GPU smoke gates passed (2026-12-24).**
 Validated over HTTP: IQ1_S/IQ2_XXS OpenAI chat/stream/tools, completions,
@@ -23,9 +24,13 @@ parallel 2/4, disconnect/restart/graceful shutdown, Anthropic
 `/v1/messages` (+tools/thinking/stream/count_tokens), OpenAI vision
 `image_url`, DSpark+vision joint, IQ2_XXS+DSpark, 8-client load on parallel 2,
 a 29,999-token prompt, 1M-context configuration startup + short chat, and a
-2-prompt greedy parity check against direct upstream `--serve`.  **This is not
-full production readiness**: quality/parity is limited, no 1M-token prompt was
-run, and packaging/SLA/soak/stress testing remains.  See
+2-prompt greedy parity check against direct upstream `--serve`.  Task-106 then
+measured the memory-safe context ladder through an **actual 1,048,508-token
+HTTP prompt** at `--max-context 1048576` (16.2 min prefill, guard never fired);
+see [the context/memory report](../../docs/maintainer/dsv41-context-and-memory-guard.md).
+**This is not full production readiness**: quality/parity is limited, no
+1M-token prompt was run as a chat/quality evaluation, and packaging/SLA/soak
+stress testing remains.  See
 [phase-2 evidence](../../docs/maintainer/dsv41-phase2-service-validation.md),
 [phase-1 evidence](../../docs/maintainer/dsv41-phase1-service-validation.md)
 and [the plan](../../docs/maintainer/dsv41-production-service-plan.md).  The
@@ -91,6 +96,37 @@ and IQ2_XXS+DSpark have now passed smoke/load gates, but none is promoted to a
 default.  Vision HTTP images need Pillow (listed in requirements.txt).
 `--extra-engine-arg=...` appends advanced engine flags (for example
 `--extra-engine-arg=--ssd-cache=16`); repeat the option for multiple tokens.
+
+## Context limit and host memory guard
+
+The model advertises 1,048,576 tokens and the service accepts that
+`--max-context`; task-106 verified an actual 1,048,508-token `/v1/completions`
+prompt plus 4 completion tokens at the 1M setting with no guard trigger.  The
+prefill took **~16.2 minutes**; 512K took ~5.2 min, 256K ~3.0 min, 128K ~1.1 min,
+64K ~35 s, and 32K ~20.6 s on this host.  Host RAM headroom stayed large
+(lowest available physical ~35 GB; lowest commit available ~32.8 GB), but VRAM
+headroom is tight at all lengths (169–328 MiB free), so do not co-run other GPU
+workloads.  **The default stays `--max-context 32768`**, `--parallel 1`; use
+larger contexts only for jobs that can wait.  Verified concurrency: 8
+concurrent near-32K prompts at `--parallel 8` (48.7 GiB tree commit; near the
+50 GiB guard cap); recommended max for 32K near-limit work is 4, and default
+remains 1.
+
+For any long-context or parallel >1 run use the external watchdog:
+
+```powershell
+pip install -r requirements-guard.txt
+python tools/memory_guard.py --min-avail-mb 6000 --min-commit-mb 8000 `
+  --min-vram-mb 128 --max-tree-rss-mb 40000 --max-tree-commit-mb 50000 `
+  --start-min-avail-mb 16000 --timeout-sec 3600 --log guard.json -- `
+  python -m strata_dsv41_service ...your args...
+```
+
+It kills the whole service/engine tree before available RAM, commit, VRAM or
+tree RSS/commit floors are crossed.  Measurements used VRAM floor 64 MiB
+(observed minimum 169 MiB); 128 MiB is a reasonable stricter production floor.
+See [docs/maintainer/dsv41-context-and-memory-guard.md](../../docs/maintainer/dsv41-context-and-memory-guard.md)
+for the full ladder, margins and caveats.
 
 Stop with Ctrl+C (SIGINT) or SIGTERM: the service stops accepting, sends
 `QUIT`, waits up to `--stop-timeout` (+5 s) and kills the engine if it does not
@@ -160,9 +196,10 @@ vision-specific `detail` options are not qualified.
 - `/v1/completions` uses `prompt` tokenization with special tokens parsed, so
   template-style special markers work; chat uses the model's template.
 - Quality/parity is not a benchmark: only 2 greedy prompt outputs matched
-  direct `--serve`.  No PPL/accuracy/KLD or broad corpus.  The near-32K test
-  used synthetic repeated text.  1M was validated as a configuration + short
-  chat, not as a 1M-token prompt; the host/packaging/SLA limits remain.
+  direct `--serve`.  No PPL/accuracy/KLD or broad corpus.  The long-context
+  tests used synthetic repeated text; task-106 passed an actual 1,048,508
+  token `/v1/completions` prompt at 1M, but no 1M **chat/quality** evaluation
+  and no chat request at exactly 1M; the host/packaging/SLA limits remain.
 
 ## Tests (no GPU)
 
