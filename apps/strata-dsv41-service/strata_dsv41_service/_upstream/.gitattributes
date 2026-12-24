@@ -1,0 +1,3 @@
+# Official Strata terminal/tools copies: preserve the upstream bytes on every
+# platform (they carry CRLF line endings; see PROVENANCE.md for SHA-256).
+* -text -whitespace
