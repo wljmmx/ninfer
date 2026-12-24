@@ -4394,7 +4394,38 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
     if (streams.empty() || cache_ == nullptr || host_ == nullptr) { return false; }
     if (!host_->static_host_leg_feasible() || !host_->static_seats()) { return false; }
     const auto owner = static_cast<const void*>(cache_);
-    if (pivot_state() == 2 && pivot_owner() == owner) { return true; }
+    if (pivot_state() == 2 && pivot_owner() == owner) {
+        // The fast path must verify that the permanent partition is still intact: a cache
+        // operation after the install (e.g. place_window when decode_pinned was left false) can
+        // evict the installed sets, and pivot_state()==2 alone does not prove the tables still
+        // name them. On a violation refuse the host-leg form for every stream (dynamic fallback).
+        bool intact = true;
+        for (auto* s : streams) {
+            for (std::size_t index = 0; index < s->split_.size() && intact; ++index) {
+                const auto bank = s->split_[index].bank;
+                for (const auto e : s->static_set_[index]) {
+                    if (!s->cache_->expert_slot(bank, e).has_value()) { intact = false; break; }
+                }
+                if (intact && s->split_[index].placement_published_once) {
+                    for (std::uint32_t e = 0; e < s->count_; ++e) {
+                        if (s->split_[index].placement_published.size() <= e ||
+                            s->split_[index].placement_published[e] ==
+                                ops::kExpertPlacementAbsent) {
+                            intact = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!intact) { break; }
+        }
+        if (intact) { return true; }
+        for (auto* s : streams) { s->host_leg_refused_ = true; }
+        std::fprintf(stderr,
+                     "[pivot] permanent partition no longer intact; refusing the host-leg form\n");
+        std::fflush(stderr);
+        return false;
+    }
     // task-57 P0d: pivot_install() rewrites every bank's resident set and slot table. Drain any
     // upload turns left by the prefill (including the fused MTP draft block's extra banks, which
     // are not part of this pivot) and wait for their copies to land before touching the cache.
@@ -4404,6 +4435,15 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
     // the synchronize is what actually keeps the host from mutating the tables while they land.
     cache_->wait_for_progress(stream);
     if (cudaStreamSynchronize(stream) != cudaSuccess) { return false; }
+    // Install the permanent partition with decode residency pinned and the windows settled home.
+    // The host-leg early return in ensure_split skips the normal decode-side settle, so at a
+    // post-prefill pivot decode_pinned is still false and the windows are not home;
+    // set_resident_experts would then run place_window() for every bank, and its eviction of
+    // other banks' windows undoes the installs pivot_install just made. Doing it here (before
+    // pivot_install) covers every caller: ensure_split, pivot_experts_for_decode, the startup
+    // pivot and repivot / pool resize.
+    cache_->set_decode_residency(true);
+    (void)cache_->settle_home_windows();
     pivot_state() = 0;
     pivot_owner() = owner;
     const auto began = std::chrono::steady_clock::now();
@@ -4431,7 +4471,24 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
         }
         pool += s->host_leg_pool_;
         host += s->host_leg_host_;
-        uploads += s->host_leg_uploads_;
+    uploads += s->host_leg_uploads_;
+    }
+    // Every expert the pivot installed must own a pool slot after the whole install loop; earlier
+    // banks used to be wiped by later banks' place_window calls.
+    for (auto* s : streams) {
+        for (std::size_t index = 0; index < s->split_.size(); ++index) {
+            const auto bank = s->split_[index].bank;
+            for (const auto e : s->static_set_[index]) {
+                if (!s->cache_->expert_slot(bank, e).has_value()) {
+                    std::fprintf(stderr,
+                                 "[pivot] refused: installed partition lost bank=%u expert=%u\n",
+                                 bank, e);
+                    std::fflush(stderr);
+                    for (auto* other : streams) { other->host_leg_refused_ = true; }
+                    return false;
+                }
+            }
+        }
     }
     // One rotation for the whole model: from here on the complement pages are held, so no claim can
     // move the expert behind a published host slot. Prefill's holds are cleared; decode's are not.
@@ -4484,6 +4541,24 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
     }
     // Phase C: one table per run for the rest of the run.
     for (auto* s : streams) { s->pivot_publish(stream); }
+    // After publication every expert of every run must name an address (pool seat or host page);
+    // an absent entry is a hole the kernels would read at offset 0.
+    for (auto* s : streams) {
+        for (std::size_t index = 0; index < s->split_.size(); ++index) {
+            const auto& published = s->split_[index].placement_published;
+            for (std::uint32_t e = 0; e < s->count_; ++e) {
+                if (published.size() <= e || published[e] == ops::kExpertPlacementAbsent) {
+                    std::fprintf(stderr,
+                                 "[pivot] refused: published table has an absent expert bank=%u "
+                                 "expert=%u\n",
+                                 s->split_[index].bank, e);
+                    std::fflush(stderr);
+                    for (auto* other : streams) { other->host_leg_refused_ = true; }
+                    return false;
+                }
+            }
+        }
+    }
     for (auto* s : streams) { s->host_leg_built_ = true; }
     pivot_state() = 2;
     const auto published = std::chrono::steady_clock::now();
