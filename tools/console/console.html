@@ -539,6 +539,40 @@ th.c,td.c{text-align:center}
   <pre id="lLog" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
   <div class="note">日志提示：[vision] host-resident 是权重主机常驻；首图上传的 [vision-reclaim] … no shrink / shrink … upload allowed 是显存保护（非错误）；[graph] disabled: speculative decoding … 是 MTP/DFlash2 draft eager 的引擎决定——控制台从不自动加 --no-cuda-graph。task65 vision-span 复用已默认重新启用（NINFER_VISION_PREFIX_REUSE=0 可回退旧拒绝），见实例页。</div>
 </div>
+<style>
+  #d41Card{grid-column:1/-1}
+  #d41Card .d41grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:8px 0}
+  #d41Card label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dim)}
+  #d41Card input[type=text],#d41Card input[type=number]{background:#0b0f14;border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:5px 8px;font:inherit;font-size:12.5px}
+  #d41Card .lrow{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:6px}
+  #d41Card .lrow label{flex-direction:row;align-items:center;gap:5px;color:var(--ink);font-size:12.5px}
+</style>
+<div class="card" id="d41Card">
+  <h3>DSV41 独立 sidecar <span class="r" id="d41State">未启动 · 可选</span></h3>
+  <div class="note">可选：单独启动 Strata DSV41（<b>不并入 ninfer-serve</b>，不替代上方 ninfer 引擎）。默认 32K 上下文、并行 1、DSpark/vision 关、内存护栏开；只在点击“启动 DSV41”后占用资源，未启动时不影响本页其他功能。两者共用同一张 24GB 显卡，控制台会拒绝在 ninfer-serve 运行时启动 DSV41（反之亦然）。服务监听 127.0.0.1。</div>
+  <div class="d41grid">
+    <label>Python（带 DSV41 服务依赖）<input id="d41Python" type="text" placeholder="默认 console 的 Python"></label>
+    <label>服务目录<input id="d41App" type="text" placeholder="apps\strata-dsv41-service"></label>
+    <label>strata-dsv41.exe<input id="d41Exe" type="text" placeholder="build-strata-dsv41\strata-dsv41.exe"></label>
+    <label>模型 shard 1 (.gguf)<input id="d41Model" type="text" placeholder="...IQ1_S-00001-of-00005.gguf"></label>
+    <label>Engram (.gguf，留空自动发现)<input id="d41Engram" type="text"></label>
+    <label>端口<input id="d41Port" type="number" value="18441"></label>
+    <label>最大上下文<input id="d41Ctx" type="number" value="32768"></label>
+    <label>并行<input id="d41Par" type="number" value="1" min="1" max="8"></label>
+    <label>DSpark GGUF（留空自动发现）<input id="d41DsparkPath" type="text"></label>
+    <label>mmproj GGUF（留空自动发现）<input id="d41MmprojPath" type="text"></label>
+  </div>
+  <div class="lrow">
+    <label><input type="checkbox" id="d41UseDspark"> 启用 DSpark</label>
+    <label><input type="checkbox" id="d41UseVision"> 启用 vision</label>
+    <label><input type="checkbox" id="d41UseGuard" checked> 内存护栏</label>
+    <button id="d41Start">启动 DSV41</button><button id="d41Stop">停止</button>
+    <span class="sub" id="d41Msg">—</span>
+  </div>
+  <div class="row"><span>状态</span><b id="d41Status">—</b></div>
+  <div class="row"><span>Health / engine pid</span><b id="d41Health">—</b></div>
+  <pre id="d41Log" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
+</div>
 </section>
 
 <!-- ================= 实例大屏 ================= -->
@@ -3132,6 +3166,102 @@ $('clock').textContent = new Date().toLocaleTimeString();
   if (L('lUseTuned')) L('lUseTuned').addEventListener('change', saveHotSetForm);
   loadDir((()=>{try{return localStorage.getItem('ninfer.dir')||'';}catch(e){return '';}})()); tickLaunch(); tickLc();
   setInterval(tickLaunch, 1000); setInterval(tickLc, 2000);
+})();
+</script>
+<script>
+/* Optional standalone DSV41 sidecar.  This block is independent of the ninfer launcher and
+   never runs when the sidecar endpoint says enabled:false; a poll failure is swallowed so the
+   rest of the console keeps updating. */
+(() => {
+  const D = (id) => document.getElementById(id);
+  const fieldMap = {
+    d41Python: 'python', d41App: 'app_dir', d41Exe: 'exe', d41Model: 'model',
+    d41Engram: 'engram', d41Port: 'port', d41Ctx: 'max_context', d41Par: 'parallel',
+    d41DsparkPath: 'dspark_path', d41MmprojPath: 'mmproj_path'
+  };
+  let d41Busy = false;
+  function d41FillDefaults(s) {
+    if (!s || !s.defaults) return;
+    for (const [id, key] of Object.entries(fieldMap)) {
+      const el = D(id);
+      if (!el || el.value) continue;
+      const value = s.defaults[key];
+      if (value !== undefined && value !== null) el.value = String(value);
+    }
+  }
+  async function d41Tick() {
+    try {
+      const r = await fetch('/api/dsv41/status.json', {cache: 'no-store'});
+      const s = await r.json();
+      d41FillDefaults(s);
+      if (s.enabled === false) {
+        D('d41State').textContent = '已禁用';
+        D('d41Status').textContent = s.error || 'disabled (--dsv41-disable)';
+        D('d41Health').textContent = '—';
+        D('d41Start').disabled = true; D('d41Stop').disabled = true;
+        return;
+      }
+      D('d41Start').disabled = d41Busy || !!s.running;
+      D('d41Stop').disabled = d41Busy || !s.running;
+      D('d41State').textContent = s.running ? ('运行中 pid ' + s.pid)
+        : (s.exit_code != null ? ('已退出(' + s.exit_code + ')') : '未启动 · 可选');
+      let health = '—';
+      if (s.running) {
+        const h = s.health || {};
+        const engine = (h.payload && h.payload.engine) || {};
+        health = (h.ok ? '200 OK' : (h.http ? 'HTTP ' + h.http : '不可达'))
+          + (engine.pid ? ' · engine pid ' + engine.pid : '');
+        if (s.port) health += ' · :' + s.port;
+      }
+      D('d41Health').textContent = health;
+      if (s.running) {
+        const st = s.settings || {};
+        D('d41Status').textContent = 'pid ' + s.pid + ' · ' + (s.uptime_seconds || 0) + ' s'
+          + ' · ctx ' + st.max_context + ' · parallel ' + st.parallel
+          + (st.guard ? ' · guard on' : ' · guard off');
+      } else {
+        D('d41Status').textContent = s.exit_code != null ? ('已退出 code ' + s.exit_code) : '未启动';
+      }
+      const log = s.log || [];
+      D('d41Log').textContent = log.length ? log.slice(-10).join('\n') : '—';
+    } catch (e) {
+      /* optional sidecar: never let its poll break the engine panel */
+    }
+  }
+  function d41Body() {
+    return {
+      python: D('d41Python').value.trim(), app_dir: D('d41App').value.trim(),
+      exe: D('d41Exe').value.trim(), model: D('d41Model').value.trim(),
+      engram: D('d41Engram').value.trim(), port: Number(D('d41Port').value),
+      max_context: Number(D('d41Ctx').value), parallel: Number(D('d41Par').value),
+      dspark: D('d41UseDspark').checked, dspark_path: D('d41DsparkPath').value.trim(),
+      vision: D('d41UseVision').checked, mmproj_path: D('d41MmprojPath').value.trim(),
+      guard: D('d41UseGuard').checked
+    };
+  }
+  D('d41Start').onclick = async () => {
+    if (d41Busy) return;
+    d41Busy = true; D('d41Msg').textContent = '启动中…'; D('d41Start').disabled = true;
+    try {
+      const r = await (await fetch('/api/dsv41/start', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(d41Body())
+      })).json();
+      D('d41Msg').textContent = r.ok ? ('已启动 pid ' + r.pid + '，等待 health…') : ('失败：' + (r.error || 'unknown'));
+    } catch (e) { D('d41Msg').textContent = '失败：' + e; }
+    d41Busy = false; d41Tick();
+  };
+  D('d41Stop').onclick = async () => {
+    if (d41Busy) return;
+    d41Busy = true; D('d41Msg').textContent = '停止中…';
+    try {
+      const r = await (await fetch('/api/dsv41/stop', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+      })).json();
+      D('d41Msg').textContent = r.ok ? '已停止' : ('失败：' + (r.error || 'unknown'));
+    } catch (e) { D('d41Msg').textContent = '失败：' + e; }
+    d41Busy = false; d41Tick();
+  };
+  d41Tick(); setInterval(d41Tick, 2000);
 })();
 </script>
 </body>

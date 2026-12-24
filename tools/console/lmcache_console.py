@@ -41,6 +41,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -1850,6 +1851,329 @@ class ScriptService:
                 "log": self.log_tail()}
 
 
+class Dsv41Sidecar:
+    """Optional standalone Strata DSV41 sidecar managed by the same console.
+
+    This is deliberately *not* part of the ninfer-serve launcher: the user
+    decision is to keep DSV41 as a separate sidecar.  It is off until the page
+    starts it; when it is not started nothing here probes, spawns or changes the
+    existing engine/LMCache paths.  Every page value is validated here and the
+    child is spawned with an argv list (no shell).
+    """
+
+    LOG_TAIL = 80
+    GUARD_FLAGS = (
+        "--min-avail-mb", "6000", "--min-commit-mb", "8000", "--min-vram-mb", "128",
+        "--max-tree-rss-mb", "40000", "--max-tree-commit-mb", "65000",
+        "--start-min-avail-mb", "16000", "--timeout-sec", "0",
+    )
+
+    def __init__(self, defaults: dict, log_path: Path, guard_log_path: Path,
+                 other_running=None) -> None:
+        self.defaults = dict(defaults)
+        self.log_path = Path(log_path)
+        self.guard_log_path = Path(guard_log_path)
+        self.other_running = other_running
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.settings: dict | None = None
+        self.started_at = 0.0
+        self.exit_code: int | None = None
+        self.port: int | None = None
+
+    def is_running(self) -> bool:
+        proc = self.proc
+        return proc is not None and proc.poll() is None
+
+    def _tail(self) -> list[str]:
+        try:
+            with open(self.log_path, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - 32 * 1024))
+                text = handle.read().decode("utf-8", "replace")
+        except OSError:
+            return []
+        return text.splitlines()[-self.LOG_TAIL:]
+
+    @staticmethod
+    def _answer(value, key: str, default: str) -> str:
+        if value is None:
+            value = default
+        if not isinstance(value, str):
+            raise ValueError(f"{key} must be a string path")
+        return value.strip()
+
+    @staticmethod
+    def _flag(value, default: bool) -> bool:
+        if value is None:
+            return bool(default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+
+    @staticmethod
+    def _integer(value, key: str, default: int, low: int, high: int) -> int:
+        if value in (None, ""):
+            value = default
+        try:
+            number = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer") from exc
+        if not low <= number <= high:
+            raise ValueError(f"{key} must be within [{low}, {high}]")
+        return number
+
+    @staticmethod
+    def _discover(directory: Path, patterns: tuple[str, ...]) -> Path | None:
+        for pattern in patterns:
+            try:
+                matches = sorted(p for p in directory.glob(pattern) if p.is_file())
+            except OSError:
+                matches = []
+            if matches:
+                return matches[0]
+        return None
+
+    def _plan(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        d = self.defaults
+        python = self._answer(payload.get("python"), "python", str(d.get("python") or sys.executable))
+        if not python:
+            raise ValueError("python path is empty")
+        py = Path(python)
+        if not py.is_file():
+            found = shutil.which(python)
+            if not found:
+                raise ValueError(f"python executable not found: {python}")
+            py = Path(found)
+        py = py.resolve()
+
+        app = Path(self._answer(payload.get("app_dir"), "app_dir", str(d.get("app_dir") or "")))
+        if not app.is_dir() or not (app / "strata_dsv41_service" / "__main__.py").is_file():
+            raise ValueError(f"service directory is not a DSV41 app checkout: {app}")
+        app = app.resolve()
+
+        exe = Path(self._answer(payload.get("exe"), "exe", str(d.get("exe") or "")))
+        if not exe.is_file() or not exe.name.lower().startswith("strata-dsv41"):
+            raise ValueError(f"engine executable not found or not named strata-dsv41*: {exe}")
+        exe = exe.resolve()
+
+        model = Path(self._answer(payload.get("model"), "model", str(d.get("model") or "")))
+        if not model.is_file() or model.suffix.lower() != ".gguf":
+            raise ValueError(f"model GGUF not found: {model}")
+        model = model.resolve()
+
+        engram_raw = self._answer(payload.get("engram"), "engram", str(d.get("engram") or ""))
+        engram = Path(engram_raw) if engram_raw else None
+        if engram is None:
+            engram = self._discover(model.parent, ("*Engram*.gguf", "*engram*.gguf"))
+        if engram is None or not engram.is_file():
+            raise ValueError("Engram GGUF not found; set the engram field")
+        engram = engram.resolve()
+
+        port = self._integer(payload.get("port"), "port", int(d.get("port", 18441)), 1024, 65535)
+        max_context = self._integer(payload.get("max_context"), "max_context",
+                                    int(d.get("max_context", 32768)), 1, 1048576)
+        parallel = self._integer(payload.get("parallel"), "parallel",
+                                 int(d.get("parallel", 1)), 1, 8)
+        guard = self._flag(payload.get("guard"), d.get("guard", True))
+        dspark = self._flag(payload.get("dspark"), d.get("dspark", False))
+        vision = self._flag(payload.get("vision"), d.get("vision", False))
+
+        dspark_path = None
+        if dspark:
+            raw = self._answer(payload.get("dspark_path"), "dspark_path",
+                               str(d.get("dspark_path") or ""))
+            dspark_path = Path(raw) if raw else self._discover(
+                model.parent, ("dspark-*.gguf", "*dspark*.gguf"))
+            if dspark_path is None or not dspark_path.is_file() or dspark_path.suffix.lower() != ".gguf":
+                raise ValueError("DSpark GGUF not found; set dspark_path or disable DSpark")
+            dspark_path = dspark_path.resolve()
+
+        mmproj_path = None
+        if vision:
+            raw = self._answer(payload.get("mmproj_path"), "mmproj_path",
+                               str(d.get("mmproj_path") or ""))
+            mmproj_path = Path(raw) if raw else self._discover(
+                model.parent, ("mmproj-*.gguf", "*mmproj*.gguf"))
+            if mmproj_path is None or not mmproj_path.is_file() or mmproj_path.suffix.lower() != ".gguf":
+                raise ValueError("mmproj GGUF not found; set mmproj_path or disable vision")
+            mmproj_path = mmproj_path.resolve()
+
+        cuda_bin = self._answer(payload.get("cuda_bin"), "cuda_bin",
+                                str(d.get("cuda_bin") or ""))
+        if cuda_bin and not Path(cuda_bin).is_dir():
+            raise ValueError(f"cuda_bin directory not found: {cuda_bin}")
+
+        service = [
+            str(py), "-m", "strata_dsv41_service",
+            "--model", str(model), "--engram", str(engram), "--exe", str(exe),
+            "--host", "127.0.0.1", "--port", str(port),
+            "--max-context", str(max_context), "--parallel", str(parallel),
+            "--log-level", "INFO",
+        ]
+        if cuda_bin:
+            service += ["--cuda-bin", str(Path(cuda_bin).resolve())]
+        if dspark and dspark_path is not None:
+            service += ["--dspark", str(dspark_path)]
+        if vision and mmproj_path is not None:
+            service += ["--mmproj", str(mmproj_path)]
+
+        command = list(service)
+        guard_script = app / "tools" / "memory_guard.py"
+        if guard:
+            if not guard_script.is_file():
+                raise ValueError(f"memory guard not found: {guard_script}")
+            command = [str(py), str(guard_script), *self.GUARD_FLAGS,
+                       "--log", str(self.guard_log_path), "--", *service]
+        settings = {
+            "python": str(py), "app_dir": str(app), "exe": str(exe),
+            "model": str(model), "engram": str(engram), "port": port,
+            "max_context": max_context, "parallel": parallel, "guard": guard,
+            "dspark": dspark, "dspark_path": str(dspark_path) if dspark_path else "",
+            "vision": vision, "mmproj_path": str(mmproj_path) if mmproj_path else "",
+            "cuda_bin": str(Path(cuda_bin).resolve()) if cuda_bin else "",
+        }
+        return {"command": command, "cwd": str(app), "settings": settings}
+
+    def _health(self, timeout: float = 0.8) -> dict:
+        if not self.port:
+            return {"ok": False, "error": "no port configured"}
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.port}/health", timeout=timeout) as response:
+                raw = response.read(64 * 1024)
+                try:
+                    payload = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    payload = None
+                return {"ok": 200 <= response.status < 300, "http": response.status,
+                        "payload": payload}
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read(64 * 1024)
+                payload = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                payload = None
+            return {"ok": False, "http": exc.code, "payload": payload}
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def status(self) -> dict:
+        proc = self.proc
+        running = proc is not None and proc.poll() is None
+        if proc is not None and not running:
+            self.exit_code = proc.returncode
+        health = self._health() if running else None
+        return {
+            "ok": True, "enabled": True, "running": running,
+            "pid": proc.pid if running else None,
+            "port": self.port,
+            "uptime_seconds": round(time.time() - self.started_at, 1) if running else None,
+            "exit_code": self.exit_code,
+            "health": health,
+            "settings": self.settings,
+            "defaults": self.defaults,
+            "log": self._tail(),
+            "log_path": str(self.log_path),
+            "guard_log_path": str(self.guard_log_path),
+        }
+
+    def start(self, payload: dict) -> dict:
+        with self.lock:
+            if self.is_running():
+                return {"ok": False, "error": f"DSV41 sidecar is already running (pid {self.proc.pid})"}
+            if self.other_running is not None:
+                try:
+                    busy = bool(self.other_running())
+                except Exception:  # noqa: BLE001
+                    busy = False
+                if busy:
+                    return {"ok": False, "error": "ninfer-serve engine is running; stop it before starting the DSV41 sidecar"}
+            try:
+                plan = self._plan(payload)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            port = plan["settings"]["port"]
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError as exc:
+                return {"ok": False, "error": f"port {port} is not available: {exc}"}
+            finally:
+                probe.close()
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+            try:
+                with open(self.log_path, "ab", buffering=0) as handle:
+                    handle.write(
+                        f"\n===== {datetime.datetime.now().astimezone().isoformat(timespec='seconds')}"
+                        f" dsv41 sidecar\n".encode("utf-8"))
+                    handle.write((subprocess.list2cmdline(plan["command"]) + "\n").encode("utf-8"))
+                    env = dict(os.environ)
+                    env["PYTHONUNBUFFERED"] = "1"
+                    proc = subprocess.Popen(
+                        plan["command"], cwd=plan["cwd"], env=env,
+                        stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                        creationflags=flags,
+                    )
+            except OSError as exc:
+                return {"ok": False, "error": f"cannot start DSV41 sidecar: {exc}"}
+            self.proc = proc
+            self.settings = plan["settings"]
+            self.started_at = time.time()
+            self.exit_code = None
+            self.port = port
+            return {"ok": True, "pid": proc.pid, "port": port, "settings": self.settings,
+                    "command": subprocess.list2cmdline(plan["command"])}
+
+    def stop(self) -> dict:
+        with self.lock:
+            proc = self.proc
+            if proc is None:
+                return {"ok": True, "stopped": False, "exit_code": self.exit_code}
+            was_running = proc.poll() is None
+            if was_running:
+                try:
+                    if os.name == "nt":
+                        proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    else:
+                        proc.terminate()
+                except (OSError, ValueError):
+                    pass
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    try:
+                        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                       capture_output=True, timeout=30)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
+            self.exit_code = proc.returncode
+            port = self.port
+            health_down = True
+            if port and self.exit_code is not None:
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    if not self._health(timeout=0.6).get("ok"):
+                        break
+                    time.sleep(0.5)
+                else:
+                    health_down = False
+            return {"ok": True, "stopped": was_running, "exit_code": self.exit_code,
+                    "health_down": health_down}
+
+
 class Handler(BaseHTTPRequestHandler):
     page: Path = Path("console.html")
     upstream: str = "http://127.0.0.1:18080/metrics"
@@ -1857,6 +2181,7 @@ class Handler(BaseHTTPRequestHandler):
     engine: EngineCollector | None = None
     lmcache: ScriptService | None = None
     launcher: Launcher | None = None
+    dsv41: Dsv41Sidecar | None = None
 
     def log_message(self, fmt: str, *args) -> None:  # keep the console quiet
         pass
@@ -1887,6 +2212,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/launch/status.json":
             body = self.launcher.status() if self.launcher is not None else {"ok": False, "running": False}
+            self._send(200, json.dumps(body, ensure_ascii=False).encode(), "application/json")
+            return
+        if path == "/api/dsv41/status.json":
+            if self.dsv41 is None:
+                body = {"ok": True, "enabled": False, "running": False,
+                        "error": "DSV41 sidecar disabled (--dsv41-disable)"}
+            else:
+                body = self.dsv41.status()
             self._send(200, json.dumps(body, ensure_ascii=False).encode(), "application/json")
             return
         if path == "/api/models.json":
@@ -2024,6 +2357,32 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200 if result.get("ok") else 400,
                        json.dumps(result, ensure_ascii=False).encode(), "application/json")
             return
+        if path in ("/api/dsv41/start", "/api/dsv41/stop"):
+            if not self._same_origin():
+                self._send(403, json.dumps({"ok": False, "error": "cross-origin launch refused"},
+                                           ensure_ascii=False).encode(), "application/json")
+                return
+            if self.dsv41 is None:
+                self._send(503, json.dumps(
+                    {"ok": False, "error": "DSV41 sidecar disabled (--dsv41-disable)"},
+                    ensure_ascii=False).encode(), "application/json")
+                return
+            body = self._read_body()
+            if path == "/api/dsv41/stop":
+                result = self.dsv41.stop()
+            else:
+                try:
+                    payload = json.loads(body.decode("utf-8", "replace") or "{}")
+                except ValueError:
+                    payload = None
+                if not isinstance(payload, dict):
+                    self._send(400, json.dumps({"ok": False, "error": "body must be a JSON object"},
+                                               ensure_ascii=False).encode(), "application/json")
+                    return
+                result = self.dsv41.start(payload)
+            self._send(200 if result.get("ok") else 400,
+                       json.dumps(result, ensure_ascii=False).encode(), "application/json")
+            return
         if path in ("/api/launch", "/api/launch/stop"):
             if not self._same_origin():
                 self._send(403, json.dumps({"ok": False, "error": "cross-origin launch refused"},
@@ -2044,6 +2403,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     self._send(400, json.dumps({"ok": False, "error": "body must be a JSON object"},
                                                ensure_ascii=False).encode(), "application/json")
+                    return
+                if self.dsv41 is not None and self.dsv41.is_running():
+                    self._send(409, json.dumps(
+                        {"ok": False, "error": "DSV41 sidecar is running; stop it before starting ninfer-serve"},
+                        ensure_ascii=False).encode(), "application/json")
                     return
                 result = self.launcher.start(payload)
             self._send(200 if result.get("ok") else 400,
@@ -2121,6 +2485,27 @@ def main() -> int:
                         help="ninfer-serve.exe to start (default: beside the console's ../..)")
     parser.add_argument("--log", default=None,
                         help="engine stdout/stderr log (default: console.log beside this script)")
+    parser.add_argument("--dsv41-disable", action="store_true",
+                        help="do not offer the optional standalone DSV41 sidecar (no routes/processes)")
+    parser.add_argument("--dsv41-python", default=None,
+                        help="Python with the DSV41 service dependencies (default: this console's Python)")
+    parser.add_argument("--dsv41-app", default=None,
+                        help="strata-dsv41-service app directory (default: auto-detected in the repo/release)")
+    parser.add_argument("--dsv41-exe", default=None,
+                        help="strata-dsv41.exe for the optional sidecar (default: build-strata-dsv41)")
+    parser.add_argument("--dsv41-model", default=None,
+                        help="DSV41 IQ1_S shard-1 GGUF (default: auto-detect under --models-root)")
+    parser.add_argument("--dsv41-engram", default=None, help="DSV41 Engram GGUF (default: auto-discover)")
+    parser.add_argument("--dsv41-dspark", default=None, help="default DSpark GGUF (checkbox still off by default)")
+    parser.add_argument("--dsv41-mmproj", default=None, help="default vision mmproj GGUF (checkbox still off by default)")
+    parser.add_argument("--dsv41-cuda-bin", default=None,
+                        help="CUDA bin directory for the DSV41 engine (default: known v13.5 path if present)")
+    parser.add_argument("--dsv41-port", type=int, default=18441,
+                        help="default sidecar port (console never starts it automatically)")
+    parser.add_argument("--dsv41-context", type=int, default=32768,
+                        help="default sidecar max context (safe default 32768)")
+    parser.add_argument("--dsv41-parallel", type=int, default=1,
+                        help="default sidecar parallel conversations (safe default 1)")
     args = parser.parse_args()
 
     page = Path(args.page) if args.page else Path(__file__).resolve().parent / "console.html"
@@ -2166,6 +2551,67 @@ def main() -> int:
     Handler.lmcache = ScriptService(Path(__file__).resolve().parent / "start_lmcache.cmd",
                                    Path(__file__).resolve().parent / "lmcache-service.log",
                                    "lmcache", probe_url=args.upstream)
+    if args.dsv41_disable:
+        Handler.dsv41 = None
+    else:
+        def _first_file(candidates):
+            for candidate in candidates:
+                path = Path(candidate)
+                if path.is_file():
+                    return str(path.resolve())
+            return ""
+
+        app_candidates = [args.dsv41_app] if args.dsv41_app else [
+            root / "apps" / "strata-dsv41-service",
+            here.parent / "apps" / "strata-dsv41-service",
+            here.parent / "strata-dsv41-service",
+            here / "strata-dsv41-service",
+            here / "apps" / "strata-dsv41-service",
+        ]
+        dsv41_app = ""
+        for candidate in app_candidates:
+            if candidate and (Path(candidate) / "strata_dsv41_service" / "__main__.py").is_file():
+                dsv41_app = str(Path(candidate).resolve())
+                break
+        exe_candidates = [args.dsv41_exe] if args.dsv41_exe else [
+            root / "build-strata-dsv41" / "strata-dsv41.exe",
+            here.parent / "strata-dsv41.exe",
+            here.parent / "build-strata-dsv41" / "strata-dsv41.exe",
+            here.parent / "bin" / "strata-dsv41.exe",
+            here / "strata-dsv41.exe",
+        ]
+        dsv41_exe = _first_file(c for c in exe_candidates if c)
+        dsv41_model = args.dsv41_model or ""
+        if not dsv41_model:
+            for model_root in roots:
+                for subdir in (Path("deepseek-v41-flash-1214") / "IQ1_S",
+                               Path("deepseek-v41-flash-1214")):
+                    candidate = model_root / subdir / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf"
+                    if candidate.is_file():
+                        dsv41_model = str(candidate.resolve())
+                        break
+                if dsv41_model:
+                    break
+        dsv41_cuda = args.dsv41_cuda_bin or os.environ.get("STRATA_DSV41_CUDA_BIN") or ""
+        if not dsv41_cuda:
+            known_cuda = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin")
+            if known_cuda.is_dir():
+                dsv41_cuda = str(known_cuda)
+        Handler.dsv41 = Dsv41Sidecar(
+            {
+                "python": str(Path(args.dsv41_python or sys.executable)),
+                "app_dir": dsv41_app, "exe": dsv41_exe, "model": dsv41_model,
+                "engram": args.dsv41_engram or "", "port": args.dsv41_port,
+                "max_context": args.dsv41_context, "parallel": args.dsv41_parallel,
+                "guard": True, "dspark": False, "dspark_path": args.dsv41_dspark or "",
+                "vision": False, "mmproj_path": args.dsv41_mmproj or "",
+                "cuda_bin": dsv41_cuda,
+            },
+            log_path=Path(__file__).resolve().parent / "dsv41-service.log",
+            guard_log_path=Path(__file__).resolve().parent / "dsv41-guard.json",
+            other_running=lambda: bool(
+                Handler.launcher is not None and Handler.launcher.status().get("running")),
+        )
     try:
         server = ConsoleServer((args.host, args.port), Handler)
     except OSError as exc:
@@ -2181,6 +2627,12 @@ def main() -> int:
           f"({Handler.engine.base if Handler.engine else 'disabled'})")
     print(f"launcher : {exe}  (models roots: "
           f"{', '.join(str(r) for r in roots if r.is_dir()) or 'none'})")
+    if Handler.dsv41 is None:
+        print("dsv41    : disabled (--dsv41-disable)")
+    else:
+        print(f"dsv41    : optional sidecar, not auto-started (model: "
+              f"{Handler.dsv41.defaults.get('model') or 'not found'}, "
+              f"port: {Handler.dsv41.defaults.get('port')})")
     print("ctrl-c to stop")
     try:
         server.serve_forever()
