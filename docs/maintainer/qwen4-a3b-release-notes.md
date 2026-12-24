@@ -1,5 +1,72 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 in-place update (task122): pf-mirror diagnostic log gate + graph-scope display, live restart
+
+Runtime code HEAD: **`583ae275de13ba02a305ba7299ed7910b45c0b39`** (task122 on task119
+`ea7f85bfc` / task117 `6d8d0f6bd` / task121 `3abdb657f` / task116 `3e98e1641`). Final7 updated
+in place; previous final7 manifest SHA `e8b2adb8…9224c`. Four exes rebuilt at 2026-12-25
+07:19:21–40 +08 (only expert_stream diagnostic gate changed; task122 also updates console HTML
+and a test):
+
+| program | bytes | mtime +08 | SHA-256 |
+|---|---:|---|---|
+| `ninfer.exe` | 467,439,616 | 07:19:21 | `66cb79c45435cf8ffdce0ff3f20d02136e4262b6281c4908d87d319b791fa54c` |
+| `ninfer-serve.exe` | 469,215,744 | 07:19:31 | `6c39db3520359332d181394ee4c9c47379274403988f8ba3e827f3b992a0f3b1` |
+| `ninfer-perplexity.exe` | 465,541,120 | 07:19:36 | `665b4d35134113a20e3777c2c86bd0949a86e63040529fabdc5b0bc9dab1422d` |
+| `ninfer_bench.exe` | 466,797,056 | 07:19:40 | `50d66d2a877900c22b56a3a92a5083e4b932662e33966587b5487cfa0e1f0b90` |
+
+### Changes in task122
+
+- **[pf-mirror] summary is opt-in** (`ExpertStream::gh1_report`): previously printed the
+  `[pf-mirror] banks=...` summary every 8 calls on every run. Now default **off**; enable with
+  `NINFER_PF_MIRROR_LOG=1` (any non-empty value except `0`), with `NINFER_PF_MIRROR_LOG_EVERY`
+  default `64` and `NINFER_PF_MIRROR_LOG_MIN_MS` default `1000` (`0` disables the time gate).
+  `sync_slot_mirror(stream)` synchronization remains unconditional and unchanged; disabling the
+  summary only skips counter read-backs and the print. No arithmetic/default change.
+- **Console graph display explains scopes**: `renderInstanceLive()` now routes both graph cells
+  through `engineGraphDisplayFromInfo()` and reads
+  `/monitor/info.configuration["speculative.backend"]`:
+  DFlash2 + `engine.cuda_graph=false` → whole-step target/spec eager while the separate
+  DFlash2 pack-block draft graph is default-on (`NINFER_DFLASH2_PACK_GRAPH=1`; `=0` debug opt-out);
+  MTP + false → MTP target/spec eager and MTP verify+accept graph experimental/old tuned
+  mtp-only; MTP + true → experimental MTP spec graph; no-spec/unknown keeps the old wording
+  (backend in detail where published). Page never adds `--no-cuda-graph`. Display only.
+- **Tests/docs included**: `test_console_control_state.mjs` extended for DFlash2/MTP/no-spec/
+  missing-backend explanatory text and helper use; `tools/console/README.md` updated;
+  `docs/task122-pfmirror-gate-and-graph-display.md` added to release docs;
+  `console/test_console_control_state.mjs` now packaged in `console/`.
+
+### Final7 task122 gates/sanity
+
+- **24-id/PPL all exact** after rebuild (q4native/precision/e2; guard min_free15162.4 MiB,
+  killed=false, 94.4 s): q4native `1441 0.161607 1.175399`; precision `1441 0.163670 1.177825`;
+  e2 `1441 0.161579 1.175366`.
+- **Console/unit:** loop/state/env OK (task122 control-state graph-scope assertions pass);
+  sidecar8 OK; recipe `controller recipe: ok`; inline syntax3 OK.
+- **Live sanity after restart:** `/health` → `{"status":"ok"}`; quick chat `OK`; page HTTP200
+  contains task122 `engineGraphDisplayFromInfo`; new launch log has **0** `[pf-mirror]` lines;
+  tuned preset applied 43 env (`NINFER_EXPERT_CACHE_MB=14900`); `[pack-graph] captured seq=0
+  rows=8`; no DFlash2 Finish graph enabled.
+- **Package:** final7 now **77 files**, docs17 (added task122 report), console has
+  `test_console_control_state.mjs`; manifest SHA-256
+  `5c6207912812681216c746cb6da3ccc2faddd26f1854177776b2889ba1bd234f`. Task122 manifest records
+  prior final7 manifest `e8b2adb8…9224c`. DSV41 artifacts unchanged. final7 pre-task119 backup
+  remains in `.temp/release_final/final7_pre119_backup`; final5/final6 absent at task119 start.
+- **Live service (left running):** console **http://127.0.0.1:8099/** PID **18940** (unchanged);
+  engine **http://127.0.0.1:11438/** PID **76608**. Stopped old engine PID 78764 through
+  `/api/launch/stop`; relaunched 07:22:08 +08, engine ready 07:22:19. Same abliterated model,
+  `--max-context 262144 --max-concurrency 4 --prefill-chunk 4096 --kv-dtype rk4v4 --vision
+  --spec dflash2 --draft-tokens 4 --controller-mode auto --kv-capacity auto
+  --kv-residency-slack-mib auto --kv-evict auto --preserve-thinking --default-max-tokens 32768`,
+  `NINFER_CONSOLE_TUNED=1` (43 env vars), no `--no-cuda-graph`. Log
+  `.temp/task119/final7-live-engine2.log` (new launch segment, no pf-mirror lines). Health ok;
+  running/alive true; DFlash2 Finish graph NOT enabled. Long vision-on 76k/90k results and
+  task119 artifact hashes carry forward (task122 exes differ only in the diagnostic log gate;
+  the long/vision measurements were taken on task119 exes and are not re-labelled as new).
+- **Limits:** task122 is logging/display only; no arithmetic/default/perf change and no new
+  canonical benchmark. Prior final7/task119/task117 limits carry forward. This task122 notes
+  update is docs/console/release only; task122 did not enable Finish graph or alter DSV41.
+
 ## 2026-12-25 — final7 in-place update (task119): task116 wide-verify fix, task121 short console copy, abliterated UD-Q4_K_M + DFlash2 k4 live
 
 Runtime/source HEAD (before the final docs commit): **`ea7f85bfcedfcb0eda30c60332d39f0342f84dae`**
