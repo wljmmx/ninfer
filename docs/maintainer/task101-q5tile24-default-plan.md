@@ -1,9 +1,10 @@
 # task-101 — Q5 linear_topk tile24 default-enable plan (CPU-only)
 
-Status: **plan only**. The env-gated tile override is committed
-(`NINFER_LINEAR_TOPK_Q5_TILE`, default off). Default plan is unchanged; no
-build/GPU run in this pass. A candidate default patch is saved at
-`.temp/task101/default_tile24.patch` and passes `git apply --check`.
+Status: **gate matrix executed**. Broad tile24 (columns 1..24) was rejected
+because k3 C1 graph regressed (88.7→80.0 tok/s). The **narrow default**
+(columns 9..24 tile24, columns<=8 unchanged) is now applied: the old
+`columns<=16` tile16 branch is removed. The env override remains. No release/R
+change.
 
 ## What is already measured
 
@@ -89,3 +90,33 @@ default patch. No release/R change without lead/user approval.
 
 Evidence naming: `.temp/task101/q5tile_default_*`, keep control/arm JSON/err and
 head subphase CSVs; save the built binary hash beside them.
+
+## Gate result (2026-12-24)
+
+Final narrow default (`if columns <=8 -> tile8; if <=24 -> tile24`), same binary,
+control uses the old tile override. All 24 C1/C4 rows were exact; governor 0 in
+every arm; free-after stayed in the usual ~2.5–3.1 GiB range.
+
+- **Broad tile24 was not acceptable.** C1 k3 graph: control tile8 88.7 tok/s /
+  4.322 s vs tile24 80.0 tok/s / 4.875 s (same hash `98e931a7f28774ed`,
+  151/311). C1 k3 eager also slightly down (48.7 vs 47.3). k6 was neutral/
+  mixed, k12 stronger. Therefore columns≤8 keep tile8; k3 remains untouched.
+- **Narrow default C1 (6 arms, exact):** k3/k6 are identical plans to control;
+  their decode differences are run variance (a repeat k3 graph default gave
+  89.1 tok/s vs its matrix 81.1). k12 eager control 88.3 vs default 87.4 in the
+  matrix pair, but the dedicated final pair gave 89.5→91.7 tok/s and wall
+  4.291→4.197 s; head median 0.586→0.470 ms (same tile24 result as before).
+  k12 graph 69.2 vs 68.3; wall 5.11 vs 5.17 s.
+- **Narrow default C4 (6 arms, exact):** all four hashes and acceptance
+  multisets match control per width/mode. k12 eager wall 16.06→16.19 s (noise),
+  k12 graph 20.02→19.80 s; k3/k6 are unchanged plans and their wall deltas
+  (e.g. k6 graph 15.47→15.58 s) are noise. k3/k6 C4 exactness confirms no
+  blast radius.
+- **T0 default gates:** 24-id exact and PPL `0.161607 / 1.175399`.
+
+Decision: enable the **narrow 9..24 tile24 default** (the dominant measured
+win is k12: head ~−20%, draft ~−8%, wall improved in direct final pairs);
+do not broaden to k3. Widths 9..11 and 13..16 are included by geometry but only
+12 was end-to-end measured; a follow-up may narrow further if unmeasured widths
+are a concern. Evidence: `.temp/task101/matrix_c1.json`, `matrix_c4.json`,
+`matrix_summary.txt`, `final_k12_*`, and `gates_tile24narrow_t0.log`.

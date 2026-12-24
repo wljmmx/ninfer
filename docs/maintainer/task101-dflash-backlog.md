@@ -1,8 +1,8 @@
 # task-101 — DFlash/DFlash2 Strata backlog after task-73
 
 Status: **block-graph win kept env-gated; subphase profiling done; split
-attention and bit-plane heads rejected; Q5 top-k tile tuning gives a second
-exact win**. Default/R unchanged. Source edits are in
+attention and bit-plane heads rejected; Q5 top-k tile24 narrow default (columns
+9..24) enabled after exact C1/C4 gates**. Release/R unchanged. Source edits are in
 `src/ops/dflash2/pack_drafter.cu`, the env-gated timing/dump probe in
 `src/models/common/text_arch/execution/draft.cpp`, and the env-gated Q5 tile in
 `src/ops/linear_topk/linear_topk.cpp`.
@@ -207,7 +207,8 @@ head-only number. Tile24 also improved k6 C1: head median 0.594 → 0.458 ms,
 draft 1.267 → 1.129 ms, same hash `f039c95befba5a50` / acceptance 157/584,
 decode 36.9 → 37.5. So tile24 is not a k6 regression.
 
-The override remains env-gated (default tile plan unchanged); default/R not
-changed. This is a promising exact default candidate for the Q5 head, pending
-broader width/gate coverage. Evidence under `.temp/task101/q5tile*`.
-Broader-width/default gate plan: [task101-q5tile24-default-plan.md](task101-q5tile24-default-plan.md).
+The override is still available, but the **narrow default is now enabled**:
+columns 9..24 use tile24; columns <=8 stay tile8 (broad tile24 regressed k3 C1
+graph, so k3 was excluded). C1/C4 k3/k6/k12 gates were exact, governor 0 and
+free-after stable. No release/R change. Evidence under `.temp/task101/q5tile*`
+and `matrix_*`. Details: [task101-q5tile24-default-plan.md](task101-q5tile24-default-plan.md).

@@ -86,7 +86,6 @@ Plan plan_for(HeadProfile profile, int columns) {
         }();
         if (tile_override != 0) { return {64, tile_override}; }
         if (columns <= 8) return {64, 8};
-        if (columns <= 16) return {64, 16};
         if (columns <= 24) return {64, 24};
         if (columns <= 32) return {64, 32};
         if (columns <= 40) return {64, 40};
