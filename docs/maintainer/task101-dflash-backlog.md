@@ -1,8 +1,38 @@
 # task-101 — DFlash/DFlash2 Strata backlog after task-73
 
-Status: **CPU-only preparation**. No build, GPU run, default change or applied
-source edit in this pass. The first candidate is a saved env-gated patch
-(`.temp/task101/pack_block_graph.patch`).
+Status: **first candidate implemented and GPU-tested, env-gated only** (default
+off, no release/R change). The source edit is in `src/ops/dflash2/pack_drafter.cu`;
+CPU audit/backlog below was prepared before the GPU slot.
+
+## GPU result (2026-12-24) — pack-block graph PASSES, env-gated only
+
+After task99/task100 released the token, the one-file patch was applied and
+built incrementally with vcvars64/Ninja. `NINFER_DFLASH2_PACK_GRAPH=1` was
+tested on the P2n/P2p k12 C1 eager setup (13,500 chars, 256 new, window-off,
+control = same binary with the env absent):
+
+| run | arm | content hash | accepted | decode | wall s | draft ms/round |
+|---|---|---|---:|---:|---:|---:|
+| 1 | control | `aeaae1a5e66a10e6` | 168/1002 | 87.9 | 4.379 | 1.933 |
+| 1 | graph | `aeaae1a5e66a10e6` | 168/1002 | 91.7 | 4.117 | 1.646 |
+| 2 | control | `aeaae1a5e66a10e6` | 168/1002 | 90.3 | 4.146 | 1.858 |
+| 2 | graph | `aeaae1a5e66a10e6` | 168/1002 | 92.1 | 4.183 | 1.555 |
+
+Mean control
+decode 89.1 vs graph 91.9 tok/s (+2.8 tok/s, +3.1%); mean wall 4.263 -> 4.150 s
+(-2.6%); mean draft phase 1.896 -> 1.601 ms/round (-0.295 ms, -15.6%). The
+content hash and accepted counts are identical in every k12 run.
+
+The 8-row path was also exercised: k6 C1 eager with `NINFER_DFLASH2_PACK_GRAPH=1`
+captured `rows=8` and reproduced the known k6 hash `f039c95befba5a50`
+(157/584). Capture log: `[pack-graph] captured seq=0 rows=16` for k12 and
+`rows=8` for k6. No capture fallback was triggered. No WDDM governor entered
+(gov 0), free-after stayed in the same ~3 GiB range as control.
+
+The measured win is draft-only and below the 4.6% phase ceiling; it does not
+change the target verify path. The env-gated patch is kept applied for
+follow-up, not defaulted. Evidence is under `.temp/task101/` (`built/`,
+`ab_summary.*`, `phase_summary.*`, k12/k6 json/err, phase CSVs, logs).
 
 ## What is already decided
 

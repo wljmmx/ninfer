@@ -191,6 +191,14 @@ struct Tensor {
     std::uint64_t bytes = 0;
 };
 
+bool pack_graph_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("NINFER_DFLASH2_PACK_GRAPH");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
 } // namespace
 
 struct PackDrafter::Impl {
@@ -217,6 +225,14 @@ struct PackDrafter::Impl {
     std::int32_t* epoch_dev_base_ = nullptr;   // kMaxSequences cells
     std::int32_t* epoch_dev_  = nullptr;       // &epoch_dev_base_[bound_]
     std::int32_t* pos_        = nullptr;   // kBlockRowsMax: the block's positions
+    // task-101 draft-only A/B: capture the kernels-only block forward once per (sequence, rows).
+    // The inputs are copied to these stable buffers before the graph is launched.
+    cudaGraphExec_t block_graph_[PackDrafter::kMaxSequences][PackDrafter::kBlockRowsMax + 1]{};
+    std::int32_t* graph_anchor_ = nullptr;
+    std::int32_t* graph_pos0_   = nullptr;
+    __nv_bfloat16* graph_embed_ = nullptr;
+    bool graph_recording_       = false;
+    bool graph_failed_          = false;
     std::int8_t* xqp_         = nullptr;
     float* xdp_               = nullptr;
     std::int8_t* xqc_         = nullptr;
@@ -473,6 +489,11 @@ PackDrafter::PackDrafter() : impl_(std::make_unique<Impl>()) {}
 
 PackDrafter::~PackDrafter() {
     Impl& i = *impl_;
+    for (int s = 0; s < PackDrafter::kMaxSequences; ++s) {
+        for (cudaGraphExec_t& graph : i.block_graph_[s]) {
+            if (graph != nullptr) { cudaGraphExecDestroy(graph); }
+        }
+    }
     auto fr = [](void* p) {
         if (p != nullptr) { cudaFree(p); }
     };
@@ -517,6 +538,9 @@ PackDrafter::~PackDrafter() {
     fr(i.topk_scratch_);
     fr(i.tag_base_);
     fr(i.tmp_);
+    fr(i.graph_anchor_);
+    fr(i.graph_pos0_);
+    fr(i.graph_embed_);
     for (int s = 0; s < PackDrafter::kMaxSequences; ++s) {
         for (int l = 0; l < kMaxLayers; ++l) {
             fr(i.kring_all_[s][l]);
@@ -738,6 +762,11 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
         i.dev(&i.epoch_dev_base_, PackDrafter::kMaxSequences);
         i.epoch_dev_ = i.epoch_dev_base_;
         i.dev(&i.pos_, kBlockRowsMax);
+        if (pack_graph_enabled()) {
+            i.dev(&i.graph_anchor_, 1);
+            i.dev(&i.graph_pos0_, 1);
+            i.dev(&i.graph_embed_, static_cast<std::size_t>(Bblk) * N);
+        }
         i.dev(&i.xqp_, act_bytes + 4096);
         i.dev(&i.xdp_, act_bytes / 32 + 64);
         i.dev(&i.xqc_, static_cast<std::size_t>(Bctx) * context_width + 4096);
@@ -954,6 +983,68 @@ bool PackDrafter::block(const std::int32_t* anchor_tok, const std::int32_t* bloc
                         int mask_token, const void* embedded_bf16, int rows, cudaStream_t stream,
                         std::string& err) {
     Impl& i = *impl_;
+    // task-101 draft-only A/B: the block forward is a fixed kernels-only sequence once the two
+    // metadata words and embedded rows are copied to stable buffers. Capture it once per (sequence,
+    // rows); replay is the same kernels with the same arguments. If capture is unavailable or
+    // fails, permanently fall back to the unchanged eager sequence for this instance.
+    if (pack_graph_enabled() && !i.graph_recording_ && !i.graph_failed_ && rows >= 1 &&
+        rows <= kBlockRowsMax) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+            capture == cudaStreamCaptureStatusNone) {
+            const std::size_t embed_bytes =
+                static_cast<std::size_t>(i.g.hidden) * static_cast<std::size_t>(rows) *
+                sizeof(__nv_bfloat16);
+            const bool copied =
+                cudaMemcpyAsync(i.graph_anchor_, anchor_tok, sizeof(std::int32_t),
+                                cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+                cudaMemcpyAsync(i.graph_pos0_, block_pos0, sizeof(std::int32_t),
+                                cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+                cudaMemcpyAsync(i.graph_embed_, embedded_bf16, embed_bytes,
+                                cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+            if (!copied) { (void)cudaGetLastError(); }
+            cudaGraphExec_t& graph = i.block_graph_[i.bound_][rows];
+            if (copied && graph == nullptr) {
+                cudaGraph_t definition = nullptr;
+                bool recorded = false;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    i.graph_recording_ = true;
+                    std::string record_error;
+                    recorded = block(i.graph_anchor_, i.graph_pos0_, mask_token, i.graph_embed_, rows,
+                                     stream, record_error);
+                    i.graph_recording_ = false;
+                    const cudaError_t end = cudaStreamEndCapture(stream, &definition);
+                    if (end != cudaSuccess) { (void)cudaGetLastError(); }
+                    if (!recorded || end != cudaSuccess) {
+                        if (definition != nullptr) { cudaGraphDestroy(definition); }
+                        definition = nullptr;
+                    } else if (cudaGraphInstantiate(&graph, definition, 0) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        graph = nullptr;
+                    } else {
+                        std::fprintf(stderr, "[pack-graph] captured seq=%d rows=%d\n", i.bound_,
+                                     rows);
+                        std::fflush(stderr);
+                    }
+                    if (definition != nullptr) { cudaGraphDestroy(definition); }
+                } else {
+                    (void)cudaGetLastError();
+                }
+                if (graph == nullptr) {
+                    i.graph_failed_ = true;
+                    std::fprintf(stderr,
+                                 "[pack-graph] capture failed for seq=%d rows=%d; eager fallback\n",
+                                 i.bound_, rows);
+                    std::fflush(stderr);
+                    if (err.empty()) { err = "dflash2 pack block graph capture failed"; }
+                }
+            }
+            if (graph != nullptr && cudaGraphLaunch(graph, stream) == cudaSuccess) { return true; }
+            if (graph != nullptr) { (void)cudaGetLastError(); }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
     if (rows > kRows) {
         try {
             if (rows > kBlockRowsMax) {
