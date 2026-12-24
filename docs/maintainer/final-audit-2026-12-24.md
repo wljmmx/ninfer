@@ -268,7 +268,7 @@
 - Strata DSV41:
   - `docs/maintainer/dsv41-strata-reassessment-and-integration-plan.md`
   - `docs/maintainer/dsv41-complete-validation.md`
-- Task board: no in-progress；最终HEAD `73edabf26`（本报告若单独commit将再加一笔，见提交）
+- Task board: no in-progress；审计前最终代码HEAD `73edabf26`；本报告随后单独提交（`docs: final audit report ...`）
 - final5 / R release未动。
 
 ---
