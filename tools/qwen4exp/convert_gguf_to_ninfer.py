@@ -1154,6 +1154,43 @@ def load_resources(path: str) -> dict:
     return out
 
 
+def load_artifact_tensor(path: str, object_id: str) -> tuple:
+    """Read one tensor object's directory record and payload bytes from a v3 artifact.
+
+    Used by `--token-embedding-from` to carry the same-model token table from a known-good
+    artifact (the UD-Q4_K_M tier's Q5_K token table crashes the current Qwen4-35B engine; the
+    q4native artifact's IQ4_NL table is the known-good host-resident form).
+    """
+    with open(path, "rb") as f:
+        if f.read(8) != ENTRY_MAGIC:
+            raise ValueError(f"{path} is not a v3 entry")
+        (json_bytes,) = struct.unpack("<Q", f.read(8))
+        f.read(16)
+        directory = json.loads(f.read(json_bytes).decode())
+    payload_start = align_up(HEADER + json_bytes, ENTRY_ALIGN)
+    bases = [0]
+    for fdesc in directory["files"][:-1]:
+        bases.append(bases[-1] + fdesc["payload_bytes"])
+    obj = next((o for o in directory["objects"] if o["id"] == object_id), None)
+    if obj is None or obj.get("kind") != "tensor":
+        raise ValueError(f"{path}: no tensor object {object_id!r}")
+    vol = len(bases) - 1
+    for i, b in enumerate(bases):
+        if b <= obj["offset"] < b + directory["files"][i]["payload_bytes"]:
+            vol = i
+            break
+    volume_path = path if vol == 0 else os.path.join(
+        os.path.dirname(os.path.abspath(path)), directory["files"][vol]["path"])
+    start = payload_start if vol == 0 else ENTRY_ALIGN
+    off = start + (obj["offset"] - bases[vol])
+    with open(volume_path, "rb") as f:
+        f.seek(off)
+        blob = f.read(obj["bytes"])
+    if len(blob) != obj["bytes"]:
+        raise IOError(f"{path}: short read for {object_id}")
+    return obj, blob
+
+
 def load_reference_components(path: str, wanted: str = "") -> tuple:
     """Copy whole non-text components (objects/bindings/config) from another v3 artifact.
 
@@ -2275,7 +2312,9 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
 # same `gguf.quants.GGML_QUANT_SIZES` pairs (elements, type_bytes) swapped to this table's order.
 _EXPERT_BLOCKS = {
     "Q4_K": (144, 256), "Q5_K": (176, 256), "Q6_K": (210, 256),
-    "Q2_0": (18, 64), "IQ4_NL": (18, 32),
+    # Dynamic UD-Q4_K_M puts IQ4_XS in the first eight layers' gate/up expert banks; the
+    # streamed native-expert encoder needs the same (bytes, elements) block table as gguf-py.
+    "Q2_0": (18, 64), "IQ4_NL": (18, 32), "IQ4_XS": (136, 256),
     "IQ2_XXS": (66, 256), "IQ2_XS": (74, 256), "IQ2_S": (82, 256),
     "IQ3_XXS": (98, 256), "IQ3_S": (110, 256),
 }
@@ -2503,6 +2542,10 @@ def requant_worker(args) -> int:
 
 
 def _raw_range(obj: Obj) -> bytes:
+    # Authored objects (for example a widened MTP matrix) carry their bytes in `blob`; source-read
+    # helpers used by later passes (`_ggml_from`, the Q8_0 column split) must see those too.
+    if getattr(obj, "blob", None) is not None:
+        return obj.blob
     with open(obj.src.path, "rb", buffering=0) as f:
         f.seek(obj.src_offset)
         return f.read(obj.bytes)
@@ -2551,24 +2594,46 @@ def _mtp_fused_attention(sidecar, bindings: dict, heads: int, head_dim: int) -> 
     """
     q, k, v = (sidecar.pop(name) for name in ("blk.40.attn_q.weight", "blk.40.attn_k.weight",
                                               "blk.40.attn_v.weight"))
-    q_codes, q_scales = _q8_codes_scales(q)
-    k_codes, k_scales = _q8_codes_scales(k)
-    v_codes, v_scales = _q8_codes_scales(v)
     block = 2 * head_dim
-    if q_codes.shape[0] != heads * block:
-        raise ValueError(f"blk.40.attn_q has {q_codes.shape[0]} rows, expected {heads * block}")
-    q_rows = np.concatenate([q_codes[h * block:h * block + head_dim] for h in range(heads)], axis=0)
-    gate_rows = np.concatenate([q_codes[h * block + head_dim:(h + 1) * block]
-                                for h in range(heads)], axis=0)
-    q_rows_s = np.concatenate([q_scales[h * block:h * block + head_dim] for h in range(heads)],
-                              axis=0)
-    gate_rows_s = np.concatenate([q_scales[h * block + head_dim:(h + 1) * block]
-                                  for h in range(heads)], axis=0)
-    query_rows = q_rows.shape[0]
-    key_rows = k_codes.shape[0]
-    value_rows = v_codes.shape[0]
-    codes = np.concatenate([q_rows, k_codes, gate_rows, v_codes], axis=0)
-    scales = np.concatenate([q_rows_s, k_scales, gate_rows_s, v_scales], axis=0)
+    if all(obj.fmt == "ggml_q8_0" for obj in (q, k, v)):
+        q_codes, q_scales = _q8_codes_scales(q)
+        k_codes, k_scales = _q8_codes_scales(k)
+        v_codes, v_scales = _q8_codes_scales(v)
+        if q_codes.shape[0] != heads * block:
+            raise ValueError(f"blk.40.attn_q has {q_codes.shape[0]} rows, expected {heads * block}")
+        q_rows = np.concatenate([q_codes[h * block:h * block + head_dim] for h in range(heads)], axis=0)
+        gate_rows = np.concatenate([q_codes[h * block + head_dim:(h + 1) * block]
+                                    for h in range(heads)], axis=0)
+        q_rows_s = np.concatenate([q_scales[h * block:h * block + head_dim] for h in range(heads)],
+                                  axis=0)
+        gate_rows_s = np.concatenate([q_scales[h * block + head_dim:(h + 1) * block]
+                                      for h in range(heads)], axis=0)
+        query_rows = q_rows.shape[0]
+        key_rows = k_codes.shape[0]
+        value_rows = v_codes.shape[0]
+        codes = np.concatenate([q_rows, k_codes, gate_rows, v_codes], axis=0)
+        scales = np.concatenate([q_rows_s, k_scales, gate_rows_s, v_scales], axis=0)
+    else:
+        # A dynamic tier (e.g. UD-Q4_K_M) stores the fused MTP block at Q5_K, which has no Q8_0
+        # code plane to copy. The fused attention parent requires q8_g32, so dequantise the three
+        # matrices, reorder their rows per head and widen to q8_g32 exactly like the text Q5_K
+        # attention projection does in `fuse_attention_projection`.
+        q_values = dequant_matrix(q)
+        k_values = dequant_matrix(k)
+        v_values = dequant_matrix(v)
+        if q_values.shape[0] != heads * block:
+            raise ValueError(f"blk.40.attn_q has {q_values.shape[0]} rows, expected {heads * block}")
+        q_rows = np.concatenate([q_values[h * block:h * block + head_dim] for h in range(heads)], axis=0)
+        gate_rows = np.concatenate([q_values[h * block + head_dim:(h + 1) * block]
+                                    for h in range(heads)], axis=0)
+        values = np.concatenate([q_rows, k_values, gate_rows, v_values], axis=0)
+        code_bytes, scale_bytes = encode_q8_g32(values)
+        codes = np.frombuffer(code_bytes, dtype=np.int8).reshape(values.shape)
+        scales = np.frombuffer(scale_bytes, dtype="<f2").reshape(values.shape[0],
+                                                                 values.shape[1] // 32)
+        query_rows = q_rows.shape[0]
+        key_rows = k_values.shape[0]
+        value_rows = v_values.shape[0]
     fused = _q8_row_split_object("mtp.layers.0.attn_qkv.weight", codes.shape, codes, scales)
     h = int(q.shape[1])
     at = 0
@@ -2635,7 +2700,8 @@ def _mtp_norm_object(obj: Obj, object_id: str) -> Obj:
 def _ggml_from(obj: Obj, object_id: str) -> Obj:
     """The same stored GGML blocks under a new id (a pure rename, bytes untouched)."""
     return Obj(id=object_id, kind="tensor", shape=list(obj.shape), fmt=obj.fmt, layout=obj.layout,
-               src=obj.src, src_offset=obj.src_offset, bytes=obj.bytes)
+               src=obj.src, src_offset=obj.src_offset, bytes=obj.bytes,
+               blob=getattr(obj, "blob", None))
 
 
 def _q8_0_concat_rows(parts: list, object_id: str) -> Obj:
@@ -2690,8 +2756,57 @@ def _mtp_sidecar_obj(sidecar: dict, name: str) -> Obj:
     return obj
 
 
+# The old UD-Q4_K_XL sidecar stores these matrices at Q8_0.  A dynamic UD-Q4_K_M tier stores the
+# same MTP block inside the first *text* shard at Q5_K, which the Qwen4-35B engine cannot load in
+# this component (it crashes at the first prefill even with --spec none).  Widen only these eight
+# source matrices to Q8_0, the known-good surface; the QKV parent is handled separately above.
+MTP_Q8_WIDEN = (
+    "blk.40.attn_output.weight", "blk.40.ffn_gate_exps.weight",
+    "blk.40.ffn_up_exps.weight", "blk.40.ffn_down_exps.weight",
+    "blk.40.ffn_gate_shexp.weight", "blk.40.ffn_up_shexp.weight",
+    "blk.40.ffn_down_shexp.weight", "blk.40.nextn.eh_proj.weight",
+)
+
+
+def _mtp_q8_0_from_lowbit(obj: Obj) -> Obj:
+    """Widen a Q5_K MTP matrix to GGML Q8_0 blocks, dequantising then re-encoding.
+
+    The storage values are read back at float32 and quantised symmetrically over 32-value groups
+    (the same encoder the fused QKV parent uses).  This is an up-widening, not a lossless copy.
+    """
+    rows, cols = int(obj.shape[0]), int(obj.shape[1])
+    if cols % 32:
+        raise ValueError(f"{obj.id}: width {cols} is not a multiple of 32")
+    groups = cols // 32
+    print(f"MTP widen q5_k -> q8_0: {obj.id} {rows}x{cols}", flush=True)
+    values = dequant_matrix(obj)
+    code_bytes, scale_bytes = encode_q8_g32(values)
+    codes = np.frombuffer(code_bytes, dtype=np.int8).reshape(rows, groups, 32)
+    scales = np.frombuffer(scale_bytes, dtype="<f2").reshape(rows, groups)
+    blocks = np.empty((rows, groups, 34), dtype=np.uint8)
+    blocks[:, :, :2] = scales.view(np.uint8).reshape(rows, groups, 2)
+    blocks[:, :, 2:] = codes.view(np.uint8)
+    blob = np.ascontiguousarray(blocks).tobytes()
+    return Obj(id=obj.id, kind="tensor", shape=[rows, cols], fmt="ggml_q8_0",
+               layout="ggml_block_v1", src=None, src_offset=0, bytes=len(blob), blob=blob)
+
+
+def _prepare_mtp_sidecar(sidecar: dict) -> dict:
+    """Take only the fused blk.40 draft block from a shard, widening its dynamic Q5_K matrices."""
+    sidecar = {name: obj for name, obj in sidecar.items() if name.startswith("blk.40.")}
+    for name in MTP_Q8_WIDEN:
+        obj = sidecar.get(name)
+        if obj is not None and obj.fmt == "ggml_q5_k":
+            sidecar[name] = _mtp_q8_0_from_lowbit(obj)
+    return sidecar
+
+
 def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
     """Sidecar GGUF -> (objects, bindings, config) for the `mtp` component, precision preserved.
+
+    `sidecar_path` may be a dedicated MTP sidecar or a full text shard that carries the fused
+    blk.40 block (UD-Q4_K_M's first shard): only blk.40.* becomes this component.  Q8_0 MTP
+    matrices keep their bytes; a dynamic tier's Q5_K matrices are widened to Q8_0 (above).
 
     Per-tensor dtypes follow the sidecar and the upstream terminal/tools/mtp_qwen4_rt.py mapping:
       * Q8_0 stays Q8_0 for the attention Q/K/V/O, the fused attention parent, the routed experts,
@@ -2704,6 +2819,7 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
 
     source = Source(sidecar_path, _gguf.GGUFReader(sidecar_path))
     sidecar = {obj.id[len("mtp."):]: obj for obj in collect(source, "mtp")}
+    sidecar = _prepare_mtp_sidecar(sidecar)
     h = int(text_cfg["hidden_size"])
     lowrank = int(text_cfg.get("hc_lowrank") or 0)
     streams = int(text_cfg.get("hc_count") or 1)
@@ -3024,6 +3140,11 @@ def main() -> int:
     ap.add_argument("--shard-gb", type=int, default=30)
     ap.add_argument("--config-from", default="",
                     help="artifact to copy the text component config from (same model)")
+    ap.add_argument("--token-embedding-from", default="",
+                    help="artifact to copy the text token-embedding table from (same-model "
+                         "fallback; required when the GGUF table's encoding hits a loader bug, "
+                         "e.g. UD-Q4_K_M's Q5_K token_embd, whose known-good form is the "
+                         "q4native IQ4_NL table)")
     ap.add_argument("--draft-config-from", default="",
                     help="artifact to copy each draft component's config from (same model); without "
                          "it a draft carries only its architecture name, which the loader refuses "
@@ -3116,6 +3237,20 @@ def main() -> int:
     MERGED_EXTRA.update(plan_gdn_fusions(text_cfg))
     text_objs, bindings = expand_text(text_objs, text_cfg.get("layer_types", []),
                                       int((text_cfg.get("ple") or {}).get("layer_ids", [1])[0]))
+    if args.token_embedding_from:
+        ref_obj, blob = load_artifact_tensor(args.token_embedding_from, "text.token_embd.weight")
+        current = next((obj for obj in text_objs if obj.id == "text.token_embd.weight"), None)
+        if current is None:
+            raise SystemExit("--token-embedding-from: this conversion has no text.token_embd.weight")
+        if list(ref_obj["shape"]) != list(current.shape):
+            raise SystemExit(f"--token-embedding-from: shape {ref_obj['shape']} != "
+                             f"{list(current.shape)} for text.token_embd.weight")
+        shared = Obj(id=current.id, kind="tensor", shape=list(current.shape),
+                     fmt=ref_obj["format"], layout=ref_obj["layout"], src=None, src_offset=0,
+                     bytes=len(blob), blob=blob)
+        text_objs = [shared if obj.id == current.id else obj for obj in text_objs]
+        print(f"token embedding copied from {args.token_embedding_from}: "
+              f"{shared.fmt} {shared.shape} ({len(blob) / 2**20:.1f} MiB)", flush=True)
     mtp_objs = []
     mtp_config = None
     mtp_uses = []
