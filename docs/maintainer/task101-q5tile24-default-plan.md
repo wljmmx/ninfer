@@ -120,3 +120,25 @@ do not broaden to k3. Widths 9..11 and 13..16 are included by geometry but only
 12 was end-to-end measured; a follow-up may narrow further if unmeasured widths
 are a concern. Evidence: `.temp/task101/matrix_c1.json`, `matrix_c4.json`,
 `matrix_summary.txt`, `final_k12_*`, and `gates_tile24narrow_t0.log`.
+
+## Remaining-width validation (2026-12-24)
+
+After the narrow default was accepted, the reachable remaining Q5Full widths
+were A/B tested at C1 eager, pack graph on, control env `TILE=16` vs default
+tile24. All content hashes and accepted counts matched:
+
+| draft k | default columns | result |
+|---:|---:|---|
+| 9 | 9 | exact; 91.1→91.2 tok/s, wall 4.277→4.227 s |
+| 10 | 10 | exact; first default run was an outlier (79.5); repeats: control 93.9/95.5, default 95.0/94.5. Hash `8652b8fcf917b8ed`, 167/862 |
+| 11 | 11 | exact; 98.0→98.4 tok/s, wall 4.209→4.035 s |
+| 13 | 13 | exact; 87.2→86.9 tok/s, wall 4.448→4.409 s |
+| 14 | 14 | exact; 87.1→87.1 tok/s, wall 4.389→4.398 s |
+| 15 | 15 | exact; 84.8→86.0 tok/s, wall 4.452→4.492 s |
+
+All arms had governor 0 and normal free-after (~3 GiB). **Width 16 is
+geometrically unreachable:** `kDFlashDecodeMaximumDrafts = 15` and the head
+input uses `real_columns = min(mask_columns, block_rows-1) = 15`; the
+`columns<=24` branch still safely covers 16 if a future path passes it, but no
+end-to-end width16 case exists today. The k10 first-run outlier was disproved by
+the repeats above.

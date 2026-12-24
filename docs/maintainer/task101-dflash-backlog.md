@@ -212,3 +212,13 @@ columns 9..24 use tile24; columns <=8 stay tile8 (broad tile24 regressed k3 C1
 graph, so k3 was excluded). C1/C4 k3/k6/k12 gates were exact, governor 0 and
 free-after stable. No release/R change. Evidence under `.temp/task101/q5tile*`
 and `matrix_*`. Details: [task101-q5tile24-default-plan.md](task101-q5tile24-default-plan.md).
+Remaining reachable widths 9..11 and 13..15 were also exact; width16 is
+unreachable (`kDFlashDecodeMaximumDrafts=15`).
+
+### Block GEMM/conv follow-up — no exact low-risk win (2026-12-24)
+
+Nsight attribution puts `gemm_tc_kernel<true>` at ~70% of Strata kernel time;
+conv is only ~0.8%. The existing `STRATA_DF2_GEMM*` env sweep either matched
+the auto table (no block-time gain) or changed the hash (`GEMM_TC=1`), so no
+source/default change was made. Details:
+[task101-dflash-block-gemm-profile.md](task101-dflash-block-gemm-profile.md).
