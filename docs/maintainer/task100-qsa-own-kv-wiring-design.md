@@ -97,8 +97,33 @@ the next GPU canary.
   `max_frontier + k + step + 2`; the helper uses that as the pass bound, clamped by cache
   capacity. This is an upper bound for decode, exact for prefill chunks.
 
-No GPU run has been made with the helper enabled yet. This is the candidate for the next
-GPU canary (default off; only `NINFER_MTP_QSA=1` selects it).
+The first GPU canary has now been run with the helper enabled (default off; only
+`NINFER_MTP_QSA=1` selects it).
+
+### GPU canary results (task-100)
+
+On HEAD `a30f6ff8e` + wiring commit `ffbfee3f1`, tuned q4native mode-2 recipe, default
+`NINFER_MTP_QSA` unset unless noted:
+
+- **C1 QSA** (`NINFER_MTP_QSA=1`): wall 6.49 s, free_after 2017.8 MiB, governor 0, ready,
+  all requests okay. Output hash `84186c405974691d`; acceptance 157/292 (53.8%). A second C1
+  run reproduced the same hash and acceptance (`t100_content_on`).
+- **C4 QSA eager**: wall 18.85 s, free_after 1298.8 MiB, governor 0; hashes
+  `84186c40`, `625f5671`, `eef94182`, `71c41de2`; completion tokens 256/256/143/142;
+  acceptance 83/180, 152/308, 157/292, 78/192.
+- **C4 QSA + captured MTP graph**: wall 14.93 s, free_after 1292.8 MiB, governor 0; the same
+  four output hashes, tokens and acceptance multiset as QSA eager; graph family captured, no
+  fallback.
+- **24-id/PPL gates** on the current build pass for both the plain and mode-2 gates:
+  IDs match, NLL/PPL `0.161607 / 1.175399`.
+
+**Exactness caveat:** the QSA draft arm does not reproduce the dense MTP output hashes
+(dense C1 `f3b6713c`, acceptance 158/290). This is expected from a sparse-draft semantic change
+but is not yet validated against a q4lite/upstream QSA oracle. A target-only `--spec none`
+run also differs from dense MTP and from QSA (`a8bbefed`, 879 bytes), consistent with verify
+rounding/batching changing greedy output; token equality to dense is therefore not a valid
+oracle here. QSA eager and graph agree with each other and repeats are deterministic. Do not
+claim parity with upstream QSA until the oracle gate is run. Default remains OFF.
 
 ## Main blocker: the MTP cache is still a dense-only path
 
