@@ -30,7 +30,7 @@ Run the self-test:
 python tools/qsa_reference/qsa_own_kv_reference.py
 ```
 
-Result: `qsa own-KV reference: width, boundary, tail, topk, score-stage and rollback checks passed`.
+Result: `qsa own-KV reference: width, boundary, tail, topk, score-stage, lane-snapshot and rollback checks passed`.
 The checks include every `n_kv` from 0 through 2051 selecting all tokens (dense equivalence),
 the exact 2052 boundary dropping the lowest complete group, the 2054 case keeping an unfinished
 tail while dropping a complete group, top-512 selection at 262144/262147, and a two-step
@@ -54,6 +54,45 @@ The existing test validates exact mathematical Top512 selection over histories i
 selection verification for this stage. A future MTP-specific test should additionally assert
 the width/tail formulas and accepted-prefix mask from this Python reference.
 
+## Per-lane own-QSA state: reference implementation and production design
+
+The Python reference now includes `LaneSnapshot` and `QsaOwnKvLaneState`. It stores completed
+group payloads and the raw unfinished tail, snapshots `(complete_groups, raw_tail)`, and commits
+a speculative window by **rolling back to the snapshot and re-appending only the accepted
+prefix**. Its self-test crosses the group boundary: a 2046-token lane with a two-token raw tail
+plus four speculative values accepting two becomes exactly the state a fresh append of the
+accepted prefix produces (2048 visible, group 511 completed). A second 2-of-4 window leaves the
+right two-token tail at 2050, with the group completed only from accepted values. This detects
+the classic bug of merely changing a length counter after a group was formed from rejected
+tokens.
+
+Production design (not implemented yet):
+
+1. **Separate MTP QSA state.** Do not borrow the text cache's QSA planes: `PagedKVCache`
+   currently documents QSA as absent on the MTP cache, and the text cache's state-slot space is
+   owned by linear-attention state images. Add an optional MTP QSA cache spec
+   (`indexed_layers=1`) to the decoder-state planner and pass it through the existing
+   `plan_cache` machinery for the MTP `PagedKVCache`. Index planes use the MTP cache's page space
+   and its existing per-lane block tables, so there is still one logical page table per lane.
+2. **Per-lane tail slots.** Allocate the existing `QsaStateSlot` shape (raw keys `[128,3]` +
+   first-RoPE coordinates `[3]`) for each active MTP lane/state slot; choose and document a
+   dedicated lane slot space (the text state-image slot count is not automatically valid for
+   MTP). The uncompressed tail and complete-group cache are separate from the existing MTP
+   BF16/SQ KV pages.
+3. **Snapshot at proposal start.** Save the visible MTP position and the per-lane raw index
+   tail/first-RoPE. On target acceptance, restore the snapshot and run the indexer prepare for
+   the accepted token prefix; do not assume a counter decrement restores a partially completed
+   group. Complete blocks written speculatively past the accepted length are ignored and must be
+   overwritten (or invalidated) before a subsequent query; the CPU reference's fresh-append
+   equality is the test oracle.
+4. **Wiring.** Feed the QSA-prepared MTP hidden state through the existing target-QSA indexer /
+   sparse-GQA ops using the MTP own state, without touching the text cache's QSA stream or its
+   host-tier authority in the first prototype. Keep this env-gated and default OFF.
+5. **Persistence/capture:** MTP QSA tail state must either be included in state-image/checkpoint
+   pack/unpack or the prototype must explicitly invalidate/rebuild it on restore. Do not enable
+   checkpoints with an uncaptured tail. Graph capture likewise needs to prove the MTP QSA state
+   length is device-visible before enabling it.
+
 ## What is intentionally not claimed
 
 - Selection starts at **precomputed complete-group scores**; the score-stage helper starts at
@@ -63,18 +102,18 @@ the width/tail formulas and accepted-prefix mask from this Python reference.
 - Equal-score tie order in the Python sort (lower group id first) is a deterministic reference
   convention, not a claim about CUDA radix top-k ties. Kernel test vectors should use unique
   scores or fixed explicit ties measured against the target indexer.
-- The cursor only models visible length. A real MTP QSA state must snapshot and restore both
-  KV and the indexer's raw-key/compressed-key tail; accepted tokens can share slots with rejected
-  speculative tokens, so count replacement alone is insufficient.
+- The Python lane-snapshot state models group payloads and the raw tail only; it does not model
+  the production KV bytes, indexer prepare, slot mapping, or checkpoint/capture. The C++ state
+  above is still design-only.
 - No speedup is claimed. This only fixes the selection/width/rollback contract to test the
   future implementation against.
 
 ## Next implementation gates
 
-1. **Score producer reference:** add a small CPU reference (or golden vectors) for the MTP
-   indexer's norm/RoPE/pooling/ReLU score formula and compare against target-QSA data layout;
-   at `n_kv <= 2048` the selected set must be every visible token.
-2. **Per-lane own-QSA state:** allocate KV + indexer state for the MTP layer only, with explicit
+1. **Complete score producer reference:** the four-head ReLU stage is tested; add the remaining
+   projection, 4-token mean, RMSNorm gamma and RoPE reference/golden vectors and compare against
+   target-QSA data layout.
+2. **Per-lane own-QSA state:** implement the C++ allocation/design above for the MTP layer only, with explicit
    snapshot/restore of raw tails and accepted-prefix commit. Reuse `src/ops/softmax_attention/qsa`
    primitives/kernels rather than adding q4lite's engine.
 3. **CUDA selection test:** compare selected group IDs, tail IDs, mask and width against this

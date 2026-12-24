@@ -144,6 +144,71 @@ class OwnKvCursor:
         self.n_kv = prior_n_kv + accepted
 
 
+@dataclass(frozen=True)
+class LaneSnapshot:
+    complete_groups: int
+    raw_tail: tuple[float, ...]
+
+
+class QsaOwnKvLaneState:
+    """Per-lane snapshot/restore reference for own indexer/KV state.
+
+    The state keeps the completed group payloads and the unfinished raw-key tail. The payload
+    here is a scalar stand-in (mean of the four raw values) used only to detect whether a
+    rollback reconstructed the right groups; the real implementation stores 128-wide index
+    keys after its prepare stage.
+
+    Snapshot captures the visible complete-group count and the raw tail. A speculative window
+    must be rolled back to that snapshot and then the accepted prefix re-appended: merely
+    decrementing the token count is wrong when the window completed a group from the old tail
+    or when rejected tokens shared a group with accepted ones.
+    """
+
+    def __init__(self, group_size: int = GROUP_SIZE) -> None:
+        if group_size <= 0:
+            raise ValueError("invalid group size")
+        self.group_size = group_size
+        self.group_keys: list[float] = []
+        self.raw_tail: list[float] = []
+
+    @property
+    def n_kv(self) -> int:
+        return len(self.group_keys) * self.group_size + len(self.raw_tail)
+
+    def snapshot(self) -> LaneSnapshot:
+        return LaneSnapshot(len(self.group_keys), tuple(self.raw_tail))
+
+    def rollback(self, snapshot: LaneSnapshot) -> None:
+        if (snapshot.complete_groups < 0 or
+                snapshot.complete_groups > len(self.group_keys) or
+                len(snapshot.raw_tail) >= self.group_size):
+            raise ValueError("snapshot does not belong to this lane")
+        del self.group_keys[snapshot.complete_groups:]
+        self.raw_tail = list(snapshot.raw_tail)
+
+    def append(self, value: float) -> None:
+        self.raw_tail.append(float(value))
+        if len(self.raw_tail) == self.group_size:
+            self.group_keys.append(math.fsum(self.raw_tail) / self.group_size)
+            self.raw_tail.clear()
+
+    def append_window_accepted(self, values: Sequence[float], accepted: int) -> None:
+        """Append one speculative window, then keep only its accepted prefix."""
+        if accepted < 0 or accepted > len(values):
+            raise ValueError("accepted count outside the window")
+        snapshot = self.snapshot()
+        for value in values:
+            self.append(value)
+        if accepted < len(values):
+            self.rollback(snapshot)
+            for value in values[:accepted]:
+                self.append(value)
+
+    def score_with(self, query: float) -> tuple[float, ...]:
+        """Scalar-only selection probe: the stand-in group score is query * payload."""
+        return tuple(query * key for key in self.group_keys)
+
+
 def _check(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
@@ -218,7 +283,44 @@ def _self_test() -> None:
     else:
         raise AssertionError("stale window was accepted")
 
+    # Per-lane state allocation/snapshot/restore: constructing from scratch and keeping an
+    # accepted prefix must reproduce exactly the same groups and raw tail as appending only
+    # the accepted prefix would have. Cross the group boundary so a rejected token would have
+    # changed a compressed group if the implementation merely edited a count.
+    lane = QsaOwnKvLaneState()
+    for index in range(2046):  # 511 complete groups + a two-token raw tail
+        lane.append(float(index))
+    _check(lane.n_kv == 2046 and len(lane.group_keys) == 511 and len(lane.raw_tail) == 2,
+           "partial-tail lane before speculative window")
+    before = lane.snapshot()
+    window = [1000.0, 1001.0, 1002.0, 1003.0]
+    lane.append_window_accepted(window, 2)
+    _check(lane.n_kv == 2048 and len(lane.group_keys) == 512 and lane.raw_tail == [],
+           "accepted prefix completes the previously partial group")
+    expected_keys = list(lane.group_keys)
+    fresh = QsaOwnKvLaneState()
+    for index in range(2046):
+        fresh.append(float(index))
+    for value in window[:2]:
+        fresh.append(value)
+    _check(fresh.group_keys == lane.group_keys and fresh.raw_tail == lane.raw_tail and
+           fresh.n_kv == lane.n_kv, "snapshot+prefix rebuild equals fresh accepted state")
+    _check(before.complete_groups == 511 and before.raw_tail == (2044.0, 2045.0),
+           "snapshot contains raw tail")
+
+    # A rejected suffix after a boundary must not leave its completed group behind. Accepting
+    # two of four from n=2048 gives a pure 2-token tail at 2050.
+    lane.append_window_accepted([7.0, 8.0, 9.0, 10.0], 2)
+    _check(lane.n_kv == 2050 and len(lane.group_keys) == 512 and lane.raw_tail == [7.0, 8.0],
+           "rejected suffix group removed and tail rebuilt")
+    _check(lane.group_keys[:511] == expected_keys[:511] and lane.group_keys[511] ==
+           math.fsum([2044.0, 2045.0, 1000.0, 1001.0]) / 4.0,
+           "later group is the accepted tail completion, not rejected data")
+    sel = select_own_kv(lane.n_kv, lane.score_with(1.0))
+    _check(sel.width == 2050 and sel.tail_tokens == (2048, 2049),
+           "tail selection sees only accepted prefix")
+
 
 if __name__ == "__main__":
     _self_test()
-    print("qsa own-KV reference: width, boundary, tail, topk, score-stage and rollback checks passed")
+    print("qsa own-KV reference: width, boundary, tail, topk, score-stage, lane-snapshot and rollback checks passed")
