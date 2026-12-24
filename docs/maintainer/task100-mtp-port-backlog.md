@@ -174,3 +174,34 @@ The graph env set measured in P0 is exactly:
 `NINFER_SPEC_GRAPH=1 NINFER_CPU_DOORBELL=1 NINFER_CPU_DOORBELL_GRAPH=1 NINFER_POOL_ADMIT=1
 NINFER_POOL_SEAT=1 NINFER_POOL_UPLOAD=1 NINFER_AHEAD_BARRIER=1 NINFER_SKIP_DRAFT_AHEAD=1
 NINFER_PUBLISH_FILL_WINDOW=1`.
+
+## Task-102 validation: PASS, tuned MTP graph enabled (2026-12-24)
+
+Harness `.temp/task100/run_graph_default_validation.py` passed all seven fresh-process arms on
+HEAD `5cae09884`, tuned q4native near (mode 2 + lease) plus the nine MTP graph env values:
+
+| arm | walls (s) | free_after (MiB) | governor | result |
+|---|---:|---|---:|---|
+| C4 ×3 | 15.42 / 15.37 / 15.70 | 1371.2 / 1370.0 / 1309.4 | 0 | all 4 goldens, tokens 256/256/165/147, same acceptance |
+| C2 ×2 | 8.82 / 8.72 | 1952.2 / 1945.4 | 0 | both goldens, tokens 256/256, same acceptance |
+| C1 | 4.17 | 1968.5 | 0 | golden `f3b6713c`, 256 tokens, 158/290 |
+| C1 two sequential | 8.48 | 2165.8 | 0 | both goldens, 256/256, 158/290 + 145/328 |
+
+All graph arms logged `[graph] speculative family captured: backend=mtp mode=round`; no
+fallback/eager warning occurred. Current-build gates: q4native and precision 24-id/PPL pass
+env-off and mode 2 (q4native PPL `0.161607 / 1.175399`; precision `0.163670 / 1.177825`).
+
+Enabled implementation (task-102):
+
+- `tools/console/lmcache_console.py` defines the MTP-only `_Q4NATIVE_MTP_GRAPH_ENV` with the
+  nine measured settings and applies it only when `extra_args` selects `--spec mtp`; the global
+  `_Q4NATIVE_C4_TUNED_ENV` is unchanged. Default-tuned DFlash2/no-spec do not receive the
+  doorbell/pool settings; untuned runs still get `{}`.
+- `tools/console/test_console_env.py` asserts tuned+mtp includes all nine keys, tuned DFlash2 and
+  no-spec exclude them, untuned is empty, and explicit operator `0` for any key wins through
+  `apply_console_startup_env`.
+- The validation harness was run before enabling this scoped default. Mode 1 remains rejected.
+  Binaries measured: `ninfer-serve.exe` `d0f9cbb4...`, `ninfer.exe` `23a9820d...`,
+  `ninfer-perplexity.exe` `c64f6019...`.
+
+Evidence: `.temp/task100/graph_default_validation.json`, `.temp/task72/t102_summary.json`.

@@ -904,6 +904,22 @@ _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1"),
 )
 
+# task-102: the MTP-only subset of the tuned q4native near recipe. These nine keys are the exact
+# set measured in task-100 P0; never add them to the global tuned tuple because the
+# untuned/default q4native backend is DFlash2 and the doorbell/pool service must stay scoped to
+# MTP. apply_console_startup_env still gives an explicit operator environment precedence.
+_Q4NATIVE_MTP_GRAPH_ENV = (
+    ("NINFER_SPEC_GRAPH", "1"),
+    ("NINFER_CPU_DOORBELL", "1"),
+    ("NINFER_CPU_DOORBELL_GRAPH", "1"),
+    ("NINFER_POOL_ADMIT", "1"),
+    ("NINFER_POOL_SEAT", "1"),
+    ("NINFER_POOL_UPLOAD", "1"),
+    ("NINFER_AHEAD_BARRIER", "1"),
+    ("NINFER_SKIP_DRAFT_AHEAD", "1"),
+    ("NINFER_PUBLISH_FILL_WINDOW", "1"),
+)
+
 # Task51 live validation disproved the shared-KV saving hypothesis: removing the full-lane
 # setting gave 6,437 pages but kv_pages_mb≈1448 vs the full-lane 18,725 pages / kv_pages≈1264
 # (the capacity planner reallocates the freed budget; net device memory was worse). Keep the
@@ -1010,6 +1026,8 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
         if token == "--spec" and i + 1 < len(args):
             spec = args[i + 1]
             break
+    if spec == "mtp":
+        env.update(dict(_Q4NATIVE_MTP_GRAPH_ENV))
     heavy_extra = ("--vision" in args) or (spec == "dflash2")
     full_below = 24300.0 if heavy_extra else 22750.0
     free_mib = gpu_free_mib()

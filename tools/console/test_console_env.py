@@ -95,6 +95,33 @@ if optin_profile.is_file():
     finally:
         if _saved_mtp_resident is not None:
             os.environ["NINFER_MTP_RESIDENT_EXPERTS"] = _saved_mtp_resident
+    # Task102: the validated MTP graph set is scoped to tuned q4native + --spec mtp; the
+    # DFlash2/default and no-spec tuned recipes must not inherit the doorbell/pool envs.
+    mtp_graph_keys = (
+        "NINFER_SPEC_GRAPH", "NINFER_CPU_DOORBELL", "NINFER_CPU_DOORBELL_GRAPH",
+        "NINFER_POOL_ADMIT", "NINFER_POOL_SEAT", "NINFER_POOL_UPLOAD",
+        "NINFER_AHEAD_BARRIER", "NINFER_SKIP_DRAFT_AHEAD", "NINFER_PUBLISH_FILL_WINDOW",
+    )
+    assert all(key not in optin for key in mtp_graph_keys)
+    mtp_env = mod.q4native_console_tuned_env(
+        qmodel, 262144, 4, enable=True, extra_args=["--spec", "mtp", "--draft-tokens", "3"])
+    assert all(mtp_env.get(key) == "1" for key in mtp_graph_keys)
+    dflash_env = mod.q4native_console_tuned_env(
+        qmodel, 262144, 4, enable=True, extra_args=["--spec", "dflash2", "--draft-tokens", "12"])
+    assert all(key not in dflash_env for key in mtp_graph_keys)
+    nosec_env = mod.q4native_console_tuned_env(
+        qmodel, 262144, 4, enable=True, extra_args=["--spec", "none"])
+    assert all(key not in nosec_env for key in mtp_graph_keys)
+    _saved_graph = {key: os.environ.pop(key, None) for key in mtp_graph_keys}
+    try:
+        for key in mtp_graph_keys:
+            _env = {key: "0"}
+            _applied = mod.apply_console_startup_env(_env, {key: mtp_env[key]}, {})
+            assert _env[key] == "0" and key not in _applied
+    finally:
+        for key, value in _saved_graph.items():
+            if value is not None:
+                os.environ[key] = value
     os.environ["NINFER_CONSOLE_TUNED"] = "1"
     assert mod.q4native_console_tuned_env(qmodel, 262144, 4)
     os.environ["NINFER_CONSOLE_TUNED"] = "0"
