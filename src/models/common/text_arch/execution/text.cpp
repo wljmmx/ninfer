@@ -1367,6 +1367,101 @@ workspace::MtpIndexProjectionRoots TextContext::mtp_qsa_index_projection(const T
     return out;
 }
 
+Tensor TextContext::mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
+                                      const Tensor& gate_flat, const Tensor& k_flat,
+                                      const Tensor& v_flat, const Tensor& positions,
+                                      const Tensor& rope_positions,
+                                      ops::CausalAttentionExecutionEnvelope envelope,
+                                      std::int32_t width, std::int32_t batch) {
+    if (batch_mtp_kv_ == nullptr || !batch_mtp_kv_->has_qsa() || mtp_ == nullptr ||
+        !mtp_->indexer) {
+        throw std::logic_error("MTP QSA attention needs the experimental MTP QSA cache");
+    }
+    if (active_qsa_columns_ == nullptr || active_qsa_base_positions_ == nullptr ||
+        active_qsa_offsets_ == nullptr || active_qsa_source_slots_ == nullptr ||
+        active_qsa_destination_slots_ == nullptr) {
+        throw std::logic_error("MTP QSA attention pass metadata is not bound");
+    }
+    cudaStream_t s = ctx_.stream;
+    const std::int32_t T = q_flat.ne[1];
+    if (width <= 0 || batch <= 0 || T != width * batch) {
+        throw std::invalid_argument("MTP QSA attention rectangle is invalid");
+    }
+    const auto head_dim  = dimension(config_.attention->head_dim);
+    const auto query_hd  = dimension(config_.attention->num_attention_heads);
+    const auto kv_heads  = dimension(config_.attention->num_key_value_heads);
+    const auto query_w   = dimension(config_.attention->query_width());
+    const auto key_w     = dimension(config_.attention->key_width());
+    const auto index_hd  = dimension(config_.indexer->head_dim);
+    const auto exec_view = ctx_.execution_view();
+    auto qsa = workspace::qsa_roots(work_, config_, T);
+    project(input, mtp_->indexer->query, qsa.index_query, work_, s);
+    project(input, mtp_->indexer->key, qsa.index_key, work_, s);
+    ops::QsaProjectionView projected{
+        q_flat.view({head_dim, query_hd, width, batch}),
+        k_flat.view({head_dim, kv_heads, width, batch}),
+        v_flat.view({head_dim, kv_heads, width, batch}),
+        qsa.index_query.view({index_hd, 4, width, batch}),
+        qsa.index_key.view({index_hd, width, batch}),
+    };
+    Tensor prepared_query       = projected.query;
+    Tensor prepared_index_query = projected.index_query;
+    ops::QsaBatchView qsa_batch{positions, *active_qsa_columns_, *active_qsa_source_slots_};
+    Tensor qsa_rope = rope_positions;
+    if (batch != 1) qsa_rope = rope_positions.view({width, 1, batch, 1});
+    const auto tail = batch_mtp_kv_->qsa_tail_layer(0);
+    const ops::QsaTailStateView before{tail.raw_keys, tail.first_rope,
+                                       *active_qsa_source_slots_};
+    auto main_cache = batch_mtp_kv_->batch_layer_view(0);
+    ops::QsaCacheView cache{
+        main_cache,
+        ops::QsaIndexCacheView{batch_mtp_kv_->qsa_index_layer(0), main_cache.block_tables},
+    };
+    ops::QsaRawRecordWriteView records{
+        qsa.record_keys.view({index_hd, width, batch}),
+        qsa.record_rope.view({3, width, batch}),
+        *active_qsa_offsets_,
+    };
+    ops::qsa_prepare(projected, mtp_qsa_prepare_parameters(), qsa_batch, qsa_rope, before, cache,
+                     records, prepared_query, prepared_index_query, exec_view);
+
+    const std::uint32_t visible =
+        std::min<std::uint32_t>(batch_mtp_kv_->max_context(), ops::qsa_visible_token_ceiling());
+    const std::uint32_t pass_visible =
+        active_qsa_visible_tokens_ > 0
+            ? std::min<std::uint32_t>(visible, active_qsa_visible_tokens_)
+            : envelope.max_visible_keys;
+    const std::uint32_t indexer_visible =
+        pass_visible >= static_cast<std::uint32_t>(width) ? pass_visible : visible;
+    const auto selection_blocks =
+        static_cast<std::int32_t>(config_.indexer->selection_blocks());
+    const ops::QsaIndexerExecutionEnvelope indexer_envelope{indexer_visible,
+                                                             config_.indexer->selection_blocks()};
+    const ops::QsaSparseGqaExecutionEnvelope gqa_envelope{visible, pass_visible};
+    ops::QsaBlockSelection selected{
+        qsa.block_ids.view({selection_blocks, width, batch}),
+        qsa.block_counts.view({width, batch}),
+    };
+    ops::qsa_indexer(prepared_index_query, ops::QsaIndexCacheView{
+                                             batch_mtp_kv_->qsa_index_layer(0),
+                                             main_cache.block_tables},
+                     qsa_batch, indexer_envelope, work_, selected, exec_view);
+    Tensor qsa_attention = qsa.attention.view({head_dim, query_hd, width, batch});
+    ops::qsa_sparse_gqa(prepared_query, gate_flat.view({head_dim, query_hd, width, batch}),
+                        main_cache, qsa_batch, selected, gqa_envelope, work_, qsa_attention,
+                        exec_view);
+    ops::QsaRawRecordReadView read_records{
+        records.raw_keys,
+        records.rope_positions,
+        *active_qsa_base_positions_,
+        *active_qsa_columns_,
+    };
+    const ops::QsaTailStateView after{tail.raw_keys, tail.first_rope,
+                                      *active_qsa_destination_slots_};
+    ops::qsa_tail_extract(before, read_records, *active_qsa_columns_, after, exec_view);
+    return qsa.attention;
+}
+
 void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
                                    const Tensor& rope_positions,
                                    ops::CausalAttentionExecutionEnvelope envelope,

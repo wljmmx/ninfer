@@ -59,6 +59,26 @@ GPU canary after planning change: tuned mode-2 eager C1 + `NINFER_MTP_QSA=1` wal
 free_after 2028.0 MiB, governor 0, exact `f3b6713c`, 256 tokens. QSA attention is still not
 invoked; this only proves the enlarged plan starts and runs.
 
+### MTP QSA attention helper implemented (not called yet)
+
+`TextContext::mtp_qsa_attention(...)` now constructs the full QSA chain for an MTP rectangle:
+
+- `workspace::qsa_roots` + `project` of `mtp_->indexer->query/key` into
+  `QsaProjectionView` (main q/k/v plus index q/k; q and index-q outputs alias the projection
+  inputs as the Op admits);
+- `QsaBatchView` from positions, the bound live columns and MTP table rows; `qsa_rope` reshaped
+  to `[width,axes,batch,1]`; `QsaRawRecordWriteView` from qsa roots plus offsets;
+- `ops::qsa_prepare` with `mtp_qsa_prepare_parameters()` (raw norm convention) and the MTP
+  own cache views (`batch_layer_view(0)`, `qsa_index_layer(0)`, shared block tables);
+- `ops::qsa_indexer` and `ops::qsa_sparse_gqa` with the envelope derived from MTP cache
+  capacity and the causal envelope / `active_qsa_visible_tokens_`;
+- `ops::qsa_tail_extract` from before→after per-lane tails using the same table rows.
+
+It returns the already-gated attention `[query_width, width*batch]`. Main MTP tails and
+prefill still call dense attention: the helper is compiled but not invoked, and the
+cursor/snapshot hooks for speculative AR rows are not added. Therefore this is **not** yet a
+GPU gate; next is wiring the tails/prefill and snapshot/restore around the helper.
+
 ## Main blocker: the MTP cache is still a dense-only path
 
 The MTP draft block has its own cache and dense attention. All of these paths need a QSA-aware

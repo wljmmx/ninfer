@@ -397,6 +397,16 @@ private:
     // post-input-norm draft activation the main projection consumes.
     [[nodiscard]] workspace::MtpIndexProjectionRoots
     mtp_qsa_index_projection(const Tensor& input, std::int32_t tokens);
+    // Full MTP own-QSA attention for a [width,batch] rectangle: project index q/k, prepare the
+    // MTP main/index/tail cache, select blocks with qsa_indexer, read with qsa_sparse_gqa, then
+    // commit the accepted prefix tail with qsa_tail_extract. Returns the already-gated attention
+    // [query_width, width*batch]. Requires the MTP QSA pass metadata bound by the caller.
+    [[nodiscard]] Tensor mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
+                                           const Tensor& gate_flat, const Tensor& k_flat,
+                                           const Tensor& v_flat, const Tensor& positions,
+                                           const Tensor& rope_positions,
+                                           ops::CausalAttentionExecutionEnvelope envelope,
+                                           std::int32_t width, std::int32_t batch);
     void mtp_forward_core(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden,
