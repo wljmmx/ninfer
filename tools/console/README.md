@@ -162,14 +162,18 @@ pretends success. The API is served by the generation engine; whether adaptive h
 for a particular artifact is what `recipe.hot_set` (`variant`, `policy`, `phase`, `profiles`)
 reports. A valid write can leave the state unchanged when that artifact has no adaptive seats.
 
-### Current graph, vision, MTP and memory-tier behavior (task57/58/60/64/65; audit task63)
+### Current graph, vision, MTP and memory-tier behavior (task57/58/60/64/65/95/98/102/111; audit task63)
 
 * **CUDA Graph is the engine's decision.** The console never auto-adds `--no-cuda-graph` for any
   context or concurrency; the checkbox is an explicit operator pass-through only. The state area
   reads `/monitor/info.configuration["engine.cuda_graph"]` (the earlier "未发布" placeholder was
-  stale). MTP/DFlash2 speculative paths may run their draft path eagerly and therefore report
-  `engine.cuda_graph=false` (`[graph] disabled: speculative decoding (...) runs the draft path
-  eagerly`); task57 P0c fixes do not claim a speculative graph.
+  stale). The opt-in **tuned q4native 262k/C4 preset enables the MTP verify+accept graph only
+  when `--spec mtp`** (9 keys: `NINFER_SPEC_GRAPH`, `NINFER_CPU_DOORBELL`,
+  `NINFER_CPU_DOORBELL_GRAPH`, `NINFER_POOL_ADMIT`, `NINFER_POOL_SEAT`, `NINFER_POOL_UPLOAD`,
+  `NINFER_AHEAD_BARRIER`, `NINFER_SKIP_DRAFT_AHEAD`, `NINFER_PUBLISH_FILL_WINDOW`). The engine
+  still logs `[spec-graph] ... EXPERIMENTAL`; untuned runs, other models and DFlash2 stay on the
+  eager draft path (`engine.cuda_graph=false`, `[graph] disabled: speculative decoding (...)
+  runs the draft path eagerly`). After a vision pool replan graphs stay eager until restart.
 * **Vision weights are host-resident by default** and are promoted to device on the first image
   request (singleflight, no promotion for text-only requests). The startup log shows
   `[vision] host-resident weights: ... device upload deferred to first image request`; the first
@@ -180,6 +184,12 @@ reports. A valid write can leave the state unchanged when that artifact has no a
   by `... -> upload allowed`; if the guard still cannot make room, the request is refused
   (HTTP 503) at request level and the worker remains alive for text. `[vision-reclaim]` is a
   memory-protection log, not a measurement of an error or a promise to shrink when not needed.
+  Task111 makes the resident-vision plan preflight the deferred upload need + free floor and
+  take the host-expert fallback when no pool can be shrunk; shared-slot pool shrinks prune stale
+  required keys, refresh the per-bank capacity hint and drop old residency before the static-seat
+  replan. Vision pool replans keep decode eager because recapturing the replanned graph families
+  faults. Do not treat an old "free=439" 503 or binding hang as expected: those were task111
+  blockers, fixed in final6.
 * **MTP + vision is supported.** Verified with MTP draft + vision: both image answers are
   `White`; the 120-bank reclaim profile is accepted before the MTP extension to 123 banks and
   static host seats are replanned after a shrink.
@@ -199,7 +209,12 @@ reports. A valid write can leave the state unchanged when that artifact has no a
   free below 24300 MiB the measured safe near tier is EC14900/QSA slots49152/state1 (low tier
   EC14000/32768/state1 below 22000 MiB); full geometry is used only with real headroom and
   operator env always wins. Read `recipe.auto_safe` and the logged startup env as the actual
-  applied geometry, not the label.
+  applied geometry, not the label. The tuned q4native preset also sets
+  `NINFER_UPLOAD_ARENA_LEASE=1` and `NINFER_MTP_RESIDENT_EXPERTS=2` in its global tuned tuple
+  (mode2 is inert without MTP draft banks; task98/102 design); the 9-key graph env above is added
+  only for `--spec mtp`. Untuned returns `{}`; explicit operator env (e.g. `..._LEASE=0`,
+  `..._RESIDENT_EXPERTS=0`, graph key `=0`) wins. With `--spec dflash2` and no explicit
+  `--draft-tokens`, the tuned long-context recipe fills k12; explicit 1..15 values are untouched.
 
 ### Startup env hot-set controls (advanced / opt-out)
 

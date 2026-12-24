@@ -1,5 +1,141 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-24 — final6 release: task111 vision+MTP fix, MTP graph/arena-lease tuned recipe, DSV41 production service + standalone console sidecar
+
+Runtime/packaging code HEAD: **`53377caee51ffdebb7d67d01cbe712d856830d65`** (task111 vision fix on top of task110 `d3cf5b621` / task108 `2661a229d` / task95+98+102 tuned-env and task70–104 work; worktree clean). Final six rebuild after task111: 97-step incremental build from the frozen tree, exes linked 2026-12-24 18:19:14–18:19:29 +08:00 (log `.temp/release_final/build_final6_fixed.log`). Release folder: **`R:\infer-a3b-release-20261224-final6`**; final5 (`...-20261223-final5`) is kept untouched and intact.
+
+| program | bytes | mtime +08 | SHA-256 |
+|---|---:|---|---|
+| `ninfer.exe` | 467,438,080 | 18:19:14 | `33b49be422d0c65292e7e418b563a886ed3a896ae7afe4ea7a3578cab6728251` |
+| `ninfer-serve.exe` | 469,214,720 | 18:19:20 | `85adafb26525f41b8750d0285aa881c384c7e2f567b8cea40895682547f987b0` |
+| `ninfer-perplexity.exe` | 465,540,096 | 18:19:25 | `22fce070df75c8b35af11396e1d19438c630a1600e08e09e3f4a9c0c47dc8869` |
+| `ninfer_bench.exe` | 466,795,520 | 18:19:29 | `86b0d642522c6052cb359412184bd932ec6980cb3406bc527a164e3b6d2ce6c3` |
+
+### What changed since final5
+
+- **Task111 vision headroom + reclaim safety fix (final6 blocker resolution).** Resident-vision plans
+  now preflight the deferred upload need plus the configured free floor and take the existing
+  host-expert fallback when no pool can be shrunk (untuned 8K/4K: `[fallback] resident weights
+  leave no room for the requested KV capacity (vision upload headroom requires more free Device
+  memory than the resident plan leaves after startup); retrying with the routed experts in host
+  RAM`). Shared-slot pool shrinks prune stale required keys, refresh the per-bank capacity hint
+  and drop old residency before the static-seat replan, preventing overbooking/binding hang.
+  Vision pool replans keep decode eager because recapturing the replanned graph families faults
+  (`graphs=eager (recapture disabled after static replan)`). This restores both prior final5
+  untuned 8192/4096 vision+MTP and tuned 262k/C4 vision+MTP.
+- **MTP/DFlash2 performance and stability work since final5 (task70–104).** Arena snapshot copy +
+  token-owned arena lease fix the C4/C2 MTP graph cross-request drift; `NINFER_UPLOAD_ARENA_LEASE=1`
+  uses validated lease direct DMA (measured C4 30.7→27.6 s; −10.4% A/B). The post-prefill host-leg
+  pivot root fix restored eager MTP; mode2 raw GGML_Q8_0 device-resident MTP draft experts
+  (`NINFER_MTP_RESIDENT_EXPERTS=2`, 3 banks/816 MiB) are exact and enabled in the tuned q4native
+  preset. The nine-key MTP verify+accept graph env (`_Q4NATIVE_MTP_GRAPH_ENV`) is enabled only
+  in the opt-in tuned q4native 262k/C4 recipe with `--spec mtp`; untuned/other models/DFlash2 stay
+  eager. **Mode2 remains in the global tuned tuple by task98 design (inert without MTP draft
+  banks); graph is mtp-only.** DFlash2 defaults: tuned `--spec dflash2` with no `--draft-tokens`
+  gets **k12** (explicit 1..15 pass through untouched); pack-block CUDA graph stays env-gated
+  default OFF; Q5 draft-head tile24 narrow default for columns 9..24; no speculative graph for
+  DFlash2. QSA own-KV stays env-gated/default OFF. Full device-only verify has no new default;
+  final-audit-2026-12-24 records the accepted/no-go items (bit-plane/split/grouped-first/fixed-width
+  no-gain or rejected; exactness gates retained). Console never auto-adds `--no-cuda-graph`
+  (source and tests assert it); the engine reports `engine.cuda_graph` truthfully, MTP graph logs
+  `[spec-graph] ... EXPERIMENTAL` and is only the tuned+`--spec mtp` recipe.
+- **DSV41 standalone production service (task105–108) + console sidecar (task110), packaged here.**
+  The official Strata DSV41 v0.2.40 standalone engine is vendored and built as
+  `strata-dsv41.exe` (29,425,152 bytes, SHA-256 `5ce38777924a3c6e14122e0fe62b4efcaa6b8d52dd9bc3ebe45f34dab187ba22`);
+  a standalone Python supervisor + HTTP service (OpenAI chat/completions/stream/tools, Anthropic
+  `/v1/messages` + `count_tokens` incl. user image blocks, vision, DSpark opt-in, queue limits,
+  Job Object kill-on-close, memory guard) is packaged as a wheel + runtime app. Defaults remain
+  **max-context 32768, parallel 1, DSpark off, vision off, guard on**. Task108 evidence:
+  80 CPU tests OK; 24/24 greedy text/token parity (strict 23/24, NFKC 24/24); bounded PPL
+  3.7363/top1 0.6739 over 371 positions; 120-request soak p50 0.63/p95 1.451/p99 2.216 s;
+  32K/64K/128K HTTP 28.05/47.38/89.74 s with 16-token decode; 952,209-token near-1M chat `4`
+  in 1184.16 s; real GPU Job kill (service PID60560, engine PID50808 dead by 2 s); DSpark 39/51
+  drafts but slower than baseline; Anthropic image `Red` 3.57 s. Residual gaps stay explicit:
+  exact full-1,048,576-token chat not run; PPL is a custom 371-position probe; 92 s soak not
+  multi-hour; DSpark no speed win; no SCM Windows service and no signed artifact (Task Scheduler
+  current-user logon launcher via install script; wheel not signed); Anthropic signatures placeholder,
+  tool_choice any|tool and tool_result images/multi-turn vision unqualified.
+- **HTML console DSV41 sidecar support (task110).** New “DSV41 独立 sidecar” card and routes
+  `GET /api/dsv41/status.json`, `POST /api/dsv41/start`, `POST /api/dsv41/stop`; body fields/python,
+  app_dir, exe, model, engram, port, max_context, parallel, dspark, dspark_path, vision,
+  mmproj_path, guard. Defaults port 18441, 32768/parallel1, DSpark/vision off, guard on, loopback
+  only. Sidecar is never auto-started; mutual exclusion with console-managed ninfer (409 either
+  way); `--dsv41-disable` removes the capability and leaves existing behavior untouched. Auto-detects
+  app `<release>/apps/strata-dsv41-service`, engine `<release>/build-strata-dsv41/strata-dsv41.exe`,
+  IQ1_S model/Engram under models roots, CUDA v13.5. Starts under `tools/memory_guard.py` with
+  timeout disabled and safe floors (6/8 GiB host, 128 MiB VRAM, 40 GiB RSS, 65 GiB tree commit).
+  Console CLI flags `--dsv41-python/-app/-exe/-model/-engram/-dspark/-mmproj/-cuda-bin/-port/
+  -context/-parallel/-disable`. Release layout: `console/` and `apps/strata-dsv41-service/`
+  next to `strata-dsv41.exe`; service app includes source, tools, README, pyproject and requirements.
+- **Carried final5 features (see final5 section below):** generic adaptive-seat auto default,
+  six-artifact controller/hot-set, LMCache T1/T2 6/6 + auto T1 4/4, PLE LRU, KV host tier,
+  task58/60 lazy vision + reclaim, task62/63 throughput/console audit, task65 vision-span reuse
+  (default on; `NINFER_VISION_PREFIX_REUSE=0` opt-out). Limits recorded below remain.
+
+### Final6 gates on the task111-fixed exes
+
+- **24-id/PPL — all exact** (q4native/precision/e2; bench_mutex+guard floor8000; guard min_free
+  14016.6 MiB, killed=false, 93.6 s; `.temp/release_final/final6_variant_gates_fixed.out`):
+  q4native PPL `1441 0.161607 1.175399`; precision `1441 0.163670 1.177825`; e2 `1441 0.161579 1.175366`;
+  token IDs identical to the final5 goldens (see final5 section above).
+- **Vision+MTP regression — all configs PASS** (q4native, all use `--vision --spec mtp`,
+  bench_mutex+guard floor8000). Full sequence in each: image1 white cached0 → text OK → same image2
+  white **cache96** → different red `Red` **cache0** → text-after OK (cached21). Configs:
+  untuned 8192/C1 fp8 draft2 (guard min_free19674.6, 29.8 s); untuned 4096/C1 fp8 draft2
+  (20013.3, 22.0 s); untuned 8192/C1 with `NINFER_UPLOAD_ARENA_LEASE=0` (19629.4, 22.3 s);
+  tuned 262144/C4 **rk4v4** draft3 + `NINFER_CONSOLE_TUNED=1` (13765.2, 20.8 s; logs mode2
+  `NINFER_MTP_RESIDENT_EXPERTS=2`, `[spec-graph] ... EXPERIMENTAL`, shrink 14800.5→14288,
+  upload allowed, promote; recapture disabled after static replan ⇒ eager until restart).
+  Evidence `.temp/release_final/final6_vision*_fixed.out` etc.; pre-fix blocker logs retained in
+  `.temp/release_final/final6_vision*_blocked` and `final6_blocker.md`.
+- **Console/unit/Sidecar tests:** `test_console_loop.mjs` ok; `test_console_control_state.mjs` ok;
+  `test_console_env.py` ok (tuned env assertions: arena lease, MTP mode2, 9-key graph mtp-only,
+  DFlash2 k12 default/explicit pass-through, no auto `--no-cuda-graph`); `test_dsv41_sidecar.py`
+  8 tests OK; inline scripts syntax ok 3; `ninfer_controller_recipe_test` → `controller recipe: ok`;
+  `ninfer_kv_checkpoint_test` → `ALL OK`; DSV41 service CPU suite 80 tests OK.
+- **Packaged final6 sidecar/console smoke — PASS.** From the frozen release
+  `R:\infer-a3b-release-20261224-final6\console` (console `--engine none`; task105 venv
+  as `--dsv41-python`), `GET /api/dsv41/status.json` auto-detected the release
+  `apps\strata-dsv41-service`, `build-strata-dsv41\strata-dsv41.exe`, IQ1_S model, Engram,
+  CUDA v13.5 and returned all safe defaults (port 18441, 32768, parallel1, guard on,
+  DSpark off, vision off; all checks true). Page HTTP200 had `d41Card` and safe 32K value.
+  `POST /api/dsv41/start {"port":52462}` → HTTP200, health 200, engine PID59016, service
+  PID44504; while running `/api/launch` returned
+  `{"ok":false,"error":"DSV41 sidecar is running; stop it before starting ninfer-serve"}`;
+  `POST /api/dsv41/stop` → HTTP200 `stopped:true`, `health_down:true` in 1.13 s; next status
+  running false; no `strata-dsv41.exe` remained. Outer guard: killed=false, min_free
+  41892.4 MiB, elapsed 18.6 s (summary `.temp/release_final/final6_sidecar_smoke/
+  summary_console_smoke.json`). Packaged `--dsv41-disable`: status `enabled:false`,
+  start → HTTP503; invalid `app_dir` → HTTP400 `service directory is not a DSV41 app checkout:
+  C:\__definitely_missing_dsv41_app__`; both leave no process.
+- **Final6 package verification.** 71 files (4 programs, 13 runtime DLLs, `console/` with
+  `test_dsv41_sidecar.py`, `docs/` with release notes + canonical + final-audit + 9 DSV41 docs,
+  `apps/strata-dsv41-service`, `packages/strata_dsv41_service-0.1.0-py3-none-any.whl`,
+  `build-strata-dsv41/strata-dsv41.exe`, `profiles/q4_expert_profile.bin`, `LICENSE`,
+  `manifest.json`, `SHA256SUMS.txt`); 70 checksummed entries all verify. Packaged exe/wheel/
+  engine hashes equal the gate binaries/handoff (above; wheel 77,141 B
+  `fa5bd...3c1470`; engine 29,425,152 B `5ce387...ba22`). Manifest SHA-256
+  **`47223c823c66f3ff7cad19361df92a71fe0d8c3e188eb46f3c45d29f38d50249`**. Smoke-generated
+  `console/dsv41-service.log` and app `__pycache__` were removed before final checksum.
+  Final report: `docs/maintainer/final-report-2026-12-24.md`.
+
+### Limits / non-claims
+
+- P2 device-only verify remains groundwork only; no speculative graph for general/DFlash2 paths.
+  Tuned MTP graph is `EXPERIMENTAL` and limited to the opt-in q4native 262k/C4 + `--spec mtp`
+  recipe; after vision pool replan decode stays eager until restart. Mode2 tuned-tuple scoping is
+  documented above (task98/102).
+- Task108 DSV41 non-claims as listed above: no SCM service, no signed artifacts, bounded quality
+  (24 prompts / 371 positions), 92 s soak, DSpark no speed win, exact full-1M chat not tested,
+  Anthropic/tool/vision gaps, defaults 32K/parallel1/DSpark+vision off, Python 3.10+ and external
+  models/CUDA dependencies required. Dependencies (`regex==2026.9.10`, `jinja2==3.1.6`,
+  `pillow==13.0.0`, guard `psutil==7.2.2` plus transitive) are not vendored wheels; install from
+  `requirements*.txt` or preinstall. Wheel built with task108, not signed.
+- Task111 fix validated at 8192/C1 fp8 untuned, 4096/C1 fp8 untuned, 8192 nolease, and tuned
+  262144/C4 rk4v4; exact full-1M Qwen vision not tested; DFlash2 + vision not newly rerun in
+  final6. Final5 canonical numbers are not re-claimed for final6 (see final report auxiliary note).
+- No final5 files changed, no R paths other than final6 created.
+
 ## 2026-12-23 — final5 release: task57 P0/P0d MTP guards + P2 sizing groundwork, host-resident lazy vision + dynamic reclaim, task65 vision-span cache re-enabled, task62/63 throughput+console audit
 
 Runtime code: **`9fc7ef42fed44f1b2d4351d560c40d2ae4cd73cf`** (task65 `ae1f4ab81` + P0d `8b706780d` + P2 sizing groundwork `9fc7ef42f`); packaging docs/copy HEAD **`78a5c33d0a6d93e6b1390cd588847858c01cb3f4`** (task66 on top; only docs/copy after `9fc7ef42f`). Branch `qsa-host-tier-batch-pager`; worktree clean. Full **`--clean-first`** rebuild from this tree: all four programs linked 2026-12-23 00:43:01–00:43:13 +08:00 (13.7 min; 1168-step build log `.temp/release_final/build_final5.log`); both unit test exes were built at 00:37 and pass.
