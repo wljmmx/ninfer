@@ -243,6 +243,48 @@ PackSubphaseTiming& pack_subphase_timing() {
     return timing;
 }
 
+// task-101 CPU replay input: save one pack-draft head input (BF16, hidden-fastest column outer) and
+// the exact A16 Q5 top-16 (candidate-fastest per column). Off unless the env names a file prefix;
+// this is a diagnostic, not a product path.
+void dump_pack_head_if_requested(const void* head_bf16, const void* ids_i32, const void* scores_f32,
+                                 int hidden, int columns, int top_k, cudaStream_t stream) {
+    const char* prefix = std::getenv("NINFER_DFLASH2_HEAD_DUMP");
+    if (prefix == nullptr || *prefix == '\0') { return; }
+    static bool done = false;
+    if (done) { return; }
+    done = true;
+    std::vector<unsigned char> head(static_cast<std::size_t>(hidden) * columns * 2);
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(top_k) * columns);
+    std::vector<float> scores(static_cast<std::size_t>(top_k) * columns);
+    CUDA_CHECK(cudaMemcpyAsync(head.data(), head_bf16, head.size(), cudaMemcpyDeviceToHost,
+                               stream));
+    CUDA_CHECK(cudaMemcpyAsync(ids.data(), ids_i32, ids.size() * sizeof(std::int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(scores.data(), scores_f32, scores.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::string base(prefix);
+    const auto write = [&](const char* suffix, const void* data, std::size_t bytes) {
+        std::FILE* file = std::fopen((base + suffix).c_str(), "wb");
+        if (file == nullptr) { throw std::runtime_error("could not open DFlash head dump file"); }
+        const std::size_t wrote = std::fwrite(data, 1, bytes, file);
+        std::fclose(file);
+        if (wrote != bytes) { throw std::runtime_error("short DFlash head dump write"); }
+    };
+    write(".head.bin", head.data(), head.size());
+    write(".ids.bin", ids.data(), ids.size() * sizeof(std::int32_t));
+    write(".scores.bin", scores.data(), scores.size() * sizeof(float));
+    std::FILE* meta = std::fopen((base + ".meta.txt").c_str(), "w");
+    if (meta != nullptr) {
+        std::fprintf(meta,
+                     "head=BF16 shape=[%d,%d] layout=hidden-fastest,column-outer\n"
+                     "ids=I32 shape=[%d,%d] layout=candidate-fastest,column-outer\n"
+                     "scores=FP32 shape=[%d,%d] layout=candidate-fastest,column-outer\n",
+                     hidden, columns, top_k, columns, top_k, columns);
+        std::fclose(meta);
+    }
+}
+
 void require_dflash_state(const PrefillContext& state) {
     const auto& draft = state.execution.parameters.model.config().draft;
     const bool pack_native = draft && draft->pack_native;
@@ -1258,6 +1300,8 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
         ops::linear_topk(head_input, state.execution.parameters.text.output_head.weight, vocab_rows,
                          candidate_real, score_real, work, stream);
         pack_subphase_timing().mark(PackSubphaseTiming::kHeadDone, stream);
+        dump_pack_head_if_requested(head_input.data, candidate_real.data, score_real.data, hidden,
+                                    real_columns, top_k, stream);
         if (pack_probe) { std::fprintf(stderr, "[pack-probe] topk(a16) ok\n"); std::fflush(stderr); }
         if (!drafter->select(static_cast<const float*>(score_real.data),
                              static_cast<const std::int32_t*>(candidate_real.data), real_columns,

@@ -82,6 +82,10 @@ once per round. The artifact also has a full-vocab q4_g64 `proposal.head`
 optimization. Next CPU step if funded: q5-g64 exact/bit-plane top-k PoC (or
 demonstrate it cannot beat the current A16 head); keep q4lite vhead excluded.
 Design and cost analysis: [task101-dflash-head-bitplane-design.md](task101-dflash-head-bitplane-design.md).
+**Update (2026-12-24): real-head CPU replay rejected the top-16 bit-plane path**
+(hi4 candidate mean 74,796 rows/token; union 65.3% of vocab; stage1+union
+stage2 traffic exceeds the current head). Next: block GEMM/conv or direct
+`q5_m64_linear_topk_kernel` tuning. Details in the design document.
 KV fuse is below head/block in anticipated payoff because context is only
 ~0.15 ms.
 

@@ -1,8 +1,9 @@
 # task-101 — DFlash draft-head q5_g64 bit-plane PoC: CPU design
 
-Status: **design only**, no source change, no build/GPU. Follows the measured
-k12 draft subphase split (`task101-dflash-backlog.md`): head median 0.585 ms
-(39.2% of draft), block 0.641 ms (42.9%), context 0.141 ms (9.4%).
+Status: **CPU replay measured — bit-plane top-16 NO-GO**. No production kernel
+or default change. Follows the measured k12 draft subphase split
+(`task101-dflash-backlog.md`): head median 0.585 ms (39.2% of draft), block
+0.641 ms (42.9%), context 0.141 ms (9.4%).
 
 ## Current head is already a dedicated Q5 path, so byte savings alone are not a plan
 
@@ -122,7 +123,48 @@ replacement or as a proof of the bit-plane bound.
 
 ## CPU readiness
 
-This document is the design gate. No bit-plane code was added, no build or GPU
-was run, and default behavior is untouched. A CPU replay needs a real head
-input/T=12 dump from the next GPU slot; otherwise candidate-count claims would
-be synthetic and must not justify a port.
+This was the pre-slot design gate. After the slot, only the env-gated head-dump
+probe was built/run; no bit-plane kernel was added and default behavior is
+untouched. The replay below used the real head input/T=12 dump.
+
+## Measured replay (2026-12-24) — reject
+
+GPU slot obtained. An env-only probe (`NINFER_DFLASH2_HEAD_DUMP=<prefix>`,
+default off) saved one real k12 pack-head input and the exact A16 Q5 top-16:
+
+- `.temp/task101/head12.head.bin` — BF16 `[2048,12]`, hidden-fastest/column-outer
+- `.temp/task101/head12.ids.bin` / `.scores.bin` — top-16 × 12,
+  candidate-fastest/column-outer
+
+The CPU replay decoded the artifact's q5_g64 head with the `row_split_k128_v1`
+planes (codes 254,279,680 B; high plane at 254,279,680 B / 63,569,920 B;
+scales at 317,849,600 B / 15,892,480 B), reconstructed `h=floor(q/2)` and
+`r=q-2h`, and computed exact Q5 scores plus the hi4/rho interval for all 248,320
+rows × 12 tokens. Sanity check: **CPU exact top-16 ids matched the GPU exact
+top-16 in all 12 columns**; all GPU top-16 ids were inside the bound candidates.
+
+Result with upper bound `approx + sum_g rho[g] * ||x_g||_2`, threshold = exact
+16th score per token:
+
+| pruning target | candidate rows per token (12 tokens) | mean | max |
+|---|---|---:|---:|
+| argmax (top-1) | 35, 313, 652, 1267, 669, 1658, 5630, 5528, 9536, 4725, 3655, 16987 | 4,221 | 16,987 |
+| **top-16 (required)** | 61,698, 35,266, 38,498, 89,877, 122,923, 132,375, 93,842, 64,185, 64,871, 60,873, 57,902, 75,241 | **74,796** | **132,375** |
+
+Top-16 survivors are 14–53% of the whole vocabulary per token. The union over
+all 12 columns is **162,217 rows (65.3%)**. Re-reading even that shared union
+from the Q5 head in stage 2 is 162,217 × 1,344 B = **218.0 MB**, on top of the
+~286 MB stage-1 read — more weight traffic than the current single **333.7 MB**
+head, before stage-2 compute. Per-token stage 2 would be 897,551 rows =
+**1,206.3 MB**, far worse. The extra ~286 MB resident hi4+rho table is also not
+available for free at near-tier.
+
+**Verdict:** the top-16 threshold destroys hi4 pruning efficiency; this is not
+a viable exact head replacement. Do not implement the GPU bit-plane stage or
+the extra resident table. The env-only head-dump probe was kept (default off,
+no timing/hash effect); the 24-id/PPL default gates passed after it.
+
+Next draft-only target: block GEMM/conv (~0.64 ms; attention split already
+measured only ~0.01 ms) or direct tuning of the existing
+`q5_m64_linear_topk_kernel` (no new memory, same arithmetic). Context/KV fusion
+remains low value (~0.14 ms). No further bit-plane work.
