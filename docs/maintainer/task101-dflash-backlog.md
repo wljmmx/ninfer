@@ -210,3 +210,4 @@ decode 36.9 → 37.5. So tile24 is not a k6 regression.
 The override remains env-gated (default tile plan unchanged); default/R not
 changed. This is a promising exact default candidate for the Q5 head, pending
 broader width/gate coverage. Evidence under `.temp/task101/q5tile*`.
+Broader-width/default gate plan: [task101-q5tile24-default-plan.md](task101-q5tile24-default-plan.md).
