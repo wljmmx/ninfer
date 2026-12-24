@@ -340,7 +340,7 @@ class ErrorPathTests(unittest.TestCase):
                 self.assertEqual(payload["error"]["code"], expected_code, (body, payload))
                 self.assertIn("x-request-id", {k.lower() for k in headers})
 
-            status, _, payload, _ = harness.json("POST", "/v1/messages", {"model": MODEL})
+            status, _, payload, _ = harness.json("POST", "/v1/responses", {"model": MODEL})
             self.assertEqual(status, 501)
             self.assertEqual(payload["error"]["code"], "not_implemented")
             status, _, payload, _ = harness.json("GET", "/v1/nope")

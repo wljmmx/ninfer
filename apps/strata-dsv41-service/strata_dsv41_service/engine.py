@@ -512,7 +512,8 @@ class EngineSupervisor:
                 pending.events.put(EngineEvent(kind="error", rid=pending.rid, message=message))
 
     # ---------------------------------------------------------------- submission / cancellation
-    def submit(self, prompt_ids: list[int], params: GenerationParams, cancel_check=None) -> Generation:
+    def submit(self, prompt_ids: list[int], params: GenerationParams, cancel_check=None,
+               image_file: str | None = None) -> Generation:
         if not prompt_ids:
             raise ValueError("prompt token list is empty")
         with self._lock:
@@ -520,7 +521,14 @@ class EngineSupervisor:
                 raise EngineUnavailable("service is shutting down")
             if self._state != "ready" or not self._ready_event.is_set():
                 raise EngineUnavailable(f"engine is not ready ({self._state}: {self._detail})")
+            max_queued = int(getattr(self.config, "max_queued", 64))
+            if self._waiting >= max_queued:
+                raise EngineUnavailable(
+                    f"request queue is full ({self._waiting} waiting, max_queued={max_queued})"
+                )
             self._waiting += 1
+        queue_timeout = float(getattr(self.config, "queue_timeout", 300.0))
+        deadline = time.monotonic() + queue_timeout if queue_timeout > 0 else None
         waiting = True
         permit = False
         try:
@@ -529,6 +537,10 @@ class EngineSupervisor:
                     raise EngineUnavailable("service is shutting down")
                 if cancel_check is not None and cancel_check():
                     raise RequestCancelled()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise EngineUnavailable(
+                        f"timed out waiting {queue_timeout:.1f}s for a concurrency slot"
+                    )
                 if self._permit.acquire(timeout=0.2):
                     permit = True
                     break
@@ -545,9 +557,11 @@ class EngineSupervisor:
                 self._pending[rid] = pending
                 self._active += 1
                 multi = self._multi
-            line = f"GEN {params.command_fields()}"
+            line = f"{'GENI' if image_file else 'GEN'} {params.command_fields()}"
             if multi:
                 line += f" rid={rid}"
+            if image_file:
+                line += f" {image_file}"
             line += " " + ",".join(str(int(i)) for i in prompt_ids)
             try:
                 self._write_line(line)

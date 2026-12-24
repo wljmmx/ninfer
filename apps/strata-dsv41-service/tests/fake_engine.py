@@ -90,6 +90,7 @@ class Fake:
         parts = line.split()
         if len(parts) < 3 or parts[0] not in ("GEN", "GENI"):
             return None
+        geni = parts[0] == "GENI"
         try:
             max_new = int(parts[1])
         except ValueError:
@@ -97,6 +98,7 @@ class Fake:
         rid = None
         pen = None
         tokens: list[str] = []
+        picture_file = None
         for part in parts[2:]:
             if "=" in part:
                 key, value = part.split("=", 1)
@@ -105,15 +107,35 @@ class Fake:
                 if key == "penalty_last_n":
                     pen = _int(value)
             else:
+                if geni and picture_file is None:
+                    picture_file = part
+                    continue
                 tokens = part.split(",") if part else []
                 break
         ids = [int(x) for x in tokens if x != ""]
-        return {"line": line, "max_new": max_new, "rid": rid, "ids": ids}
+        return {"line": line, "max_new": max_new, "rid": rid, "ids": ids,
+                "geni": geni, "picture_file": picture_file}
 
     def run_generation(self, command: dict) -> None:
         rid = command["rid"]
         tag = f" {rid}" if self.multi else ""
         ids = command["ids"]
+        picture_file = command.get("picture_file")
+        if picture_file:
+            try:
+                with open(picture_file, "rb") as fh:
+                    head = fh.read(4)
+                info = {
+                    "kind": "picture",
+                    "path": picture_file,
+                    "exists": True,
+                    "size": os.path.getsize(picture_file),
+                    "magic": head.decode("ascii", "replace"),
+                }
+            except OSError as exc:
+                info = {"kind": "picture", "path": picture_file, "exists": False,
+                        "error": str(exc)}
+            self.record("meta", json.dumps(info))
         if self.args.err_message:
             self.emit(f"ERR{tag} {self.args.err_message}")
             if self.args.err_follow_done:

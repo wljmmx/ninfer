@@ -87,7 +87,8 @@ def _bad(message: str, *, param: str | None = None, code: str = "invalid_message
     return ApiError(400, message, code=code, param=param)
 
 
-def normalize_content(content: Any, *, param: str, allow_none: bool = False) -> Any:
+def normalize_content(content: Any, *, param: str, allow_none: bool = False,
+                      allow_images: bool = False) -> Any:
     """Return a string, a list of text blocks, or "" for absent content."""
     if content is None:
         if allow_none:
@@ -106,11 +107,24 @@ def normalize_content(content: Any, *, param: str, allow_none: bool = False) -> 
                 if not isinstance(text, str):
                     raise _bad(f"{param}[{i}].text must be a string", param=f"{param}[{i}].text")
                 blocks.append({"type": "text", "text": text})
+            elif kind == "image_url" and allow_images:
+                image_url = part.get("image_url")
+                if isinstance(image_url, dict):
+                    url = image_url.get("url")
+                elif isinstance(image_url, str):
+                    url = image_url
+                else:
+                    url = None
+                if not isinstance(url, str) or not url:
+                    raise _bad(f"{param}[{i}].image_url.url must be a non-empty string",
+                               param=f"{param}[{i}].image_url.url")
+                # Keep only the URL; the engine wrapper reads it before submit.
+                blocks.append({"type": "image_url", "image_url": {"url": url}})
             elif kind in ("image", "image_url", "input_image"):
                 raise ApiError(
                     400,
-                    "image content is not supported by this phase of the DSV41 service "
-                    "(the engine vision flags exist, but the HTTP image bridge is not implemented)",
+                    "image content is not supported here: this service was started without "
+                    "--mmproj, or the image is in a role that cannot carry pictures",
                     code="vision_not_supported",
                     param=f"{param}[{i}]",
                 )
@@ -176,7 +190,22 @@ def _normalize_history_tool_calls(tool_calls: Any, *, param: str) -> list[dict]:
     return out
 
 
-def normalize_messages(raw: Any) -> list[dict]:
+def collect_image_urls(messages: list[dict]) -> list[str]:
+    """Image URLs from user content blocks, in prompt order."""
+    urls: list[str] = []
+    for message in messages:
+        if message.get("role") != "user" or not isinstance(message.get("content"), list):
+            continue
+        for part in message["content"]:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                image_url = part.get("image_url") or {}
+                url = image_url.get("url") if isinstance(image_url, dict) else None
+                if isinstance(url, str):
+                    urls.append(url)
+    return urls
+
+
+def normalize_messages(raw: Any, *, allow_images: bool = False) -> list[dict]:
     if not isinstance(raw, list) or not raw:
         raise _bad("messages must be a non-empty array", param="messages")
     out: list[dict] = []
@@ -197,7 +226,8 @@ def normalize_messages(raw: Any) -> list[dict]:
         if role == "system":
             item["content"] = normalize_content(content, param=f"{p}.content")
         elif role == "user":
-            item["content"] = normalize_content(content, param=f"{p}.content")
+            item["content"] = normalize_content(content, param=f"{p}.content",
+                                                 allow_images=allow_images)
         elif role == "assistant":
             item["content"] = normalize_content(content, param=f"{p}.content")
             reasoning = message.get("reasoning_content", message.get("reasoning"))

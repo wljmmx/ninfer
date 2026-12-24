@@ -30,6 +30,7 @@ class ServiceConfig:
     mmproj: Path | None = None
     vision_mode: str | None = None
     vision_resident: bool = False
+    vision_tmp_dir: Path | None = None
     max_context: int = DEFAULT_MAX_CONTEXT
     parallel: int = 1
     host: str = "127.0.0.1"
@@ -42,6 +43,8 @@ class ServiceConfig:
     max_stop_chars: int = 1024
     startup_timeout: float = 1800.0
     stop_timeout: float = 20.0
+    queue_timeout: float = 300.0
+    max_queued: int = 64
     sse_keepalive: float = 5.0
     restart: bool = True
     restart_backoff: float = 1.0
@@ -116,6 +119,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="pass --vision-mode only when given")
     parser.add_argument("--vision-resident", action="store_true",
                         help="pass --vision-resident (keep the vision tower on the GPU between pictures)")
+    parser.add_argument("--vision-tmp-dir", type=Path,
+                        help="directory for per-request DSI temp files (default: system temp; no spaces in path)")
     parser.add_argument("--max-context", type=_positive_int, default=DEFAULT_MAX_CONTEXT,
                         help=f"engine --max-context (default {DEFAULT_MAX_CONTEXT})")
     parser.add_argument("--parallel", type=_positive_int, default=1,
@@ -134,6 +139,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="seconds to wait for READY before restarting/killing (default 1800)")
     parser.add_argument("--stop-timeout", type=_nonnegative_float, default=20.0,
                         help="seconds to wait for DONE after STOP / QUIT (default 20)")
+    parser.add_argument("--queue-timeout", type=_nonnegative_float, default=300.0,
+                        help="seconds a request may wait for a concurrency slot (0 disables; default 300)")
+    parser.add_argument("--max-queued", type=_positive_int, default=64,
+                        help="maximum requests waiting for a concurrency slot (default 64)")
     parser.add_argument("--sse-keepalive", type=_nonnegative_float, default=5.0,
                         help="seconds without events before an SSE ': keep-alive' comment (default 5)")
     parser.add_argument("--no-restart", action="store_true", help="do not restart the engine after an exit")
@@ -168,6 +177,7 @@ def config_from_args(args: argparse.Namespace) -> ServiceConfig:
         mmproj=Path(args.mmproj) if args.mmproj else None,
         vision_mode=args.vision_mode,
         vision_resident=bool(args.vision_resident),
+        vision_tmp_dir=Path(args.vision_tmp_dir) if args.vision_tmp_dir else None,
         max_context=int(args.max_context),
         parallel=int(args.parallel),
         host=str(args.host),
@@ -178,6 +188,8 @@ def config_from_args(args: argparse.Namespace) -> ServiceConfig:
         default_max_tokens=int(args.default_max_tokens),
         startup_timeout=float(args.startup_timeout),
         stop_timeout=float(args.stop_timeout),
+        queue_timeout=float(args.queue_timeout),
+        max_queued=int(args.max_queued),
         sse_keepalive=float(args.sse_keepalive),
         restart=not args.no_restart,
         restart_backoff=float(args.restart_backoff),
@@ -245,6 +257,8 @@ def validate_config(config: ServiceConfig) -> None:
         raise ConfigError(f"--mmproj does not exist: {config.mmproj}")
     if config.chat_template is not None and not config.chat_template.exists():
         raise ConfigError(f"--chat-template does not exist: {config.chat_template}")
+    if config.vision_tmp_dir is not None and any(ch.isspace() for ch in str(config.vision_tmp_dir)):
+        raise ConfigError("--vision-tmp-dir must not contain whitespace (DSI1 paths are a single GENI token)")
     if config.dspark not in ("off", "auto"):
         if not Path(config.dspark).exists():
             raise ConfigError(f"--dspark must be 'off', 'auto', or an existing GGUF path: {config.dspark}")

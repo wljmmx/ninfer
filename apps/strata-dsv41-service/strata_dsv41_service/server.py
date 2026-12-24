@@ -36,8 +36,14 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from . import SERVICE_NAME, __version__
+from .anthropic_api import (
+    AnthropicPrepared,
+    generation_params as anthropic_generation_params,
+    prepare_anthropic,
+)
 from .chat import (
     ChatTemplate,
+    collect_image_urls,
     normalize_messages,
     normalize_tool_choice,
     normalize_tools,
@@ -49,6 +55,12 @@ from .errors import ApiError, EngineUnavailable, RequestCancelled, TemplateRende
 from .metrics import Metrics
 from .output import OutputDecoder, ToolCall
 from .tokenizer import tokenizer_eos_id, tokenizer_vocab_size
+from .vision import (
+    VisionError,
+    build_dsi,
+    find_image_token_id,
+    read_image_source,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +80,7 @@ class PreparedGeneration:
     stop: list[str]
     stream: bool
     include_usage: bool
+    image_file: str | None = None
 
     @property
     def max_new(self) -> int:
@@ -333,7 +346,8 @@ def prepare_chat(ctx: AppContext, body: dict) -> PreparedGeneration:
         raise ApiError(400, "only text modalities are supported",
                        code="unsupported_parameter", param="modalities")
 
-    messages = normalize_messages(body.get("messages"))
+    messages = normalize_messages(body.get("messages"),
+                                  allow_images=(config.mmproj is not None))
     tools = normalize_tools(body.get("tools"))
     choice = normalize_tool_choice(body.get("tool_choice"), has_tools=bool(tools))
     if choice == "none":
@@ -346,6 +360,19 @@ def prepare_chat(ctx: AppContext, body: dict) -> PreparedGeneration:
     prompt_ids = ctx.tokenizer.encode(prompt, parse_special=True)
     if not prompt_ids:
         raise ApiError(400, "the rendered prompt tokenized to zero tokens", code="empty_prompt")
+    image_urls = collect_image_urls(messages)
+    image_file = None
+    if image_urls:
+        if config.mmproj is None:  # defensive; normalize_messages already refuses
+            raise ApiError(400, "image content requires --mmproj", code="vision_not_supported")
+        try:
+            pictures = [read_image_source(url) for url in image_urls]
+            prompt_ids, image_file = build_dsi(
+                list(prompt_ids), find_image_token_id(ctx.tokenizer), pictures,
+                tmp_dir=config.vision_tmp_dir,
+            )
+        except VisionError as exc:
+            raise ApiError(400, str(exc), code="invalid_image", param="messages") from exc
     max_new = _max_new(
         body=body, prompt_tokens=len(prompt_ids), max_context=ctx.max_context,
         default_max_tokens=config.default_max_tokens, chat=True,
@@ -361,6 +388,7 @@ def prepare_chat(ctx: AppContext, body: dict) -> PreparedGeneration:
         stop=sampling["stop"],
         stream=sampling["stream"],
         include_usage=sampling["include_usage"],
+        image_file=image_file,
     )
 
 
@@ -483,6 +511,21 @@ def _engine_error(ev) -> ApiError:
     return ApiError(500, message, error_type="server_error", code="engine_error")
 
 
+def _anthropic_error_payload(error: ApiError) -> dict:
+    error_type = {
+        400: "invalid_request_error",
+        401: "authentication_error",
+        403: "permission_error",
+        404: "not_found_error",
+        413: "request_too_large",
+        429: "rate_limit_error",
+        500: "api_error",
+        503: "overloaded_error",
+        529: "overloaded_error",
+    }.get(int(error.status), "api_error")
+    return {"type": "error", "error": {"type": error_type, "message": error.message}}
+
+
 # ---------------------------------------------------------------------------
 # HTTP server
 
@@ -579,8 +622,11 @@ class DSV41Handler(BaseHTTPRequestHandler):
         if path == "/v1/completions":
             return "completions"
         if path.startswith("/v1/messages"):
-            return "anthropic_unsupported"
+            return "anthropic"
         return "other"
+
+    def _is_anthropic(self) -> bool:
+        return urlsplit(self.path).path.startswith("/v1/messages")
 
     def _handle(self, method: str) -> None:
         self._request_id = self._new_request_id()
@@ -644,6 +690,8 @@ class DSV41Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("x-request-id", self._request_id)
+        if self._is_anthropic():
+            self.send_header("request-id", self._request_id)
         if headers:
             for key, value in headers.items():
                 self.send_header(key, value)
@@ -663,7 +711,8 @@ class DSV41Handler(BaseHTTPRequestHandler):
         extra = dict(headers or {})
         if error.status == 503:
             extra.setdefault("Retry-After", "5")
-        return self._send_json(error.status, error.body(), extra)
+        payload = _anthropic_error_payload(error) if self._is_anthropic() else error.body()
+        return self._send_json(error.status, payload, extra)
 
     def _send_text(self, status: int, text: str, content_type: str) -> int:
         body = text.encode("utf-8")
@@ -696,6 +745,8 @@ class DSV41Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("x-request-id", self._request_id)
+        if self._is_anthropic():
+            self.send_header("request-id", self._request_id)
         self.send_header("Connection", "close")
         self.end_headers()
         self._response_started = True
@@ -712,6 +763,13 @@ class DSV41Handler(BaseHTTPRequestHandler):
 
     def _sse_keepalive(self) -> None:
         self._write_raw(b": keep-alive\n\n")
+
+    def _sse_event(self, event: str, payload: dict) -> None:
+        self._write_raw(
+            b"event: " + event.encode("ascii") + b"\ndata: "
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            + b"\n\n"
+        )
 
     def _client_gone(self) -> bool:
         try:
@@ -819,13 +877,27 @@ class DSV41Handler(BaseHTTPRequestHandler):
                 "the OpenAI Responses API is not implemented in this phase; use /v1/chat/completions",
                 error_type="invalid_request_error", code="not_implemented",
             )
-        if path in ("/v1/messages", "/v1/messages/count_tokens"):
+        if path == "/v1/messages/count_tokens":
             self._require_auth()
-            raise ApiError(
-                501,
-                "Anthropic /v1/messages is not implemented in this phase; use /v1/chat/completions",
-                error_type="invalid_request_error", code="not_implemented",
+            body = self._read_json()
+            prepared = prepare_anthropic(self.ctx, body, count_tokens=True)
+            return self._send_json(200, {"input_tokens": len(prepared.prompt_ids)})
+        if path == "/v1/messages":
+            self._require_auth()
+            body = self._read_json()
+            anthropic = prepare_anthropic(self.ctx, body)
+            prepared = PreparedGeneration(
+                endpoint="anthropic",
+                model=anthropic.model,
+                prompt_ids=anthropic.prompt_ids,
+                params=anthropic_generation_params(anthropic, body, self.ctx.config),
+                thinking=anthropic.thinking,
+                tools_enabled=anthropic.tools_enabled,
+                stop=anthropic.stop,
+                stream=anthropic.stream,
+                include_usage=False,
             )
+            return self._run_prepared(prepared)
         if path == "/v1/chat/completions":
             self._require_auth()
             body = self._read_json()
@@ -841,6 +913,18 @@ class DSV41Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------- generation
     def _run_prepared(self, prepared: PreparedGeneration) -> int:
+        try:
+            return self._run_prepared_inner(prepared)
+        finally:
+            if prepared.image_file:
+                try:
+                    os.unlink(prepared.image_file)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    LOGGER.warning("could not remove DSI file %s: %s", prepared.image_file, exc)
+
+    def _run_prepared_inner(self, prepared: PreparedGeneration) -> int:
         ctx = self.ctx
         if not ctx.engine.ready:
             raise ApiError(
@@ -850,7 +934,8 @@ class DSV41Handler(BaseHTTPRequestHandler):
             )
         try:
             generation = ctx.engine.submit(
-                prepared.prompt_ids, prepared.params, cancel_check=self._client_gone
+                prepared.prompt_ids, prepared.params, cancel_check=self._client_gone,
+                image_file=prepared.image_file,
             )
         except RequestCancelled as exc:
             raise _ClientGone() from exc
@@ -859,11 +944,18 @@ class DSV41Handler(BaseHTTPRequestHandler):
                 503, str(exc), error_type="server_error", code="model_not_ready"
             ) from exc
         self._metric_prompt = len(prepared.prompt_ids)
-        cmpl_id = ("chatcmpl-" if prepared.endpoint == "chat" else "cmpl-") + uuid.uuid4().hex
+        prefix = {"chat": "chatcmpl-", "completions": "cmpl-", "anthropic": "msg_"}.get(
+            prepared.endpoint, "cmpl-"
+        )
+        cmpl_id = prefix + uuid.uuid4().hex
         created = int(time.time())
         try:
             if prepared.stream:
+                if prepared.endpoint == "anthropic":
+                    return self._stream_anthropic(prepared, generation, cmpl_id)
                 return self._stream_generation(prepared, generation, cmpl_id, created)
+            if prepared.endpoint == "anthropic":
+                return self._complete_anthropic(prepared, generation, cmpl_id)
             return self._complete_generation(prepared, generation, cmpl_id, created)
         finally:
             if not generation.terminal:
@@ -991,6 +1083,213 @@ class DSV41Handler(BaseHTTPRequestHandler):
                 "timings": timings_json(done),
             }
         return self._send_json(200, payload)
+
+    # Anthropic Messages responses -------------------------------------------
+    @staticmethod
+    def _anthropic_stop_reason(finish: str) -> str:
+        return {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}.get(
+            finish, "end_turn"
+        )
+
+    def _complete_anthropic(self, prepared: PreparedGeneration, generation: Generation,
+                            msg_id: str) -> int:
+        chunks: dict[str, list[str]] = {"reasoning": [], "content": []}
+        tool_calls: list[ToolCall] = []
+
+        def on_delta(kind: str, text: str) -> None:
+            chunks["reasoning" if kind == "reasoning" else "content"].append(text)
+
+        def on_tools(calls: list[ToolCall]) -> None:
+            tool_calls.extend(calls)
+
+        decoder = self._decoder(prepared, on_delta=on_delta, on_tools=on_tools)
+        done = None
+        error_event = None
+        while True:
+            if self._client_gone():
+                raise _ClientGone()
+            event = generation.next_event(timeout=0.25)
+            if event is None:
+                continue
+            if event.kind == "token":
+                self._feed_decoder_token(prepared, decoder, generation, event.token)
+            elif event.kind == "done":
+                done = event.done
+                break
+            elif event.kind in ("error", "engine_error"):
+                error_event = event
+                break
+        if error_event is not None:
+            raise _engine_error(error_event)
+        assert done is not None
+        finish = decoder.finish(done.finish)
+        if finish == "cancelled":
+            raise ApiError(500, "engine cancelled the request without a client cancel",
+                           error_type="server_error", code="engine_error")
+        reasoning = "".join(chunks["reasoning"])
+        content = "".join(chunks["content"])
+        blocks: list[dict[str, Any]] = []
+        if reasoning:
+            blocks.append({"type": "thinking", "thinking": reasoning, "signature": ""})
+        if content:
+            blocks.append({"type": "text", "text": content})
+        for call in tool_calls:
+            blocks.append({
+                "type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments,
+            })
+        if not blocks:
+            blocks.append({"type": "text", "text": ""})
+        self._metric_completion = int(done.generated)
+        self._metric_finish = finish
+        payload = {
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "model": self.ctx.config.model_id,
+            "content": blocks,
+            "stop_reason": self._anthropic_stop_reason(finish),
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": int(done.prompt),
+                "output_tokens": int(done.generated),
+            },
+        }
+        return self._send_json(200, payload)
+
+    def _stream_anthropic(self, prepared: PreparedGeneration, generation: Generation,
+                          msg_id: str) -> int:
+        ctx = self.ctx
+        self._begin_sse()
+        self._metric_status = 200
+        self._sse_event("message_start", {
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": ctx.config.model_id,
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": len(prepared.prompt_ids), "output_tokens": 0},
+            },
+        })
+        state: dict[str, Any] = {"index": -1, "kind": None}
+
+        def close_current() -> None:
+            if state["kind"] is not None:
+                self._sse_event("content_block_stop", {
+                    "type": "content_block_stop", "index": state["index"],
+                })
+                state["kind"] = None
+
+        def open_block(kind: str, block: dict) -> None:
+            close_current()
+            state["index"] += 1
+            state["kind"] = kind
+            self._sse_event("content_block_start", {
+                "type": "content_block_start",
+                "index": state["index"],
+                "content_block": block,
+            })
+
+        def on_delta(kind: str, text: str) -> None:
+            if kind == "reasoning":
+                if state["kind"] != "thinking":
+                    open_block("thinking", {"type": "thinking", "thinking": "", "signature": ""})
+                self._sse_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": state["index"],
+                    "delta": {"type": "thinking_delta", "thinking": text},
+                })
+            else:
+                if state["kind"] != "text":
+                    open_block("text", {"type": "text", "text": ""})
+                self._sse_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": state["index"],
+                    "delta": {"type": "text_delta", "text": text},
+                })
+
+        def on_tools(calls: list[ToolCall]) -> None:
+            close_current()
+            for call in calls:
+                state["index"] += 1
+                self._sse_event("content_block_start", {
+                    "type": "content_block_start",
+                    "index": state["index"],
+                    "content_block": {
+                        "type": "tool_use", "id": call.id, "name": call.name, "input": {},
+                    },
+                })
+                self._sse_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": state["index"],
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(call.arguments, ensure_ascii=False,
+                                                   separators=(",", ":")),
+                    },
+                })
+                self._sse_event("content_block_stop", {
+                    "type": "content_block_stop", "index": state["index"],
+                })
+            state["kind"] = None
+
+        decoder = self._decoder(prepared, on_delta=on_delta, on_tools=on_tools)
+        next_keepalive = time.monotonic() + max(0.001, float(ctx.config.sse_keepalive))
+        done = None
+        error_event = None
+        while True:
+            if self._client_gone():
+                raise _ClientGone()
+            wait = max(0.0, min(0.25, next_keepalive - time.monotonic()))
+            event = generation.next_event(timeout=wait)
+            if event is None:
+                now = time.monotonic()
+                if now >= next_keepalive:
+                    self._sse_event("ping", {"type": "ping"})
+                    next_keepalive = now + max(0.001, float(ctx.config.sse_keepalive))
+                continue
+            if event.kind == "token":
+                try:
+                    self._feed_decoder_token(prepared, decoder, generation, event.token)
+                except ApiError as exc:
+                    self._sse_event("error", _anthropic_error_payload(exc))
+                    self._metric_finish = "error"
+                    return 200
+            elif event.kind == "done":
+                done = event.done
+                break
+            elif event.kind in ("error", "engine_error"):
+                error_event = event
+                break
+        if error_event is not None:
+            self._sse_event("error", _anthropic_error_payload(_engine_error(error_event)))
+            self._metric_finish = "error"
+            return 200
+        assert done is not None
+        finish = decoder.finish(done.finish)
+        close_current()
+        if finish == "cancelled":
+            self._sse_event("error", _anthropic_error_payload(ApiError(
+                500, "engine cancelled the request without a client cancel",
+                error_type="server_error", code="engine_error",
+            )))
+            self._metric_finish = "error"
+            return 200
+        self._metric_completion = int(done.generated)
+        self._metric_finish = finish
+        self._sse_event("message_delta", {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": self._anthropic_stop_reason(finish),
+                "stop_sequence": None,
+            },
+            "usage": {"output_tokens": int(done.generated)},
+        })
+        self._sse_event("message_stop", {"type": "message_stop"})
+        return 200
 
     # SSE chunk builders -----------------------------------------------------
     def _chat_chunk(self, cmpl_id: str, created: int, delta: dict, *,

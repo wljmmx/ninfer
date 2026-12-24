@@ -237,6 +237,35 @@ class EngineSupervisorTests(unittest.TestCase):
         finally:
             engine.stop(timeout=2.0)
 
+    def test_queue_timeout_returns_503_class_error_and_recovers(self):
+        engine = make_engine(parallel=1, reply="abc", extra_args=["--delay-ms", "120"],
+                             queue_timeout=0.25, max_queued=4)
+        try:
+            engine.start()
+            self.assertTrue(engine.wait_until_ready(5.0), engine.snapshot())
+            first = engine.submit([1], GenerationParams(max_new=3))
+            try:
+                start = time.monotonic()
+                with self.assertRaises(EngineUnavailable) as raised:
+                    engine.submit([2], GenerationParams(max_new=1))
+                self.assertIn("timed out", str(raised.exception))
+                self.assertGreaterEqual(time.monotonic() - start, 0.15)
+                self.assertEqual(engine.waiting, 0)
+                _tokens, done, error = drain(first)
+                self.assertIsNone(error)
+                self.assertEqual(done.finish, "length")
+            finally:
+                first.release()
+            generation = engine.submit([3], GenerationParams(max_new=1))
+            try:
+                tokens, _done, error = drain(generation)
+            finally:
+                generation.release()
+            self.assertIsNone(error)
+            self.assertEqual(tokens, [97, 98, 99])
+        finally:
+            engine.stop(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
