@@ -125,6 +125,31 @@ rounding/batching changing greedy output; token equality to dense is therefore n
 oracle here. QSA eager and graph agree with each other and repeats are deterministic. Do not
 claim parity with upstream QSA until the oracle gate is run. Default remains OFF.
 
+### Oracle / differential gate attempt (blocked on sparse-GQA oracle failures)
+
+The first oracle work split into small-context real-model differential and the existing QSA
+operator oracle suites:
+
+- **Small context differential PASS.** A 354-token prompt (<2048; upstream says the selection
+  must then cover every token) run with MTP dense and with `NINFER_MTP_QSA=1` produced the
+  same content hash `6933310570e8ed4f`, same 128 completion tokens and same acceptance
+  81/135 (both `wall` ~2.8/3.1 s, governor 0). This validates the all-select
+  prepare/index/sparse path through the real MTP wiring.
+- **Indexer oracle PASS.** `ninfer_qsa_indexer_test` (independent top-512 block selection
+  criterion, including histories 2047–2053 and 262144) exits 0.
+- **Sparse-GQA oracle FAIL.** `ninfer_qsa_sparse_gqa_test` exits 1 for both
+  `--kv-cache bf16` (5 mismatching cases) and `--kv-cache rk4v4` (7 mismatching cases),
+  including `T=33 B=8 L=8192`, `T=256/257 L=8192 cap=512`, `T=256/257 L=8192 cap=17`, and
+  rk4v4 `T=339..341 L=8192 cap=17` / `T=1024 L=8192 cap=512`. Example:
+  `T=256 B=1 L=8192 cap=512 actual=0.141602 vs reference=-0.0177857` at index 892765.
+  The test source/fixture and `src/ops/softmax_attention/qsa/sparse_gqa.cpp` are untouched by
+  task-100; the failures need triage (stale oracle vs kernel). Until that passes, long-context
+  sparse attention correctness is **not** validated and default must stay OFF.
+
+Evidence: `.temp/task72/t100_qsa_oracle_gate_summary.json`,
+`.temp/task72/qsa_oracle_sparse_bf16.log`, `.temp/task72/qsa_oracle_sparse_rk4v4.log`,
+`.temp/task72/qsa_oracle_indexer.log`.
+
 ## Main blocker: the MTP cache is still a dense-only path
 
 The MTP draft block has its own cache and dense attention. All of these paths need a QSA-aware
