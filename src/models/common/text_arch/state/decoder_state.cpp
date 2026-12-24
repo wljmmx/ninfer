@@ -70,7 +70,8 @@ bool kv_residency_contract_active() {
 PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
                               std::int32_t kv_heads, std::int32_t head_dim, KvCacheStorage storage,
                               std::int32_t table_rows, std::uint32_t physical_page_groups,
-                              const QsaCacheSpec* qsa = nullptr) {
+                              const QsaCacheSpec* qsa = nullptr,
+                              bool allow_streamed_qsa = true) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
@@ -78,7 +79,7 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     }
     const PagedKVStorageLayout layer_storage = paged_kv_storage_layout(storage, head_dim);
     const bool streamed_qsa =
-        qsa != nullptr && qsa->indexed_layers == layers &&
+        allow_streamed_qsa && qsa != nullptr && qsa->indexed_layers == layers &&
         qsa_streamed_enabled(controller_mode(), capacity);
 
     const std::uint32_t logical_pages = page_count(capacity);
@@ -189,7 +190,14 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_heads,
                                    spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
-                                   spec.mtp_physical_page_groups);
+                                   spec.mtp_physical_page_groups,
+                                   spec.mtp_qsa ? &*spec.mtp_qsa : nullptr,
+                                   // MTP's own QSA state is a separate device-paged cache in the
+                                   // first implementation. Do not give it a streamed host-tier
+                                   // runtime just because the text caches use QSA streaming.
+                                   false);
+    } else if (spec.mtp_qsa) {
+        throw std::invalid_argument("MTP QSA cache requires an enabled MTP KV layer");
     }
     return layout;
 }

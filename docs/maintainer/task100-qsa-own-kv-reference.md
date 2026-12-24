@@ -124,4 +124,34 @@ Production design (not implemented yet):
    upstream/q4lite oracle + acceptance at long context (not merely against the current dense
    hash, since sparse selection is a semantic change).
 
-No MTP source, default, release or R: changes were made by this prototype.
+The Python prototype made no MTP source/default/R changes; the C++ planner/bookkeeping below is
+now added, but startup/attention wiring, defaults and R: remain unchanged.
+
+## C++ planner and per-lane bookkeeping implemented (CPU-only)
+
+- `DecoderStateSpec` now has an optional `mtp_qsa` separate from the text `qsa` spec.
+  `plan_decoder_state` passes it to the existing `plan_cache` path for the MTP
+  `PagedKVCache`; text and MTP qsa specs have independent `indexed_layers`, index planes,
+  tail slots and `state_slots`. `mtp_qsa` without enabled MTP is rejected.
+- The first MTP QSA cache explicitly disables `qsa_streamed_enabled` (`allow_streamed_qsa =
+  false` at the MTP plan_cache call), so it gets device-paged index planes even at
+  QSA-stream-default contexts. Text-cache streaming is unchanged.
+- New `src/models/common/text_arch/state/qsa_own_kv_state.h` implements
+  `QsaOwnKvLaneSnapshot` and `QsaOwnKvLaneState`: `append_rows()` (prefix/proposal
+  visibility), `commit_window(snapshot, window_rows, accepted)` (accepted-prefix rollback
+  contract), complete-group/tail counts from visible tokens, and `invalidate()`. Epochs
+  allow only the single `append_rows()` immediately after a snapshot to commit; a stale
+  snapshot or a snapshot from before `invalidate()` is rejected. Blocks beyond the accepted
+  length are not visible and must be overwritten by the next prepare; no per-block validity
+  flag is kept in this first bookkeeping layer.
+- CPU test `tests/models/qwen4_35b/test_mtp_qsa_state.cpp`
+  (`ninfer_qwen4_35b_mtp_qsa_state_test`) passes: separate text/MTP QSA plan and page
+  geometry, `mtp_qsa` without MTP rejection, page-major (non-streamed) MTP index plane at
+  131072 context, and lane snapshot/rollback/invalidate cases including zero-accepted
+  rollback, boundary completion (2046+4 accept 2 => 2048 complete groups, zero tail),
+  stale snapshot rejection and invalidate epoch guard.
+
+Still **not** GPU-gate-ready: `startup.cpp` does not yet fill `mtp_qsa` behind an env gate,
+the device tail snapshot/restore and MTP attention wiring are not implemented, and no GPU
+allocation/integration test has run. The next work is the startup gate + per-lane state
+instance owned by the MTP draft path, then the QSA prepare/indexer/sparse-GQA wiring.

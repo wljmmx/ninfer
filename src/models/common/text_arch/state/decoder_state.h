@@ -51,8 +51,13 @@ struct DecoderStateSpec {
     std::int32_t kv_table_rows              = 1;
     std::uint32_t text_physical_page_groups = 0;
     std::uint32_t mtp_physical_page_groups  = 0;
-    // Absent on every model line that has no indexed mixer, and on the MTP cache.
+    // Text-cache QSA spec. Absent on every model line that has no indexed mixer.
     std::optional<QsaCacheSpec> qsa;
+    // Optional separate QSA state for the single MTP draft layer (indexed_layers must be 1).
+    // It is deliberately independent of the text cache's state-slot space. The first MTP arm
+    // uses device-paged index planes (never the streamed host tier); see qsa_streamed_enabled
+    // gating in decoder_state.cpp.
+    std::optional<QsaCacheSpec> mtp_qsa;
 };
 
 struct PagedKVCacheLayout {
