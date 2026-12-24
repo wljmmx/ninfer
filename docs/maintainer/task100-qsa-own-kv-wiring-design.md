@@ -31,6 +31,10 @@ found during the CPU pass so the next implementation does not guess at them.
   `base` copies `cache_positions[0,b]`, record offsets are zero, `active_qsa_columns_` is the
   MTP live-column vector, and source/destination tail slots are the MTP table rows. This only
   binds values; the QSA attention/prepare branch still has to consume them.
+- `mtp_forward_batch`, `mtp_forward_ar_step`, and `mtp_prefill_chunk` now publish the same
+  single-lane metadata through `begin_mtp_qsa_single_pass`: all T columns live, base=positions[0],
+  record offsets zero; source/destination slots are `io_.backend_kv_table_row`. CPU compile + state
+  test pass. Again this is binding only; the MTP QSA branch must consume it.
 
 ## Main blocker: the MTP cache is still a dense-only path
 

@@ -174,6 +174,22 @@ void begin_qsa_pass(WorkspaceArena& work, const TextConfig& config, std::int32_t
     out.destination_slot = out.storage.destination_slot;
 }
 
+// Single-lane MTP passes (bridge/AR/prefill) have no batch metadata tensors of their own.
+// Publish one row of QSA pass metadata from the pass's T positions: all T columns are live,
+// the base is positions[0], and raw-record offsets start at zero (mirrors the text QSA
+// prefill chunk convention). The caller still supplies the per-lane tail slot (the MTP
+// backend table row) in the QSA view.
+void begin_mtp_qsa_single_pass(WorkspaceArena& work, const TextConfig& config,
+                               const Tensor& positions, std::int32_t tokens, cudaStream_t stream,
+                               QsaPassBinding& out) {
+    begin_qsa_pass(work, config, 1, out);
+    if (!out.active) { return; }
+    copy_i32(&tokens, out.columns, stream);
+    Tensor column = positions.view({tokens, 1});
+    copy_first_row(column, out.base, stream);
+    zero_i32(out.offsets, stream);
+}
+
 void require_tensor_shape(const Tensor& t, DType dtype, std::initializer_list<std::int32_t> shape,
                           const char* label) {
     if (t.dtype != dtype) { throw std::invalid_argument(std::string(label) + " dtype mismatch"); }
@@ -1411,6 +1427,20 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
 
     cudaStream_t s     = ctx_.stream;
     auto scratch_scope = work_.scope();
+    QsaPassBinding mtp_qsa;
+    if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa()) {
+        begin_mtp_qsa_single_pass(work_, config_, positions, T, s, mtp_qsa);
+    }
+    ScopedValue<const Tensor*> mtp_qsa_columns_binding(
+        active_qsa_columns_, mtp_qsa.active ? &mtp_qsa.columns : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_base_binding(active_qsa_base_positions_,
+                                                    mtp_qsa.active ? &mtp_qsa.base : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_offsets_binding(active_qsa_offsets_,
+                                                       mtp_qsa.active ? &mtp_qsa.offsets : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_source_binding(
+        active_qsa_source_slots_, mtp_qsa.active ? &io_.backend_kv_table_row : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_destination_binding(
+        active_qsa_destination_slots_, mtp_qsa.active ? &io_.backend_kv_table_row : nullptr);
     const bool hc      = mtp_hc();
     // The draft component's gamma convention (MtpWeights::norm_unit_offset): plain for Qwen4-35B-A3B.
     const bool unit_norm = mtp_->norm_unit_offset;
@@ -1719,6 +1749,20 @@ void TextContext::mtp_forward_batch(const Tensor& ids, const Tensor& hidden,
                !rope_positions->is_contiguous() || rope_positions->data == nullptr) {
         throw std::invalid_argument("MTP explicit rope positions must be [T] or [T,3]");
     }
+    QsaPassBinding mtp_qsa;
+    if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa()) {
+        begin_mtp_qsa_single_pass(work_, config_, positions, T, ctx_.stream, mtp_qsa);
+    }
+    ScopedValue<const Tensor*> mtp_qsa_columns_binding(
+        active_qsa_columns_, mtp_qsa.active ? &mtp_qsa.columns : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_base_binding(active_qsa_base_positions_,
+                                                    mtp_qsa.active ? &mtp_qsa.base : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_offsets_binding(active_qsa_offsets_,
+                                                       mtp_qsa.active ? &mtp_qsa.offsets : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_source_binding(
+        active_qsa_source_slots_, mtp_qsa.active ? &io_.backend_kv_table_row : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_destination_binding(
+        active_qsa_destination_slots_, mtp_qsa.active ? &io_.backend_kv_table_row : nullptr);
     mtp_forward_core(ids, hidden, positions, *rope_positions, envelope, mtp_hidden, conditioning,
                      input_embeddings);
 
@@ -1751,6 +1795,20 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previou
     auto position_scope  = work_.scope();
     Tensor rope_position = work_.alloc(DType::I32, {1});
     ops::offset_i32_positions(position, io_.rope_delta, rope_position, ctx_.stream);
+    QsaPassBinding mtp_qsa;
+    if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa()) {
+        begin_mtp_qsa_single_pass(work_, config_, position, 1, ctx_.stream, mtp_qsa);
+    }
+    ScopedValue<const Tensor*> mtp_qsa_columns_binding(
+        active_qsa_columns_, mtp_qsa.active ? &mtp_qsa.columns : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_base_binding(active_qsa_base_positions_,
+                                                    mtp_qsa.active ? &mtp_qsa.base : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_offsets_binding(active_qsa_offsets_,
+                                                       mtp_qsa.active ? &mtp_qsa.offsets : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_source_binding(
+        active_qsa_source_slots_, mtp_qsa.active ? &io_.backend_kv_table_row : nullptr);
+    ScopedValue<const Tensor*> mtp_qsa_destination_binding(
+        active_qsa_destination_slots_, mtp_qsa.active ? &io_.backend_kv_table_row : nullptr);
     mtp_forward_core(token, previous_hidden, position, rope_position, envelope, mtp_hidden,
                      conditioning, nullptr);
     auto logits_scope = work_.scope();
