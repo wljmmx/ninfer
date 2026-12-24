@@ -577,3 +577,37 @@ geometry normally; mode 2 removes the exceptional 3-wide-bank overhead while imp
 MTP C1/C4/k1 throughput. Keep the env **OFF by default** until the lead approves the default
 change; mode 1 stays rejected. Evidence: `.temp/task72/t72b_summary.json`,
 `.temp/task54/t72b_*`, `gates_t72b_{off,on}.json`.
+
+## 14. Tuned q4native near recipe enablement (task-98, 2026-12-24)
+
+The only enablement point is `_Q4NATIVE_C4_TUNED_ENV` in `tools/console/lmcache_console.py`:
+the tuned q4native 262k/C4 preset now carries `NINFER_MTP_RESIDENT_EXPERTS=2`. The general
+runtime has **no** `set_env_default` for this variable, and `q4native_console_tuned_env` returns
+`{}` whenever the tuned recipe is disabled, so untuned/non-opt-in runs remain OFF. The existing
+`apply_console_startup_env` precedence still makes an operator environment
+`NINFER_MTP_RESIDENT_EXPERTS=0` win over the preset (and the page's explicit choice wins both).
+`tools/console/test_console_env.py` covers both the tuned value 2 and the explicit-0 opt-out.
+
+Validation was on task-96-fixed HEAD `5b9220aac`, with the tuned fixture updated to mirror the
+console preset. `NINFER_MTP_RESIDENT_EXPERTS=0` was passed for the control arms.
+
+| workload | tuned mode 2 wall | explicit opt-out wall | exactness |
+|---|---:|---:|---|
+| C1 k3 | 7.05 s | 8.61 s | same `f3b6713c`, 158/290, 256 tok |
+| C2 k3 | 14.34 s | 17.50 s | same hashes `f3b6713c`,`efd884a1`; acceptance 158/290,145/328 |
+| C4 k3 | 19.94 s | 28.93 s | same four hashes `f3b6713c`,`efd884a1`,`847685d7`,`45837cb9`; same token/acceptance results |
+
+Tuned mode-2 logs show raw resident GGML Q8_0 (816 MiB, no promote) and the normal 40-bank
+text geometry (19,680 device + 11,040 host). Opt-out logs show no raw-mode line and the old
+123-bank / 41-runtime-bank geometry. `free_after` MiB — C1 tuned 2044.5 vs opt-out 2964.1;
+C2 1944.5 vs 2643.1; C4 1366.5 vs 2068.8 (all above the 600 MiB guard). `governor_enter` was 0
+in all six runs. Mode-1 was not used.
+
+24-id and PPL pass on the current task-96 build for both opt-out and mode 2
+(`0.161607 / 1.175399`). The task72 parser, Q8 transcode, and console env tests all pass.
+Binaries: `ninfer-serve.exe` `e0523554...`, `ninfer.exe` `24f40154...`,
+`ninfer-perplexity.exe` `5c3c8959...`.
+
+Result: task-98 tuned recipe enablement is exact and faster across C1/C2/C4 with headroom
+preserved. Untuned default remains off; explicit opt-out works. Evidence:
+`.temp/task72/t98_summary.json`, `.temp/task54/t98_*`, `gates_t98_{off,on}.json`.

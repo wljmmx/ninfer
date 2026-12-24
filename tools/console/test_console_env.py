@@ -82,6 +82,19 @@ if optin_profile.is_file():
     finally:
         if _saved_lease is not None:
             os.environ["NINFER_UPLOAD_ARENA_LEASE"] = _saved_lease
+    # Task98: the same tuned q4native near preset selects raw resident GGML Q8_0 MTP experts.
+    # Untuned selection stays empty above; an operator's explicit 0 still wins over this preset.
+    assert optin["NINFER_MTP_RESIDENT_EXPERTS"] == "2"
+    _saved_mtp_resident = os.environ.pop("NINFER_MTP_RESIDENT_EXPERTS", None)
+    try:
+        _env = {"NINFER_MTP_RESIDENT_EXPERTS": "0"}
+        _applied = mod.apply_console_startup_env(
+            _env, {"NINFER_MTP_RESIDENT_EXPERTS": optin["NINFER_MTP_RESIDENT_EXPERTS"]}, {})
+        assert _env["NINFER_MTP_RESIDENT_EXPERTS"] == "0"
+        assert "NINFER_MTP_RESIDENT_EXPERTS" not in _applied
+    finally:
+        if _saved_mtp_resident is not None:
+            os.environ["NINFER_MTP_RESIDENT_EXPERTS"] = _saved_mtp_resident
     os.environ["NINFER_CONSOLE_TUNED"] = "1"
     assert mod.q4native_console_tuned_env(qmodel, 262144, 4)
     os.environ["NINFER_CONSOLE_TUNED"] = "0"

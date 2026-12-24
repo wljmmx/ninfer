@@ -864,6 +864,10 @@ _Q4NATIVE_C4_TUNED_ENV = (
     # exact 12/12 + gates). It is only used for pinned, DMA-ready slots; pageable/capture turns
     # keep the snapshot. Operator env NINFER_UPLOAD_ARENA_LEASE=0 wins over this preset opt-out.
     ("NINFER_UPLOAD_ARENA_LEASE", "1"),
+    # task-98: in this tuned q4native near scene the three MTP draft expert banks can be
+    # device-resident as raw GGML Q8_0, preserving exact C1/C4 outputs while removing their
+    # shared-pool churn. Untuned defaults and explicit NINFER_MTP_RESIDENT_EXPERTS=0 stay off.
+    ("NINFER_MTP_RESIDENT_EXPERTS", "2"),
     ("NINFER_HOST_LEG_GRAPH", "1"),
     ("NINFER_HOST_LEG_GRAPH_BATCH", "4"),
     ("NINFER_PREFILL_HOST_FULL", "1"),
