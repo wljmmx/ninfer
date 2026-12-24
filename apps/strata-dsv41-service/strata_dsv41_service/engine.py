@@ -282,6 +282,11 @@ class EngineSupervisor:
             if cuda_bin:
                 env["PATH"] = str(cuda_bin) + os.pathsep + env.get("PATH", "")
             LOGGER.info("starting engine (attempt %d): %s", seq, " ".join(self.argv))
+            # Keep the engine out of the service's console process group so a
+            # Ctrl+Break/Ctrl+C delivered to the service is handled by the
+            # supervisor (which sends QUIT) instead of killing the engine
+            # directly.  This is a no-op on non-Windows platforms.
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
             proc = subprocess.Popen(
                 self.argv,
                 stdin=subprocess.PIPE,
@@ -292,6 +297,7 @@ class EngineSupervisor:
                 errors="replace",
                 bufsize=1,
                 env=env,
+                creationflags=creationflags,
             )
             self._proc = proc
         self._stdout_thread = threading.Thread(
