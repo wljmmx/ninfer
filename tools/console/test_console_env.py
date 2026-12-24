@@ -69,6 +69,15 @@ if optin_profile.is_file():
     optin = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
     assert optin and optin["NINFER_EXPERT_PROFILE"].endswith("q4_expert_profile.bin")
     assert optin["NINFER_TUNED_CONSOLE_PRESET"] == "q4native-262k-c4"
+    # Task119: the abliterated q4native re-encode is the same Qwen4-35B q4native geometry
+    # and must receive the same opt-in tuned preset (old gate dropped it because the filename
+    # has `abliterated_` before `q4native`).
+    qmodel_abl = (r"R:\model\qwen4_35b_a3b_abliterated_q4native"
+                  r"\qwen4_35b_a3b_abliterated_q4native.ninfer")
+    abl_optin = mod.q4native_console_tuned_env(qmodel_abl, 262144, 4, enable=True)
+    assert abl_optin and abl_optin["NINFER_TUNED_CONSOLE_PRESET"] == "q4native-262k-c4"
+    assert abl_optin["NINFER_EXPERT_PROFILE"] == optin["NINFER_EXPERT_PROFILE"]
+    assert abl_optin["NINFER_EXPERT_CACHE_MB"] == optin["NINFER_EXPERT_CACHE_MB"]
     # Task95: the tuned near scene opts into the validated lease direct-DMA upload path. An
     # operator's explicit 0 still wins over the preset (apply_console_startup_env below).
     assert optin["NINFER_UPLOAD_ARENA_LEASE"] == "1"

@@ -1003,7 +1003,10 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
         enable = os.environ.get("NINFER_CONSOLE_TUNED") == "1"
     if not enable:
         return {}
-    if "qwen4_35b_a3b_q4native" not in Path(model).name.lower():
+    # q4native artifacts keep the family prefix and the `_q4native.ninfer` suffix; the
+    # abliterated re-encode (qwen4_35b_a3b_abliterated_q4native.ninfer) is the same
+    # Qwen4-35B geometry/recipe and must get the same opt-in 262k/C4 tuned preset.
+    if not Path(model).name.lower().endswith("_q4native.ninfer"):
         return {}
     if max_context < 131072 or max_concurrency != 4:
         return {}
