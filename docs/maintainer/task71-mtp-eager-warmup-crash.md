@@ -276,3 +276,62 @@ t71_w0_*, t71_w0f_*, t71_w0l_*, t71_wc_*; summaries t71_*_summary.jsonl; guards
 guard_headprobe_hp1.json, guard_l0*.json, guard_w0*.json; probe source diff in src_head
 (probe-only, env-gated).
 
+
+## Addendum 3 (2026-12-24 ~08:20–09:15): causal proof + task-97 root fix committed (56ece5c6a)
+
+**Causal proof (same routes, different addressing → different logits).**
+- Routed ids/coefs at the warmup T=1 layer-0 FFN are identical in every case
+  (`89(0.5283) 8(0.1211) 116(0.06686) 96(0.06499) 65(0.05958) 202(0.05483) 185(0.05347) 61(0.05088)`).
+- Default window (post-prefill pivot install wiped): after `ensure` → `mapped0=0`, device
+  `view.offsets[89]=0`; post-FFN same zeros; `[l0t1-entry]` (at the routed_swiglu call) all offsets 0.
+  Warmup T=1 logits **min −15.5 / max 26.5**.
+- `NINFER_EXPERT_LAYER_WINDOW=0` → after pivot `mapped0=191`, slot=expert identity, offsets
+  non-zero, `validate_slot_bytes valid=1`; logits **min −14.625 / max 25.125**.
+- Diagnostic settle-first variant (see below) → mapped0=191, offsets non-zero, logits the same
+  **−14.625..25.125**. The only difference between the two logit sets is the addressing state.
+- Wipe → offsets 0 → layer-0 T=1 FFN reads expert offset 0 for every route → wrong-but-finite
+  logits in passing runs; **all-NaN logits** in the crash runs (sampling normalize trap →
+  cudaErrorLaunchFailure).  `NINFER_EXPERT_LAYER_WINDOW=0`: **0/100** blocking+probe+nan trials
+  (t71_w0 40 + t71_w0b 60), with coherent state and full-request hash f3b6713c/158-290.
+- **Why a default-window full request still hashes exact:** the final request decode under MTP
+  runs columns=2; `host_leg_decode(columns>1)` returns false while `verification_pass()`
+  (expert_stream.cpp:4292), so the request decode does not consume the wiped host-leg T=1
+  partition (log after the request prefill pivot shows T=2 linear; no host-leg T=1 steps). The
+  defect affects the T=1 warmup passes only → the trace sample can be wrong/NaN while the
+  returned request output matches. (Same −12.3125..22.25 request logits in default and window0.)
+
+**task-97 root fix (committed 56ece5c6a, main worktree, only `expert_stream.cpp`).**
+- `ExpertStream::pivot_partition`: after the drain/sync, before the pivot_install loop:
+  `cache_->set_decode_residency(true); (void)cache_->settle_home_windows();` — covers every
+  caller (ensure_split host-leg branch, pivot_experts_for_decode, startup pivot, repivot/resize).
+  Without this, the host-leg early return in ensure_split skips the normal decode settle, so
+  decode_pinned stays false and windows are not home → each set_resident_experts invokes
+  place_window, which evicts other banks' windows (the wipe).
+- Invariant gates: after the install loop every `static_set_` expert must have a slot; after
+  pivot_publish no `placement_published[e] == kExpertPlacementAbsent`; the `pivot_state()==2` fast
+  path re-checks both and, on violation, sets `host_leg_refused_` for all streams and returns false
+  (dynamic fallback). Refusal messages `[pivot] permanent partition no longer intact…` /
+  `[pivot] refused: installed partition lost…` / `[pivot] refused: published table has an absent…`.
+
+**Validation on the fixed build (`src_head` at fix; exe sha16 5f9e4a1642377e1e for stress/gates).**
+- blocking+probe+nan stress: **40/40 OK** (`t71_t97s`; mapped0=191 all pivots, no refusal).
+- sanity with NINFER_L0_T1_PROBE: after pivot install/hold/materialise/publish `mapped0=191`;
+  `[l0t1-entry] ids= 89:g=5428609024:u=5553782784:d=417595392:hf=0 8:…`; post-FFN nonzero offsets;
+  logits −14.625..25.125; `[l0t1-fastpath] intact=1 streams=40` ×80 (fast path verified).
+- unblocked default-window MTP: `t97_c1` ready+ok, hash **f3b6713c263e4b9e**, accepted 158/290,
+  TTFT 3.2 s, decode 48.3 tok/s (t97_c1.json). `t97_c4` ready+ok, hashes
+  [f3b6713c263e4b9e, efd884a101edc6c5, 847685d7133dd673, 45837cb946c8289a] identical to
+  task72's `t72b_off_c4` run, accepted pairs multiset equal (158/290, 145/328, 84/189, 97/204).
+  Both runs contain the fixed pivot lines (uploads 21640, 1357, 13197, 12367), no `refused`/
+  `no longer intact`/`absent expert` lines.
+- `task72_gates.py` with `ninfer.exe`/`ninfer-perplexity.exe` from build_head: **24-id gate match
+  true, PPL 1.175399 / nll 0.161607 match true** (`gates_t97fix.out`, outdir `.temp/task71`).
+
+**Notes.** Regression evidence for now is the probe-based repro (blocking+probe+nan, L0 probe
+mapped0/entry offsets/logits; window0 0/100) rather than a new unit test - no existing test
+fixture exercises the layer-window/settle/pivot-install path. Candidate settle was first tried
+in ensure_split (40/40 OK, t71_fxs) then moved to pivot_partition per task-97 to cover all callers
+and the state==2 fast path. Artifacts: stress_t97s.out, runs/t71_t97s_*, runs/t71_r97_*/t71_r97b_*,
+gates_t97fix.out, gate24_t97fix.log, gateppl_t97fix.log, t97_c1.json, t97_c4.json,
+build_head_extra.log; probe source diff in src_head (debug env-gated).
+
