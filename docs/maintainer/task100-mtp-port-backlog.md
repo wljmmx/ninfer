@@ -148,3 +148,29 @@ C4/sequential and cold-start check), rather than adding width families. Width sp
 still has no payoff unless a confidence policy actually produces extents below k. QSA own-KV
 remains the largest independent structural item. Evidence: `.temp/task72/t100_p0_summary.json`,
 `.temp/task54/t100_*`.
+
+## Next before a scoped tuned default (CPU preparation, not yet run)
+
+The P0 result is one shot per batch; do not make the graph default from it alone. Once the
+build/GPU token is free:
+
+1. Repeat with a fresh server for C4 ×3, C2 ×2 and C1; add a C1 two-sequential-request arm.
+   Require all golden hashes/token counts/acceptance, zero governor entries, successful graph
+   capture (no "runs eagerly"/fallback warning) and free_after above the guard. The prepared
+   harness is `.temp/task100/run_graph_default_validation.py` (CPU-compiled only; no run yet).
+2. The scoped recipe change must add the nine-variable graph set only when the tuned q4native
+   launch selects `--spec mtp`. Do **not** add the graph to the global tuned tuple: the default
+   tuned q4native choice is DFlash2, and the doorbell/pool env variables must not leak into
+   that arm. An operator's existing environment values must still win through
+   `apply_console_startup_env`.
+3. Add console-env unit coverage: tuned q4native+`--spec mtp` exposes the graph keys,
+   tuned q4native without MTP does not, untuned returns `{}`, and explicit `NINFER_SPEC_GRAPH=0`
+   (and the other graph-key opt-outs) wins. Only after those checks pass should the MTP-only
+   graph tuple be enabled as the tuned q4native preset default.
+4. Then move to P1 QSA own-KV draft attention. Keep mode-1 rejected and avoid graph-width/events
+   work until a confidence policy produces actual sub-k widths.
+
+The graph env set measured in P0 is exactly:
+`NINFER_SPEC_GRAPH=1 NINFER_CPU_DOORBELL=1 NINFER_CPU_DOORBELL_GRAPH=1 NINFER_POOL_ADMIT=1
+NINFER_POOL_SEAT=1 NINFER_POOL_UPLOAD=1 NINFER_AHEAD_BARRIER=1 NINFER_SKIP_DRAFT_AHEAD=1
+NINFER_PUBLISH_FILL_WINDOW=1`.
