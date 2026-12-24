@@ -101,6 +101,7 @@ int main() {
     check_env(c1_env, "NINFER_HL_PIN_INCREMENTAL", "1");
     check_env(c1_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
     check_env(c1_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
+    check_env(c1_env, "NINFER_DFLASH2_PACK_GRAPH", "1");
     check_env(c1_env, "NINFER_TIER_PLE", "1");  // docs 206: PLE/QSA sidecars default-on in recipe
     check(env_value(c1_env, "NINFER_PREFILL_LANE_QUANTUM") == nullptr,
           "lane quantum is live-owned, not an env default");
@@ -231,6 +232,14 @@ int main() {
     check(!p2.keep_tail_capture && p2.prefill_chunk == 4096 && p2.lane_quantum == 8,
           "performance C2 keeps throughput scheduling and drops capture keep-tail");
     check_env(controller_recipe_env_defaults(p4), "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "0");
+    // Task112: the DFlash2 pack-block graph is a controller-owned default in every mode, not an
+    // env-only experiment. Explicit NINFER_DFLASH2_PACK_GRAPH=0 remains the engine debug opt-out.
+    for (const ControllerMode mode :
+         {ControllerMode::Auto, ControllerMode::Performance, ControllerMode::Stable}) {
+        const auto profile = controller_recipe_profile(mode, 4);
+        check(profile.dflash2_pack_graph, "DFlash2 pack graph policy is on in auto/perf/stable");
+        check_env(controller_recipe_env_defaults(profile), "NINFER_DFLASH2_PACK_GRAPH", "1");
+    }
     const auto p8 = controller_recipe_profile(ControllerMode::Performance, 8);
     check(p8.expert_cache_mb == 15300 && p8.prefill_chunk == 4096 &&
               p8.allow_big_prefill_chunk && !p8.keep_tail_capture &&

@@ -921,6 +921,14 @@ _Q4NATIVE_MTP_GRAPH_ENV = (
     ("NINFER_PUBLISH_FILL_WINDOW", "1"),
 )
 
+# task-112: the pack-block CUDA graph is exact and is now the engine default for every DFlash2
+# run; the tuned console records it explicitly for the measured DFlash2 recipe. Scope it to
+# DFlash2 only (the other backends never read the pack drafter env), and an explicit operator
+# NINFER_DFLASH2_PACK_GRAPH=0 still wins in apply_console_startup_env.
+_Q4NATIVE_DFLASH2_PACK_ENV = (
+    ("NINFER_DFLASH2_PACK_GRAPH", "1"),
+)
+
 # Task51 live validation disproved the shared-KV saving hypothesis: removing the full-lane
 # setting gave 6,437 pages but kv_pages_mb≈1448 vs the full-lane 18,725 pages / kv_pages≈1264
 # (the capacity planner reallocates the freed budget; net device memory was worse). Keep the
@@ -1029,6 +1037,8 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
             break
     if spec == "mtp":
         env.update(dict(_Q4NATIVE_MTP_GRAPH_ENV))
+    elif spec == "dflash2":
+        env.update(dict(_Q4NATIVE_DFLASH2_PACK_ENV))
     heavy_extra = ("--vision" in args) or (spec == "dflash2")
     full_below = 24300.0 if heavy_extra else 22750.0
     free_mib = gpu_free_mib()

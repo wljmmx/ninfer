@@ -115,6 +115,10 @@ struct ControllerRecipeProfile {
     std::uint32_t lane_quantum = 1; // live scheduler policy (see above)
     bool allow_big_prefill_chunk = false;
     bool keep_tail_capture = true;
+    // task-112: the draft-only pack-block CUDA graph is exact and measured (k12 C1 draft
+    // -15.6%, decode +3.1%, wall -2.6%). Controller-owned default for all three modes; the
+    // operator-facing env is only a debug override (NINFER_DFLASH2_PACK_GRAPH=0 opts out).
+    bool dflash2_pack_graph = true;
     bool token_fast = false; // MOE_TOKEN_FAST / Q5_C8 / DEC_Q8_SHARED for batch recipes
     bool auto_safe = false;  // startup auto-safe free-memory downgrade was applied
     // The loop runtime was requested at startup (adapter + experiment), so a C8 auto/performance
@@ -346,6 +350,9 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     const auto add = [&out](const char* name, const std::string& value) {
         out.emplace_back(name, value);
     };
+    if (profile.dflash2_pack_graph) {
+        add("NINFER_DFLASH2_PACK_GRAPH", "1");
+    }
 
     if (profile.variant == ControllerRecipeVariant::Precision ||
         profile.variant == ControllerRecipeVariant::NativeE2 ||

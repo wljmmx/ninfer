@@ -4662,6 +4662,20 @@ void apply_family_decode_defaults(EngineOptions& options,
     const bool window_off_scoped = options.speculative.backend == SpeculativeBackend::DFlash2 &&
                                    options.speculative.draft_tokens > 8;
     set_env_default("NINFER_EXPERT_LAYER_WINDOW", window_off_scoped ? "0" : "1");
+    // task-112: the DFlash2 pack-block CUDA graph is an exact, draft-only optimization validated
+    // on k12/k6 C1/C4 (same hashes/acceptance, draft phase -15.6%, decode +3.1% on k12 C1).
+    // It is the normal decode default for the DFlash2 backend, independent of the controller
+    // recipe gate and mode. An explicit NINFER_DFLASH2_PACK_GRAPH=0 remains the operator debug
+    // opt-out (set_env_default never overwrites a named value); other backends leave it alone.
+    if (options.speculative.backend == SpeculativeBackend::DFlash2) {
+        set_env_default("NINFER_DFLASH2_PACK_GRAPH", "1");
+    }
+    // task-112: the token-owned arena lease direct-DMA upload path is exact with a snapshot
+    // fallback (task-95/98: C4 snapshot 30.74s -> lease 27.55s, 12/12 exact; 24-id/PPL pass).
+    // It only engages for pinned/DMA-ready slots and falls back for pageable/capture turns; make
+    // it the general default rather than a tuned-console-only knob. Explicit
+    // NINFER_UPLOAD_ARENA_LEASE=0 remains the debug opt-out.
+    set_env_default("NINFER_UPLOAD_ARENA_LEASE", "1");
     set_env_default("NINFER_MOE_ROW_BLOCK", "64");
     // port (sm_89): the per-layer frozen expert placement. Verified numerically identical on the
     // Qwen4-35B precision artifact (the 24-id gate is bit-identical and PPL stays

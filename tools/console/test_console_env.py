@@ -109,6 +109,20 @@ if optin_profile.is_file():
     dflash_env = mod.q4native_console_tuned_env(
         qmodel, 262144, 4, enable=True, extra_args=["--spec", "dflash2", "--draft-tokens", "12"])
     assert all(key not in dflash_env for key in mtp_graph_keys)
+    # Task112: the exact DFlash2 pack-block graph is the normal decode default (controller /
+    # engine-owned), recorded explicitly by the tuned DFlash2 recipe; explicit operator 0 wins.
+    assert dflash_env.get("NINFER_DFLASH2_PACK_GRAPH") == "1"
+    assert "NINFER_DFLASH2_PACK_GRAPH" not in mtp_env
+    _saved_pack = os.environ.pop("NINFER_DFLASH2_PACK_GRAPH", None)
+    try:
+        _env = {"NINFER_DFLASH2_PACK_GRAPH": "0"}
+        _applied = mod.apply_console_startup_env(
+            _env, {"NINFER_DFLASH2_PACK_GRAPH": dflash_env["NINFER_DFLASH2_PACK_GRAPH"]}, {})
+        assert _env["NINFER_DFLASH2_PACK_GRAPH"] == "0"
+        assert "NINFER_DFLASH2_PACK_GRAPH" not in _applied
+    finally:
+        if _saved_pack is not None:
+            os.environ["NINFER_DFLASH2_PACK_GRAPH"] = _saved_pack
     nosec_env = mod.q4native_console_tuned_env(
         qmodel, 262144, 4, enable=True, extra_args=["--spec", "none"])
     assert all(key not in nosec_env for key in mtp_graph_keys)
