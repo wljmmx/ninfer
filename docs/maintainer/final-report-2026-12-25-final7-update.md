@@ -18,7 +18,7 @@ follows this report). Runtime exes were rebuilt from task116 source at 2026-12-2
 - **75 files, 2,143,289,987 bytes**, **74 SHA256SUMS entries all verify**, no unlisted files.
   `docs/` now 16 files (added task116 + task117 reports; release notes updated).
 - **Manifest SHA-256 `e8b2adb88b5ef724a05ae1098058fc7d3dfa32c92d64260c11d30c8d0fc9224c`**.
-- **SHA256SUMS.txt SHA-256 `d79c62029ce77050ba0b47ee6a271f29114357dfb5d5ff1c3057b7bf4cfd593e`**.
+- **SHA256SUMS.txt SHA-256 `eba33b56904858056ca548daae60af57e2e2f59d0d9412ff7c9b6f1d7a2a50b2`**.
 - Console `console.html` SHA-256 `c0e59bfb9b6e7ff9b38f68f44a4b951497c17b17dd0d7242d3c0c1ddf45d49b4`
   (task121); `lmcache_console.py` SHA-256
   `30a8d05ec10b7ff0b5d7866c1a4922d2fa3ff6e4ecddbe725e16c2a487457374` (task119 tuned-gate fix).

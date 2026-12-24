@@ -2,9 +2,10 @@
 
 ## 2026-12-25 — final7 in-place update (task119): task116 wide-verify fix, task121 short console copy, abliterated UD-Q4_K_M + DFlash2 k4 live
 
-Runtime source HEAD: **`3abdb657fef672c0c30c91b6ab9ff693282681b0`** (task121 `console.html` only on top of
-task116 `3e98e1641…`); final7 exes were rebuilt from task116 source at 2026-12-24 23:39:29–45 +08
-(and are the binaries for all gates below). Final7 directory was updated **in place** under user
+Runtime/source HEAD (before the final docs commit): **`ea7f85bfcedfcb0eda30c60332d39f0342f84dae`**
+(task119 tuned-gate console fix on top of task117 converter `6d8d0f6bd`, task121 console.html
+`3abdb657f`, task116 `3e98e1641`); final7 exes were rebuilt from task116 source at 2026-12-24
+23:39:29–45 +08 (and are the binaries for all gates below). Final7 directory was updated **in place** under user
 authorization; previous final7 manifest SHA-256 `67a18f6c…5637` (backup in repo `.temp/release_final/
 final7_pre119_backup`). Final5/final6 were already absent from R: at task119 start and were not
 touched. Runtime exes:
