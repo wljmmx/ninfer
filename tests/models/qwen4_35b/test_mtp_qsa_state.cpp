@@ -191,6 +191,23 @@ void test_lane_snapshot_rollback() {
         empty_threw = true;
     }
     expect(empty_threw, "invalidate rejects even a zero-visible pre-invalidate snapshot");
+
+    lane.reset_to(262147);
+    expect(lane.visible_tokens() == 262147 && lane.complete_groups() == 65536 &&
+               lane.tail_tokens() == 3,
+           "hydrating a lane from a resumed frontier exposes its complete groups and tail");
+    const q36::QsaOwnKvLaneSnapshot before_reset = lane.snapshot();
+    lane.reset_to(2052);
+    expect(lane.visible_tokens() == 2052 && lane.complete_groups() == 513 &&
+               lane.tail_tokens() == 0,
+           "second hydration replaces visibility without appending rows");
+    bool old_after_reset = false;
+    try {
+        lane.commit_window(before_reset, 0, 0);
+    } catch (const std::invalid_argument&) {
+        old_after_reset = true;
+    }
+    expect(old_after_reset, "reset_to invalidates snapshots taken before hydration");
 }
 
 } // namespace

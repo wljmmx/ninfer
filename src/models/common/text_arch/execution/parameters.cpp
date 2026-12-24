@@ -1024,6 +1024,11 @@ public:
         out.query_norm  = tensor(a.query_norm);
         out.key_norm    = tensor(a.key_norm);
         out.output      = linear(a.output);
+        if (a.indexer) {
+            out.indexer = IndexerParameters{linear(a.indexer->query), linear(a.indexer->key),
+                                            tensor(a.indexer->query_norm),
+                                            tensor(a.indexer->key_norm)};
+        }
         // V10-14: the draft block is not a Main block, so it takes no row of the Main calibration.
         out.ffn         = ffn(w.layer, std::nullopt);
         out.output_head = linear(w.output_head_use);

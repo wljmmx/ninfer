@@ -1,0 +1,124 @@
+# task-100 QSA own-KV draft attention — wiring design and blockers
+
+Status: **CPU design/plumbing only. Not GPU-gate-ready.** No MTP attention path reads the new
+QSA state yet. This document records the exact call sites and the accepted-prefix lifecycle
+found during the CPU pass so the next implementation does not guess at them.
+
+## What exists
+
+- `DecoderStateSpec::mtp_qsa` separate optional cache, planned by `plan_cache` with
+  `allow_streamed_qsa=false`; the default-OFF `NINFER_MTP_QSA=1` startup gate allocates it.
+- `QsaOwnKvLaneState` bookkeeping (`append_rows`, `commit_window`, `invalidate`,
+  `reset_to`) and one `ProgramImpl::mtp_qsa_lanes` cursor per MTP QSA state slot.
+- `PagedKVCache::copy_qsa_tail_slot_to/from(slot)` verified by
+  `ninfer_qwen4_35b_mtp_qsa_gpu_test` on an MTP cache (slot allocation/copy only).
+- MTP indexer weight plumbing: `MtpParameters::indexer` is now populated from the indexed
+  MTP `block.mixer` (the same `IndexerParameters` shape as a text QSA layer). Nothing projects
+  through it yet.
+
+## Main blocker: the MTP cache is still a dense-only path
+
+The MTP draft block has its own cache and dense attention. All of these paths need a QSA-aware
+arm, not just a new state allocation:
+
+| site | current code | needed for QSA |
+|---|---|---|
+| `mtp_prefill_chunk` `kv_bulk` | projects K/V with `mtp_kv_projection`, applies `rmsnorm` + `text_rope`, calls `ops::kv_cache_append` on `mtp_kv_.layer_view(0)` | project/normalize/rotate index q/k with `mtp_->indexer`, call `qsa_prepare` to write both caches and the raw index tail |
+| `mtp_prefill_chunk` final chunk | `causal_softmax_attention_cached` over final dense query | `qsa_indexer` then `qsa_sparse_gqa` on the MTP own cache (or a controlled all-blocks path while staging) |
+| `mtp_hc_tail` batch/single attention | dense `causal_softmax_attention` on `batch_mtp_kv_->batch_layer_view(0)` | same QSA prepare/index/sparse-GQA sequence using batch/QSA views |
+| `mtp_forward_tail` batch/single attention | dense `causal_softmax_attention` on `batch_mtp_kv_->batch_layer_view(0)` | same QSA sequence for non-HC MTP |
+| `mtp_forward_batch` / `mtp_forward_ar_step` / `mtp_forward_decode_batch` | all route through the two tail functions above | one gated QSA branch in those tails; do not duplicate in each caller |
+
+Also verify `qsa_kv_storage_admitted(plan.kv_storage)` before attempting the switch. The current
+tuned recipe uses its normal KV policy; the first QSA prototype must either prove that storage is
+admitted (today `qsa_sparse_gqa` refuses non-BF16 without the sparse-quant env) or plan a
+separate BF16 MTP main-KV cache. This is a blocking design decision before any attention code.
+
+## Slot mapping and persistence
+
+- `startup.cpp` sets `mtp_qsa.state_slots = loop_kv_rows` (max concurrency times loop passes).
+  The natural MTP lane key is the per-lane **backend table row**
+  `mtp_kv_table_rows[row]` in `decode_mtp_batch`, which is also what the MTP batch view uses.
+  `ProgramImpl::mtp_qsa_lanes[slot]` uses that same index; do not use `state_source_slots`,
+  which belongs to the text StateImage space.
+- First prototype should restrict to the non-loop / no preemption / no state-image fork path,
+  or implement MTP QSA tail migration beside the existing text `qsa_tail` sidecars. Text QSA
+  tail checkpoint/export code (`program_impl`, `checkpoint_state_export`, `checkpoint_import`)
+  is keyed to `decoder->text_kv` only. A lane slot whose tail is not carried across a move must
+  be invalidated/rebuilt, not left with stale bytes.
+- On a fresh prefill, hydrating the Host cursor with `reset_to(sequence.mtp_kv_valid)` is not
+  enough: the device raw tail/first-RoPE must have been populated by the QSA prefill prepare.
+  On resume/replay, either copy the saved slot tail or rebuild from the accepted prefix before
+  setting cursor visibility.
+
+## Proposal/accept lifecycle (critical detail)
+
+`decode_mtp_batch` runs `VerifyAccept` (captured, maybe graph) and then eager `Draft` bodies
+separately. The host cannot see accepted counts while the verify phase is running.
+
+1. **Expose egress after VerifyAccept.** Today `mtp_decode_batch_body` returns at
+   `if (verify_accept) { return; }` *before* the final host egress copy. Add the egress copy to
+   the VerifyAccept branch (the Round graph already copies it) so after the existing
+   `device.synchronize()` the host has `licensed_counts`, `accepted_drafts`, and next extents.
+2. **Alignment writes exactly the accepted prefix.** After target accept, the draft alignment
+   call passes `licensed_counts` as its valid-column vector, so it writes accepted rows only.
+   Update each lane cursor by that accepted count (from old frontier to new accepted frontier)
+   and mark the Host state as the accepted prefix.
+3. **Snapshot after alignment, before the AR chain.** The AR loop writes the next round's
+   proposed tokens into the MTP own cache; these rows must not stay visible if the next target
+   rejects them. In the eager Draft body, after `mtp_forward_decode_batch(alignment_ids, ...)`
+   and before the autoregressive loop, snapshot each lane's device tail
+   (`copy_qsa_tail_slot_to(slot, saved_bytes, stream)`) and take a `QsaOwnKvLaneState`
+   snapshot. This must remain outside any CUDA graph; the Draft phase is eager by construction.
+4. **Restore after Draft.** The AR writes are speculative. After the Draft phase and the
+   existing device wait, copy the saved tail back with `copy_qsa_tail_slot_from` and return the
+   Host cursor to the accepted frontier (e.g. `reset_to(old_visible + licensed_count)`).
+   Merely reducing a count is not sufficient: the QSA tail may contain a group completed from
+   rejected AR tokens. This is exactly the invariant tested by
+   `tools/qsa_reference/qsa_own_kv_reference.py` (`LaneSnapshot`/`QsaOwnKvLaneState`).
+5. If the Draft call is skipped (diagnostic `NINFER_MTP_SKIP_DRAFT`) or the round is aborted,
+   do not leave a snapshot claiming a newer window; invalidate/rollback on the exception path.
+
+The counts above are the proposed first-correct hook order. Before coding the AR step count,
+instrument how many rows each `mtp_forward_decode_batch` call actually publishes
+(`ar_valid_columns` can be partially valid) or, for the first correctness arm, restore the
+saved tail and use `reset_to(accepted)` rather than a guessed `commit_window` window size.
+
+## QSA attention dataflow to add inside MTP
+
+1. In the chosen MTP forward tails, allocate index-query/index-key projections from the same
+   post-input-norm draft activation used by the main Q/K projection (`ah` / `block_input`),
+   using `mtp_->indexer->query/key` and `query_norm/key_norm` with MTP's raw/gamma convention.
+2. Apply the indexer RMSNorm and index-dim RoPE (128-wide heads, group size 4 from
+   `qsa_geometry`), then `qsa_prepare` into the MTP own main+index cache and raw tail.
+3. `qsa_indexer` over the MTP QSA batch view selects complete 4-token groups (budget 2048
+   tokens = 512 groups) with unfinished-tail handling verified by the CPU reference and the
+   existing `ninfer_qsa_indexer_test`.
+4. `qsa_sparse_gqa` over the MTP main cache/selected blocks produces attention, then the
+   existing sigmoid gate and output projection continue unchanged.
+5. Keep a separate env (for example a successor to `NINFER_MTP_QSA`, default OFF) for the
+   attention arm so state-only allocation can still be measured independently.
+
+The prefill path must use the same QSA prepare/index/sparse sequence for all prompt tokens.
+Switching only decode would silently drop the prompt from the sparse selection. The MTP
+prefill `kv_bulk` and final-chunk cached attention are therefore both in scope.
+
+## Validation gates
+
+1. **State-only canary (current gate):** `NINFER_MTP_QSA=1` allocates index/tail state; C1/C4
+   exact hashes and free/WDDM unchanged except the ~75 MiB allocation already measured.
+2. **Prepare canary:** with attention still dense, run prefill+decode and compare a sample of
+   prepared index keys/tail slots and block counts at 2048/2052/262k boundaries against the CPU
+   reference. No generated-token assertion yet.
+3. **Dense-control arm:** a QSA path that selects all visible blocks should match the upstream
+   q4lite dense semantics; check C1/C2/C4 exactness where mathematically equivalent, then
+   24-id/PPL.
+4. **Sparse arm:** compare selected block ids/counts and acceptance against an upstream/q4lite
+   oracle first (current dense hashes are not the oracle because sparse selection changes draft
+   semantics), then 24-id/PPL, C1/C2/C4 target-output stability and speed. Keep exactness and
+   free/WDDM guards; do not enable by default until these pass.
+5. State replay/checkpoint and graph capture must not be enabled with this path until MTP QSA
+   tail persistence and capture-length invariance have their own tests.
+
+This CPU pass does not claim any of gates 2–5. The code changes here are only state/indexer
+parameter plumbing; dense attention and the QSA ops are untouched.

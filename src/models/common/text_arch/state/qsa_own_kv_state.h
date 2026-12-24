@@ -80,6 +80,15 @@ public:
         epoch_ += 2;
     }
 
+    // Hydrate visibility after a checkpoint/state-image import or prefix prefill. The caller must
+    // also restore the device raw tail/first-RoPE for this lane (copy_qsa_tail_slot_from) or
+    // rebuild it from the prefix; this call only replaces the Host cursor and invalidates pending
+    // snapshots. It is the only supported way to move the visible length without appending rows.
+    void reset_to(std::uint32_t visible_tokens) noexcept {
+        visible_tokens_ = visible_tokens;
+        epoch_ += 2;
+    }
+
 private:
     std::uint32_t visible_tokens_ = 0;
     std::uint32_t group_size_     = 4;

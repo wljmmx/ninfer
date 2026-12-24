@@ -260,6 +260,11 @@ struct MtpParameters {
     MtpProjectionParameters projection;
     Tensor query_norm, key_norm;
     LinearParameters output;
+    // Qwen4Exp's draft layer is an indexed (QSA) block in the source artifact. The loader binds
+    // the four indexer matrices through the BlockWeights mixer; expose them to the MTP execution
+    // path in the same form text layers use, so the QSA own-KV prototype can project its index
+    // query/key without re-reading weights. Null on non-indexed draft layers.
+    std::optional<IndexerParameters> indexer;
     FfnParameters ffn;
     LinearParameters output_head;
     // Qwen4Exp's four-stream MTP head. The draft block is an ordinary HC block (its two corrections)
@@ -375,4 +380,3 @@ private:
 };
 
 } // namespace ninfer::models::text_arch::execution
-

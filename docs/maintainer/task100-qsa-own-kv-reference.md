@@ -186,3 +186,6 @@ Still not done: driving the per-lane cursors and device tail snapshot at MTP pro
 preparing MTP index q/k into the new cache, using `qsa_indexer` / `qsa_sparse_gqa` in the
 draft forward, and dense-integration exactness/24-id/PPL/speed gates. The gate is
 allocation-only and must stay default OFF until that wiring passes.
+
+The concrete call-site map, slot mapping, proposal/accept snapshot order and blocking decisions
+are in `docs/maintainer/task100-qsa-own-kv-wiring-design.md` (CPU design; not GPU-gate-ready).
