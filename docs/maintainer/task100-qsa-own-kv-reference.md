@@ -39,14 +39,20 @@ hand-computed four-head ReLU-sum vector test.
 
 ### CUDA selection-test attempt (this pass)
 
-Building the existing `ninfer_qsa_indexer_test` for a GPU selection check hit a pre-existing
-test-link issue: `ninfer_core.lib(decode_graph.cpp.obj)` references `ninfer_layer_gpu_report`,
-which is only defined in the model runtime's `text.cpp`, while the QSA op test links only
-`ninfer_ops` (+ its core dependencies). Link failed with LNK2019 before any GPU run. This is not
-a QSA-selection failure and was not patched here. Before the next token, either link the test
-with the runtime library that owns that symbol or give the test a local no-op definition; then
-run the existing indexer test (it already has exact Top512 histories at 2047–2053 and 262144)
-or add the MTP-specific boundary/tail vector test against this reference.
+Building the existing `ninfer_qsa_indexer_test` first hit a pre-existing test-link issue:
+`ninfer_core.lib(decode_graph.cpp.obj)` references `ninfer_layer_gpu_report`, defined only in
+the model runtime's `text.cpp`, while the QSA op test links only `ninfer_ops` (+ core). After a
+temporary local no-op definition in the test translation unit (not committed; source reverted
+after the run), the test built and ran under the bench mutex:
+
+```
+QSA Indexer: PASS
+```
+
+The existing test validates exact mathematical Top512 selection over histories including
+2047–2053 and 262144 (plus batched/graph/layout cases); that supplies the baseline CUDA
+selection verification for this stage. A future MTP-specific test should additionally assert
+the width/tail formulas and accepted-prefix mask from this Python reference.
 
 ## What is intentionally not claimed
 
