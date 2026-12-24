@@ -17,8 +17,10 @@ found during the CPU pass so the next implementation does not guess at them.
   through it yet.
 - `VerifyAccept` now copies `MtpDecodeEgress` to the Host before returning, so the existing
   `device.synchronize()` in `decode_mtp_batch` exposes `licensed_counts`/`accepted_drafts`
-  before the eager Draft body. (CPU compile only so far; its graph-capture behavior still
-  needs the first GPU run.)
+  before the eager Draft body. GPU-validated with the captured mode-2 MTP graph + the new
+  `NINFER_MTP_QSA=1` allocation: C4 `t100_qsa_egress_graph_c4` wall 15.29 s, free_after
+  1297.4 MiB, governor 0, all four golden hashes and 256/256/165/147 tokens, graph family
+  captured, no fallback.
 - `workspace::mtp_index_projection(...)` and `MtpIndexProjectionRoots` allocate the MTP
   index-query/index-key BF16 matrices on demand (returns empty without an indexer). The MTP
   attention tails do not call it yet.
