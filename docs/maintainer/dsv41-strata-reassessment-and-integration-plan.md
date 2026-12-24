@@ -3,6 +3,8 @@
 Date: 2026-12-23 (Asia/Hong_Kong); build evidence added 2026-12-24. Tasks: `task-78` reassessment
 and `task-79` implementation.
 Status: **official engine vendored and built natively; IQ1_S direct-GGUF first-token smoke passed.**
+Follow-up validation (tests, IQ2_XXS, DSpark, vision, process bridge, local performance) is in
+[dsv41-complete-validation.md](dsv41-complete-validation.md).
 
 ## Result and decision
 
