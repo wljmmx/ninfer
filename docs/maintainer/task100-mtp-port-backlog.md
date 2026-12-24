@@ -120,3 +120,31 @@ fixes that made graph exact. **QSA own-KV draft attention, width-specialized gra
 per-step events are still unimplemented.** The cheapest measured decision is the graph-vs-mode2
 rebenchmark; the largest expected remaining gain is QSA own-KV, but it needs a separate policy/
 correctness track. Parity is not claimed.
+
+## P0 measured result (2026-12-24): graph has substantial headroom with mode 2
+
+Current HEAD `e0bfd2dd5`; build `ninfer-serve.exe` sha256
+`7d874f1370f83b51fd4bc63fe779aa82b30f5dca9c24ae7b1820045f34f69ad`; tuned q4native near
+recipe (mode 2 + lease) with the nine task-91/95 MTP graph env variables:
+`NINFER_SPEC_GRAPH=1`, `NINFER_CPU_DOORBELL=1`, `NINFER_CPU_DOORBELL_GRAPH=1`,
+`NINFER_POOL_ADMIT=1`, `NINFER_POOL_SEAT=1`, `NINFER_POOL_UPLOAD=1`,
+`NINFER_AHEAD_BARRIER=1`, `NINFER_SKIP_DRAFT_AHEAD=1`, `NINFER_PUBLISH_FILL_WINDOW=1`.
+
+| workload | tuned mode-2 eager | mode-2 + MTP graph | wall reduction | exactness |
+|---|---:|---:|---:|---|
+| C1 k3 | 6.69 s | 4.17 s | 37.7% | exact `f3b6713c`, 158/290 |
+| C2 k3 | 14.13 s | 8.74 s | 38.1% | exact `f3b6713c`,`efd884a1` |
+| C4 k3 | 19.56 s | 15.34 s | 21.6% | all four hashes exact, same tokens/acceptance |
+
+The graph arms report `[graph] speculative family captured: backend=mtp mode=round` and the
+existing EXPERIMENTAL warning; no capture refusal/fallback occurred. free_after: C1 2118.6 vs
+1936.0 MiB, C2 1913.6 vs 1949.8, C4 1367.5 vs 1388.6 (all above guard); `governor_enter=0` all
+arms. Current-build 24-id + PPL pass for both opt-out and mode 2 (`0.161607 / 1.175399`).
+
+This reverses the provisional priority assumption: the **existing** graph is a large win even
+after mode-2 private experts, so graph work is worth continuing. Next cheapest value is to make
+the validated graph configuration a scoped default for the tuned q4native arm (after a repeated
+C4/sequential and cold-start check), rather than adding width families. Width specialization
+still has no payoff unless a confidence policy actually produces extents below k. QSA own-KV
+remains the largest independent structural item. Evidence: `.temp/task72/t100_p0_summary.json`,
+`.temp/task54/t100_*`.
