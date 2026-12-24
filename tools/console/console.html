@@ -226,7 +226,7 @@ th.c,td.c{text-align:center}
 <div class="srcbar" id="srcbar">
   <span class="dot idle" id="srcDot"></span>
   <b id="srcTitle">数据源：未接入</b>
-  <span class="k" id="srcDetail">解码 / prefill / TTFT 走引擎 /monitor（同源代理），断线 gap 分段不插值</span>
+  <span class="k" id="srcDetail">decode / prefill / TTFT 来自引擎 /monitor（同源代理）；采样断档分段显示，不插值</span>
   <span class="grow"></span>
   <span class="k" id="srcGap">—</span>
 </div>
@@ -247,7 +247,7 @@ th.c,td.c{text-align:center}
   <div class="card" id="lastCompletedCard" style="margin-top:12px">
     <h3>最近完成请求 <span class="r">request_completed · active-work 口径（非 service wall）</span></h3>
     <div class="sub" id="f-last-req">—</div>
-    <div class="note">prefill active = computed_prefill_tokens / prefill_seconds；decode active = max(completion_tokens - 1, 0) / decode_seconds（首 token 属于 prefill）。这是单个请求的 active-work 速度，不能与上方 service-interval wall avg 相加/比较；TTFT、total 用 request-done 自报值。</div>
+    <div class="note">单个请求的 active-work 速度：prefill、decode 各用自身秒数（首 token 归 prefill），TTFT、total 用引擎自报值。不能与上方含 idle 的 wall avg 直接比较。</div>
   </div>
 
   <h2 class="sec">GPU 状态 <span style="text-transform:none;letter-spacing:0;color:var(--dim)">（NVML 旁路线程 · 1 Hz；PCIe 每 5 s，单次调用阻塞 ~31 ms）</span></h2>
@@ -257,7 +257,7 @@ th.c,td.c{text-align:center}
     <div class="card"><h3>温度 / 风扇</h3><div class="metric" id="gpu-temp">—<small>°C</small></div><div class="sub" id="gpu-temp-sub">—</div><svg class="spark" id="sp-gputemp"></svg></div>
     <div class="card"><h3>PCIe 实测 <span class="r">低频 · 5 s</span></h3><div class="metric" id="gpu-pcie">—<small>MB/s</small></div><div class="sub" id="gpu-pcie-sub">—</div></div>
   </div>
-  <div class="sub" style="margin-top:6px">电压无官方接口（nvml.dll 无 voltage 导出、nvidia-smi -q -d VOLTAGE 为空）——以功耗上限 + power cap 事件位间接反映。全部为控制路径读数，不碰 CUDA 上下文，对 PPL/哈希门禁零影响。</div>
+  <div class="sub" style="margin-top:6px">电压无官方接口，仅以功耗上限与 power cap 事件间接反映；全部为控制路径读数，不触碰 CUDA 上下文。</div>
 
   <div class="grid g2" style="margin-top:12px">
     <div class="card">
@@ -294,7 +294,7 @@ th.c,td.c{text-align:center}
         <button class="btn ghost sm" onclick="togglePause()" id="pauseBtn">暂停</button>
       </div>
       <div class="legend" id="fleetLegend"></div>
-      <div class="note">曲线默认 = 30 s wall avg（含 idle；可在指标下拉切到 5 s wall avg，二者标签分开）；带 = 5 s 窗口内 1 s 采样的 min–max（不是置信区间）；悬停读极值；采样断档分段显示不连线。</div>
+      <div class="note">曲线默认 30 s wall avg（含 idle，可切 5 s）；带 = 5 s 窗口内逐秒采样的 min–max，不是置信区间；悬停看极值；采样断档处断开不插值。</div>
     </div>
 
     <div class="card">
@@ -303,7 +303,7 @@ th.c,td.c{text-align:center}
         <thead><tr><th></th><th>实例 / 档位</th><th>状态</th><th class="n">decode</th><th class="n">TTFT p99</th><th class="n">覆盖</th><th class="n">capt</th><th>趋势</th></tr></thead>
         <tbody id="fleetRows"></tbody>
       </table>
-      <div class="note">覆盖 / capt_ready 引擎未上报，此处显示「—」；点击行进入实例大屏。</div>
+      <div class="note">覆盖 / capt_ready 引擎未上报时显示「—」。</div>
     </div>
   </div>
 
@@ -323,7 +323,7 @@ th.c,td.c{text-align:center}
       <div class="row"><span>miss / token</span><b id="f-miss">—</b></div>
       <div class="row"><span>表发布</span><b id="f-pub">—</b></div>
       <div class="row"><span>预取</span><b id="f-gate">—</b></div>
-      <div class="note">这些旧放置/预取指标当前 /monitor 不发布，读数保持「引擎未上报」；历史 demo 数字不能当作运行读数。</div>
+      <div class="note">旧放置 / 预取指标当前 /monitor 不发布，读数保持「引擎未上报」。</div>
     </div>
     <div class="card">
       <h3>三覆盖指标 <span class="r" title="static=表静态率；no_miss=无缺失步窗口占比；capt_ready=层捕获就绪率">能不能开图看这里</span></h3>
@@ -333,7 +333,7 @@ th.c,td.c{text-align:center}
         <div class="g"><div class="n" id="f-cap">—</div><div class="l">capt_ready</div></div>
       </div>
       <div class="row" style="margin-top:8px"><span>缺口归因</span><b id="f-fail">—</b></div>
-      <div class="note">表静态率 / 无缺失步 / capt_ready / 缺口归因当前引擎未上报，卡片保持「引擎未上报」。</div>
+      <div class="note">以上指标当前引擎未上报，读数显示「—」。</div>
     </div>
     <div class="card">
       <h3>告警</h3>
@@ -386,7 +386,7 @@ th.c,td.c{text-align:center}
       </div>
     </div>
     <div class="controls" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line)">
-      <span class="lbl">运行期 Hot-set · POST /api/control/hot_set（引擎在 idle 边界应用；不打断在飞请求）</span>
+      <span class="lbl">运行期 Hot-set · POST /api/control/hot_set（空闲时应用，不打断进行中请求）</span>
     </div>
     <div class="controls">
       <span class="lbl">adaptive</span>
@@ -409,14 +409,10 @@ th.c,td.c{text-align:center}
     </div>
     <details style="margin-top:8px"><summary class="sub" id="s-env-sum">startup_env_defaults —</summary>
       <pre id="s-startup-env" style="margin-top:4px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45">—</pre></details>
-    <div class="note">以上均直接取 <code>/control/state</code>（经同源代理 /api/control/state，1 Hz）。hot_set 的
-      bootstrap → learning → profiled / fallback_dynamic 是控制器状态机；phase / coverage / baseline_coverage / confidence /
-      low_windows / generation / switches / route_samples / last_switch_ms 为引擎自报。startup_env_defaults 是 profile 默认值，
-      显式 NINFER_* env 优先；restart_required 中的项需重启才生效。WDDM 字段来自 <code>controller.wddm_governor</code>；
-      auto-fit 的实际容量体现在 loop.max_passes / available_passes。请求级 <code>loop_passes</code>（1..max_passes）是
-      /v1/chat/completions 等请求体字段，只对该请求生效并在结束后恢复；本控制台只控制持久 mode（auto/off/tN）。
-      运行期 hot-set 写入口是 <code>POST /api/control/hot_set</code>（同源代理到 /control/hot_set）；env_locked 时按钮禁用并显示
-      env_lock_reason。启动 env 控件仍保留，作为高级 opt-out / 显式固定配置（必须重启）；两者互不替代。</div>
+    <div class="note">数据每秒取自 <code>/control/state</code>（同源 /api/control/state），均为引擎自报。请求级 <code>loop_passes</code> 只作用于单次 /v1/chat/completions；这里只控持久 mode（auto/off/tN）。</div>
+    <details style="margin-top:4px"><summary class="sub">状态与写入说明</summary>
+      <div class="note">hot_set 状态机：bootstrap → learning → profiled / fallback_dynamic。startup_env_defaults 是 profile 默认值，显式 NINFER_* env 优先；restart_required 中的项需重启。WDDM 字段来自 <code>controller.wddm_governor</code>，auto-fit 后的容量见 loop.max_passes / available_passes。运行期热集写入 <code>POST /api/control/hot_set</code>（同源 /control/hot_set）；env_locked 时按钮禁用并显示 env_lock_reason。启动 env 控件是高级 opt-out / 固定配置（需重启），不能替代运行期控件。</div>
+    </details>
   </div>
 
   <div class="card" style="margin-top:12px">
@@ -444,7 +440,7 @@ th.c,td.c{text-align:center}
         <polyline id="lcSparkLine" fill="none" stroke="#39c5cf" stroke-width="1.6" points=""/>
       </svg>
     </div>
-    <div class="note" id="lcNote">ZMQ engine_driven（端点须 tcp://）。真机：同进程 531/538；进程重启后 WAL 重放补发，仍 531/538（98.7%）、TTFT 6.01→1.53 s。LMCache 侧只有 L1（10 GB），服务重启条目即消失。连续 3 次取数失败记一次采样 gap。</div>
+    <div class="note" id="lcNote">ZMQ engine_driven（端点须 tcp://）。LMCache 只有 L1（10 GB），服务重启后条目清空；连续 3 次取数失败记一次采样 gap。</div>
   </div>
   <div class="card" style="margin-top:12px;display:none" id="legacyInstanceCard">
     <h3>实例管理 <span class="r">池/KV 改动需重启（resize API 未负载验收）；策略由控制器模式统一定档</span></h3>
@@ -456,7 +452,7 @@ th.c,td.c{text-align:center}
       
       <label>&nbsp;<button class="btn" onclick="createInstance()">启动实例</button></label>
     </div>
-    <div class="note" id="newNote">推荐 12 GiB 或 17 GiB 档，避开 15–16 GiB"两头不靠"（交错 A/B 实测 −11%）。启动后先 starting，约 3 s 转 running；新实例按当前控制器模式接入。</div>
+    <div class="note" id="newNote">推荐 12 GiB 或 17 GiB 档；启动约 3 s 后转 running，按当前控制器模式接入。</div>
   </div>
 <style id="launch-style">
   #launchCard{grid-column:1/-1}
@@ -523,21 +519,17 @@ th.c,td.c{text-align:center}
         <input id="lHsProfile" type="text" placeholder="留空；或 .bin/.json profile 的绝对路径">
       </label>
       <label style="flex-direction:row;align-items:center;gap:6px;grid-column:1/-1;color:var(--ink);font-size:12.5px">
-        <input type="checkbox" id="lUseTuned"> 启用旧 q4native 262k/C4 调优预设（显式 opt-in；设旧静态 env + 显式旧 profile，覆盖 dynamic/adaptive 默认）
+        <input type="checkbox" id="lUseTuned"> 启用旧 q4native 262k/C4 调优预设（显式 opt-in，覆盖 dynamic/adaptive 默认）
       </label>
     </div>
-    <div class="note">这些是<b>启动期</b> env（改后重启引擎才生效）：adaptive=0 opt-out 或 =1 强制开；policy=off 回退旧 discovery，
-      显式 policy=auto 走按 bucket/KV 选 profile 文件的静态 policy；<b>不设 policy（默认）才是 controller 的 dynamic 状态机</b>
-      （bootstrap → learning → profiled / fallback_dynamic，之后按实际 prompt 的 bucket）。bucket 环境变量只对显式 policy=auto 生效；
-      默认 dynamic 的 bucket 由控制器按请求长度填入。
-      显式 profile 永远最高优先并默认关闭 adaptive（除非另设 adaptive=1）。旧 q4native C4 调优预设<b>默认关闭</b>：
-      不勾选时控制台走 backend dynamic bootstrap → adaptive 状态机；勾选“启用旧调优预设”才会设置旧静态 env 和显式旧 profile
-      （fixed-env）。WDDM 默认开，=0 为诊断 opt-out。</div>
+    <div class="note"><b>启动期</b> env（改后需重启才会生效）：不设 policy（默认）时走 controller 的 dynamic 状态机；policy=auto 为按 bucket/KV 选 profile 的静态策略，policy=off 回退旧 discovery。bucket 只对 policy=auto 生效；显式 profile 优先级最高并默认关闭 adaptive。WDDM 默认开（=0 仅用于诊断）；旧 q4native C4 调优预设默认关闭，需显式勾选。</div>
   </details>
   <div class="lrow"><label style="flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:12.5px"><input type="checkbox" id="lLmcache"> 接入 LMCache<span id="lLmcacheCost" style="color:#e0a030;font-size:11px"></span></label>
     <button id="lStart" class="primary">启动</button><button id="lStop">停止</button><span class="sub" id="lState">—</span></div>
   <pre id="lLog" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
-  <div class="note">日志提示：[vision] host-resident 是权重主机常驻；首图上传的 [vision-reclaim] … no shrink / shrink … upload allowed 是显存保护（非错误）；[graph] disabled: speculative decoding … 表示 target/spec graph 仍走 eager（DFlash2 target 仍 eager）；DFlash2 专用 draft-only pack-block graph 自 task112 起默认开启（日志 [pack-graph] captured seq=… rows=16/8；NINFER_DFLASH2_PACK_GRAPH=0 仅调试 opt-out）；只有旧 q4native 262k/C4 调优预设 + --spec mtp 会启用实验性 MTP graph（日志 [spec-graph] … EXPERIMENTAL）——控制台从不自动加 --no-cuda-graph。task65 vision-span 复用已默认重新启用（NINFER_VISION_PREFIX_REUSE=0 可回退旧拒绝），见实例页。</div>
+  <details style="margin-top:6px"><summary class="sub">日志提示</summary>
+    <div class="note">[vision] host-resident 表示权重常驻主机；[vision-reclaim] 的 shrink / no shrink 是显存保护（非错误）；[graph] disabled: speculative decoding 表示 target/spec graph 仍走 eager。DFlash2 pack-block graph 默认开启（NINFER_DFLASH2_PACK_GRAPH=0 仅调试关闭）；实验性 MTP graph 仅在旧调优预设 + --spec mtp 下启用；控制台从不自动加 --no-cuda-graph。</div>
+  </details>
 </div>
 <style>
   #d41Card{grid-column:1/-1}
@@ -549,7 +541,7 @@ th.c,td.c{text-align:center}
 </style>
 <div class="card" id="d41Card">
   <h3>DSV41 独立 sidecar <span class="r" id="d41State">未启动 · 可选</span></h3>
-  <div class="note">可选：单独启动 Strata DSV41（<b>不并入 ninfer-serve</b>，不替代上方 ninfer 引擎）。默认 32K 上下文、并行 1、DSpark/vision 关、内存护栏开；只在点击“启动 DSV41”后占用资源，未启动时不影响本页其他功能。两者共用同一张 24GB 显卡，控制台会拒绝在 ninfer-serve 运行时启动 DSV41（反之亦然）。服务监听 127.0.0.1。</div>
+  <div class="note">可选：单独启动 Strata DSV41（<b>不并入 ninfer-serve</b>，也不替代上方引擎）。默认 32K 上下文、并行 1、关闭 DSpark / vision、开启内存护栏。两者共用同一张显卡，互斥运行。</div>
   <div class="d41grid">
     <label>Python（带 DSV41 服务依赖）<input id="d41Python" type="text" placeholder="默认 console 的 Python"></label>
     <label>服务目录<input id="d41App" type="text" placeholder="apps\strata-dsv41-service"></label>
@@ -608,7 +600,7 @@ th.c,td.c{text-align:center}
     <div class="card"><h3>TTFT / KV</h3><div class="metric" id="i-ttft">—<small>ms</small></div>
       <div class="row"><span>p50 / p99</span><b id="i-ttft2">—</b></div>
       <div class="row"><span title="reused_prompt_tokens / prompt_tokens（引擎自报）">前缀命中</span><b id="i-kvh">—</b></div>
-      <div class="note">视觉前缀：media-span checkpoint 复用默认开启（task65）；同图第二次可命中（White cache96），不同图 cache0 不串图；NINFER_VISION_PREFIX_REUSE=0 回退旧拒绝。</div>
+      <div class="note">视觉前缀：media-span checkpoint 复用默认开启；同图可命中，不同图不串图；NINFER_VISION_PREFIX_REUSE=0 可回退旧行为。</div>
       <svg class="spark" id="sp-ittft"></svg></div>
   </div>
 
@@ -644,7 +636,7 @@ th.c,td.c{text-align:center}
         <button class="btn ghost sm" onclick="togglePause()" id="pauseBtn2">暂停</button>
         <button class="btn ghost sm" onclick="exportSeries()">导出 CSV</button>
       </div>
-      <div class="note">每条序列按自己的量纲画；30 s / 5 s wall avg 是两种口径，默认画 30 s；带 = 5 s 窗口内 1 s 的 min–max；点图例可开关；历史在本地缓冲与持久化里，切走再切回不丢。</div>
+      <div class="note">每条序列按自己的量纲画，默认 30 s wall avg（可切 5 s）；带 = 5 s 窗口内逐秒采样的 min–max；点图例开关；历史在本地保留，切走再切回不丢。</div>
     </div>
 
     <div class="card">
@@ -711,21 +703,20 @@ th.c,td.c{text-align:center}
         <th>Phase</th><th>ID</th><th class="n">Age</th>
         <th title="上下文占用 = prompt（含复用）+ 已生成 / 容量估计">Context</th>
         <th class="n" title="decode 斜率口径（引擎自报）">Speed</th>
-        <th class="n" title="TTFT = 排队等待 + prefill；批内后到者含排队（§13.4 实测 2.1/5.2/5.2/5.3 s）">TTFT</th>
+        <th class="n" title="TTFT = 排队等待 + prefill；批内后到者含排队">TTFT</th>
         <th class="n">Gen</th>
         <th class="n" title="前缀复用 token（不计入 prefill 速度口径）">复用</th>
         <th>Trace</th>
       </tr></thead>
       <tbody id="reqRows"></tbody>
     </table>
-    <div class="note">请求表只展示引擎已上报字段（Phase / ID / Context / Speed / TTFT / Gen / 复用 / Trace）；缺失量为「—」，没有本地演示值。观测不含 prompt 与输出文本；延迟/调度以引擎自报为准。</div>
+    <div class="note">请求表只显示引擎上报字段，缺失为「—」；不含 prompt 与输出文本，延迟与调度以引擎自报为准。</div>
   </div>
 
   <div class="card" style="margin-top:12px">
     <h3>运行日志 / 告警 <span class="r" id="i-logCount">—</span></h3>
     <div class="feed" id="i-log" style="max-height:190px" aria-live="polite"></div>
-    <div class="note" id="i-logNote">来源：引擎事件流（request_failed / rejected / cancelled / timeout 等）
-      + 控制台自检（事件流断开、等待准入积压、KV 池将满）。新的在上，保留最近 40 条；仅列出需要关注的条目，正常完成不入此表。</div>
+    <div class="note" id="i-logNote">来源：引擎事件流（失败、拒绝、取消、超时等）与控制台自检（事件流断开、等待准入积压、KV 池将满）。新的在上，保留最近 40 条；只列需要关注的条目，正常完成不入表。</div>
   </div>
 </section>
 
@@ -1172,7 +1163,7 @@ async function postHotSet(body){
       if (!ENGINE.recipe) ENGINE.recipe = {};
       ENGINE.recipe.hot_set = j.hot_set;
     }
-    const state = j.queued ? 'queued（idle 边界应用）' : (j.applied ? 'applied' : 'accepted');
+    const state = j.queued ? 'queued（空闲时应用）' : (j.applied ? 'applied' : 'accepted');
     const msg = 'Hot-set ' + JSON.stringify(body) + ' → ' + state +
                 (j.detail ? ' · ' + j.detail : '');
     feedAdd(msg, 'mode');
@@ -1376,7 +1367,7 @@ function renderSrcBar(){
     bar.className = 'srcbar ' + (fresh ? 'live' : 'bad');
     dot.className = 'dot ' + (fresh ? '' : 'warn');
     $('srcTitle').textContent = '数据源：引擎 ' + (ENGINE.base || '') + (ENGINE.ready ? ' · 就绪' : ' · 未就绪');
-$('srcDetail').textContent = 'decode / prefill 为 service-interval wall avg（1 Hz；主值 30 s，含 idle；15 s/5 s/累计见卡片）；last-completed 用请求 active-work 秒数；控制台数字仅作观测，门禁以引擎自报为准';
+$('srcDetail').textContent = 'decode / prefill 为 service-interval wall avg（1 Hz，主值 30 s、含 idle）；last-completed 按请求 active-work 秒数；门禁以引擎自报为准';
     $('srcGap').textContent = 'gap ' + (ENGINE.gaps || 0) + ' 段' +
       (ENGINE.health && ENGINE.health.event_ok === false ? ' · 事件流断开' : ' · 事件流在线') +
       (ENGINE.health && ENGINE.health.event_subscribers != null
@@ -1464,7 +1455,7 @@ async function pollEngine(){
   }
   if (first){
     ensureEngineInstance();
-    feedAdd('引擎源接入 ' + ENGINE.base + ' · ' + (ENGINE.model || '?') + '（真实端点，非 mock）', 'info');
+    feedAdd('引擎已接入 ' + ENGINE.base + ' · ' + (ENGINE.model || '?'), 'info');
     markDemoCards();
     if (viewName === 'fleet'){ renderFleet(); drawFleet(); } else renderInstance();
   }
@@ -2176,7 +2167,7 @@ function renderInstanceLive(){
 }
 
 const REQ_HEAD_LIVE = '<tr><th class="c">Phase</th><th class="n">ID</th><th>协议</th><th class="n">prompt</th>'
-  + '<th class="n">completion</th><th class="n" title="首个已提交 token：prepare + 提交后区间（T009）">TTFT</th>'
+  + '<th class="n">completion</th><th class="n" title="首个已提交 token：prepare + 提交后区间">TTFT</th>'
   + '<th class="c">事件</th></tr>';
 function renderRequestsLive(inst){
   const svc = ENGINE.service || {};
@@ -2261,7 +2252,7 @@ function renderFleet(){
   const dec = running.reduce((s,i)=>s+latest(i,'decode'),0);
   const pre = running.reduce((s,i)=>s+latest(i,'prefill'),0);
   $('f-dec').innerHTML = dec.toFixed(1) + '<small>tok/s</small>';
-  $('f-dec-sub').textContent = running.length + ' 个实例在跑 · 解码在显存带宽天花板（≈1.05 TB/s，峰值 1.008）';
+  $('f-dec-sub').textContent = running.length + ' 个实例在跑';
   $('f-pre').innerHTML = pre.toFixed(0) + '<small>tok/s</small>';
   $('f-pre-sub').textContent = 'chunked prefill · 平均 ' + (running.length ? (pre/running.length).toFixed(0) : 0) + ' tok/s';
 
@@ -2281,11 +2272,11 @@ function renderFleet(){
   const disk = 12.4;
   $('f-disk').innerHTML = disk.toFixed(1) + '<small>GiB</small>';
   $('f-disk-bar').innerHTML = '<i style="width:34%;background:var(--accent2)"></i>';
-  $('f-disk-sub').textContent = 'LMCache · 命中 531/538（98.7% 真机）';
+  $('f-disk-sub').textContent = 'LMCache · 演示数据';
 
   const up = fleetUp();
   $('f-up').innerHTML = up.toFixed(2) + '<small>GB/s</small>';
-  $('f-up-sub').textContent = '每层上传 × 40 层 × decode · 实测上限 8.9';
+  $('f-up-sub').textContent = '每层上传 × 40 层 × decode';
 
   /* 指标卡 sparkline（Strata 模式：每卡一条迷你曲线） */
   spark($('sp-fdec'), sumSeries('decode', 60), '#4c9aff');
@@ -2357,7 +2348,7 @@ function renderFleet(){
   if (GPU.ok && GPU.cur){
     const act = (GPU.cur.event_reasons && GPU.cur.event_reasons.active) || [];
     if (act.indexOf('sw_power_cap') >= 0)
-      alerts.push('GPU：SW 功耗墙置位（' + (GPU.cur.power||0).toFixed(0) + ' W / ' + (GPU.limit ? Math.round(GPU.limit) : '—') + ' W）——prefill 高负载期属预期，decode 期出现则非带宽顶');
+      alerts.push('GPU：SW 功耗墙置位（' + (GPU.cur.power||0).toFixed(0) + ' W / ' + (GPU.limit ? Math.round(GPU.limit) : '—') + ' W）');
     if (GPU.cur.temp != null && GPU.cur.temp > 83)
       alerts.push('GPU 温度 ' + GPU.cur.temp + '°C > 83°C');
   }
@@ -2481,14 +2472,14 @@ function concDecision(inst){
   const p = inst.policy, b0 = inst.base0;
   if (ctlMode === 'stable') return 'C=1 串行（稳定优先强制）';
   if (ctlMode === 'perf') return p.c > 1
-    ? 'C=4（覆盖 ' + b0.cover.toFixed(1) + '% ≥ 55%，12 GiB 实测 +10%）'
-    : 'C=1 串行（覆盖 ' + b0.cover.toFixed(1) + '% < 55%，8 GiB 实测 −39%）';
+    ? 'C=4（覆盖 ' + b0.cover.toFixed(1) + '% ≥ 55%）'
+    : 'C=1 串行（覆盖 ' + b0.cover.toFixed(1) + '% < 55%）';
   return p.c > 1 ? 'C=4（static ≥ 80%）' : 'C=1 串行（static ' + b0.static.toFixed(1) + '% < 80%）';
 }
 function freezeDecision(inst){
   const p = inst.policy;
   if (p.freeze) return '冻结+快路径（covers_all=1 · pool_unready=0）';
-  if (ctlMode === 'perf') return '流式（decode 跟随路由最快：62.7 vs 冻结 42）';
+  if (ctlMode === 'perf') return '流式（decode 跟随路由）';
   return '流式（判据未达：需连续 32 层全 clean，no_miss 现测 ' + inst.base0.noMiss + '%）';
 }
 function prefetchDecision(inst){
@@ -2503,7 +2494,7 @@ function prefetchDecision(inst){
 function graphDecision(inst){
   const p = inst.policy;
   const capt = p.freeze ? 100 : inst.base0.capt, st = p.freeze ? 100 : inst.base0.static;
-  if (p.graph) return '开（capt 100% ∧ static 100%，实测中性）';
+  if (p.graph) return '开（capt 100% ∧ static 100%）';
   return '关（capt_ready ' + capt.toFixed(0) + '% < 100%，结构性判据）';
 }
 
@@ -2636,7 +2627,7 @@ function renderInstance(){
 
   $('i-dec').innerHTML = (on ? d.toFixed(1) : '—') + '<small>tok/s</small>';
   const peakArr = inst.series.decode.map(x => x[0]);
-  $('i-dec-sub').textContent = on ? ('单请求 · 峰值 ' + (peakArr.length ? Math.max.apply(null, peakArr).toFixed(1) : '—') + (pol.freeze && pol.fast ? ' · 冻结快路径（1.35×，哈希逐位一致）' : '')) : (inst.note || '未运行');
+  $('i-dec-sub').textContent = on ? ('单请求 · 峰值 ' + (peakArr.length ? Math.max.apply(null, peakArr).toFixed(1) : '—') + (pol.freeze && pol.fast ? ' · 冻结快路径' : '')) : (inst.note || '未运行');
   $('i-dec-bar').style.width = on ? Math.min(100, d/130*100).toFixed(0)+'%' : '0%';
   $('i-pre').innerHTML = (on ? p.toFixed(0) : '—') + '<small>tok/s</small>';
   $('i-pre-sub').textContent = on ? 'chunked prefill · 类集 {1024,2048,4096}' : '—';
@@ -2687,7 +2678,7 @@ function renderInstance(){
 /* ---------- 实例启停（操作状态机） ---------- */
 function startStopInstance(){
   if (engineLive()){
-    feedAdd('启停属控制面（T131 挂起）：实例随 serve 进程存在', 'gap');
+    feedAdd('启停由控制面管理：实例随 serve 进程存在', 'gap');
     return;
   }
   const inst = INSTANCES[current];
@@ -2741,7 +2732,7 @@ function togglePause(){
 }
 function createInstance(){
   if (engineLive()){
-    $('newNote').textContent = '引擎在线：实例来自 serve 进程本身；启动新实例属控制面（T131 挂起）。';
+    $('newNote').textContent = '引擎在线：实例随 serve 进程存在，启停由控制面管理。';
     return;
   }
   const model = $('newModel').value.trim() || 'qwen3.6-35b-a3b-e2';
@@ -2760,7 +2751,7 @@ function createInstance(){
     for (const k of Object.keys(METRICS)) inst.series[k].push(s[k]);
   }
   $('newPort').value = port + 1;
-  $('newNote').textContent = '已创建 ' + id + '（:' + port + '）；档位曲线为短样本口径，仅档间比较。3 s 后转 running 并按当前模式接入。';
+  $('newNote').textContent = '已创建 ' + id + '（:' + port + '）；约 3 s 后转 running，并按当前模式接入。';
   setTimeout(function(){
     const i2 = INSTANCES[id];
     if (!i2) return;
@@ -3000,7 +2991,7 @@ $('clock').textContent = new Date().toLocaleTimeString();
     } catch (e) {}
   }
   const LOPTS = [
-    {g:'推测解码', items:[['--spec','推测后端','enum',['none','mtp','dflash','dflash2'],'mtp'],['--draft-tokens','草稿窗口 1..15（默认 7；旧 q4native 262k/C4 调优预设且未显式指定时，DFlash2 自动补 k12；显式值原样传递）','int',[1,15],7],['--proposal-head','提案头（full=全量/optimized=Q4 草稿头）','enum',['full','optimized'],'full']]},
+    {g:'推测解码', items:[['--spec','推测后端','enum',['none','mtp','dflash','dflash2'],'mtp'],['--draft-tokens','草稿窗口 1..15（默认 7；旧 q4native 262k/C4 调优预设且未显式指定时，DFlash2 自动补 k12）','int',[1,15],7],['--proposal-head','提案头（full=全量/optimized=Q4 草稿头）','enum',['full','optimized'],'full']]},
     {g:'执行与排队', items:[['--no-cuda-graph','关闭图','flag'],['--max-pending-requests','排队容量','int',[1,64],16],['--controller-mode','控制器','enum',['auto','stable','performance'],'auto']]},
     {g:'KV 与上下文', items:[['--kv-capacity','KV 容量(N/auto)','text','auto'],['--no-prefix-reuse','关闭前缀复用','flag'],['--host-context-mib','Host 上下文 MiB','int',[0,1048576],0],['--kv-residency-slack-mib','显存预留余量(MiB|auto)','text','auto'],['--kv-evict','驱逐契约','enum',['off','on','auto'],'auto'],['--wddm-evictable-budget','WDDM 可驱逐预算','flag']]},
     {g:'生成默认值', items:[['--no-thinking','关闭思考','flag'],['--preserve-thinking','保留思考','flag'],['--default-max-tokens','输出上限','int',[1,1048576],8192],['--temperature','温度','text','0.6'],['--top-p','top-p','text','0.95'],['--greedy','argmax','flag']]},
@@ -3154,7 +3145,7 @@ $('clock').textContent = new Date().toLocaleTimeString();
     // 单实例下它只在付账。数字直接摆在勾选框旁边，避免"勾上就变慢"再被当成引擎问题排查。
     const showLmcacheCost = () => {
       const cost = L('lLmcacheCost');
-      if (cost) cost.textContent = L('lLmcache').checked ? '（实测：命中轮 TTFT 1.9–4.5 s，关闭时 0.6 s）' : '';
+      if (cost) cost.textContent = L('lLmcache').checked ? '（可选）' : '';
     };
     L('lLmcache').addEventListener('change', () =>
       localStorage.setItem('ninfer.lmcache', L('lLmcache').checked ? '1' : '0'));
