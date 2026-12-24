@@ -32,9 +32,9 @@ A separate standalone service now exists at
   queue, client disconnect -> `STOP [rid]`, graceful `QUIT`, crash detection and
   bounded exponential-backoff restart, 503 health while loading/unavailable,
   Prometheus metrics, structured logs.
-- **Evidence (CPU only)**: 55 tests pass in a venv with `regex`/`jinja2`,
+- **Evidence (CPU only)**: 58 tests pass in a venv with `regex`/`jinja2`,
   including real GGUF tokenizer/template round-trip and prompt rendering;
-  the bare global Python reports `Ran 48 tests, OK (skipped=1)` where the
+  the bare global Python reports `Ran 51 tests, OK (skipped=1)` where the
   real-asset class cannot import optional packages.  `--check` preflight succeeds against both
   real IQ1_S and IQ2_XXS shard 1 (vocab 129,280; EOS 1; pre `joyai-llm`;
   template 17,284 chars, sha256 `903df607…1a5f6f`).
@@ -286,15 +286,15 @@ Environment: Python 3.14.5; task venv at `.temp/task105-venv` with
 `regex==2026.9.10` and `jinja2==3.1.6`; real model files read only.
 
 - Full suite (venv with optional deps):
-  `python -m unittest discover -s tests` -> **Ran 55 tests, OK**;
+  `python -m unittest discover -s tests` -> **Ran 58 tests, OK**;
   log `.temp/task105_tests_final.log`.
   Includes 7 tests loading the real IQ1_S shard-1 tokenizer and GGUF template:
   round-trip ASCII/Unicode/emoji, template rendering with thinking on/off,
   tools in prompt, history tool arguments, real token bytes through the
   decoder/DSML parser, and a real tokenizer+template HTTP chat request served
   by the fake engine.
-- Same suite with global Python without `regex`/`jinja2`: **Ran 48 tests,
-  OK (skipped=1)** (47 passed, the real-asset class skipped); log
+- Same suite with global Python without `regex`/`jinja2`: **Ran 51 tests,
+  OK (skipped=1)** (50 passed, the real-asset class skipped); log
   `.temp/task105_tests_stdlib.log`.  This shows the
   HTTP/supervisor core has no optional dependency; real assets skip.
 - `python -m compileall -q strata_dsv41_service tests` exit 0.
