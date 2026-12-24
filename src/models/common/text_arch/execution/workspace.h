@@ -303,6 +303,25 @@ struct MtpAttentionProjectionRoots {
     Tensor value;
 };
 
+// QSA index projections for the MTP own-KV arm. Allocated only on the QSA branch (the dense MTP
+// path never calls this): index query is [4*128,T], key is [128,T], both BF16 and projected from
+// the same post-input-norm draft activation as the main Q/K.
+struct MtpIndexProjectionRoots {
+    Tensor index_query;
+    Tensor index_key;
+};
+
+template <class Allocator>
+MtpIndexProjectionRoots mtp_index_projection(Allocator& allocator, const TextConfig& config,
+                                             std::int32_t tokens) {
+    if (!config.indexer) return {};
+    const auto& indexer = *config.indexer;
+    return {
+        matrix(allocator, DType::BF16, dimension(indexer.query_width()), tokens),
+        matrix(allocator, DType::BF16, dimension(indexer.key_width()), tokens),
+    };
+}
+
 template <class Allocator>
 MtpAttentionProjectionRoots mtp_attention_projection(Allocator& allocator, const TextConfig& config,
                                                      std::int32_t tokens) {

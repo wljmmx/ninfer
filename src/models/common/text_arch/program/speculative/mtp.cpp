@@ -286,7 +286,17 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         if (phase != SpeculativePhase::Draft) {
             target_accept(state.execution, state.continuation_hidden_store, verify);
         }
-        if (verify_accept) { return; }
+        if (verify_accept) {
+            // The Host must see the accepted counts before the eager Draft body can place its
+            // QSA tail snapshot. The captured Round body already copies egress at the end; do
+            // the same for the split verify+accept phase so the existing synchronize in
+            // decode_mtp_batch publishes licensed_counts/accepted_drafts.
+            core::copy_bytes(&state.host_egress, frame.egress.data,
+                             sizeof(text_arch::MtpDecodeEgress),
+                             core::TransferDirection::DeviceToHost,
+                             state.execution.device.stream);
+            return;
+        }
 
         // NINFER_MTP_ALIGN_PROBE=<tag>: teacher-forced per-column read-out over the first rounds.
         // The alignment pass ran the draft block over the verify window on the TARGET's pre-final

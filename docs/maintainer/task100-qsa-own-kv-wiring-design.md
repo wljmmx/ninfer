@@ -15,6 +15,13 @@ found during the CPU pass so the next implementation does not guess at them.
 - MTP indexer weight plumbing: `MtpParameters::indexer` is now populated from the indexed
   MTP `block.mixer` (the same `IndexerParameters` shape as a text QSA layer). Nothing projects
   through it yet.
+- `VerifyAccept` now copies `MtpDecodeEgress` to the Host before returning, so the existing
+  `device.synchronize()` in `decode_mtp_batch` exposes `licensed_counts`/`accepted_drafts`
+  before the eager Draft body. (CPU compile only so far; its graph-capture behavior still
+  needs the first GPU run.)
+- `workspace::mtp_index_projection(...)` and `MtpIndexProjectionRoots` allocate the MTP
+  index-query/index-key BF16 matrices on demand (returns empty without an indexer). The MTP
+  attention tails do not call it yet.
 
 ## Main blocker: the MTP cache is still a dense-only path
 
@@ -56,10 +63,11 @@ separate BF16 MTP main-KV cache. This is a blocking design decision before any a
 `decode_mtp_batch` runs `VerifyAccept` (captured, maybe graph) and then eager `Draft` bodies
 separately. The host cannot see accepted counts while the verify phase is running.
 
-1. **Expose egress after VerifyAccept.** Today `mtp_decode_batch_body` returns at
-   `if (verify_accept) { return; }` *before* the final host egress copy. Add the egress copy to
-   the VerifyAccept branch (the Round graph already copies it) so after the existing
-   `device.synchronize()` the host has `licensed_counts`, `accepted_drafts`, and next extents.
+1. **Expose egress after VerifyAccept (implemented, awaiting GPU validation).**
+   `mtp_decode_batch_body` now copies egress before returning from the VerifyAccept branch
+   (the Round graph already copied it) so after the existing `device.synchronize()` the host
+   can have `licensed_counts`, `accepted_drafts`, and next extents. The Host-side use of those
+   counts in decode_mtp_batch is not wired yet.
 2. **Alignment writes exactly the accepted prefix.** After target accept, the draft alignment
    call passes `licensed_counts` as its valid-column vector, so it writes accepted rows only.
    Update each lane cursor by that accepted count (from old frontier to new accepted frontier)
