@@ -81,6 +81,7 @@ once per round. The artifact also has a full-vocab q4_g64 `proposal.head`
 (270.2 MB) but using it would be a numeric substitution, not an exact
 optimization. Next CPU step if funded: q5-g64 exact/bit-plane top-k PoC (or
 demonstrate it cannot beat the current A16 head); keep q4lite vhead excluded.
+Design and cost analysis: [task101-dflash-head-bitplane-design.md](task101-dflash-head-bitplane-design.md).
 KV fuse is below head/block in anticipated payoff because context is only
 ~0.15 ms.
 
