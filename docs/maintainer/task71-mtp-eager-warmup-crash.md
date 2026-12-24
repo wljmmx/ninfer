@@ -208,3 +208,71 @@ if this flake is ever seen again on a current build, use the probe exe path
 (`.temp/task71/PROBE_NOTES.md`, `analyze_nan_crash.py`) with CUDA_LAUNCH_BLOCKING=1 +
 NINFER_FLAKE_PROBE=1 + NINFER_NAN_PROBE=1 and read the first non-finite `nan-probe` line.
 
+
+## Addendum 2 (2026-12-24 07:21–08:35): current-build recurrence, layer0 FFN NaN again, + pivot-install
+## window-eviction pathology; NINFER_EXPERT_LAYER_WINDOW=0 attribution
+
+**Recurrence.** task72's `t72b_off_c1` (`.temp/task54/t72b_off_c1.*`, guard
+`.temp/task72/guard_t72b_off_c1.json`): exe d9bd42068e52, MTP k3 C1 13500/256, mode2 off, tuned
+env incl. `NINFER_UPLOAD_ARENA_LEASE=1`, rc 0xC0000409, no request ran, `[pivot] … uploads=6213`
+→ `device.cu:202 CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorLaunchFailure`,
+nvlddmkm Event153 ×3 at 07:13:01.643–.765; retry `t72b_off_c1_rep` passed exact. Env is the same
+as h1/h2 (both read the same tuned file including lease=1) → the earlier 0/180 was underpowered,
+not a config difference.
+
+**Current-HEAD probe (af0af9c07 + the same env-gated probe files).** Private worktree
+`.temp/task71/src_head` + `.temp/task71/build_head` (`build_head.cmd`), exe sha16
+352acec0560b0df0 (probe1 set) and later builds with extra layer0 instrumentation (b2811d08,
+8dc16c55, b5854ccb, 6b68d603, 7930ead1, d5960f07; file size ~468.99 MB).
+`NINFER_FLAKE_PROBE=1 CUDA_LAUNCH_BLOCKING=1 NINFER_NAN_PROBE=1` on the current-HEAD probe:
+**2 crashes in 18 trials** (`t71_hp1_014`, `_017`). Both: t1-layer 0..39 query=0, t1-layers-done
+0 → first propagating NaN = `layer=0 post-ffn-product` (hc_.output) immediately after
+`[pivot] uploads=6213`; post-moe-combine residual/normed NaN; hi pass finite; logits all NaN;
+sampling.cu:51 finalize launch fails. Same chain as P2ac (layer 26 post-ffn-injection false
+positive again). So task90+lease did not eliminate the layer-0 FFN NaN; rate is just lower.
+
+**Layer-0 address/state probe (NINFER_L0_T1_PROBE).** After the FFN's ensure (which is where
+pivot 6213 happens, in the `else if (resident)` branch), for layer0 gate bank0 (and roles 1/2)
+prints routed ids/coefs and per-role: expert_slot, slot_offset, split_offsets_host, device
+view.offsets[e], entry_state, validate_slot_bytes, host_flags/host_offsets, mask, mapped count,
+layout/bank generation. In BOTH pass and crash after pivot 6213: `seats=0, mapped=0, slot=-1,
+dev_off=0, run_off=0, host_flag=0, host_off=0, mask=0, ready=0` for all 8 routed experts — the
+post-pivot mapping is gone. The pre-6213 hi-pass pivot showed the coherent state (mapped=191,
+slot/offset match, validate=1; host_flag=1 for the host expert). Post-FFN reads the same zeros.
+A full-request trial with all these probe envs still gives exact hash f3b6713c / 158-290 accepted.
+(Contradiction not yet explained: either addressing is restored after the probe point or the
+effective path reads something other than these fields.)
+
+**Layer-graph replay is NOT implicated.** The per-layer host-leg graph is gated on
+`NINFER_HOST_LEG_LAYER_GRAPH` (not set); tuned `NINFER_HOST_LEG_GRAPH=1` is the whole-token
+doorbell switch. Instrumented `LayerGraphs::run` (key components, capture/replay) printed no
+`[l0t1-graph]`/`[l0t1-key]` lines → `resident_run()` executes directly for layer0 T=1.
+
+**Pivot-install window-eviction bug (found via set_resident/pivot_install prints).** Default
+`NINFER_EXPERT_LAYER_WINDOW` on, `residency=1 (hot)`, `layer_window=1`. At the post-prefill
+pivot, `decode_pinned=0` (the `set_decode_residency(decode_step)` at ensure_split ~6450 is
+skipped by the host-leg early return). `set_resident_experts(bank0)` maps 191 → 191, then the
+very next `set_resident_experts(bank1)` print shows `mapped0=0`: inside set_resident,
+`place_window(bank, want)` runs (pinned_home false), moves the window and evicts the owners'
+windows → wipes earlier banks. After the 120-call install loop `mapped0=0` (install/hold/
+materialise/publish all 0). With `NINFER_EXPERT_LAYER_WINDOW=0`: after the same pivot install
+`mapped0=191`, post-ensure/post-FFN `gate.off89=58,327,040`, `cache_slot89=89` (coherent),
+uploads=4956 (was 6213). So the default-window pivot thrashes its own installed partition.
+
+**Attribution (blocking+probe+nan stress, skip-request):**
+- default window: hp1 2/18 + wc 0/25 = **2/43** crashes.
+- `NINFER_EXPERT_LAYER_WINDOW=0`: **0/40** crashes; full-request with WINDOW=0 + probes gives
+  exact hash f3b6713c, 158/290 accepted.
+Fisher 0/40 vs 2/43 p≈0.26 one-sided → suggestive only, not significant; the state check above
+is the strong mechanistic evidence. Candidate root cause to pursue: post-prefill pivot calls
+set_resident_experts while decode_pinned=0 with layer window on → place_window evicts the sets
+the pivot just installed → stale/absent addressing for layer 0 → NaN FFN.
+
+Artifacts: `stress_hp1.out`, `stress_l0s.out`, `stress_l0t.out`, `stress_l0u.out`,
+`stress_l0g.out`, `stress_l0i.out`, `stress_l0p.out`, `stress_l0q.out`, `stress_l0r.out`,
+`stress_w0.out`, `stress_w0f.out`, `stress_w0l.out`, `stress_wc.out`; runs t71_hp1_*,
+t71_l0s_*, t71_l0t_*, t71_l0u_*, t71_l0g_*, t71_l0i_*, t71_l0p_*, t71_l0q_*, t71_l0r_*,
+t71_w0_*, t71_w0f_*, t71_w0l_*, t71_wc_*; summaries t71_*_summary.jsonl; guards
+guard_headprobe_hp1.json, guard_l0*.json, guard_w0*.json; probe source diff in src_head
+(probe-only, env-gated).
+
