@@ -150,6 +150,40 @@ Evidence: `.temp/task72/t100_qsa_oracle_gate_summary.json`,
 `.temp/task72/qsa_oracle_sparse_bf16.log`, `.temp/task72/qsa_oracle_sparse_rk4v4.log`,
 `.temp/task72/qsa_oracle_indexer.log`.
 
+### task-103: sparse-GQA oracle failure resolved (real launch-argument bug)
+
+The sparse oracle failures were a **real kernel launch bug**, not a stale oracle. For
+`queries >= 256` the plan returns the direct Mma descriptor with the generic `key_rows = 32`,
+but dispatch selects the small-chain `N=16, one-warp` kernel (or a single-slice `N=16` form).
+The device computes `work().tiles = ceil(n / key_rows)` from `a.key_rows`; keeping 32 there
+made `end = tiles * 16 = ceil(n/32)*16`, which truncated or dropped selected tokens whenever
+the support exceeded 16 tokens (`cap > 4` plus the 0–3 token tail). Small `cap=3` cases stayed
+inside one 16-token tile and passed. `NINFER_QSA_GEOM=4` (32-key/two-warp) also passed,
+confirming the isolation.
+
+The fix binds `a.key_rows` to the instantiated kernel width in
+`sparse_gqa_launch.cu`: `mma_kernel_key_rows(queries)` (16 for small-chain/single-slice,
+32 otherwise), with asserts at every `N=16`/`N=32` launch branch; the single-KV kernel sets
+16 explicitly. The host split bound also uses the same real kernel width rather than
+`plan.key_rows`. No plan sizing field is used for device tile bounds.
+
+Regression coverage added for `T=256/257, L=8192, cap=5/17` in BF16 and in the shared
+quantized runner (so every quantized format inherits it).
+
+- `ninfer_qsa_sparse_gqa_test --kv-cache bf16`: **PASS** (full suite, exit 0).
+- `ninfer_qsa_sparse_gqa_test --kv-cache rk4v4`: **PASS** (full suite, exit 0).
+- Post-fix real MTP QSA C1: hash `2e77c9aea365a769`, 256 tokens, acceptance 149/316, wall
+  5.27 s, free 2085.9 MiB, governor 0.
+- Post-fix MTP QSA C4 eager: hashes `2e77c9ae`, `c4d052a6`, `bee93244`, `659e920d`, all 256
+  tokens, wall 26.53 s, free 1312.0 MiB, governor 0. C4 + captured graph: same four hashes,
+  all 256 tokens, wall 17.71 s, free 1301.9 MiB, governor 0, family captured, no fallback.
+- 24-id/PPL gates still pass for both plain and mode-2 gates (`0.161607 / 1.175399`).
+
+The pre-task-103 long-context QSA canary hashes (C1 `84186c40`, C4 `84186c40/625f5671/...`)
+were produced while this truncation bug was active and are **superseded**. The earlier
+small-context (354-token) differential used the FullPrefix kernel, not the small-chain kernel,
+and remains valid. Default stays OFF pending the lead's parity/default decision.
+
 ## Main blocker: the MTP cache is still a dense-only path
 
 The MTP draft block has its own cache and dense attention. All of these paths need a QSA-aware

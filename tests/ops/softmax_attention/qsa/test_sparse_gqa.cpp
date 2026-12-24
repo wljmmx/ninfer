@@ -354,6 +354,10 @@ int run_bf16(DeviceContext& device) {
     for (int b = 2; b <= 8; ++b) failures += run(device, 9, b, 32771, b % 2, 512, 1, true);
     for (int t : {255, 256, 257})
         for (int history : {1024, 8192}) failures += run(device, t, 1, history, false, 512);
+    // task-103: the small-chain kernel is 16 keys wide, so a selected support above 16 tokens
+    // (cap>4 plus the unfinished tail) must not be sized by the generic plan's 32-key tile count.
+    for (int t : {256, 257})
+        for (int cap : {5, 17}) failures += run(device, t, 1, 8192, false, cap);
     failures += run(device, 257, 1, 2051, true, 17);
     failures += run(device, 1024, 1, 2048, false, 512);
     failures += run(device, 1024, 1, 8192, false, 3);
@@ -425,6 +429,10 @@ int run_quantized(DeviceContext& device, KvCacheStorage storage) {
         failures += run(device, 1, 1, l, false, 512, 1, false, storage);
     for (int t : {63, 64, 65, 169, 170, 171, 255, 256, 257, 339, 340, 341})
         failures += run(device, t, 1, 8192, false, 17, 1, false, storage);
+    // task-103: cover the first multi-tile small-chain selection (5 blocks = 20+tail tokens)
+    // for every quantized storage format, not just the larger cap=17 cases above.
+    for (int t : {256, 257})
+        failures += run(device, t, 1, 8192, false, 5, 1, false, storage);
     failures += run(device, 257, 1, 2051, true, 17, 1, false, storage);
     failures += run(device, 9, 8, 32771, true, 512, 1, true, storage);
     failures += run(device, 1024, 1, 2048, false, 512, 1, false, storage);

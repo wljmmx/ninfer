@@ -4,6 +4,7 @@
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 #include "core/paged_kv_storage.h"
 
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 
@@ -20,28 +21,45 @@ namespace {
 // 4K text is identical at 22.264098, and decode-shaped grids keep the two-warp form because their
 // parallelism comes from the split count. NINFER_QSA_GEOM=3 forces the small chain and =4 forces the
 // old one, for A/B.
-template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, int Slices, bool Streamed>
-void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, unsigned z,
-                      DeviceExecutionView execution) {
+inline bool mma_small_chain(int queries) {
     static const int geom = [] {
         const char* value = std::getenv("NINFER_QSA_GEOM");
         if (value == nullptr || *value == '\0') { return 0; }
         return static_cast<int>(std::strtol(value, nullptr, 10));
     }();
-    const bool small_chain = geom == 3 || (geom == 0 && queries >= 256);
+    return geom == 3 || (geom == 0 && queries >= 256);
+}
+
+inline bool mma_single_slice(int queries) {
+    static const int slice_override = [] {
+        const char* value = std::getenv("NINFER_QSA_SLICES");
+        if (value == nullptr || *value == '\0') { return 0; }
+        return static_cast<int>(std::strtol(value, nullptr, 10));
+    }();
+    return slice_override == 1 || (slice_override == 0 && mma_small_chain(queries));
+}
+
+inline int mma_kernel_key_rows(int queries) {
+    return (mma_small_chain(queries) || mma_single_slice(queries)) ? 16 : 32;
+}
+
+template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, int Slices, bool Streamed>
+void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, unsigned z,
+                      DeviceExecutionView execution) {
+    const bool small_chain = mma_small_chain(queries);
     const auto grid = dim3(queries * a.kv_heads, a.splits, z);
     // The small chain already keeps one CTA per (query, kv head), so the grid is large enough to
     // fill the SMs on its own: the output split only repeats the QK pass for the same query. The
     // single-slice form therefore runs on the prefill-sized grids (measured +2.9% over the split
     // form, bit-identical PPL), while the split schedule stays one env away for A/B
     // (NINFER_QSA_SLICES=2) and decode-shaped grids keep their split geometry.
-    static const int slice_override = [] {
-        const char* value = std::getenv("NINFER_QSA_SLICES");
-        if (value == nullptr || *value == '\0') { return 0; }
-        return static_cast<int>(std::strtol(value, nullptr, 10));
-    }();
-    const bool single_slice = slice_override == 1 || (slice_override == 0 && small_chain);
+    const bool single_slice = mma_single_slice(queries);
+    // The small-chain instantiations below read 16-key tiles even though the shared plan
+    // descriptor carries the generic 32-key width. `work().tiles` and the split bounds are
+    // derived from `a.key_rows` on the device, so it must describe the kernel actually launched.
+    a.key_rows = mma_kernel_key_rows(queries);
     if (single_slice) {
+        assert(a.key_rows == 16);
         const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
         const auto grid1  = dim3(queries * a.kv_heads, a.splits, 1);
         if (plan.partial)
@@ -53,6 +71,7 @@ void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, uns
         return;
     }
     if (small_chain) {
+        assert(a.key_rows == 16);
         const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
         if (plan.partial)
             sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, Slices, Streamed>
@@ -62,6 +81,7 @@ void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, uns
                 <<<grid, 32, shared, execution.stream>>>(a);
         return;
     }
+    assert(a.key_rows == 32);
     const auto shared = sizeof(SparseGqaStorage<Storage, 32, 2, Load>);
     if (plan.partial)
         sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, Load, false, Slices, Streamed>
@@ -85,7 +105,8 @@ void launch_mma(SparseGqaArguments a, SparseGqaPlan plan, int queries,
     // at it (T=64 with 128 effective blocks: 13.3 us at two slices, 15.4 at four). Eight slices
     // were measured too and bought nothing - T=1 keeps 10.2 us, and T=8 with five splits regresses
     // to 13.3 from 12.3 because the QK pass is then repeated eight times per tile.
-    const auto tiles  = std::max(1, (a.selected * 4 + 3 + a.key_rows - 1) / a.key_rows);
+    const int key_rows = mma_kernel_key_rows(queries);
+    const auto tiles   = std::max(1, (a.selected * 4 + 3 + key_rows - 1) / key_rows);
     const auto splits = std::min(a.splits, tiles);
     const auto blocks = std::int64_t(queries) * a.kv_heads * splits;
     if (blocks < execution.multiprocessor_count)
@@ -99,6 +120,9 @@ void launch_mma(SparseGqaArguments a, SparseGqaPlan plan, int queries,
 template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, bool Streamed>
 void launch_mma_single_kv(SparseGqaArguments a, SparseGqaPlan plan, int queries,
                           DeviceExecutionView execution) {
+    // This is a 16-key/one-warp instantiation regardless of the generic plan descriptor.
+    a.key_rows = 16;
+    assert(a.key_rows == 16);
     const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load, true>);
     const auto grid1  = dim3(queries * a.kv_heads, a.splits, 1);
     if (plan.partial)
