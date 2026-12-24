@@ -57,6 +57,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -70,6 +71,28 @@
 
 namespace ninfer::models::text_arch::execution {
 namespace {
+
+// NINFER_MTP_QSA_PROFILE: per-call CUDA-event attribution of the experimental MTP own-QSA
+// attention path. Only enabled for the opt-in QSA experiment; zero cost when unset.
+struct MtpQsaStageProfiler {
+    bool enabled;
+    cudaEvent_t events[7]{};
+
+    MtpQsaStageProfiler() : enabled(std::getenv("NINFER_MTP_QSA_PROFILE") != nullptr) {
+        if (!enabled) return;
+        for (auto& event : events) {
+            if (cudaEventCreate(&event) != cudaSuccess) {
+                enabled = false;
+                return;
+            }
+        }
+    }
+};
+
+inline MtpQsaStageProfiler& mtp_qsa_stage_profiler() {
+    static MtpQsaStageProfiler profiler;
+    return profiler;
+}
 
 // Closes the Program's PLE window if a pass unwinds before its normal end. The stage belongs to the
 // Program now, so a window a failed pass left open would refuse every later pass instead of dying
@@ -1414,9 +1437,18 @@ Tensor TextContext::mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
     const auto key_w     = dimension(config_.attention->key_width());
     const auto index_hd  = dimension(config_.indexer->head_dim);
     const auto exec_view = ctx_.execution_view();
+    auto& profiler = mtp_qsa_stage_profiler();
+    const bool profiling = profiler.enabled;
+    std::chrono::steady_clock::time_point host_begin;
+    if (profiling) {
+        host_begin = std::chrono::steady_clock::now();
+        CUDA_CHECK(cudaEventRecord(profiler.events[0], s));
+    }
     auto qsa = workspace::qsa_roots(work_, config_, T);
     project(input, mtp_->indexer->query, qsa.index_query, work_, s);
+    if (profiling) CUDA_CHECK(cudaEventRecord(profiler.events[1], s));
     project(input, mtp_->indexer->key, qsa.index_key, work_, s);
+    if (profiling) CUDA_CHECK(cudaEventRecord(profiler.events[2], s));
     ops::QsaProjectionView projected{
         q_flat.view({head_dim, query_hd, width, batch}),
         k_flat.view({head_dim, kv_heads, width, batch}),
@@ -1444,6 +1476,7 @@ Tensor TextContext::mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
     };
     ops::qsa_prepare(projected, mtp_qsa_prepare_parameters(), qsa_batch, qsa_rope, before, cache,
                      records, prepared_query, prepared_index_query, exec_view);
+    if (profiling) CUDA_CHECK(cudaEventRecord(profiler.events[3], s));
 
     const std::uint32_t visible =
         std::min<std::uint32_t>(batch_mtp_kv_->max_context(), ops::qsa_visible_token_ceiling());
@@ -1466,6 +1499,7 @@ Tensor TextContext::mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
                                              batch_mtp_kv_->qsa_index_layer(0),
                                              main_cache.block_tables},
                      qsa_batch, indexer_envelope, work_, selected, exec_view);
+    if (profiling) CUDA_CHECK(cudaEventRecord(profiler.events[4], s));
     static const bool select_trace =
         std::getenv("NINFER_MTP_QSA_SELECT_TRACE") != nullptr;
     if (select_trace && batch == 1 && width > 256) {
@@ -1503,6 +1537,7 @@ Tensor TextContext::mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
     ops::qsa_sparse_gqa(prepared_query, gate_flat.view({head_dim, query_hd, width, batch}),
                         main_cache, qsa_batch, selected, gqa_envelope, work_, qsa_attention,
                         exec_view);
+    if (profiling) CUDA_CHECK(cudaEventRecord(profiler.events[5], s));
     ops::QsaRawRecordReadView read_records{
         records.raw_keys,
         records.rope_positions,
@@ -1512,6 +1547,36 @@ Tensor TextContext::mtp_qsa_attention(const Tensor& input, const Tensor& q_flat,
     const ops::QsaTailStateView after{tail.raw_keys, tail.first_rope,
                                       *active_qsa_destination_slots_};
     ops::qsa_tail_extract(before, read_records, *active_qsa_columns_, after, exec_view);
+    if (profiling) {
+        CUDA_CHECK(cudaEventRecord(profiler.events[6], s));
+        const auto host_submitted = std::chrono::steady_clock::now();
+        CUDA_CHECK(cudaEventSynchronize(profiler.events[6]));
+        const auto host_synced = std::chrono::steady_clock::now();
+        float stage_ms[6]{};
+        for (int i = 0; i < 6; ++i) {
+            CUDA_CHECK(cudaEventElapsedTime(&stage_ms[i], profiler.events[i],
+                                            profiler.events[i + 1]));
+        }
+        const auto host_ms = std::chrono::duration<double, std::milli>(
+                                 host_synced - host_begin)
+                                 .count();
+        const auto submit_ms = std::chrono::duration<double, std::milli>(
+                                   host_submitted - host_begin)
+                                   .count();
+        const auto wait_ms = std::chrono::duration<double, std::milli>(
+                                 host_synced - host_submitted)
+                                 .count();
+        const double gpu_ms = stage_ms[0] + stage_ms[1] + stage_ms[2] + stage_ms[3] +
+                              stage_ms[4] + stage_ms[5];
+        std::fprintf(stderr,
+                     "[mtp-qsa-profile] call phase=%s width=%d batch=%d iq_ms=%.4f ik_ms=%.4f "
+                     "prepare_ms=%.4f indexer_ms=%.4f sparse_ms=%.4f tail_ms=%.4f gpu_ms=%.4f "
+                     "submit_ms=%.4f wait_ms=%.4f host_ms=%.4f\n",
+                     width > 16 ? "prefill" : "decode", width, batch, stage_ms[0], stage_ms[1],
+                     stage_ms[2], stage_ms[3], stage_ms[4], stage_ms[5], gpu_ms, submit_ms,
+                     wait_ms, host_ms);
+        std::fflush(stderr);
+    }
     return qsa.attention;
 }
 

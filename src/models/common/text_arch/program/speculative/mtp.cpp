@@ -10,6 +10,7 @@
 #include "ninfer/ops/scalar.h"
 #include <cuda_runtime.h>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -419,6 +420,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                 state.qsa_tail_snapshots != nullptr) {
                 auto& mtp_cache = const_cast<text_arch::PagedKVCache&>(state.mtp_cache);
                 const std::size_t snapshot_bytes = state.mtp_cache.qsa_tail_slot_bytes();
+                static const bool profile =
+                    std::getenv("NINFER_MTP_QSA_SNAPSHOT_PROFILE") != nullptr;
+                const auto snapshot_begin = std::chrono::steady_clock::now();
                 state.qsa_tail_snapshots->assign(static_cast<std::size_t>(batch_size),
                                                  std::vector<std::byte>(snapshot_bytes));
                 for (std::int32_t row = 0; row < batch_size; ++row) {
@@ -427,10 +431,26 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                         slot, (*state.qsa_tail_snapshots)[static_cast<std::size_t>(row)].data(),
                         state.execution.device.stream);
                 }
+                const auto snapshot_enqueued = std::chrono::steady_clock::now();
                 // The D2H snapshot is consumed only after the AR chain; make it visible before
                 // any later restore enqueues its H2D copy on the same stream.
                 if (cudaStreamSynchronize(state.execution.device.stream) != cudaSuccess) {
                     throw std::runtime_error("MTP QSA tail snapshot synchronize failed");
+                }
+                if (profile) {
+                    const auto snapshot_synced = std::chrono::steady_clock::now();
+                    const auto enqueue_ms = std::chrono::duration<double, std::milli>(
+                                                snapshot_enqueued - snapshot_begin)
+                                                .count();
+                    const auto sync_ms = std::chrono::duration<double, std::milli>(
+                                             snapshot_synced - snapshot_enqueued)
+                                             .count();
+                    std::fprintf(stderr,
+                                 "[mtp-qsa-profile] call phase=snapshot rows=%d bytes=%zu "
+                                 "enqueue_ms=%.4f sync_ms=%.4f total_ms=%.4f\n",
+                                 batch_size, snapshot_bytes, enqueue_ms, sync_ms,
+                                 enqueue_ms + sync_ms);
+                    std::fflush(stderr);
                 }
             }
             ops::speculative_select_accepted_hidden(alignment_hidden, accepted, ar_hidden,
@@ -528,11 +548,25 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             state.qsa_tail_snapshots != nullptr &&
             !state.qsa_tail_snapshots->empty()) {
             auto& mtp_cache = const_cast<text_arch::PagedKVCache&>(state.mtp_cache);
+            static const bool profile =
+                std::getenv("NINFER_MTP_QSA_SNAPSHOT_PROFILE") != nullptr;
+            const auto restore_begin = std::chrono::steady_clock::now();
             for (std::int32_t row = 0; row < batch_size; ++row) {
                 const std::int32_t slot = state.host_ingress.mtp_kv_table_rows[row];
                 mtp_cache.copy_qsa_tail_slot_from(
                     slot, (*state.qsa_tail_snapshots)[static_cast<std::size_t>(row)].data(),
                     state.execution.device.stream);
+            }
+            if (profile) {
+                const auto restore_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - restore_begin)
+                                            .count();
+                std::fprintf(stderr,
+                             "[mtp-qsa-profile] call phase=restore rows=%d bytes=%zu enqueue_ms=%.4f\n",
+                             batch_size,
+                             (*state.qsa_tail_snapshots)[static_cast<std::size_t>(0)].size(),
+                             restore_ms);
+                std::fflush(stderr);
             }
         }
 
