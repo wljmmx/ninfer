@@ -1101,6 +1101,10 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
     Tensor v_flat         = v.view({dimension(config_.attention->key_width()), T});
     mtp_projection(roots.input, mtp_->projection, *config_.attention, q_flat, gate_flat, k_flat,
                    v_flat, work_, s);
+    if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer) {
+        // task-100 prepare canary: project the indexer Q/K alongside the mixer projections.
+        (void)mtp_qsa_index_projection(roots.input, T);
+    }
     tr("after projection");
 
     const auto results  = workspace::mtp_attention_results(work_, config_, T);
@@ -1265,6 +1269,9 @@ void TextContext::mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& po
     Tensor v_flat         = v.view({dimension(config_.attention->key_width()), T});
     mtp_projection(ah, mtp_->projection, *config_.attention, q_flat, gate_flat, k_flat, v_flat,
                    work_, s);
+    if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer) {
+        (void)mtp_qsa_index_projection(ah, T);
+    }
 
     const auto results = workspace::mtp_attention_results(work_, config_, T);
     Tensor qn =
@@ -1347,6 +1354,17 @@ ops::QsaPrepareParameters TextContext::mtp_qsa_prepare_parameters() const {
         config_.rope_parameters->rope_theta,
         mtp_->norm_unit_offset,
     };
+}
+
+workspace::MtpIndexProjectionRoots TextContext::mtp_qsa_index_projection(const Tensor& input,
+                                                                        std::int32_t tokens) {
+    if (mtp_ == nullptr || !mtp_->indexer) {
+        throw std::logic_error("MTP QSA index projection needs an indexed draft layer");
+    }
+    auto out = workspace::mtp_index_projection(work_, config_, tokens);
+    project(input, mtp_->indexer->query, out.index_query, work_, ctx_.stream);
+    project(input, mtp_->indexer->key, out.index_key, work_, ctx_.stream);
+    return out;
 }
 
 void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
@@ -1464,6 +1482,9 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
         Tensor v_flat = work_.alloc(DType::BF16, {dimension(config_.attention->key_width()), T});
         mtp_kv_projection(block_input, mtp_->projection, *config_.attention, k_flat, v_flat, work_,
                           s);
+        if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer) {
+            (void)mtp_qsa_index_projection(block_input, T);
+        }
         Tensor k = k_flat.view({dimension(config_.attention->head_dim),
                                 dimension(config_.attention->num_key_value_heads), T});
         Tensor v = v_flat.view({dimension(config_.attention->head_dim),

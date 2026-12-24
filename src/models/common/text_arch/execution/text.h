@@ -392,6 +392,11 @@ private:
     // gammas (`MtpWeights::norm_unit_offset=false`); passing that convention is mandatory or
     // the QSA prepare kernel silently adds 1 to every indexer norm weight.
     [[nodiscard]] ops::QsaPrepareParameters mtp_qsa_prepare_parameters() const;
+    // Raw index q/k projection for the MTP QSA state. The prepared (norm/RoPE) form is produced
+    // later by qsa_prepare; this helper mirrors the two indexer matrices from the same
+    // post-input-norm draft activation the main projection consumes.
+    [[nodiscard]] workspace::MtpIndexProjectionRoots
+    mtp_qsa_index_projection(const Tensor& input, std::int32_t tokens);
     void mtp_forward_core(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden,

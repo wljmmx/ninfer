@@ -35,6 +35,17 @@ found during the CPU pass so the next implementation does not guess at them.
   single-lane metadata through `begin_mtp_qsa_single_pass`: all T columns live, base=positions[0],
   record offsets zero; source/destination slots are `io_.backend_kv_table_row`. CPU compile + state
   test pass. Again this is binding only; the MTP QSA branch must consume it.
+- `TextContext::mtp_qsa_index_projection(input, tokens)` now performs the real two
+  `mtp_->indexer` projections (query/key) through `ops::linear` and the existing
+  `workspace::mtp_index_projection` allocation. Both MTP attention tails call it after the
+  main projection, and `mtp_prefill_chunk`'s `kv_bulk` calls it on the same block input.
+  This is gated by the experimental MTP QSA cache being present; outputs are not consumed by
+  `qsa_prepare` yet.
+
+GPU canary (task-100): tuned mode-2 eager C1 with `NINFER_MTP_QSA=1` and the projection calls
+active: wall 6.49 s, free_after 2028.8 MiB, governor 0, exact `f3b6713c`, 256 tokens, 158/290.
+So the real indexer matrices project without shape/launch errors through prefill and decode;
+this is still an unused-output canary, not an attention/exactness gate.
 
 ## Main blocker: the MTP cache is still a dense-only path
 
