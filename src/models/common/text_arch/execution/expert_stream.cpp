@@ -4611,12 +4611,13 @@ void ExpertStream::pivot_reset() noexcept {
 bool ExpertStream::prefill_segment_masks(const void* host_ids, std::int32_t top_k,
                                          std::int32_t tokens, std::vector<std::int32_t>& mask_a,
                                          std::vector<std::int32_t>& mask_b) {
+    const bool verification_wide = ::verification_pass() && tokens > 1;
     static const bool on = [] {
         const char* value = std::getenv("NINFER_PREFILL_SEGMENTED");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     if (!on || cache_ == nullptr || split_.empty() || host_ids == nullptr ||
-        tokens <= kSplitSetUpdateTokens) {
+        (tokens <= kSplitSetUpdateTokens && !verification_wide)) {
         return false;
     }
     // Only the host-alias prefill form guarantees every wanted expert stays addressable after
@@ -4671,6 +4672,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     if (top_k <= 0 || tokens <= 0) {
         throw std::invalid_argument("expert stream needs a positive route grid");
     }
+    // A speculative target verify batch is a multi-column pass, not a one-token decode step, even
+    // when its rectangle has only 2..8 columns. Keeping the width<=8 rectangle on the token-decode
+    // form sends every expert outside the fixed host-leg core through the mapped host alias and
+    // prevents the seat-window upload form: measured target verify 54..168 ms at width2..8 against
+    // 35..39 ms at width9/10 for the same layers. Treat any verification rectangle wider than the
+    // anchor as the wide (prefill-like) form; ordinary one-token decode and non-verify prefill keep
+    // their existing width thresholds.
+    const bool verification_wide = ::verification_pass() && tokens > 1;
+    const bool wide_step = tokens > kSplitSetUpdateTokens || verification_wide;
     // task-70 candidate A (env NINFER_AHEAD_BARRIER): before a small step, drain host fill-ahead jobs
     // a big prefill chunk's last layer left behind (see fill_barrier_all). Cheap when none are
     // outstanding (one atomic load); default-off so the A/B is an env switch.
@@ -4678,13 +4688,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         const char* value = std::getenv("NINFER_AHEAD_BARRIER");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    if (ahead_barrier_env && host_ != nullptr && tokens <= kSplitSetUpdateTokens &&
+    if (ahead_barrier_env && host_ != nullptr && !wide_step &&
         host_->fill_ahead_outstanding() != 0) {
         host_->fill_barrier_all();
     }
     // P4.1b: the A/B counters split prefill from decode without touching either path's behavior. The
     // warm-up prefill chunk is the only ensure() with tokens above the update threshold.
-    decode_step_ = tokens <= kSplitSetUpdateTokens;
+    decode_step_ = tokens <= kSplitSetUpdateTokens && !verification_wide;
     // P4.6b: a profile seat plan is an exact partition, and it only pays (and only stays
     // addressable) on the decode shape it was ranked for. A prefill chunk routes ~8x the ids per
     // token, so it keeps the ordinary dynamic window cache: the tier's reserved pages are handed
@@ -4871,7 +4881,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // both off; the tier alias keeps the argument below (ledger 110) either way.
     const char* window_env = std::getenv("NINFER_EXPERT_LAYER_WINDOW");
     const bool window_on   = window_env == nullptr || window_env[0] == '\0' || window_env[0] != '0';
-    const bool seat_window = window_on && tokens > kSplitSetUpdateTokens && !tier_alias;
+    const bool seat_window = window_on && wide_step && !tier_alias;
     if (seat_window) {
         for (std::size_t index = 0; index < split_.size(); ++index) {
             capacity[index] = count_;
@@ -5068,7 +5078,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         const char* value = std::getenv("NINFER_SPLIT_HOT_SCORE");
         return value != nullptr && std::strcmp(value, "1") == 0;
     }();
-    if (score_split_routes && tokens <= kSplitSetUpdateTokens) {
+    if (score_split_routes && decode_step_) {
         for (std::size_t i = 0; i < values; ++i) {
             hot_score_[static_cast<std::size_t>(route_ids[i])] += 1.0F;
         }
@@ -5192,8 +5202,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         const char* value = std::getenv("NINFER_PREFILL_HOST_ALIAS");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    const bool prefill_alias =
-        prefill_alias_env && !decode_step_ && tokens > kSplitSetUpdateTokens;
+    const bool prefill_alias = prefill_alias_env && !decode_step_ && wide_step;
     const bool placement_mode = (decode_step_ || prefill_alias) && host_ != nullptr &&
                                 host_->arena_device_base() != nullptr &&
                                 std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
@@ -5298,7 +5307,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         const char* value = std::getenv("NINFER_PREFILL_CPU_HALF");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    const bool device_only_step = !prefill_cpu_half && tokens > kSplitSetUpdateTokens;
+    const bool device_only_step = !prefill_cpu_half && wide_step;
     // A decode step still has to install the routes it just saw; it just does not discard the rest.
     //
     // A Device-only prefill step installs too, when the pool is the only address there is. On the
@@ -5732,7 +5741,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     const bool prefill_fast_set = prefill_fast_set_env && seat_window && !devroute_pred && !frozen_ &&
                                   (!static_placement_ || fast_set_static_ok) &&
                                   prefill_cpu_mask_empty && prefill_ring_empty &&
-                                  tokens > kSplitSetUpdateTokens && distinct.size() <= count_;
+                                  wide_step && distinct.size() <= count_;
 
     std::array<std::vector<std::uint32_t>, 3> wanted;
     std::vector<std::uint32_t> ranked; // built once: the ranking is per expert, not per run
@@ -5805,7 +5814,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // router wants it again. The core is built once per layer and held for the whole run.
         // Prefill is deliberately not on this branch: the seat partition is decode-only (its tier is
         // switched to the plain window cache for a prefill chunk), so a chunk keeps its own set.
-        if (planned_tier && !frozen_ && tokens <= kSplitSetUpdateTokens &&
+        if (planned_tier && !frozen_ && decode_step_ &&
             ring_slots[index] == 0 && !devroute_pred) {
             auto& fixed = static_set_[index];
             if (fixed.empty()) {
@@ -5852,7 +5861,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             continue;
         }
         if (static_placement_ && !frozen_ && (!static_host_seats_ || planned_tier) &&
-            ring_slots[index] == 0 && !devroute_pred && tokens <= kSplitSetUpdateTokens) {
+            ring_slots[index] == 0 && !devroute_pred && decode_step_) {
             auto& fixed = static_set_[index];
             if (fixed.empty()) {
                 if (ranked.empty()) {
@@ -5970,8 +5979,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // ring cannot serve it - keeping the routes out of the set there hands almost all of them
         // to the host leg for nothing (measured: the set was built from cold experts alone and the
         // chunk died in layer 1 with std::bad_alloc, which is the host leg's own workspace bill).
-        const bool ring_takes_routes =
-            ring_slots[index] != 0 && tokens <= kSplitSetUpdateTokens;
+        const bool ring_takes_routes = ring_slots[index] != 0 && decode_step_;
         for (std::size_t i = 0; i < values && !ring_takes_routes && set.size() < hot_cap[index];
              ++i) {
             const auto expert = static_cast<std::uint32_t>(route_ids[i]);
@@ -6049,7 +6057,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // lands off the layer thread is a real overlap there and nowhere else today. `=0` is the rollback
     // to the serial shape of ledger 111 without a rebuild.
     static const char* fill_async_env = std::getenv("NINFER_HOST_FILL_ASYNC");
-    const bool async_fill = seat_window && host_ != nullptr && tokens > kSplitSetUpdateTokens &&
+    const bool async_fill = seat_window && host_ != nullptr && wide_step &&
                             !(fill_async_env != nullptr && std::strcmp(fill_async_env, "0") == 0);
     if (seat_window && host_ != nullptr) {
         // Ledger 112: the seats this step's three runs install are not evictable by each other. The
@@ -6067,7 +6075,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // once by the uploader, which is the only shape where SSD -> RAM -> VRAM can overlap the layer.
     // `NINFER_HOST_FILL_DECODE=1` restores the old always-on shape for an A/B on one binary.
     static const bool fill_decode = std::getenv("NINFER_HOST_FILL_DECODE") != nullptr;
-    const bool fill_this_step = tokens > kSplitSetUpdateTokens || fill_decode;
+    const bool fill_this_step = wide_step || fill_decode;
     // Audit 249 (Flash-Next 4K prefill, frozen final2 + [op] split): the wide prefill chunk's
     // host-tier fill is a net loss. Its reads (artifact -> RAM tier) run on the producer thread
     // while this step's upload_one loop asks arena_image() per key; both take the tier's mutex_,
@@ -6085,7 +6093,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     const bool skip_host_fill = std::getenv("NINFER_SKIP_HOST_FILL") != nullptr ||
-                                (prefill_skip_host_fill && tokens > kSplitSetUpdateTokens);
+                                (prefill_skip_host_fill && wide_step);
     if (host_ != nullptr && fill_this_step && !skip_host_fill) {
         static thread_local std::vector<std::uint8_t> in_wanted;
         // Ledger 113: the targets are the union of this step's routes and the set the pool installs.
@@ -6111,7 +6119,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             // the upload read the artifact. The union is taken only here: a decode step's `wanted`
             // is the held set, so filling it would turn the tier over on every token (measured:
             // decode 4.0 -> 1.6 tok/s) for bytes the pool already holds.
-            if (tokens > kSplitSetUpdateTokens) {
+            if (wide_step) {
                 candidates.insert(candidates.end(), wanted[index].begin(), wanted[index].end());
             }
             std::sort(candidates.begin(), candidates.end());
@@ -6160,7 +6168,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 // tok/s). What a decode step does upload is the members with no pool slot yet - the
                 // same predicate the upload byte count uses - so the tier takes exactly those.
                 const bool pool_seat =
-                    tokens > kSplitSetUpdateTokens && id < in_wanted.size() && in_wanted[id] != 0;
+                    wide_step && id < in_wanted.size() && in_wanted[id] != 0;
                 const bool uploading =
                     cache_ != nullptr &&
                     !cache_->offset(ExpertCacheKey{split_[index].bank, id}).has_value();
@@ -6240,7 +6248,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             }();
             static thread_local std::vector<std::int32_t> ahead_all;
             static thread_local std::vector<std::int32_t> ahead_prev;
-            const bool prefill_step = tokens > kSplitSetUpdateTokens;
+            const bool prefill_step = wide_step;
             if (ahead_all.size() != count_) {
                 ahead_all.resize(count_);
                 for (std::size_t i = 0; i < ahead_all.size(); ++i) {
@@ -6394,7 +6402,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // Decode only, for the reason the set loop above gives: 8 seats a bank cannot serve a prefill
     // chunk's routes, so the snapshot and the three launches there would buy nothing.
     if (host_ != nullptr && device_ids != nullptr && placement_mode &&
-        tokens <= kSplitSetUpdateTokens && std::getenv("NINFER_SKIP_RING") == nullptr) {
+        decode_step_ && std::getenv("NINFER_SKIP_RING") == nullptr) {
         for (std::size_t index = 0; index < split_.size(); ++index) {
             if (ring_slots[index] == 0) { continue; }
             auto& run        = split_[index];
@@ -6492,7 +6500,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // bank against 109-218 seats. Settle every window back onto its home run once, at the top of
     // the first decode step, and tell the cache to keep it there while the step runs.
     if (cache_ != nullptr) {
-        const bool decode_step = install && tokens <= kSplitSetUpdateTokens;
+        const bool decode_step = install && decode_step_;
         cache_->set_decode_residency(decode_step);
         if (decode_step) { (void)cache_->settle_home_windows(); }
     }
@@ -7067,7 +7075,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             prep_total = wait_total = rebase_total = front_total = 0.0;
         }
     }
-    if (tokens <= kSplitSetUpdateTokens) {
+    if (decode_step_) {
         prev_routes_.assign(route_ids, route_ids + values);
         std::sort(prev_routes_.begin(), prev_routes_.end());
         prev_routes_.erase(std::unique(prev_routes_.begin(), prev_routes_.end()), prev_routes_.end());
