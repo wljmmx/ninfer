@@ -1,10 +1,13 @@
 # DSV41 production service: architecture, inventory, and phase-0 implementation
 
 Date: 2026-12-24 (Asia/Hong_Kong). Task: `task-105`, owner `dsv41-service`.
-Status: **phase 0 complete: CPU-side service, process supervisor, OpenAI HTTP
-surface and CPU tests; no GPU run of the wrapper yet, no production-readiness
-claim.**  No file under `engines/strata-dsv41/` was changed.  No `ninfer` /
-`ninfer-serve` default, artifact or route was touched.
+Status: **phase 0 complete (CPU-side service, process supervisor, OpenAI HTTP
+surface and CPU tests); phase-1 GPU smoke/load gates passed 2026-12-24 on
+IQ1_S/IQ2_XXS and DSpark/vision flag loads — see
+[dsv41-phase1-service-validation.md](dsv41-phase1-service-validation.md).**
+No production-readiness claim: long-context, quality/parity, joint components
+and release hardening remain.  No file under `engines/strata-dsv41/` was
+changed.  No `ninfer` / `ninfer-serve` default, artifact or route was touched.
 
 ## Result first
 
@@ -38,8 +41,9 @@ A separate standalone service now exists at
   real-asset class cannot import optional packages.  `--check` preflight succeeds against both
   real IQ1_S and IQ2_XXS shard 1 (vocab 129,280; EOS 1; pre `joyai-llm`;
   template 17,284 chars, sha256 `903df607…1a5f6f`).
-- **Next**: a GPU token for the phase-1 matrix below.  None was used or
-  requested in phase 0.
+- **Phase 1 (done)**: real service HTTP smoke/load gates passed; see
+  [dsv41-phase1-service-validation.md](dsv41-phase1-service-validation.md).
+  Remaining phase-2 work is listed below and in that document.
 
 ## 1. Inventory
 
@@ -322,7 +326,7 @@ Use the existing `bench_mutex` + guard pattern and release the GPU token after
 each block; no default/final5/R changes.  Every gate must record command line,
 build hash, model set, seed, exact outputs and exit code.
 
-### Phase 1 — minimal production proof (next token)
+### Phase 1 — minimal production proof (executed 2026-12-24; evidence in [dsv41-phase1-service-validation.md](dsv41-phase1-service-validation.md))
 
 P1.0 **Load/health over HTTP**: start the wrapper with IQ1_S, no DSpark/vision,
 `--max-context 32768`, `--parallel 1`; wait `/health` 200; GET `/v1/models`;

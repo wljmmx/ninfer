@@ -17,11 +17,15 @@ documented stdin/stdout boundary and puts the production wrapper **outside**
   `/v1/completions`, `/v1/chat/completions` with JSON and SSE streaming,
   tool calling (DSML), thinking/reasoning split, stop strings.
 
-**Status: phase 0 (CPU-side implementation + fake-engine tests only).**  No GPU
-run has been made with this wrapper yet.  Do not call it production-ready until
-the GPU gates in [docs/maintainer/dsv41-production-service-plan.md](../../docs/maintainer/dsv41-production-service-plan.md)
-pass.  The service is separate from `ninfer-serve`; it does not change any
-NInfer default, artifact, or Qwen route.
+**Status: phase 0 complete + phase-1 GPU smoke/load gates passed (2026-12-24)
+for IQ1_S and IQ2_XXS, including OpenAI chat/stream/tools, completions,
+parallel 2/4, disconnect, crash/restart, graceful shutdown, and DSpark/vision
+flag loads.**  This is not full production readiness: long context, quality /
+parity, Anthropic `/v1/messages`, vision HTTP images and release hardening
+remain.  See [phase-1 evidence](../../docs/maintainer/dsv41-phase1-service-validation.md)
+and [the plan](../../docs/maintainer/dsv41-production-service-plan.md).  The
+service is separate from `ninfer-serve`; it does not change any NInfer default,
+artifact, or Qwen route.
 
 ## Install / preflight
 
