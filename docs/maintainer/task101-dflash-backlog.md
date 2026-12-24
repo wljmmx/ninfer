@@ -1,9 +1,11 @@
 # task-101 — DFlash/DFlash2 Strata backlog after task-73
 
 Status: **block-graph win kept env-gated; subphase profiling done; split
-attention rejected**. Default/R unchanged. Source edits are in
-`src/ops/dflash2/pack_drafter.cu` and the env-gated timing probe in
-`src/models/common/text_arch/execution/draft.cpp`.
+attention and bit-plane heads rejected; Q5 top-k tile tuning gives a second
+exact win**. Default/R unchanged. Source edits are in
+`src/ops/dflash2/pack_drafter.cu`, the env-gated timing/dump probe in
+`src/models/common/text_arch/execution/draft.cpp`, and the env-gated Q5 tile in
+`src/ops/linear_topk/linear_topk.cpp`.
 
 ## GPU result (2026-12-24) — pack-block graph PASSES, env-gated only
 
@@ -179,3 +181,32 @@ head, context or MTP code is touched.
 No new numbers are claimed yet: the only current measurement is P2k's 1.8 ms
 draft total, not a block sub-time. The CPU patch is not compiled; static review
 and `git apply --check` are the only checks so far.
+
+## Direct Q5 linear-topk tile tuning — exact win (2026-12-24)
+
+After the bit-plane no-go, the next low-risk exact candidate was the existing
+`q5_m64_linear_topk_kernel` itself. For 12 columns `linear_topk` plans
+`(rows=64, tile=16, block_k=128)`. An env-gated tile selector
+(`NINFER_LINEAR_TOPK_Q5_TILE`, default off, values 8..128 step 8) compiled
+unchanged Q5 arithmetic; the only change is the MMA column tile/warp split.
+
+k12 C1, same binary, graph-block on, window-off (two runs each):
+
+| arm | hash | accepted | decode | wall | head median | head mean | draft median |
+|---|---|---|---:|---:|---:|---:|---:|
+| control tile16 | `aeaae1a5e66a10e6` | 168/1002 | 87.0 / 90.0 | 4.417 / 4.329 s | 0.586 ms | 0.645 / 0.713 ms | 1.494 / 1.498 ms |
+| tile24 | `aeaae1a5e66a10e6` | 168/1002 | 91.0 / 91.1 | 4.361 / 4.297 s | **0.471 ms** | 0.544 / 0.554 ms | 1.377 / 1.381 ms |
+
+Head median: **0.586 → 0.4715 ms (−19.5%)**. Draft median:
+**1.496 → 1.379 ms (−0.117 ms, −7.8%)**. Mean decode 88.5 → 91.05 tok/s
+(+2.9%), mean wall 4.373 → 4.329 s. Hash and acceptance are identical.
+
+Tile32 was not better overall: head median 0.482 ms (mean 0.528) but its single
+run was 4.641 s / 81.7 tok/s, likely awkward occupancy; do not pick it from the
+head-only number. Tile24 also improved k6 C1: head median 0.594 → 0.458 ms,
+draft 1.267 → 1.129 ms, same hash `f039c95befba5a50` / acceptance 157/584,
+decode 36.9 → 37.5. So tile24 is not a k6 regression.
+
+The override remains env-gated (default tile plan unchanged); default/R not
+changed. This is a promising exact default candidate for the Q5 head, pending
+broader width/gate coverage. Evidence under `.temp/task101/q5tile*`.

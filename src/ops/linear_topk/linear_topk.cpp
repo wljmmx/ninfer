@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -76,6 +77,14 @@ Plan plan_for(HeadProfile profile, int columns) {
     if (profile == HeadProfile::Q5Full) {
         // One 64-row producer per step, MMA column tiles on 8-column granularity, 128-wide K
         // stages; the column count is the proposal width, so small tiles are the decode case.
+        static const int tile_override = [] {
+            const char* text = std::getenv("NINFER_LINEAR_TOPK_Q5_TILE");
+            if (text == nullptr || *text == '\0') { return 0; }
+            const long value = std::strtol(text, nullptr, 10);
+            if (value < 8 || value > 128 || (value % 8) != 0) { return 0; }
+            return static_cast<int>(value);
+        }();
+        if (tile_override != 0) { return {64, tile_override}; }
         if (columns <= 8) return {64, 8};
         if (columns <= 16) return {64, 16};
         if (columns <= 24) return {64, 24};
