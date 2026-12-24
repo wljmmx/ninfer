@@ -155,6 +155,19 @@ The prefill path must use the same QSA prepare/index/sparse sequence for all pro
 Switching only decode would silently drop the prompt from the sparse selection. The MTP
 prefill `kv_bulk` and final-chunk cached attention are therefore both in scope.
 
+Remaining planning hazards found while wiring metadata:
+
+- `workspace_plan.mtp_round` / MTP prefill currently price dense causal attention only. The
+  QSA indexer/sparse-GQA workspace (and the qsa_prepare/roots scratch) must be added to those
+  workspace plans before any QSA attention call can run safely at 262k.
+- The QSA envelope needs a real `active_qsa_visible_tokens_` for prefill chunks; using the
+  model capacity in every chunk can make the indexer score all 262k columns. The pass should
+  set it from the chunk's last live position (host-known at the prefill call), while decode
+  can keep the capacity envelope as the text QSA path does.
+- `qsa_tail_extract` must run after the sparse GQA (and with the accepted prefix for verify),
+  before the next pass reads the raw tail. The first prepare canary without tail_extract is
+  useful only for checking projection/selection, not for chained correctness.
+
 ## Validation gates
 
 1. **State-only canary (current gate):** `NINFER_MTP_QSA=1` allocates index/tail state; C1/C4
