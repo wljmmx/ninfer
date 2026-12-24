@@ -252,6 +252,15 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     decoder      = std::make_unique<text_arch::DecoderState>(backing, plan.persistent.decoder);
     state_images = std::make_unique<StateImageDevicePool>(backing, plan.persistent.state_images);
     configure_kv_l2_residency(device_in, *decoder);
+    if (decoder->mtp_cache() != nullptr && decoder->mtp_cache()->has_qsa()) {
+        const std::uint32_t slots = decoder->mtp_cache()->qsa_state_slots();
+        mtp_qsa_lanes.reserve(slots);
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            mtp_qsa_lanes.emplace_back();
+        }
+        std::fprintf(stderr, "[mtp-qsa] allocated %u per-lane visibility cursor(s)\n", slots);
+        std::fflush(stderr);
+    }
     // Qwen4Exp's n-gram stage: one owner for the Program's lifetime, so a sequence's nine-column
     // history and hash tail are continuous across rounds instead of restarting with each pass.
     ple = std::make_unique<detail::PleProgramState>(

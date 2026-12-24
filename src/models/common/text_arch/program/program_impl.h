@@ -24,6 +24,7 @@
 #include "models/common/text_arch/execution/text.h"
 #include "models/common/text_arch/execution/vision.h"
 #include "models/common/text_arch/program/vision_prefill.h"
+#include "models/common/text_arch/state/qsa_own_kv_state.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -621,6 +622,10 @@ public:
     DeviceArena workspace_storage;
     WorkspaceArena work;
     std::unique_ptr<text_arch::DecoderState> decoder;
+    // task-100: one own-QSA lane visibility state per MTP QSA state slot, allocated when the
+    // experimental NINFER_MTP_QSA cache is present. Device tail bytes stay in the MTP cache;
+    // these cursors are the accepted-prefix/rollback layer that future attention wiring uses.
+    std::vector<text_arch::QsaOwnKvLaneState> mtp_qsa_lanes;
     std::unique_ptr<HostContextArena> host_context_arena;
     std::unique_ptr<HostKVArena> host_kv_arena;
     std::unique_ptr<LogicalKVPageStore> text_kv_pages;

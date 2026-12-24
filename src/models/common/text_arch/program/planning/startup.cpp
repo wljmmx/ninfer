@@ -279,6 +279,28 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 .state_slots           = state_image_slots + loop_qsa_extra_slots,
             };
         }
+        // Experimental P1 arm: allocate a separate own-QSA cache for the MTP draft layer.
+        // Default OFF; no attention wiring yet. The slot space is the MTP cache's logical lane
+        // rows (not the text state-image slots), so a future per-lane tail pointer uses lane id.
+        const bool mtp_qsa = [] {
+            const char* value = std::getenv("NINFER_MTP_QSA");
+            if (value == nullptr || *value == '\0') return false;
+            return std::strtol(value, nullptr, 10) != 0;
+        }();
+        if (mtp_qsa && decoder_spec.enable_mtp && geometry.layers != 0) {
+            decoder_spec.mtp_qsa = text_arch::QsaCacheSpec{
+                .indexed_layers        = 1,
+                .index_head_dim        = geometry.index_head_dim,
+                .index_blocks_per_page = qsa::qsa_index_blocks_per_page(geometry),
+                .tail_columns          = geometry.tail_columns,
+                .state_slots           = loop_kv_rows,
+            };
+            std::fprintf(stderr,
+                         "[mtp-qsa] experimental own-QSA state: one indexed layer, %u index pages, "
+                         "%d lane tail slot(s) (device paginated)\n",
+                         loop_kv_mtp_pages, loop_kv_rows);
+            std::fflush(stderr);
+        }
     }
     out.decoder = text_arch::plan_decoder_state(builder, decoder_spec);
     text_arch::StateImageSpec state_image_spec{

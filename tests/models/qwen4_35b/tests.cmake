@@ -9,3 +9,9 @@ ninfer_add_test(ninfer_qwen4_35b_family_test
 ninfer_add_test(ninfer_qwen4_35b_mtp_qsa_state_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_qsa_state.cpp"
   LIBRARIES ninfer_engine ninfer_core)
+
+# task-100 P1: allocate the separate MTP QSA cache on GPU and round-trip its per-lane raw tail
+# snapshot bytes. Requires a CUDA device (returns 77 without one).
+ninfer_add_test(ninfer_qwen4_35b_mtp_qsa_gpu_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_qsa_gpu.cpp"
+  LIBRARIES ninfer_engine ninfer_core)

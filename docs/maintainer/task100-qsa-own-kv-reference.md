@@ -155,3 +155,34 @@ Still **not** GPU-gate-ready: `startup.cpp` does not yet fill `mtp_qsa` behind a
 the device tail snapshot/restore and MTP attention wiring are not implemented, and no GPU
 allocation/integration test has run. The next work is the startup gate + per-lane state
 instance owned by the MTP draft path, then the QSA prepare/indexer/sparse-GQA wiring.
+
+## Startup gate, per-lane cursors and GPU tail-copy test (task-100 next GPU slot)
+
+- `startup.cpp` now has an explicit **default-OFF** gate: `NINFER_MTP_QSA=1` (nonzero) with
+  MTP enabled and QSA geometry allocates `DecoderStateSpec::mtp_qsa` for the single draft
+  layer. Geometry is taken from `qsa_geometry(config)`, the index plane uses
+  `loop_kv_mtp_pages`, and `state_slots = loop_kv_rows` (one per MTP lane/table row). The
+  startup log is `[mtp-qsa] experimental own-QSA state: one indexed layer, N index pages,
+  S lane tail slot(s) (device paginated)`.
+- `ProgramImpl` owns `std::vector<QsaOwnKvLaneState> mtp_qsa_lanes`, constructed with one
+  cursor per MTP QSA state slot when that experimental cache is present (log:
+  `[mtp-qsa] allocated S per-lane visibility cursor(s)`). Cursors are not yet advanced by
+  `decode_mtp_batch`; that wiring is the next step.
+- New GPU test `tests/models/qwen4_35b/test_mtp_qsa_gpu.cpp`
+  (`ninfer_qwen4_35b_mtp_qsa_gpu_test`) allocates the MTP `PagedKVCache` from the
+  `mtp_qsa` plan, then round-trips the per-lane raw-tail bytes (`qsa_tail_slot_bytes`,
+  `copy_qsa_tail_slot_from/to`): both slots, independent slots, a saved-slot overwrite then
+  restore, and out-of-range slot rejection. Result: **MTP QSA GPU: PASS** (requires CUDA;
+  returns 77 without a device).
+- GPU startup smoke under the tuned q4native mode-2 eager recipe with `NINFER_MTP_QSA=1`:
+  C1 **6.42 s**, free_after 1982.3 MiB, exact `f3b6713c`, 256 tok, 158/290, governor 0;
+  C4 **19.63 s**, free_after 1313.4 MiB, all four golden hashes and 256/256/165/147 tokens,
+  same acceptance multiset, governor 0. Logs show 4 lane tail slots, 4 per-lane visibility
+  cursors and the final 18729-page index allocation. Relative to the previous tuned C4
+  measurement (free_after 1388.6 MiB) the extra allocation costs about 75 MiB. Output is
+  unchanged because **attention does not read this state yet**.
+
+Still not done: driving the per-lane cursors and device tail snapshot at MTP proposal/accept,
+preparing MTP index q/k into the new cache, using `qsa_indexer` / `qsa_sparse_gqa` in the
+draft forward, and dense-integration exactness/24-id/PPL/speed gates. The gate is
+allocation-only and must stay default OFF until that wiring passes.
