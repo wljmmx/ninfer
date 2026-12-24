@@ -1,7 +1,8 @@
 # DeepSeek-V4.1-Flash-1214: DSV41 reassessment and official-engine integration plan
 
-Date: 2026-12-23 (Asia/Hong_Kong). Tasks: `task-78` reassessment and `task-79` implementation.
-Status: **reassessment complete; the official engine is vendored; no configure, build, or GPU run yet.**
+Date: 2026-12-23 (Asia/Hong_Kong); build evidence added 2026-12-24. Tasks: `task-78` reassessment
+and `task-79` implementation.
+Status: **official engine vendored and built natively; IQ1_S direct-GGUF first-token smoke passed.**
 
 ## Result and decision
 
@@ -92,9 +93,10 @@ those totals exceed 64 GiB RAM + 24 GiB VRAM. Therefore this is a **functional/S
 baseline**, not a claim of memory residency or competitive speed. First-token timing will depend
 on NVMe and expert placement. Do not quote Strata numbers as NInfer performance.
 
-At the time of inspection the IQ1_S download was not complete (shard 4 was still a `.part`); the
-converter watcher was stopped and downloads continue. The first run waits for complete, verified
-official files, or uses the alternate complete IQ2_XXS set.
+At the time of the first inspection on 2026-12-23 the IQ1_S download was not complete. Both IQ1_S
+and IQ2_XXS were subsequently completed as 9/9 files and SHA-verified; the only local conversion
+watcher was stopped and no forked conversion was made. The run in section 5 uses the complete
+official IQ1_S set directly.
 
 ### 1.4 Why the fork Q1_0 route is not merely "wiring"
 
@@ -251,13 +253,15 @@ That executable boundary is the right seam:
 
 ## 3. Remaining risks and gates
 
-- **No build evidence yet.** CMake/Visual Studio/CUDA combinations, Windows linking, and actual
-  executable behavior remain unverified. The first gate is a clean configure/build of the untouched
-  upstream target and its host tests. A local toolchain error must be separated from engine bugs.
+- **Build evidence is narrow.** A direct standalone build and one IQ1_S token smoke passed on
+  2026-12-24 (section 5). The root-CMake convenience target, upstream host/GPU tests, IQ2_XXS,
+  DSpark, vision, quality evaluation, and the HTTP bridge were not run.
 - **Capacity.** IQ1_S full set is 208.11 GiB; the 24/64 host needs SSD expert streaming (26 GiB
   beyond the planner's VRAM+RAM placements) and a 103 GiB Engram read path. "It runs" is not "it
   fits" and is not a throughput result.
-- **Artifact completion.** The download is in progress; do not launch against partial files.
+- **Artifact completion and repeatability.** Both official sets are now complete, but a first-token
+  smoke is not a quality or throughput qualification. Do not use deleted partial files or a
+  forked conversion.
 - **Licensing/provenance.** MIT code imported into an Apache-2.0 repository; preserve all notices.
   The restored Project Maya notice and the ggml-cpu-derived quant notice are required
   release inputs. Have packaging treat this subtree as its own license unit.
@@ -272,10 +276,58 @@ That executable boundary is the right seam:
 
 ## 4. Next steps
 
-1. Finish the vendor manifest/commit review and preserve the exact upstream baseline.
-2. When the build token is available, run a native Windows configure/build on the isolated source
-   tree with CUDA architecture 89; collect the first compile/link failures before changing code.
-3. Run the upstream host tests that the target provides (`ds4_q10_test`, `ds4_mv_arch_test`) and
-   only then the first IQ1_S/IQ2_XXS token baseline on the 4090.
+1. The vendor manifest is committed at `d4ae9fd0c`; preserve that upstream baseline.
+2. The direct native Windows build succeeded (section 5). No imported source was changed to make
+   it build.
+3. Before claiming stronger coverage, build upstream tests (`-DSTRATA_BUILD_TESTS=ON`) and run the
+   supported host tests, then repeat with IQ2_XXS and with DSpark/vision explicitly enabled.
 4. Design the tokenizer/process bridge as a separate follow-up; do not start fork Q1_0 edits or
    convert weights to `.ninfer`.
+
+## 5. Build and first-token evidence (2026-12-24)
+
+Task-79 received the build/GPU token on 2026-12-24. The native Windows build was performed in a
+Visual Studio developer environment, without WSL and without changing the vendored source:
+
+- Visual Studio BuildTools 18.13.1, MSVC `cl` 19.52.37032 x64, CMake 4.4.4, Ninja 1.13.2, CUDA
+  toolkit/compiler 13.5.37.
+- Configure command: the direct command in section 2.2 (CUDA on, HIP off, tests off,
+  `STRATA_BUILD_ID=715c2c3b1`, CUDA architecture 89). Configure completed in 8.1 s.
+- `cmake --build build-strata-dsv41 --target strata-dsv41 --parallel 8` completed 41/41 actions
+  and linked `build-strata-dsv41/strata-dsv41.exe`, 29,425,152 bytes, SHA-256
+  `5CE38777924A3C6E14122E0FE62B4EFCAA6B8D52DD9BC3EBE45F34DAB187BA22`.
+- `strata-dsv41.exe --version` returned `strata-dsv41 0.1.90 build 715c2c3b1`.
+- Compiler output carried CUDA-header code-page C4819 warnings and one unused-function warning in
+  `ds4_kernels.cu`; there were no compile or link errors. No patches were needed.
+
+The first-token run used the complete, SHA-verified IQ1_S direct-GGUF set (five shards plus the
+Engram table), with DSpark and vision deliberately disabled for this core smoke:
+
+```text
+build-strata-dsv41\strata-dsv41.exe
+  --model R:\model\deepseek-v41-flash-1214\IQ1_S\DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf
+  --engram R:\model\deepseek-v41-flash-1214\IQ1_S\DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf
+  --max-context 32768 --dspark off --vision off --verbose --ids 19923 --n 16
+```
+
+The prompt ID `19923` is the decoded `Hello` token, generated from the official tokenizer in IQ1_S
+shard 1. The process exited 0. Observed results:
+
+- `ds4: direct GGUF loaded 47284 tensors from 6 file(s) (engram=IQ4_NL, dspark=no, vision=no)`.
+- Weights loaded in 13.0 s (dense portion 4.0 s). Prompt processing: 1 token in 367 ms. Decode:
+  16 tokens in 2044 ms, printed as **7.34 tok/s**.
+- Generated IDs: `539,200,19923,201,200,19923,201,200,19923,201,200,19923,201,200,19923,201`.
+  Decoded with the official tokenizer this is repeated `Hello` with whitespace; this is a raw
+  continuation smoke, not a chat or quality result.
+- Placement in this run: dense weights 5.86 GB, experts 15.50 GB (2,395 of 15,360) in VRAM,
+  0.03 GB caches, 247 MiB VRAM free; 12,965 routed experts (82.8 GB) stayed in the CPU lane in
+  the model files. The automatic RAM store held 33.2 GB (3,228 slots) and reported 76.0% CPU-lane
+  expert-hit coverage in this short run, reading 253.2 MB per token. Engram read 48 rows for the
+  prompt and 12.8 rows/token across decode, using a 256 MB row cache.
+- This confirms the planner's constraint: it ran by reading experts from storage, not by holding
+  the model in 64 GiB RAM + 24 GiB VRAM. DSpark and vision were off, so this is not their test
+  and not the default full-feature mode.
+
+Local logs: `H:\repo-current\.temp\task79\configure.log`, `build.log`, `first_token.log`.
+The optional root-CMake target remains a convenience wrapper around this same standalone project;
+the evidence here is from the documented direct configure/build, not from that wrapper.
