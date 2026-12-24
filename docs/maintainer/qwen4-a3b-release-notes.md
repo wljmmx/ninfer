@@ -1,5 +1,132 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 in-place update (task119): task116 wide-verify fix, task121 short console copy, abliterated UD-Q4_K_M + DFlash2 k4 live
+
+Runtime source HEAD: **`3abdb657fef672c0c30c91b6ab9ff693282681b0`** (task121 `console.html` only on top of
+task116 `3e98e1641…`); final7 exes were rebuilt from task116 source at 2026-12-24 23:39:29–45 +08
+(and are the binaries for all gates below). Final7 directory was updated **in place** under user
+authorization; previous final7 manifest SHA-256 `67a18f6c…5637` (backup in repo `.temp/release_final/
+final7_pre119_backup`). Final5/final6 were already absent from R: at task119 start and were not
+touched. Runtime exes:
+
+| program | bytes | mtime +08 | SHA-256 |
+|---|---:|---|---|
+| `ninfer.exe` | 467,438,592 | 23:39:29 | `cb342dcdc5f0415a3644b1c74175cb52e9fb647852a5afb218164492d26cee8a` |
+| `ninfer-serve.exe` | 469,215,232 | 23:39:36 | `a23c178173f66f4307b5db624d9e165e38762ca15366139ef5069288cba5d6de` |
+| `ninfer-perplexity.exe` | 465,540,608 | 23:39:41 | `fb5f8bc07247eaf49b603f25871c2daf323aabb59208513ef86a69a6c5212fbb` |
+| `ninfer_bench.exe` | 466,796,032 | 23:39:45 | `0cad5f656c5cd4cb09a51b3b9c733c9033e6a0da01fd3db089372af485f1aa5d` |
+
+### Changes in this in-place update
+
+- **task116 DFlash2 wide-verify fix (`3e98e1641`).** Target verify rectangles of width 2..8
+  (DFlash2 k1..k7) were misclassified as token-decode steps and read through the slow fixed
+  host-alias path; `ExpertStream::ensure_split` now treats multi-column verify rectangles as
+  wide steps (same seat-window/route-union path as width9/10; no padding, no k8/k9 change,
+  ordinary decode/prefill unchanged). Repair makes k1..k7 usable; k4 chosen for the live
+  launch (below). Every old/new pair in the task116 report had identical hash and accepted/total
+  (k1..k9, MTP k1/k3); k7 long-context decode 31.1→88.9 tok/s, verify 113.1→28.8 ms;
+  k4 C1 curve 80k/112k/160k = 95.9/109.1/91.0 tok/s (accepted/round 3.71/3.94/3.32).
+  Full report: [task116-dflash2-wide-verify.md](task116-dflash2-wide-verify.md).
+- **task118 — no Strata DSV41 vendor bump.** v0.2.41 is tag `b931c3063`; under
+  `engine/src/dsv41` only SYCL files changed (5 files), no CUDA/CMake change for Windows CUDA;
+  the 5 changed shared headers are not included by the vendored CUDA sources. v0.2.40 /
+  `715c2c3b1` remains; DSV41 artifacts/wheel/engine in final7 unchanged (FA5B…3C1470 / 5CE387…BA22).
+- **task120 — DFlash2 draft k = 4** for the abliterated q4native 262k/C4 vision-on launch.
+  Long-context weighted 80/112/160k C1 curves: k4 mean98.7 vs k3 97.3, k6 94.3, k9 86.1;
+  accepted/round k4 3.71/3.94/3.32. Within-noise; k3 is the fallback if post-conversion long
+  C4/vision validation shows k4 underperforming. Single-rep base-q4native text C1 curves; new
+  abliterated weights/vision/C4 may shift the sweet spot. Requires task116 fix (without it k4
+  width5 takes the 115.2ms verify slow path; fixed 31.5ms).
+- **task121 — console copy shortened (`3abdb657f`, only `tools/console/console.html`).**
+  Chinese UI wording/verbose explanation shortened (~41% note chars), long notes collapsed in
+  `<details>`; no behavior/API/ID/class/defaults change. Console SHA-256
+  `c0e59bfb9b6e7ff9b38f68f44a4b951497c17b17dd0d7242d3c0c1ddf45d49b4`; packaged in final7.
+- **task117 — abliterated UD-Q4_K_M → NInfer conversion (`6d8d0f6bd`; report linked).**
+  Source SC117 `Qwen4-35B-A3B-abliterated-UD-GGUF`: shard1 `93808e18…37f4a` (23,664,328,800 B),
+  shard2 `419b9385…b4b4` (11,520,258,240 B), mmproj `db3c…a70e` (902,822,144 B) — all verified.
+  An earlier Xunlei shard1 had the right size but WRONG SHA `47fe0022…b981`; rejected, never used.
+  Valid shard1 came through hf-cdn.sufy.com/Abel715 exact-oid mirror. Artifact dir
+  `R:\model\qwen4_35b_a3b_abliterated_q4native\` contains only:
+  `qwen4_35b_a3b_abliterated_q4native.ninfer` **21,029,692,928 B**
+  SHA-256 `958428b954b5cfab79eb3a9164caf35c74550c3b072b80cdd3a5b555ab62ae69`, and `.part-0001`
+  **14,557,588,504 B** SHA-256 `0597e0bf7ed5ba962f4954ef03554e9991bbef75914cc083779157343184effc`.
+  The dir has 1231 objects/1568 bindings/1038 uses (33.14 GiB), components `text`, `mtp`,
+  `dflash2`, `vision` + text proposal head. Text weights = new abliterated UD-Q4_K_M (80
+  q4_g64_fp16 gate/up + 40 q5_g64_fp16 down native experts); `text.token_embd` is the **old
+  q4native IQ4_NL table** because the new Q5_K token table crashed current engine; MTP = new
+  block40 weights with QKV q8_g32 and its Q5_K matrices widened to Q8_0 (raw Q5_K MTP crashed);
+  DFlash2 = **old base-model pack** 405,419,008 B SHA `0396fbc9…1d29` + old p48 config;
+  vision = new mmproj expanded to same 333-object component. Converter `--verify`: 149 sampled
+  plain + 124 folded norm objects 0 mismatched; 1087 transformed/authored objects not
+  sample-verified. Full report: [qwen4-35b-abliterated-ud-q4km-ninfer-2026-12-25.md](
+  qwen4-35b-abliterated-ud-q4km-ninfer-2026-12-25.md). Old q4native artifact untouched.
+- **task119 — abliterated q4native tuned-preset recognition (`ea7f85bfc`).** The console's opt-in
+  262k/C4 tuned gate only matched the old exact `qwen4_35b_a3b_q4native` filename; the new
+  `qwen4_35b_a3b_abliterated_q4native.ninfer` initially launched untuned. Fixed to accept all
+  `*_q4native.ninfer` artifacts (same Qwen4-35B geometry/recipe), added an abliterated regression
+  test; test_console_env OK. Relaunch log then showed `q4native 262k/C4 tuned preset applied
+  (q4native-262k-c4, 43 env var(s))`, `NINFER_EXPERT_CACHE_MB=14900`, pack capture, and engine
+  ready `weights 2.36 GiB`.
+
+### Final7 task119 gates (task116-fixed exes)
+
+- **24-id / PPL exact again** (q4native/precision/e2; guard min_free11535.5 MiB, killed=false,
+  97.7 s): q4native `1441 0.161607 1.175399`; precision `1441 0.163670 1.177825`; e2
+  `1441 0.161579 1.175366`.
+- **Vision+MTP PASS** for untuned 8192/C1 fp8, 4096/C1 fp8, 8192 nolease, tuned 262144/C4 rk4v4:
+  all five requests pass (image1 white cache0 → text OK → same image cache96 → red cache0 → text
+  after OK); tuned image2 content `' white'` (still expected white), all others white/OK/ red as
+  before. No guard kills.
+- **DFlash2 exact after task116:** k4 C1 default hash `96475b5d9c09b7ef`, accepted 142/451
+  (= task116 expected), pack capture rows8, `PACK_GRAPH=0` same hash/acceptance no capture
+  (decode 98.9 vs 87.3 single-run; not a speed claim). k12 C1 golden unchanged
+  `8fa33f12e1098a5e`, accepted 159/1127, rows16.
+- **Units/console:** controller_recipe, arena lease, snapshot, ring-lease, MTP policy, kv
+  checkpoint all rc0; console loop/state/env OK; sidecar8 OK; inline syntax3; DSV41 80 tests OK.
+
+### Packaged/live verification
+
+- **In-place package updated:** final7 has **75 files**, **74 SHA256SUMS entries** (all verify),
+  no unlisted files; docs 16 (added task116 + task117 reports), updated console.html and
+  lmcache_console.py (tuned gate fix) included. Manifest SHA-256 `e8b2adb88b5ef724a05ae1098058fc7d3dfa32c92d64260c11d30c8d0fc9224c`; SHA256SUMS verifies all 74 entries.
+- **Packaged sidecar smoke PASS after update:** auto-detected release app/exe/model; safe
+  defaults (32768/parallel1/guard on); start port18441→health200 (service78276, engine43472);
+  `/api/launch` exclusion payload; stop `stopped:true` 1.14s; outer guard killed=false,
+  min_free36502.6, elapsed18.1s; process gone. (`.temp/release_final/final7u_sidecar_smoke/`).
+- **Live launch (left running):** final7 console on **0.0.0.0:8099**, engine on
+  **0.0.0.0:11438** (console PID **18940**, engine PID **77220**, launched 02:44:50; engine ready
+  02:45:02). Command: final7 `ninfer-serve.exe` + abliterated model, `--max-context 262144
+  --max-concurrency 4 --prefill-chunk 4096 --kv-dtype rk4v4 --vision --spec dflash2
+  --draft-tokens 4 --controller-mode auto --kv-capacity auto --kv-residency-slack-mib auto
+  --kv-evict auto --preserve-thinking --default-max-tokens 32768`; tuned preset applied (43 env),
+  no `--no-cuda-graph`. Engine info: max_context262144, max_concurrency4,
+  resident_tokens262144. Log: `[pack-graph] captured seq=0 rows=8`, vision host-resident 333
+  objects/267.7 MiB; no WDDM governor entry/errors; `/health` status ok; launch status running
+  true/alive true.
+- **Live chat/vision/k4 validation:** text `OK` (finish stop, draft_n4 accepted2); vision
+  sequence: image1 `white` cache0 → text OK → same image `white` cache96 → red `red` cache0 →
+  text OK (cached21). Long vision-on requests through live k4: **76,104 prompt tokens → `white`**,
+  wall11.761 s, prefill6679.7 tok/s, DFlash2 2/4; **90,104 prompt tokens → `White`**, wall13.406 s,
+  prefill6905.8 tok/s, DFlash2 2/4. This tests k4 in the 80–112k band with vision/C4; keep k4
+  (k3 is within-noise fallback from task120 if later evidence shows otherwise). No stop was
+  issued; console+engine remain running for user.
+
+### Limits / non-claims
+
+- k4 chosen from single-rep task116 C1 base-q4native text curves; new abliterated weights/vision/
+  C4 can shift sweet spot. Long vision-on live samples above are single samples (76k/90k), not a
+  benchmark; k4 works, no k3 head-to-head was run. DFlash2 pack graph default/exact is task112/116
+  inherited; k4 width5 needs task116 fix (present). MTP Q5_K matrices were up-widened to Q8_0
+  (not bit-exact original quant), token embed is old IQ4_NL, DFlash2 pack is old base-model
+  drafter (task117 non-claims). No new canonical benchmark.
+- task118 no vendor bump: v0.2.40/715c2c3b1 retained; v0.2.41 changes only SYCL files under
+  engine/src/dsv41 and no Windows CUDA/CMake change; DSV41 wheel/engine artifacts unchanged.
+- final6/final5 were absent from R: at task119 start; not recreated/touched. The earlier Xunlei
+  wrong-SHA shard1 file remains untouched at raw download dir and must never be used.
+- DSV41 task108/110/112/116 non-claims carry forward (unsigned, Task Scheduler not SCM,
+  dependencies not vendored, bounded quality/soak/long-context, DSpark no speed win, no 1M exact
+  chat/vision); final7's in-place update leaves previous final7 history in the backup and logs.
+
 ## 2026-12-24 — final7 release: task112 controller/default wiring (DFlash2 pack-block graph + arena lease), full env audit, console copy
 
 Runtime code HEAD: **`dbfb77af4ecbcf58ebccb537956b1d5688de774d`** (task112 on top of final6 runtime `53377caee`; final6 remains on disk untouched **by task113/final7** at `R:\infer-a3b-release-20261224-final6`, manifest `47223c82…0249`; a separately running pre-existing final6 console wrote its own `console.log` there, which final7 excludes). Final7 exes rebuilt from the frozen task112 tree at 2026-12-24 20:30:26–41 +08:00 (31-step incremental build after task112's source build; log `.temp/release_final/build_final7.log`). Release folder: **`R:\infer-a3b-release-20261224-final7`**.
