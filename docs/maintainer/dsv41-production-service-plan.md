@@ -1,12 +1,15 @@
 # DSV41 production service: architecture, inventory, and phase-0 implementation
 
 Date: 2026-12-24 (Asia/Hong_Kong). Task: `task-105`, owner `dsv41-service`.
-Status: **phase 0 complete (CPU-side service, process supervisor, OpenAI HTTP
-surface and CPU tests); phase-1 GPU smoke/load gates passed 2026-12-24 on
-IQ1_S/IQ2_XXS and DSpark/vision flag loads — see
-[dsv41-phase1-service-validation.md](dsv41-phase1-service-validation.md).**
-No production-readiness claim: long-context, quality/parity, joint components
-and release hardening remain.  No file under `engines/strata-dsv41/` was
+Status: **phase 0 implementation; phase-1 and phase-2 GPU smoke gates passed
+2026-12-24** — see
+[dsv41-phase1-service-validation.md](dsv41-phase1-service-validation.md) and
+[dsv41-phase2-service-validation.md](dsv41-phase2-service-validation.md).
+Anthropic `/v1/messages`, OpenAI vision `image_url`, DSpark+vision joint,
+IQ2_XXS+DSpark, a 29,999-token prompt, 1M-config startup and a 2-prompt greedy
+parity check are recorded there.  **No production-readiness claim:** quality/
+parity is limited, 1M was config+short-chat only, and release packaging/SLA/
+soak/stress testing remains.  No file under `engines/strata-dsv41/` was
 changed.  No `ninfer` / `ninfer-serve` default, artifact or route was touched.
 
 ## Result first
@@ -403,6 +406,17 @@ Even then, do not call it production-ready until phase 2 quality/long-context.
     official CLI and note SSD-streaming/host cache caveats.
 - Packaging/licensing: include `_upstream/LICENSE-strata-MIT.txt` and notices;
   the engine subtree keeps its existing MIT notices.
+
+**Execution note (2026-12-24):** the CPU-side items in this section are
+implemented (Anthropic messages/count_tokens/tools/streaming, vision HTTP
+`image_url` -> DSI1/`GENI`, queue limits, tests).  GPU smoke gates for
+Anthropic, vision, DSpark+vision joint, IQ2_XXS+DSpark, 8-client load,
+near-32K prompt, 1M-config startup and a 2-prompt greedy parity check passed;
+details/non-claims in
+[dsv41-phase2-service-validation.md](dsv41-phase2-service-validation.md).
+Still open: quality metric on a corpus, 1M-token prompt feasibility, prompt
+cache hint controls, packaging/Windows service/soak/SLA and broader image/
+Anthropic conformance.
 
 ## 6. Risks / decisions for the lead
 

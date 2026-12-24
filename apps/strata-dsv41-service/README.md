@@ -17,12 +17,17 @@ documented stdin/stdout boundary and puts the production wrapper **outside**
   `/v1/completions`, `/v1/chat/completions` with JSON and SSE streaming,
   tool calling (DSML), thinking/reasoning split, stop strings.
 
-**Status: phase 0 complete + phase-1 GPU smoke/load gates passed (2026-12-24)
-for IQ1_S and IQ2_XXS, including OpenAI chat/stream/tools, completions,
-parallel 2/4, disconnect, crash/restart, graceful shutdown, and DSpark/vision
-flag loads.**  This is not full production readiness: long context, quality /
-parity, Anthropic `/v1/messages`, vision HTTP images and release hardening
-remain.  See [phase-1 evidence](../../docs/maintainer/dsv41-phase1-service-validation.md)
+**Status: phase 0/1/2 implementation and GPU smoke gates passed (2026-12-24).**
+Validated over HTTP: IQ1_S/IQ2_XXS OpenAI chat/stream/tools, completions,
+parallel 2/4, disconnect/restart/graceful shutdown, Anthropic
+`/v1/messages` (+tools/thinking/stream/count_tokens), OpenAI vision
+`image_url`, DSpark+vision joint, IQ2_XXS+DSpark, 8-client load on parallel 2,
+a 29,999-token prompt, 1M-context configuration startup + short chat, and a
+2-prompt greedy parity check against direct upstream `--serve`.  **This is not
+full production readiness**: quality/parity is limited, no 1M-token prompt was
+run, and packaging/SLA/soak/stress testing remains.  See
+[phase-2 evidence](../../docs/maintainer/dsv41-phase2-service-validation.md),
+[phase-1 evidence](../../docs/maintainer/dsv41-phase1-service-validation.md)
 and [the plan](../../docs/maintainer/dsv41-production-service-plan.md).  The
 service is separate from `ninfer-serve`; it does not change any NInfer default,
 artifact, or Qwen route.
@@ -75,13 +80,15 @@ DSpark and vision are explicit opt-ins in this wrapper:
 # DSpark (validated path in task99): pass the DSpark MXFP4 GGUF
 --dspark R:\model\deepseek-v41-flash-1214\IQ1_S\dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf
 # or let the engine auto-discover its sidecar: --dspark auto
-# Vision flags (HTTP image requests are NOT exposed in phase 0; see limitations)
+# Vision: OpenAI user content image_url (data: base64 or http(s) URL) -> DSI1/GENI.
+# Anthropic image blocks are still rejected in this phase.
 --mmproj R:\model\deepseek-v41-flash-1214\IQ1_S\mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf
 --vision-mode gpu --vision-resident
 ```
 
-Default `--dspark off --vision off` is deliberate: the safest baseline until
-the phase-1 GPU matrix (DSpark, vision, DSpark+vision, IQ2_XXS+DSpark) is run.
+Default `--dspark off --vision off` is deliberate: DSpark, vision, DSpark+vision
+and IQ2_XXS+DSpark have now passed smoke/load gates, but none is promoted to a
+default.  Vision HTTP images need Pillow (listed in requirements.txt).
 `--extra-engine-arg=...` appends advanced engine flags (for example
 `--extra-engine-arg=--ssd-cache=16`); repeat the option for multiple tokens.
 
@@ -89,7 +96,10 @@ Stop with Ctrl+C (SIGINT) or SIGTERM: the service stops accepting, sends
 `QUIT`, waits up to `--stop-timeout` (+5 s) and kills the engine if it does not
 exit.  With `--no-restart` a crash leaves `/health` 503 instead of respawning;
 the default is bounded exponential-backoff restart (`--restart-backoff`,
-`--restart-backoff-max`).
+`--restart-backoff-max`).  Generation requests waiting for a `--parallel` slot
+are bounded by `--max-queued` (default 64) and `--queue-timeout` (default
+300 s; 0 disables the wait timeout); overflow/timed-out waits return 503 with
+Retry-After.
 
 ## Endpoints
 
@@ -101,6 +111,8 @@ the default is bounded exponential-backoff restart (`--restart-backoff`,
 | `GET /v1/models/{id}` | The same model object, 404 `model_not_found` for another id. |
 | `POST /v1/completions` | Legacy text completion: `prompt` string (or one token-id array), `max_tokens`, sampling, `stop`, JSON or SSE. |
 | `POST /v1/chat/completions` | Chat messages, the model's chat template, thinking/reasoning, tools (DSML), JSON or SSE. |
+| `POST /v1/messages` | Anthropic Messages: text, thinking blocks, tools/tool_use/tool_result history, JSON or Anthropic SSE (`message_start` ... `message_stop`), `request-id`. |
+| `POST /v1/messages/count_tokens` | Anthropic prompt-token count (`{"input_tokens": N}`), no generation. |
 
 Compatible request fields: `max_tokens` / `max_completion_tokens`, `temperature`
 (0..2), `top_p`, `top_k`, `min_p`, `seed`, up to four `stop` strings (<=1024
@@ -121,12 +133,24 @@ response, `: keep-alive` comments after `--sse-keepalive` seconds without an
 event, optional usage chunk when `stream_options.include_usage` is true.
 Error responses use the OpenAI envelope.
 
-### Explicitly not implemented in phase 0
+Anthropic SSE uses named `event:` lines plus JSON `data:` payloads
+(`message_start`, `content_block_start/delta/stop`, `message_delta`,
+`message_stop`, `ping`/`error`) and Anthropic-shaped error bodies.  Thinking
+blocks are returned with an empty `signature`; tool_choice is limited to
+auto/none, and image blocks are rejected on this endpoint.
 
-- Anthropic `/v1/messages` and `/v1/messages/count_tokens` (501
-  `not_implemented`); OpenAI Responses API (501).
-- image content parts (400 `vision_not_supported`), even when `--mmproj` is
-  supplied; vision flags are passed to the engine and validated CPU-side only.
+Vision details: with `--mmproj`, OpenAI user-message `image_url` blocks are
+decoded by Pillow, EXIF-uprighted, resized with the engine's patch-14/merge-3
+geometry (<=1024 image tokens per picture), and submitted via `GENI` with a
+per-request DSI1 temp file removed after DONE.  `data:` base64 and http(s)
+image URLs are supported (16 MiB cap; download timeout 15 s).  Images in
+non-user roles, Anthropic image blocks, multi-turn image history and
+vision-specific `detail` options are not qualified.
+
+### Not implemented / known limitations
+
+- OpenAI Responses API (501); Anthropic image blocks and `tool_choice`
+  `any|tool`; Anthropic thinking signatures are empty; no redacted thinking.
 - `logprobs` / `top_logprobs`, `logit_bias`, `n>1`, batch prompts, `echo`,
   `suffix`, `response_format` other than text, `tool_choice=required|named`,
   `parallel_tool_calls=false`, penalties (non-zero), and logit/grammar
@@ -135,6 +159,10 @@ Error responses use the OpenAI envelope.
   suffixes; when a stop matches, the wrapper sends `STOP` to the engine.
 - `/v1/completions` uses `prompt` tokenization with special tokens parsed, so
   template-style special markers work; chat uses the model's template.
+- Quality/parity is not a benchmark: only 2 greedy prompt outputs matched
+  direct `--serve`.  No PPL/accuracy/KLD or broad corpus.  The near-32K test
+  used synthetic repeated text.  1M was validated as a configuration + short
+  chat, not as a 1M-token prompt; the host/packaging/SLA limits remain.
 
 ## Tests (no GPU)
 
