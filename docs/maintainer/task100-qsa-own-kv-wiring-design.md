@@ -47,6 +47,18 @@ active: wall 6.49 s, free_after 2028.8 MiB, governor 0, exact `f3b6713c`, 256 to
 So the real indexer matrices project without shape/launch errors through prefill and decode;
 this is still an unused-output canary, not an attention/exactness gate.
 
+MTP QSA scratch is now priced in the workspace plan **only when `NINFER_MTP_QSA` is set and the
+MTP layer has indexer weights**: `mtp_qsa_scratch` adds `qsa_roots`, `mtp_index_projection`,
+the two indexer linear workspaces, and the `qsa_indexer` + `qsa_sparse_gqa` capacities at the
+same width/batch and visible envelope used by target QSA. It is included in `mtp_full_core`,
+`mtp_decode_core` (per batch width alignment/AR), and the MTP prefill-chunk planner (which also
+prices a full-width MTP attention projection for the future index/QSA prepare path). Default
+(no env) plans are unchanged.
+
+GPU canary after planning change: tuned mode-2 eager C1 + `NINFER_MTP_QSA=1` wall 6.44 s,
+free_after 2028.0 MiB, governor 0, exact `f3b6713c`, 256 tokens. QSA attention is still not
+invoked; this only proves the enlarged plan starts and runs.
+
 ## Main blocker: the MTP cache is still a dense-only path
 
 The MTP draft block has its own cache and dense attention. All of these paths need a QSA-aware
@@ -168,9 +180,9 @@ prefill `kv_bulk` and final-chunk cached attention are therefore both in scope.
 
 Remaining planning hazards found while wiring metadata:
 
-- `workspace_plan.mtp_round` / MTP prefill currently price dense causal attention only. The
-  QSA indexer/sparse-GQA workspace (and the qsa_prepare/roots scratch) must be added to those
-  workspace plans before any QSA attention call can run safely at 262k.
+- `workspace_plan.mtp_round` / MTP prefill now price the QSA roots/indexer/sparse-GQA scratch
+  through `mtp_qsa_scratch` when `NINFER_MTP_QSA` is set (see below); dense-only plans keep
+  their old size.
 - The QSA envelope needs a real `active_qsa_visible_tokens_` for prefill chunks; using the
   model capacity in every chunk can make the indexer score all 262k columns. The pass should
   set it from the chunk's last live position (host-known at the prefill call), while decode

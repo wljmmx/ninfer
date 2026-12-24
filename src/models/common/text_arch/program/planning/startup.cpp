@@ -523,6 +523,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                             ops::w4a8_linear_add_workspace_capacity_bytes(p.weight.n, p.weight.k,
                                                                           first, last)));
     };
+    // MTP's own QSA arm is opt-in. Price its scratch only when the experimental cache is
+    // requested, so the ordinary dense MTP / text plans do not grow. All MTP entry paths that
+    // may run QSA (decode batch, AR/bridge, prefill chunk) must include these reservations.
+    const bool mtp_qsa_planned = qsa_enabled && parameters.mtp && parameters.mtp->indexer &&
+                                 [] {
+                                     const char* value = std::getenv("NINFER_MTP_QSA");
+                                     return value != nullptr && *value != '\0' &&
+                                            std::strtol(value, nullptr, 10) != 0;
+                                 }();
+    const auto mtp_qsa_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
+                                     std::int32_t width, std::int32_t batch) {
+        if (!mtp_qsa_planned) { return; }
+        (void)workspace::qsa_roots(layout, config, tokens);
+        (void)workspace::mtp_index_projection(layout, config, tokens);
+        linear_scratch(layout, parameters.mtp->indexer->query, tokens, tokens);
+        linear_scratch(layout, parameters.mtp->indexer->key, tokens, tokens);
+        const qsa::QsaPlanInputs inputs = qsa::qsa_plan_inputs(
+            config, width, width, batch, plan.kv_storage, qsa_visible, device_execution);
+        scratch(layout, qsa::qsa_indexer_workspace_bytes(inputs));
+        scratch(layout, qsa::qsa_sparse_gqa_workspace_bytes(inputs));
+    };
     const auto target_body = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
                                  std::int32_t last, TextPhase phase, GdnWorkspacePath path,
                                  std::int32_t batch_size, std::int32_t min_width,
@@ -703,6 +724,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                              dimension(config.attention->num_attention_heads),
                              dimension(config.attention->num_key_value_heads)},
                             plan.kv_storage, envelope, 1, tokens, tokens, device_execution));
+        mtp_qsa_scratch(layout, tokens, tokens, 1);
         if (!mtp_hc) { (void)workspace::mtp_post_attention(layout, config, tokens); }
         mtp_post_mixer(layout, tokens, tokens);
         mtp_hc_mix_scratch(layout, 1, tokens);
@@ -848,6 +870,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             (void)workspace::visual_scatter_indices(mtp_prefill, chunk);
         }
         mtp_prefill_chunk(mtp_prefill, 1, chunk, plan.features.vision);
+        if (mtp_qsa_planned) {
+            (void)workspace::mtp_attention_projection(mtp_prefill, config, chunk);
+            scratch(mtp_prefill, execution::mtp_projection_workspace_bytes(
+                                     parameters.mtp->projection, chunk, chunk));
+            mtp_qsa_scratch(mtp_prefill, chunk, chunk, 1);
+        }
         for (std::int32_t i = 1; i < drafts; ++i) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), 1);
             mtp_full_call(mtp_prefill, 1, text_envelope, true);
@@ -889,6 +917,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                              dimension(config.attention->num_attention_heads),
                              dimension(config.attention->num_key_value_heads)},
                             plan.kv_storage, text_envelope, batch, width, width, device_execution));
+                mtp_qsa_scratch(layout, tokens, width, batch);
                 if (!mtp_hc) { (void)workspace::mtp_post_attention(layout, config, tokens); }
                 mtp_post_mixer(layout, tokens, tokens);
                 mtp_hc_mix_scratch(layout, 1, tokens);
