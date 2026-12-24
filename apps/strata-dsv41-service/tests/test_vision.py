@@ -174,6 +174,49 @@ class VisionHttpTests(unittest.TestCase):
         finally:
             harness.stop()
 
+    def test_anthropic_base64_image_to_geni_and_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix="dsv41-vision-test-") as td:
+            root = Path(td)
+            mmproj = root / "mmproj.gguf"
+            mmproj.write_bytes(b"x")
+            harness = ServiceHarness(
+                reply="red", tokenizer=VisionByteTokenizer(), template=VisionTemplate(),
+                extra_config={"mmproj": mmproj, "vision_tmp_dir": root / "dsi"},
+            )
+            try:
+                harness.start()
+                b64 = base64.b64encode(
+                    base64.b64decode(png_data_url().split(",", 1)[1])
+                ).decode("ascii")
+                body = {
+                    "model": MODEL,
+                    "max_tokens": 16,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "source": {
+                                "type": "base64", "media_type": "image/png", "data": b64}},
+                            {"type": "text", "text": "What color is this?"},
+                        ],
+                    }],
+                }
+                status, _, payload, raw = harness.json("POST", "/v1/messages", body)
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(payload["content"][0], {"type": "text", "text": "red"})
+                commands = [e["line"] for e in harness.read_record() if e["kind"] == "cmd"]
+                self.assertTrue(any(line.startswith("GENI ") for line in commands), commands)
+                self.assertEqual(list((root / "dsi").glob("*.dsi")), [])
+                # count_tokens must also expand image tokens and clean up its DSI file
+                status, _, payload, raw = harness.json(
+                    "POST", "/v1/messages/count_tokens", body
+                )
+                self.assertEqual(status, 200, raw)
+                self.assertGreater(payload["input_tokens"], 8)
+                self.assertEqual(list((root / "dsi").glob("*.dsi")), [])
+            finally:
+                harness.stop()
+
     def test_build_dsi_expands_placeholder_and_writes_valid_header(self):
         with tempfile.TemporaryDirectory(prefix="dsv41-vision-test-") as td:
             raw = base64.b64decode(png_data_url().split(",", 1)[1])

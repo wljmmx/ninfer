@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .chat import (
+    collect_image_urls,
     normalize_messages,
     normalize_tool_choice,
     normalize_tools,
@@ -21,6 +22,7 @@ from .chat import (
     thinking_enabled,
 )
 from .errors import ApiError, TemplateRenderError
+from .vision import VisionError, build_dsi, find_image_token_id, read_image_source
 
 
 @dataclass
@@ -33,6 +35,7 @@ class AnthropicPrepared:
     stop: list[str]
     stream: bool
     max_tokens: int | None
+    image_file: str | None = None
 
 
 def _bad(message: str, *, param: str | None = None, code: str = "invalid_request_error") -> ApiError:
@@ -86,7 +89,7 @@ def _tool_result_content(content: Any, *, param: str) -> Any:
     raise _bad(f"{param} must be a string or an array of text blocks", param=param)
 
 
-def _convert_messages(raw: Any) -> list[dict]:
+def _convert_messages(raw: Any, *, allow_images: bool = False) -> list[dict]:
     if isinstance(raw, str):
         return [{"role": "user", "content": raw}]
     if not isinstance(raw, list) or not raw:
@@ -131,9 +134,34 @@ def _convert_messages(raw: Any) -> list[dict]:
                         "content": _tool_result_content(block.get("content"), param=f"{bp}.content"),
                     })
                 elif kind in ("image", "image_url"):
-                    raise ApiError(400, "image content is not supported on /v1/messages in this phase",
-                                   error_type="invalid_request_error", code="vision_not_supported",
-                                   param=bp)
+                    if not allow_images:
+                        raise ApiError(
+                            400,
+                            "image content on /v1/messages requires --mmproj; this service was started without vision",
+                            error_type="invalid_request_error", code="vision_not_supported", param=bp,
+                        )
+                    url = None
+                    if kind == "image":
+                        source = block.get("source")
+                        if isinstance(source, dict):
+                            if source.get("type") == "base64":
+                                media = source.get("media_type")
+                                data = source.get("data")
+                                if isinstance(media, str) and media and isinstance(data, str) and data:
+                                    url = f"data:{media};base64,{data}"
+                            elif source.get("type") == "url":
+                                candidate = source.get("url")
+                                if isinstance(candidate, str) and candidate:
+                                    url = candidate
+                    else:
+                        image_url = block.get("image_url")
+                        if isinstance(image_url, dict):
+                            url = image_url.get("url")
+                        elif isinstance(image_url, str):
+                            url = image_url
+                    if not isinstance(url, str) or not url:
+                        raise _bad(f"{bp} must have a base64/url image source", param=bp)
+                    pending_user.append({"type": "image_url", "image_url": {"url": url}})
                 else:
                     raise ApiError(400, f"content block type {kind!r} is not supported",
                                    error_type="invalid_request_error", code="unsupported_content_block",
@@ -295,7 +323,8 @@ def _model_id(body: dict, config) -> str:
 def prepare_anthropic(ctx, body: dict, *, count_tokens: bool = False) -> AnthropicPrepared:
     config = ctx.config
     model = _model_id(body, config)
-    messages = _convert_messages(body.get("messages"))
+    allow_images = config.mmproj is not None
+    messages = _convert_messages(body.get("messages"), allow_images=allow_images)
     system = _system_text(body.get("system"))
     if system:
         messages = [{"role": "system", "content": system}] + messages
@@ -340,6 +369,18 @@ def prepare_anthropic(ctx, body: dict, *, count_tokens: bool = False) -> Anthrop
     prompt_ids = ctx.tokenizer.encode(prompt, parse_special=True)
     if not prompt_ids:
         raise _bad("the rendered prompt tokenized to zero tokens", param="messages")
+    image_file = None
+    image_urls = collect_image_urls(messages)
+    if image_urls:
+        try:
+            pictures = [read_image_source(url) for url in image_urls]
+            prompt_ids, image_file = build_dsi(
+                list(prompt_ids), find_image_token_id(ctx.tokenizer), pictures,
+                tmp_dir=config.vision_tmp_dir,
+            )
+        except VisionError as exc:
+            raise ApiError(400, str(exc), error_type="invalid_request_error",
+                           code="invalid_image", param="messages") from exc
 
     max_tokens = body.get("max_tokens")
     max_new: int | None = None
@@ -396,6 +437,7 @@ def prepare_anthropic(ctx, body: dict, *, count_tokens: bool = False) -> Anthrop
         stop=stop,
         stream=stream,
         max_tokens=max_new,
+        image_file=image_file,
     )
 
 

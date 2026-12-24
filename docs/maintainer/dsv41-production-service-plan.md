@@ -14,6 +14,11 @@ context ladder through an actual 1,048,508-token HTTP prompt at 1M
 Task-107 quality/parity, SLA, in-flight crash, DSpark and packaging evidence
 is in
 [dsv41-task107-production-validation.md](dsv41-task107-production-validation.md).
+Task-108 real-GPU Job kill, broader 24-prompt parity/PPL, 120-request soak,
+long-context SLA, DSpark, Anthropic images, 952K chat and package evidence is
+in [dsv41-task108-production-validation.md](dsv41-task108-production-validation.md).
+Task-110 optional standalone DSV41 sidecar in the HTML console is in
+[dsv41-task110-console-sidecar.md](dsv41-task110-console-sidecar.md).
 **No production-readiness claim:** quality/parity is limited, 1M chat/quality
 was not measured, and release packaging/SLA/soak/stress testing remains.  No file under `engines/strata-dsv41/` was
 changed.  No `ninfer` / `ninfer-serve` default, artifact or route was touched.

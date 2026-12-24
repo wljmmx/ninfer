@@ -32,6 +32,11 @@ see [the context/memory report](../../docs/maintainer/dsv41-context-and-memory-g
 Task-107 quality/parity, SLA, in-flight crash, DSpark, packaging and
 reliability evidence is in
 [dsv41-task107-production-validation.md](../../docs/maintainer/dsv41-task107-production-validation.md).
+Task-108 real-GPU Job kill, 24-prompt parity, bounded PPL, 120-request soak,
+long-context SLA, DSpark, Anthropic images, near-1M chat and package evidence:
+[dsv41-task108-production-validation.md](../../docs/maintainer/dsv41-task108-production-validation.md).
+The optional console sidecar is documented in
+[dsv41-task110-console-sidecar.md](../../docs/maintainer/dsv41-task110-console-sidecar.md).
 **This is not full production readiness**: quality/parity is limited, no
 1M-token prompt was run as a chat/quality evaluation, and packaging/SLA/soak
 stress testing remains.  See
@@ -89,8 +94,7 @@ DSpark and vision are explicit opt-ins in this wrapper:
 # DSpark (validated path in task99): pass the DSpark MXFP4 GGUF
 --dspark R:\model\deepseek-v41-flash-1214\IQ1_S\dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf
 # or let the engine auto-discover its sidecar: --dspark auto
-# Vision: OpenAI user content image_url (data: base64 or http(s) URL) -> DSI1/GENI.
-# Anthropic image blocks are still rejected in this phase.
+# Vision: OpenAI image_url or Anthropic user image blocks (base64/url) -> DSI1/GENI.
 --mmproj R:\model\deepseek-v41-flash-1214\IQ1_S\mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf
 --vision-mode gpu --vision-resident
 ```
@@ -134,6 +138,41 @@ tree RSS/commit floors are crossed.  Measurements used VRAM floor 64 MiB
 (observed minimum 169 MiB); 128 MiB is a reasonable stricter production floor.
 See [docs/maintainer/dsv41-context-and-memory-guard.md](../../docs/maintainer/dsv41-context-and-memory-guard.md)
 for the full ladder, margins and caveats.
+
+## Package and Windows startup
+
+Build a versioned wheel (tested with setuptools in this repo's task-108
+environment):
+
+```powershell
+python -m pip install build
+python -m build --wheel --outdir dist .
+# strata_dsv41_service-0.1.0-py3-none-any.whl, console script strata-dsv41-service
+```
+
+The wheel is **not signed** (no code-signing certificate was available in this
+environment).  For unattended Windows startup, `tools/install_windows_task.ps1`
+registers a **Task Scheduler launcher** for the current user at logon; it is
+not a Windows SCM service.  It runs the service under
+`tools/memory_guard.py` with the safe defaults (32K context, parallel 1),
+guard timeout disabled (long-running daemon), and logs under
+`%LOCALAPPDATA%\StrataDsv41Service` unless `-LogDir` is supplied:
+
+```powershell
+cd apps\strata-dsv41-service
+pip install -r requirements.txt -r requirements-guard.txt
+.\tools\install_windows_task.ps1 -Python C:\Python314\python.exe `
+  -Model R:\model\deepseek-v41-flash-1214\IQ1_S\DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf `
+  -Engram R:\model\deepseek-v41-flash-1214\IQ1_S\DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf `
+  -Exe H:\repo-current\build-strata-dsv41\strata-dsv41.exe `
+  -CudaBin "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin" -DryRun
+# remove -DryRun to register; remove it later with:
+.\tools\uninstall_windows_task.ps1 -TaskName StrataDsv41Service
+```
+
+The installer's dry-run, real registration and unregistration were exercised
+with a temporary task name and then removed.  A true SCM service host and
+code-signed distribution are not implemented in this phase.
 
 Stop with Ctrl+C (SIGINT) or SIGTERM: the service stops accepting, sends
 `QUIT`, waits up to `--stop-timeout` (+5 s) and kills the engine if it does not
@@ -181,20 +220,23 @@ Anthropic SSE uses named `event:` lines plus JSON `data:` payloads
 (`message_start`, `content_block_start/delta/stop`, `message_delta`,
 `message_stop`, `ping`/`error`) and Anthropic-shaped error bodies.  Thinking
 blocks are returned with an empty `signature`; tool_choice is limited to
-auto/none, and image blocks are rejected on this endpoint.
+auto/none.  Anthropic user message image blocks (`source.type=base64` or
+`url`) are converted through the same vision path when `--mmproj` is set;
+images inside `tool_result` are still rejected.
 
-Vision details: with `--mmproj`, OpenAI user-message `image_url` blocks are
-decoded by Pillow, EXIF-uprighted, resized with the engine's patch-14/merge-3
+Vision details: with `--mmproj`, OpenAI user-message `image_url` blocks and
+Anthropic user-message `image` blocks are decoded by Pillow, EXIF-uprighted,
+resized with the engine's patch-14/merge-3
 geometry (<=1024 image tokens per picture), and submitted via `GENI` with a
 per-request DSI1 temp file removed after DONE.  `data:` base64 and http(s)
 image URLs are supported (16 MiB cap; download timeout 15 s).  Images in
-non-user roles, Anthropic image blocks, multi-turn image history and
-vision-specific `detail` options are not qualified.
+non-user roles, image blocks inside `tool_result`, multi-turn image history
+and vision-specific `detail` options are not qualified.
 
 ### Not implemented / known limitations
 
-- OpenAI Responses API (501); Anthropic image blocks and `tool_choice`
-  `any|tool`; Anthropic thinking signatures are empty; no redacted thinking.
+- OpenAI Responses API (501); Anthropic `tool_choice` `any|tool`;
+  Anthropic thinking signatures are empty; no redacted thinking.
 - `logprobs` / `top_logprobs`, `logit_bias`, `n>1`, batch prompts, `echo`,
   `suffix`, `response_format` other than text, `tool_choice=required|named`,
   `parallel_tool_calls=false`, penalties (non-zero), and logit/grammar

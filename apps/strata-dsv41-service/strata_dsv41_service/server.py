@@ -888,7 +888,14 @@ class DSV41Handler(BaseHTTPRequestHandler):
             self._require_auth()
             body = self._read_json()
             prepared = prepare_anthropic(self.ctx, body, count_tokens=True)
-            return self._send_json(200, {"input_tokens": len(prepared.prompt_ids)})
+            try:
+                return self._send_json(200, {"input_tokens": len(prepared.prompt_ids)})
+            finally:
+                if prepared.image_file:
+                    try:
+                        os.unlink(prepared.image_file)
+                    except OSError:
+                        pass
         if path == "/v1/messages":
             self._require_auth()
             body = self._read_json()
@@ -903,6 +910,7 @@ class DSV41Handler(BaseHTTPRequestHandler):
                 stop=anthropic.stop,
                 stream=anthropic.stream,
                 include_usage=False,
+                image_file=anthropic.image_file,
             )
             return self._run_prepared(prepared)
         if path == "/v1/chat/completions":

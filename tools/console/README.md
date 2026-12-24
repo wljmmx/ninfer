@@ -36,6 +36,46 @@ The server parses every field, range-checks it, refuses a model outside the root
 child at a time: a second engine on the same GPU would corrupt every number the page reports.
 A POST from another origin is refused; only this page may start a process.
 
+## Optional standalone DSV41 sidecar
+
+The page can also manage an optional **Strata DSV41** sidecar.  It is deliberately
+separate from `ninfer-serve` (do not merge the engine into ninfer-serve) and is
+never auto-started: when it is not started, none of its routes probe, spawn or
+change the ninfer launcher, LMCache or GPU collectors.  `--dsv41-disable`
+removes the capability entirely and makes the card read “已禁用”.
+
+| Route | Does |
+|---|---|
+| `GET /api/dsv41/status.json` | enabled/running/pid/uptime/health/log tail plus the form defaults |
+| `POST /api/dsv41/start` | validates and starts one sidecar (body below) |
+| `POST /api/dsv41/stop` | sends Ctrl+Break to the console-created process group, waits, then falls back to `taskkill /T /F` |
+
+Start body: `python`, `app_dir`, `exe`, `model`, `engram`, `port`,
+`max_context`, `parallel`, `dspark`, `dspark_path`, `vision`, `mmproj_path`,
+`guard`.  Defaults: port `18441`, **max_context `32768`**, **parallel `1`**,
+DSpark/vision off, guard on.  DSpark/mmproj paths are auto-discovered beside
+the selected model when empty; Engram is required (auto-discovered too).  The
+sidecar always binds `127.0.0.1`.  The page refuses to start it while the
+console-managed ninfer-serve is running, and `/api/launch` refuses while the
+DSV41 sidecar is running (one GPU-resident engine at a time; this mutual
+exclusion does not apply to `--dsv41-disable`).  The guard wraps the service
+with the same safe floors as `tools/memory_guard.py` (6/8 GiB host,
+128 MiB VRAM, 40 GiB RSS, 65 GiB tree commit) and disables the one-shot
+timeout (`--timeout-sec 0`) for a daemon.
+
+CLI defaults: `--dsv41-python`, `--dsv41-app`, `--dsv41-exe`, `--dsv41-model`,
+`--dsv41-engram`, `--dsv41-dspark`, `--dsv41-mmproj`, `--dsv41-cuda-bin`,
+`--dsv41-port`, `--dsv41-context`, `--dsv41-parallel`.  In a release console,
+put the service package at `<console>\..\apps\strata-dsv41-service` or pass
+`--dsv41-app`; the interpreter needs the service's `requirements.txt`
+(`regex`, `jinja2`, `pillow`; `psutil` for the guard).
+
+Tests: `python tools\console\test_dsv41_sidecar.py` (uses a stdlib fake
+service, no GPU/engine) plus `test_console_env.py`, `test_console_loop.mjs`,
+`test_console_control_state.mjs`.
+Task-110 implementation/real-smoke evidence:
+[dsv41-task110-console-sidecar.md](../../docs/maintainer/dsv41-task110-console-sidecar.md).
+
 ## Why it is a server and not a page
 
 `lmcache_console.py` exists because LMCache's metrics endpoint sends no CORS headers, so a page
