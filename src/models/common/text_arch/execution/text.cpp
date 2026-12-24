@@ -2617,6 +2617,28 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidd
     ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
     ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
     ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
+    // MTP's own QSA cache uses the MTP table row as the per-lane state slot. Publish the same
+    // QSA pass metadata the text indexed layers use: `base` is positions[0,b], record offsets
+    // start at zero, valid columns are the MTP live columns, and source/destination tail slots
+    // are the MTP table rows. Nothing consumes these yet; the QSA attention branch will.
+    QsaPassBinding mtp_qsa;
+    if (batch_mtp_kv_->has_qsa()) {
+        begin_qsa_pass(work_, config_, batch, mtp_qsa);
+    }
+    if (mtp_qsa.active) {
+        copy_first_row(cache_positions, mtp_qsa.base, ctx_.stream);
+        zero_i32(mtp_qsa.offsets, ctx_.stream);
+    }
+    ScopedValue<const Tensor*> qsa_columns_binding(
+        active_qsa_columns_, mtp_qsa.active ? &valid_columns : nullptr);
+    ScopedValue<const Tensor*> qsa_base_binding(active_qsa_base_positions_,
+                                                mtp_qsa.active ? &mtp_qsa.base : nullptr);
+    ScopedValue<const Tensor*> qsa_offsets_binding(active_qsa_offsets_,
+                                                   mtp_qsa.active ? &mtp_qsa.offsets : nullptr);
+    ScopedValue<const Tensor*> qsa_source_binding(active_qsa_source_slots_,
+                                                  mtp_qsa.active ? &kv_table_rows : nullptr);
+    ScopedValue<const Tensor*> qsa_destination_binding(
+        active_qsa_destination_slots_, mtp_qsa.active ? &kv_table_rows : nullptr);
     mtp_forward_core(ids, hidden, cache_positions, rope_positions, envelope, mtp_hidden,
                      conditioning, nullptr);
 }

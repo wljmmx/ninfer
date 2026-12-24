@@ -27,6 +27,10 @@ found during the CPU pass so the next implementation does not guess at them.
 - `QsaPrepareParameters::norm_unit_offset` (default true) carries the folded vs raw norm
   convention through the QSA prepare kernel; `mtp_qsa_prepare_parameters()` exposes the MTP
   raw convention but is not called by an MTP prepare site yet.
+- `mtp_forward_decode_batch` now publishes MTP QSA pass metadata while calling the MTP core:
+  `base` copies `cache_positions[0,b]`, record offsets are zero, `active_qsa_columns_` is the
+  MTP live-column vector, and source/destination tail slots are the MTP table rows. This only
+  binds values; the QSA attention/prepare branch still has to consume them.
 
 ## Main blocker: the MTP cache is still a dense-only path
 
@@ -68,9 +72,14 @@ for the MTP `qsa_prepare` call sites. No folded weight copies were added.
 
 `tests/ops/softmax_attention/qsa/test_prepare.cpp` now has a `norm_convention` arm that runs
 the QSA prepare Op with both conventions against the updated oracle (oracle uses raw weight
-when false). It compiles, but the GPU run is still pending: this op test target has the
-pre-existing `ninfer_layer_gpu_report` link gap unless a temporary test-local no-op definition
-is supplied. This is the next GPU exactness gate before using the raw convention in MTP.
+when false). This op test target has a pre-existing `ninfer_layer_gpu_report` link gap unless a
+temporary test-local no-op definition is supplied.
+
+GPU result (task-100): with a temporary test-local `ninfer_layer_gpu_report` no-op (not
+committed, reverted after the run), `ninfer_qsa_prepare_test.exe` completed the full suite,
+including both `norm_convention unit=1` and `unit=0` arms, with `QSA Prepare: PASS` exit 0.
+This clears option A for the kernel side. The MTP prepare call site still has to pass
+`mtp_qsa_prepare_parameters()` (raw convention) into `qsa_prepare`.
 
 ## Slot mapping and persistence
 
