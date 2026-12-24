@@ -217,8 +217,12 @@ unreachable (`kDFlashDecodeMaximumDrafts=15`).
 
 ### Block GEMM/conv follow-up — no exact low-risk win (2026-12-24)
 
-Nsight attribution puts `gemm_tc_kernel<true>` at ~70% of Strata kernel time;
-conv is only ~0.8%. The existing `STRATA_DF2_GEMM*` env sweep either matched
-the auto table (no block-time gain) or changed the hash (`GEMM_TC=1`), so no
-source/default change was made. Details:
-[task101-dflash-block-gemm-profile.md](task101-dflash-block-gemm-profile.md).
+The raw nsys share of `gemm_tc_kernel<true>` (~70% of Strata kernels) is
+**prompt-context construction, not steady block** (call-site audit: prefer_tc
+is only set in `record_context`); the prompt-heavy `kv_ring`/`rms_quant` counts
+have the same caveat. Steady block's Q4 GEMM is `gemm4_rows_kernel<2,2,2>`
+(~0.18 ms/round). The existing `STRATA_DF2_GEMM*` env sweep still produced no
+exact win (`GEMM_TC=1` changed the hash); no source/default change was made.
+Details: [task101-dflash-block-gemm-profile.md](task101-dflash-block-gemm-profile.md)
+and the next-candidate scoping note
+[task101-next-gemm-scope.md](task101-next-gemm-scope.md).

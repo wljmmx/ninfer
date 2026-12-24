@@ -60,3 +60,27 @@ the hot path without a larger arithmetic/route change.
 
 Evidence: `.temp/task101/nsys_block.nsys-rep`,
 `nsys_block_kern_cuda_gpu_kern_sum.csv`, `run_gemm_arms.py`, `gemm_arms.log`.
+
+## Correction after CPU call-site audit (2026-12-24)
+
+The kernel-share table above mixes **prompt-context construction** with the
+steady decode block. The trace came from a run with a 4,034-token prompt and
+only 32 generated tokens (11 draft rounds). Call-site audit shows
+`df2_gemm(..., prefer_tc=true)` exists only in `record_context` (the prompt /
+accepted-token context builder: lines 465 and 472 of `pack_drafter.cu`);
+`run_block16` and `run_block8` pass `prefer_tc=false` for every GEMM. Therefore
+the 3,504 `gemm_tc_kernel<true>` instances are overwhelmingly the one-time
+**prompt context build**, not steady `block()` work. The `kv_ring_bf16_kernel`,
+`rms_quant_kernel`, `rope_table_inv_kernel` and `quant_rows_kernel` counts are
+also dominated by the same prompt-context chunks. Do not use those prompt-heavy
+shares as block tuning targets.
+
+Steady block evidence that *is* usable from the same trace: the Q4 auto-path
+kernel `gemm4_rows_kernel<2,2,2>` has 310 instances = **28 launches × 11
+draft rounds**, exactly the per-round Q4 GEMM count of `run_block` (4 layers × 7
+GEMMs). Its 1.96 ms trace total is therefore ~0.18 ms/round (≈27% of the
+0.647 ms block, with trace overhead caveat). The remaining block time is in
+the attention parts plus the small norm/quant/conv/selector kernels spread over
+the round; a decode-only profile (or NVTX range) is still needed to attribute
+that portion exactly. The low-risk env sweep result is unaffected: none of the
+exact knobs beat the auto table.
