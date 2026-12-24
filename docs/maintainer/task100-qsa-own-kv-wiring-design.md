@@ -74,10 +74,31 @@ invoked; this only proves the enlarged plan starts and runs.
   capacity and the causal envelope / `active_qsa_visible_tokens_`;
 - `ops::qsa_tail_extract` from before→after per-lane tails using the same table rows.
 
-It returns the already-gated attention `[query_width, width*batch]`. Main MTP tails and
-prefill still call dense attention: the helper is compiled but not invoked, and the
-cursor/snapshot hooks for speculative AR rows are not added. Therefore this is **not** yet a
-GPU gate; next is wiring the tails/prefill and snapshot/restore around the helper.
+It returns the already-gated attention `[query_width, width*batch]`. The following wiring adds
+the tails/prefill branches and speculative AR snapshot/restore; this remains a candidate for
+the next GPU canary.
+
+### Wired into MTP tails/prefill and speculative tail rollback
+
+- `mtp_hc_tail` and `mtp_forward_tail` now take the QSA branch when the MTP QSA cache exists:
+  they pass their projected q/gate/k/v rectangles to `mtp_qsa_attention` and use its gated
+  output directly (no extra sigmoid; dense cached attention is skipped in that arm).
+- `mtp_prefill_chunk` QSA arm projects the full MTP rectangle with `mtp_projection`, runs
+  `mtp_qsa_attention` for every chunk, copies the gated attention outside the bulk scope
+  before it is reused, and the final chunk consumes its last column instead of the dense
+  cached attention. Non-final chunks still update the MTP QSA caches/tail for the next chunk.
+- The Draft phase snapshots each lane's MTP QSA tail **after the accepted-prefix alignment
+  call and before the AR loop**, then restores those bytes after the speculative AR chain
+  (`MtpBatchContext.qsa_tail_snapshots`, `copy_qsa_tail_slot_to/from`). This is the device half
+  of the accepted-prefix rollback contract; the Host `mtp_qsa_lanes` cursors are allocated but
+  are not advanced by this hook yet.
+- `pass_visible` semantics: prefill `chunk_envelope.max_visible_keys` is
+  `base_i + t0 + len` (last live position, host-known), and decode envelopes use
+  `max_frontier + k + step + 2`; the helper uses that as the pass bound, clamped by cache
+  capacity. This is an upper bound for decode, exact for prefill chunks.
+
+No GPU run has been made with the helper enabled yet. This is the candidate for the next
+GPU canary (default off; only `NINFER_MTP_QSA=1` selects it).
 
 ## Main blocker: the MTP cache is still a dense-only path
 

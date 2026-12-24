@@ -23,6 +23,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace ninfer::models::text_arch::execution {
 
@@ -97,6 +98,9 @@ struct MtpBatchContext {
     const text_arch::MtpDecodeIngress& host_ingress;
     text_arch::MtpDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    // Per-lane MTP own-QSA tail snapshots taken after the accepted-prefix alignment pass and
+    // restored after the speculative AR chain. Empty unless the experimental QSA state exists.
+    std::vector<std::vector<std::byte>>* qsa_tail_snapshots = nullptr;
 };
 
 struct DFlashBatchContext {

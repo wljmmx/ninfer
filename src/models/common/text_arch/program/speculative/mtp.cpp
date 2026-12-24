@@ -415,6 +415,24 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                                               envelopes.batch, alignment_hidden,
                                               &alignment_conditioning);
             }
+            if (phase == SpeculativePhase::Draft && state.mtp_cache.has_qsa() &&
+                state.qsa_tail_snapshots != nullptr) {
+                auto& mtp_cache = const_cast<text_arch::PagedKVCache&>(state.mtp_cache);
+                const std::size_t snapshot_bytes = state.mtp_cache.qsa_tail_slot_bytes();
+                state.qsa_tail_snapshots->assign(static_cast<std::size_t>(batch_size),
+                                                 std::vector<std::byte>(snapshot_bytes));
+                for (std::int32_t row = 0; row < batch_size; ++row) {
+                    const std::int32_t slot = state.host_ingress.mtp_kv_table_rows[row];
+                    mtp_cache.copy_qsa_tail_slot_to(
+                        slot, (*state.qsa_tail_snapshots)[static_cast<std::size_t>(row)].data(),
+                        state.execution.device.stream);
+                }
+                // The D2H snapshot is consumed only after the AR chain; make it visible before
+                // any later restore enqueues its H2D copy on the same stream.
+                if (cudaStreamSynchronize(state.execution.device.stream) != cudaSuccess) {
+                    throw std::runtime_error("MTP QSA tail snapshot synchronize failed");
+                }
+            }
             ops::speculative_select_accepted_hidden(alignment_hidden, accepted, ar_hidden,
                                                     state.execution.device.stream);
             // The selector op takes the batch from hidden.ne[2], so the source and destination have
@@ -503,6 +521,18 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                 ops::speculative_draft_conf_extent_probs(
                     proposal_q, next_extents, static_cast<std::int32_t>(k),
                     state.execution.draft_conf, state.execution.device.stream);
+            }
+        }
+
+        if (phase == SpeculativePhase::Draft && state.mtp_cache.has_qsa() &&
+            state.qsa_tail_snapshots != nullptr &&
+            !state.qsa_tail_snapshots->empty()) {
+            auto& mtp_cache = const_cast<text_arch::PagedKVCache&>(state.mtp_cache);
+            for (std::int32_t row = 0; row < batch_size; ++row) {
+                const std::int32_t slot = state.host_ingress.mtp_kv_table_rows[row];
+                mtp_cache.copy_qsa_tail_slot_from(
+                    slot, (*state.qsa_tail_snapshots)[static_cast<std::size_t>(row)].data(),
+                    state.execution.device.stream);
             }
         }
 

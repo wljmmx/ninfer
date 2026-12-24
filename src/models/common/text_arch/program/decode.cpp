@@ -1765,6 +1765,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                       std::min(capacity, frontier + extent + draft_window));
         }
 
+        std::vector<std::vector<std::byte>> mtp_qsa_tail_snapshots;
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(),
                                                    replay_records ? &*replay_records : nullptr, io,
                                                    prefill_hidden, prefill_chunk, proposal_head,
@@ -1774,7 +1775,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                                   *io.mtp_decode,
                                                   *mtp_host_ingress,
                                                   *mtp_host_egress,
-                                                  state_images->continuation_hidden_store()};
+                                                  state_images->continuation_hidden_store(),
+                                                  &mtp_qsa_tail_snapshots};
 
         mark_workspace_usage(workspace_plan.mtp_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());

@@ -1101,63 +1101,73 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
     Tensor v_flat         = v.view({dimension(config_.attention->key_width()), T});
     mtp_projection(roots.input, mtp_->projection, *config_.attention, q_flat, gate_flat, k_flat,
                    v_flat, work_, s);
-    if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer) {
-        // task-100 prepare canary: project the indexer Q/K alongside the mixer projections.
-        (void)mtp_qsa_index_projection(roots.input, T);
-    }
+    const bool mtp_qsa_active =
+        batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer.has_value();
     tr("after projection");
 
-    const auto results  = workspace::mtp_attention_results(work_, config_, T);
     const bool unit_norm = mtp_->norm_unit_offset;
-    Tensor qn =
-        results.normalized_query.view({dimension(config_.attention->head_dim),
-                                       dimension(config_.attention->num_attention_heads), T});
-    Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
-                                             dimension(config_.attention->num_key_value_heads), T});
-    ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, unit_norm, qn, s);
-    ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, unit_norm, kn, s);
-    Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
-    text_rope(rope_for_op, *config_.rope_parameters, qn, kn, ctx_.execution_view());
-
-    Tensor a = results.attention.view({dimension(config_.attention->head_dim),
-                                       dimension(config_.attention->num_attention_heads), T});
-    if (active_sequence_batch_ != 0) {
-        const std::int32_t width = active_sequence_width_;
-        if (width <= 0 || width * active_sequence_batch_ != T ||
-            active_backend_kv_table_rows_ == nullptr || active_valid_columns_ == nullptr) {
-            throw std::logic_error("MTP sequence batch binding is incomplete");
-        }
-        Tensor q_batch = qn.view({dimension(config_.attention->head_dim),
-                                  dimension(config_.attention->num_attention_heads), width,
-                                  active_sequence_batch_});
-        Tensor k_batch = kn.view({dimension(config_.attention->head_dim),
-                                  dimension(config_.attention->num_key_value_heads), width,
-                                  active_sequence_batch_});
-        Tensor v_batch = v.view({dimension(config_.attention->head_dim),
-                                 dimension(config_.attention->num_key_value_heads), width,
-                                 active_sequence_batch_});
-        Tensor a_batch = a.view({dimension(config_.attention->head_dim),
-                                 dimension(config_.attention->num_attention_heads), width,
-                                 active_sequence_batch_});
-        Tensor position_batch = positions.view({width, active_sequence_batch_});
-        ops::causal_softmax_attention(
-            q_batch, k_batch, v_batch, position_batch, *active_valid_columns_,
-            *active_backend_kv_table_rows_,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_mtp_kv_->batch_layer_view(0), envelope, work_, a_batch, ctx_.execution_view());
+    Tensor a;
+    if (mtp_qsa_active) {
+        const std::int32_t width = active_sequence_batch_ != 0 ? active_sequence_width_ : T;
+        const std::int32_t batch = active_sequence_batch_ != 0 ? active_sequence_batch_ : 1;
+        a = mtp_qsa_attention(roots.input, q_flat, gate_flat, k_flat, v_flat, positions,
+                              rope_positions, envelope, width, batch)
+                .view({dimension(config_.attention->head_dim),
+                       dimension(config_.attention->num_attention_heads), T});
     } else {
-        ops::causal_softmax_attention(
-            qn, kn, v, positions, Tensor{}, io_.backend_kv_table_row,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_mtp_kv_->batch_layer_view(0), envelope, work_, a, ctx_.execution_view());
+        const auto results = workspace::mtp_attention_results(work_, config_, T);
+        Tensor qn =
+            results.normalized_query.view({dimension(config_.attention->head_dim),
+                                           dimension(config_.attention->num_attention_heads), T});
+        Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
+                                                 dimension(config_.attention->num_key_value_heads),
+                                                 T});
+        ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, unit_norm, qn, s);
+        ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, unit_norm, kn, s);
+        Tensor rope_for_op =
+            active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+        text_rope(rope_for_op, *config_.rope_parameters, qn, kn, ctx_.execution_view());
+        a = results.attention.view({dimension(config_.attention->head_dim),
+                                    dimension(config_.attention->num_attention_heads), T});
+        if (active_sequence_batch_ != 0) {
+            const std::int32_t width = active_sequence_width_;
+            if (width <= 0 || width * active_sequence_batch_ != T ||
+                active_backend_kv_table_rows_ == nullptr || active_valid_columns_ == nullptr) {
+                throw std::logic_error("MTP sequence batch binding is incomplete");
+            }
+            Tensor q_batch = qn.view({dimension(config_.attention->head_dim),
+                                      dimension(config_.attention->num_attention_heads), width,
+                                      active_sequence_batch_});
+            Tensor k_batch = kn.view({dimension(config_.attention->head_dim),
+                                      dimension(config_.attention->num_key_value_heads), width,
+                                      active_sequence_batch_});
+            Tensor v_batch = v.view({dimension(config_.attention->head_dim),
+                                     dimension(config_.attention->num_key_value_heads), width,
+                                     active_sequence_batch_});
+            Tensor a_batch = a.view({dimension(config_.attention->head_dim),
+                                     dimension(config_.attention->num_attention_heads), width,
+                                     active_sequence_batch_});
+            Tensor position_batch = positions.view({width, active_sequence_batch_});
+            ops::causal_softmax_attention(
+                q_batch, k_batch, v_batch, position_batch, *active_valid_columns_,
+                *active_backend_kv_table_rows_,
+                {dimension(config_.attention->head_dim),
+                 dimension(config_.attention->num_attention_heads),
+                 dimension(config_.attention->num_key_value_heads)},
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+                batch_mtp_kv_->batch_layer_view(0), envelope, work_, a_batch,
+                ctx_.execution_view());
+        } else {
+            ops::causal_softmax_attention(
+                qn, kn, v, positions, Tensor{}, io_.backend_kv_table_row,
+                {dimension(config_.attention->head_dim),
+                 dimension(config_.attention->num_attention_heads),
+                 dimension(config_.attention->num_key_value_heads)},
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+                batch_mtp_kv_->batch_layer_view(0), envelope, work_, a, ctx_.execution_view());
+        }
+        ops::sigmoid_mul(gate, a, s);
     }
-    ops::sigmoid_mul(gate, a, s);
     tr("after attention");
 
     // The block output is a product, not a residual add: the correction injects it into the four
@@ -1269,60 +1279,70 @@ void TextContext::mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& po
     Tensor v_flat         = v.view({dimension(config_.attention->key_width()), T});
     mtp_projection(ah, mtp_->projection, *config_.attention, q_flat, gate_flat, k_flat, v_flat,
                    work_, s);
-    if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer) {
-        (void)mtp_qsa_index_projection(ah, T);
-    }
-
-    const auto results = workspace::mtp_attention_results(work_, config_, T);
-    Tensor qn =
-        results.normalized_query.view({dimension(config_.attention->head_dim),
-                                       dimension(config_.attention->num_attention_heads), T});
-    Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
-                                             dimension(config_.attention->num_key_value_heads), T});
-    ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, true, qn, s);
-    ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, true, kn, s);
-    Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
-    text_rope(rope_for_op, *config_.rope_parameters, qn, kn, ctx_.execution_view());
-
-    Tensor a = results.attention.view({dimension(config_.attention->head_dim),
-                                       dimension(config_.attention->num_attention_heads), T});
-    if (active_sequence_batch_ != 0) {
-        const std::int32_t width = active_sequence_width_;
-        if (width <= 0 || width * active_sequence_batch_ != T ||
-            active_backend_kv_table_rows_ == nullptr || active_valid_columns_ == nullptr) {
-            throw std::logic_error("MTP sequence batch binding is incomplete");
-        }
-        Tensor q_batch        = qn.view({dimension(config_.attention->head_dim),
-                                         dimension(config_.attention->num_attention_heads), width,
-                                         active_sequence_batch_});
-        Tensor k_batch        = kn.view({dimension(config_.attention->head_dim),
-                                         dimension(config_.attention->num_key_value_heads), width,
-                                         active_sequence_batch_});
-        Tensor v_batch        = v.view({dimension(config_.attention->head_dim),
-                                        dimension(config_.attention->num_key_value_heads), width,
-                                        active_sequence_batch_});
-        Tensor a_batch        = a.view({dimension(config_.attention->head_dim),
-                                        dimension(config_.attention->num_attention_heads), width,
-                                        active_sequence_batch_});
-        Tensor position_batch = positions.view({width, active_sequence_batch_});
-        ops::causal_softmax_attention(
-            q_batch, k_batch, v_batch, position_batch, *active_valid_columns_,
-            *active_backend_kv_table_rows_,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_mtp_kv_->batch_layer_view(0), envelope, work_, a_batch, ctx_.execution_view());
+    const bool mtp_qsa_active =
+        batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer.has_value();
+    Tensor a;
+    if (mtp_qsa_active) {
+        const std::int32_t width = active_sequence_batch_ != 0 ? active_sequence_width_ : T;
+        const std::int32_t batch = active_sequence_batch_ != 0 ? active_sequence_batch_ : 1;
+        a = mtp_qsa_attention(ah, q_flat, gate_flat, k_flat, v_flat, positions, rope_positions,
+                              envelope, width, batch)
+                .view({dimension(config_.attention->head_dim),
+                       dimension(config_.attention->num_attention_heads), T});
     } else {
-        ops::causal_softmax_attention(
-            qn, kn, v, positions, Tensor{}, io_.backend_kv_table_row,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_mtp_kv_->batch_layer_view(0), envelope, work_, a, ctx_.execution_view());
+        const auto results = workspace::mtp_attention_results(work_, config_, T);
+        Tensor qn =
+            results.normalized_query.view({dimension(config_.attention->head_dim),
+                                           dimension(config_.attention->num_attention_heads), T});
+        Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
+                                                 dimension(config_.attention->num_key_value_heads),
+                                                 T});
+        ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, true, qn, s);
+        ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, true, kn, s);
+        Tensor rope_for_op =
+            active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+        text_rope(rope_for_op, *config_.rope_parameters, qn, kn, ctx_.execution_view());
+        a = results.attention.view({dimension(config_.attention->head_dim),
+                                    dimension(config_.attention->num_attention_heads), T});
+        if (active_sequence_batch_ != 0) {
+            const std::int32_t width = active_sequence_width_;
+            if (width <= 0 || width * active_sequence_batch_ != T ||
+                active_backend_kv_table_rows_ == nullptr || active_valid_columns_ == nullptr) {
+                throw std::logic_error("MTP sequence batch binding is incomplete");
+            }
+            Tensor q_batch = qn.view({dimension(config_.attention->head_dim),
+                                      dimension(config_.attention->num_attention_heads), width,
+                                      active_sequence_batch_});
+            Tensor k_batch = kn.view({dimension(config_.attention->head_dim),
+                                      dimension(config_.attention->num_key_value_heads), width,
+                                      active_sequence_batch_});
+            Tensor v_batch = v.view({dimension(config_.attention->head_dim),
+                                     dimension(config_.attention->num_key_value_heads), width,
+                                     active_sequence_batch_});
+            Tensor a_batch = a.view({dimension(config_.attention->head_dim),
+                                     dimension(config_.attention->num_attention_heads), width,
+                                     active_sequence_batch_});
+            Tensor position_batch = positions.view({width, active_sequence_batch_});
+            ops::causal_softmax_attention(
+                q_batch, k_batch, v_batch, position_batch, *active_valid_columns_,
+                *active_backend_kv_table_rows_,
+                {dimension(config_.attention->head_dim),
+                 dimension(config_.attention->num_attention_heads),
+                 dimension(config_.attention->num_key_value_heads)},
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+                batch_mtp_kv_->batch_layer_view(0), envelope, work_, a_batch,
+                ctx_.execution_view());
+        } else {
+            ops::causal_softmax_attention(
+                qn, kn, v, positions, Tensor{}, io_.backend_kv_table_row,
+                {dimension(config_.attention->head_dim),
+                 dimension(config_.attention->num_attention_heads),
+                 dimension(config_.attention->num_key_value_heads)},
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+                batch_mtp_kv_->batch_layer_view(0), envelope, work_, a, ctx_.execution_view());
+        }
+        ops::sigmoid_mul(gate, a, s);
     }
-    ops::sigmoid_mul(gate, a, s);
 
     const auto post = workspace::mtp_post_attention(work_, config_, T);
     Tensor o        = post.output;
@@ -1558,6 +1578,13 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
     // The draft component's gamma convention (MtpWeights::norm_unit_offset): plain for Qwen4-35B-A3B.
     const bool unit_norm = mtp_->norm_unit_offset;
     const auto width   = dimension(config_.hidden_size);
+    const bool mtp_qsa_active =
+        batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer.has_value();
+    Tensor qsa_attention_all;
+    if (mtp_qsa_active) {
+        qsa_attention_all =
+            work_.alloc(DType::BF16, {dimension(config_.attention->query_width()), T});
+    }
     workspace::MtpHcTailColumn tail_column;
     Tensor x_last;
     Tensor ah_last;
@@ -1573,13 +1600,35 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
     // The KV bulk pass consumes the folded block input, so both forms share it: the draft mixer's
     // K/V pair is projected from the single 2560-wide stream, never from the four residual streams.
     const auto kv_bulk = [&](const Tensor& block_input) {
+        if (mtp_qsa_active) {
+            auto projection = workspace::mtp_attention_projection(work_, config_, T);
+            Tensor q = projection.query.view({dimension(config_.attention->head_dim),
+                                              dimension(config_.attention->num_attention_heads),
+                                              T});
+            Tensor k = projection.key.view({dimension(config_.attention->head_dim),
+                                            dimension(config_.attention->num_key_value_heads), T});
+            Tensor gate = projection.gate.view({dimension(config_.attention->head_dim),
+                                                dimension(config_.attention->num_attention_heads),
+                                                T});
+            Tensor v = projection.value.view({dimension(config_.attention->head_dim),
+                                              dimension(config_.attention->num_key_value_heads),
+                                              T});
+            Tensor q_flat = q.view({dimension(config_.attention->query_width()), T});
+            Tensor gate_flat = gate.view({dimension(config_.attention->query_width()), T});
+            Tensor k_flat = k.view({dimension(config_.attention->key_width()), T});
+            Tensor v_flat = v.view({dimension(config_.attention->key_width()), T});
+            mtp_projection(block_input, mtp_->projection, *config_.attention, q_flat, gate_flat,
+                           k_flat, v_flat, work_, s);
+            Tensor attention = mtp_qsa_attention(block_input, q_flat, gate_flat, k_flat, v_flat,
+                                                 positions, rope_positions, envelope, T, 1);
+            core::copy_bytes(qsa_attention_all.data, attention.data, qsa_attention_all.bytes(),
+                             core::TransferDirection::DeviceToDevice, s);
+            return;
+        }
         Tensor k_flat = work_.alloc(DType::BF16, {dimension(config_.attention->key_width()), T});
         Tensor v_flat = work_.alloc(DType::BF16, {dimension(config_.attention->key_width()), T});
         mtp_kv_projection(block_input, mtp_->projection, *config_.attention, k_flat, v_flat, work_,
                           s);
-        if (batch_mtp_kv_ != nullptr && batch_mtp_kv_->has_qsa() && mtp_->indexer) {
-            (void)mtp_qsa_index_projection(block_input, T);
-        }
         Tensor k = k_flat.view({dimension(config_.attention->head_dim),
                                 dimension(config_.attention->num_key_value_heads), T});
         Tensor v = v_flat.view({dimension(config_.attention->head_dim),
@@ -1658,46 +1707,56 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
     }
 
     if (final_chunk) {
-        const Tensor& column_input = hc ? tail_column.input : ah_last;
-        Tensor q_flat = work_.alloc(DType::BF16, {dimension(config_.attention->query_width()), 1});
-        Tensor gate_flat =
-            work_.alloc(DType::BF16, {dimension(config_.attention->query_width()), 1});
-        mtp_query_gate_projection(column_input, mtp_->projection, *config_.attention, q_flat,
-                                  gate_flat, work_, s);
-        Tensor q    = q_flat.view({dimension(config_.attention->head_dim),
-                                   dimension(config_.attention->num_attention_heads), 1});
-        Tensor gate = gate_flat.view({dimension(config_.attention->head_dim),
-                                      dimension(config_.attention->num_attention_heads), 1});
-        Tensor qn =
-            work_.alloc(DType::BF16, {dimension(config_.attention->head_dim),
-                                      dimension(config_.attention->num_attention_heads), 1});
-        ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, unit_norm, qn, s);
-        Tensor last_position = positions.slice(0, T - 1, 1);
-        Tensor last_rope_position;
-        if (rope_positions.ne[1] == 1) {
-            last_rope_position = rope_positions.slice(0, T - 1, 1);
+        Tensor a;
+        if (mtp_qsa_active) {
+            a = qsa_attention_all
+                    .view({dimension(config_.attention->head_dim),
+                           dimension(config_.attention->num_attention_heads), T})
+                    .slice(2, T - 1, 1);
         } else {
-            last_rope_position = work_.alloc(DType::I32, {1, 3});
-            // port (sm_89): the three axes are one column of the [3, T] position tensor, so this is
-            // a single pitched copy instead of three four-byte submissions.
-            const auto* axes_base =
-                static_cast<const std::int32_t*>(rope_positions.data) + (T - 1);
-            CUDA_CHECK(cudaMemcpy2DAsync(last_rope_position.data, sizeof(std::int32_t), axes_base,
-                                         static_cast<std::size_t>(T) * sizeof(std::int32_t),
-                                         sizeof(std::int32_t), 3, cudaMemcpyDeviceToDevice, s));
-        }
-        text_rope(last_rope_position, *config_.rope_parameters, qn, ctx_.execution_view());
+            const Tensor& column_input = hc ? tail_column.input : ah_last;
+            Tensor q_flat =
+                work_.alloc(DType::BF16, {dimension(config_.attention->query_width()), 1});
+            Tensor gate_flat =
+                work_.alloc(DType::BF16, {dimension(config_.attention->query_width()), 1});
+            mtp_query_gate_projection(column_input, mtp_->projection, *config_.attention, q_flat,
+                                      gate_flat, work_, s);
+            Tensor q    = q_flat.view({dimension(config_.attention->head_dim),
+                                       dimension(config_.attention->num_attention_heads), 1});
+            Tensor gate = gate_flat.view({dimension(config_.attention->head_dim),
+                                          dimension(config_.attention->num_attention_heads), 1});
+            Tensor qn = work_.alloc(DType::BF16, {dimension(config_.attention->head_dim),
+                                                  dimension(config_.attention->num_attention_heads),
+                                                  1});
+            ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, unit_norm, qn, s);
+            Tensor last_position = positions.slice(0, T - 1, 1);
+            Tensor last_rope_position;
+            if (rope_positions.ne[1] == 1) {
+                last_rope_position = rope_positions.slice(0, T - 1, 1);
+            } else {
+                last_rope_position = work_.alloc(DType::I32, {1, 3});
+                // port (sm_89): the three axes are one column of the [3, T] position tensor, so this
+                // is a single pitched copy instead of three four-byte submissions.
+                const auto* axes_base =
+                    static_cast<const std::int32_t*>(rope_positions.data) + (T - 1);
+                CUDA_CHECK(cudaMemcpy2DAsync(last_rope_position.data, sizeof(std::int32_t),
+                                             axes_base,
+                                             static_cast<std::size_t>(T) * sizeof(std::int32_t),
+                                             sizeof(std::int32_t), 3, cudaMemcpyDeviceToDevice, s));
+            }
+            text_rope(last_rope_position, *config_.rope_parameters, qn, ctx_.execution_view());
 
-        Tensor a = work_.alloc(DType::BF16, {dimension(config_.attention->head_dim),
-                                             dimension(config_.attention->num_attention_heads), 1});
-        ops::causal_softmax_attention_cached(
-            qn, last_position,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            mtp_kv_.layer_view(0), envelope, work_, a, ctx_.execution_view());
-        ops::sigmoid_mul(gate, a, s);
+            a = work_.alloc(DType::BF16, {dimension(config_.attention->head_dim),
+                                          dimension(config_.attention->num_attention_heads), 1});
+            ops::causal_softmax_attention_cached(
+                qn, last_position,
+                {dimension(config_.attention->head_dim),
+                 dimension(config_.attention->num_attention_heads),
+                 dimension(config_.attention->num_key_value_heads)},
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
+                mtp_kv_.layer_view(0), envelope, work_, a, ctx_.execution_view());
+            ops::sigmoid_mul(gate, a, s);
+        }
 
         if (hc) {
             const auto streams = dimension(config_.hc->count);
