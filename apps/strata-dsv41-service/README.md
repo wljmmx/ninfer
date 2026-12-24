@@ -12,7 +12,8 @@ documented stdin/stdout boundary and puts the production wrapper **outside**
   fixture), rendered with Jinja2 using the same settings as Strata's server;
 - process supervisor: spawn, READY wait, crash detection, bounded backoff
   restarts, `--parallel N` permits, rid routing, `STOP` on client disconnect,
-  `QUIT` on graceful shutdown;
+  `QUIT` on graceful shutdown, and a Windows kill-on-close Job Object so a
+  hard service death does not orphan the engine;
 - HTTP surface: `/health`, `/metrics`, `/v1/models`, `/v1/models/{id}`,
   `/v1/completions`, `/v1/chat/completions`, Anthropic `/v1/messages` +
   `/v1/messages/count_tokens`, with JSON and SSE streaming, tool calling
@@ -28,6 +29,9 @@ a 29,999-token prompt, 1M-context configuration startup + short chat, and a
 measured the memory-safe context ladder through an **actual 1,048,508-token
 HTTP prompt** at `--max-context 1048576` (16.2 min prefill, guard never fired);
 see [the context/memory report](../../docs/maintainer/dsv41-context-and-memory-guard.md).
+Task-107 quality/parity, SLA, in-flight crash, DSpark, packaging and
+reliability evidence is in
+[dsv41-task107-production-validation.md](../../docs/maintainer/dsv41-task107-production-validation.md).
 **This is not full production readiness**: quality/parity is limited, no
 1M-token prompt was run as a chat/quality evaluation, and packaging/SLA/soak
 stress testing remains.  See
@@ -108,16 +112,19 @@ prefill took **~16.2 minutes**; 512K took ~5.2 min, 256K ~3.0 min, 128K ~1.1 min
 headroom is tight at all lengths (169–328 MiB free), so do not co-run other GPU
 workloads.  **The default stays `--max-context 32768`**, `--parallel 1`; use
 larger contexts only for jobs that can wait.  Verified concurrency: 8
-concurrent near-32K prompts at `--parallel 8` (48.7 GiB tree commit; near the
-50 GiB guard cap); recommended max for 32K near-limit work is 4, and default
-remains 1.
+concurrent near-32K prompts at `--parallel 8` (48.7 GiB tree commit; host
+headroom remained 27.6 GiB available / 23.9 GiB commit available).  The highest
+tested is 8; 4 is the conservative recommended operating point and default
+remains 1.  Task-107 found the earlier 50 GiB tree-commit cap too strict for
+normal multi-request warming (host stayed healthy at ~60 GiB tree commit), so
+the shipped guard default is 65 GiB tree commit with host/RSS/VRAM floors.
 
 For any long-context or parallel >1 run use the external watchdog:
 
 ```powershell
 pip install -r requirements-guard.txt
 python tools/memory_guard.py --min-avail-mb 6000 --min-commit-mb 8000 `
-  --min-vram-mb 128 --max-tree-rss-mb 40000 --max-tree-commit-mb 50000 `
+  --min-vram-mb 128 --max-tree-rss-mb 40000 --max-tree-commit-mb 65000 `
   --start-min-avail-mb 16000 --timeout-sec 3600 --log guard.json -- `
   python -m strata_dsv41_service ...your args...
 ```
@@ -135,7 +142,8 @@ the default is bounded exponential-backoff restart (`--restart-backoff`,
 `--restart-backoff-max`).  Generation requests waiting for a `--parallel` slot
 are bounded by `--max-queued` (default 64) and `--queue-timeout` (default
 300 s; 0 disables the wait timeout); overflow/timed-out waits return 503 with
-Retry-After.
+Retry-After.  Client socket reads/writes time out after `--client-timeout`
+(default 60 s), so a stalled partial request body cannot pin a worker forever.
 
 ## Endpoints
 

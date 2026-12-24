@@ -5,6 +5,7 @@ import json
 import socket
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from helpers import ServiceHarness, data_payloads, json_payloads
 
@@ -428,6 +429,82 @@ class ErrorPathTests(unittest.TestCase):
                              "abcdefghijklmnopqrst")
         finally:
             harness.stop()
+
+
+class ReliabilityTests(unittest.TestCase):
+    def test_oversized_body_is_413(self):
+        with ServiceHarness(extra_config={"max_body_bytes": 128}) as harness:
+            status, _, payload, raw = harness.json(
+                "POST", "/v1/chat/completions", chat_body(**no_thinking())
+            )
+            self.assertEqual(status, 413, raw)
+            self.assertEqual(payload["error"]["code"], "request_too_large")
+            status, _, payload, raw = harness.json(
+                "POST", "/v1/chat/completions",
+                {"model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+                 "max_tokens": 4},
+            )
+            self.assertEqual(status, 200, raw)
+
+    def test_slow_partial_body_hits_client_timeout_and_service_recovers(self):
+        with ServiceHarness(extra_config={"client_timeout": 0.4}) as harness:
+            sock = socket.create_connection((harness.host, harness.port), timeout=5)
+            sock.sendall(
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {harness.host}:{harness.port}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: 100\r\n"
+                f"Connection: close\r\n\r\n{{\"model\":".encode("utf-8")
+            )
+            sock.settimeout(5)
+            t0 = time.monotonic()
+            data = b""
+            try:
+                while True:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+            finally:
+                sock.close()
+            # The server closes a stalled connection on its socket timeout.
+            self.assertLess(time.monotonic() - t0, 4.0)
+            self.assertEqual(data, b"")
+            status, _, payload, raw = harness.json(
+                "POST", "/v1/chat/completions", chat_body(**no_thinking())
+            )
+            self.assertEqual(status, 200, raw)
+
+    def test_queue_timeout_returns_503_then_recovers(self):
+        harness = ServiceHarness(
+            reply="abc", engine_args=["--delay-ms", "400"],
+            extra_config={"queue_timeout": 0.15, "max_queued": 4},
+        )
+        try:
+            harness.start()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first = pool.submit(harness.json, "POST", "/v1/chat/completions",
+                                    chat_body(**no_thinking()))
+                self.assertTrue(harness.wait_until(
+                    lambda: harness.engine.active >= 1, timeout=5.0))
+                status, _, payload, raw = harness.json(
+                    "POST", "/v1/chat/completions", chat_body(**no_thinking())
+                )
+                self.assertEqual(status, 503, raw)
+                self.assertEqual(payload["error"]["code"], "model_not_ready")
+                self.assertIn("timed out", payload["error"]["message"])
+                first_status, _, first_payload, first_raw = first.result(timeout=20)
+                self.assertEqual(first_status, 200, first_raw)
+                self.assertEqual(first_payload["choices"][0]["message"]["content"], "abc")
+            status, _, payload, raw = harness.json(
+                "POST", "/v1/chat/completions", chat_body(max_tokens=4, **no_thinking())
+            )
+            self.assertEqual(status, 200, raw)
+        finally:
+            harness.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

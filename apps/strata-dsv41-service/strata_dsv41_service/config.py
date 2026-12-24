@@ -45,6 +45,7 @@ class ServiceConfig:
     stop_timeout: float = 20.0
     queue_timeout: float = 300.0
     max_queued: int = 64
+    client_timeout: float = 60.0
     sse_keepalive: float = 5.0
     restart: bool = True
     restart_backoff: float = 1.0
@@ -143,6 +144,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="seconds a request may wait for a concurrency slot (0 disables; default 300)")
     parser.add_argument("--max-queued", type=_positive_int, default=64,
                         help="maximum requests waiting for a concurrency slot (default 64)")
+    parser.add_argument("--client-timeout", type=_nonnegative_float, default=60.0,
+                        help="socket read/write timeout for a client connection in seconds (default 60; > 0)")
     parser.add_argument("--sse-keepalive", type=_nonnegative_float, default=5.0,
                         help="seconds without events before an SSE ': keep-alive' comment (default 5)")
     parser.add_argument("--no-restart", action="store_true", help="do not restart the engine after an exit")
@@ -190,6 +193,7 @@ def config_from_args(args: argparse.Namespace) -> ServiceConfig:
         stop_timeout=float(args.stop_timeout),
         queue_timeout=float(args.queue_timeout),
         max_queued=int(args.max_queued),
+        client_timeout=float(args.client_timeout),
         sse_keepalive=float(args.sse_keepalive),
         restart=not args.no_restart,
         restart_backoff=float(args.restart_backoff),
@@ -242,6 +246,8 @@ def validate_config(config: ServiceConfig) -> None:
         raise ConfigError("--parallel must be in 1..64")
     if config.max_context < 1:
         raise ConfigError("--max-context must be positive")
+    if config.client_timeout <= 0:
+        raise ConfigError("--client-timeout must be greater than 0")
     if config.restart_backoff_max < config.restart_backoff:
         raise ConfigError("--restart-backoff-max must be >= --restart-backoff")
     if not config.exe.is_file():

@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 
 from .errors import EngineUnavailable, RequestCancelled
 from .protocol import EngineEvent, parse_line, parse_ready, parse_stat
+from . import winjob
 
 LOGGER = logging.getLogger(__name__)
 
@@ -120,6 +121,7 @@ class EngineSupervisor:
         self._state = "stopped"
         self._detail = "not started"
         self._proc: subprocess.Popen | None = None
+        self._jobs: dict[int, object] = {}
         self._spawn_seq = 0
         self._supervisor_thread: threading.Thread | None = None
         self._stdout_thread: threading.Thread | None = None
@@ -300,6 +302,12 @@ class EngineSupervisor:
                 creationflags=creationflags,
             )
             self._proc = proc
+            job = winjob.create_job()
+            if job is not None:
+                if winjob.assign_process(job, getattr(proc, "_handle", None)):
+                    self._jobs[proc.pid] = job
+                else:
+                    winjob.close_job(job)
         self._stdout_thread = threading.Thread(
             target=self._stdout_loop, args=(proc, seq), name=f"dsv41-engine-stdout-{seq}", daemon=True
         )
@@ -313,6 +321,7 @@ class EngineSupervisor:
     def _terminate_process(self, proc: subprocess.Popen, grace: float = 1.0) -> None:
         if proc.poll() is not None:
             self._close_stdin(proc)
+            self._close_job(proc)
             return
         try:
             proc.terminate()
@@ -321,6 +330,7 @@ class EngineSupervisor:
         try:
             proc.wait(timeout=max(0.1, grace))
             self._close_stdin(proc)
+            self._close_job(proc)
             return
         except Exception:  # noqa: BLE001
             pass
@@ -333,6 +343,7 @@ class EngineSupervisor:
         except Exception:  # noqa: BLE001
             pass
         self._close_stdin(proc)
+        self._close_job(proc)
 
     @staticmethod
     def _close_stdin(proc: subprocess.Popen) -> None:
@@ -342,6 +353,11 @@ class EngineSupervisor:
                 stream.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _close_job(self, proc: subprocess.Popen) -> None:
+        job = self._jobs.pop(proc.pid, None)
+        if job is not None:
+            winjob.close_job(job)
 
     def force_restart(self, reason: str) -> None:
         with self._lock:
@@ -355,6 +371,7 @@ class EngineSupervisor:
 
     def _on_engine_exit(self, proc: subprocess.Popen, rc: int) -> None:
         self._close_stdin(proc)
+        self._close_job(proc)
         with self._cond:
             if self._proc is not proc:
                 return

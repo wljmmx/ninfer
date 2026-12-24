@@ -547,6 +547,13 @@ class DSV41Handler(BaseHTTPRequestHandler):
     timeout = 60.0
 
     # ---------------------------------------------------------------- plumbing
+    def setup(self) -> None:
+        try:
+            self.timeout = float(self.server.context.config.client_timeout)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+        super().setup()
+
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         LOGGER.debug("http: " + fmt, *args)
 

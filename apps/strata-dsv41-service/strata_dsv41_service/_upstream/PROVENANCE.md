@@ -5,6 +5,9 @@ commit `715c2c3b1d19d4b87b1a930e20a3286d25765d11` (the same commit recorded in
 `engines/strata-dsv41/UPSTREAM_COMMIT`). They are **outside** the vendored
 engine subtree and are not modified.
 
+`__init__.py` is a local empty package marker (not an upstream file); the
+upstream `.py` copies remain byte-identical.
+
 | File here | Official path | SHA-256 |
 |---|---|---|
 | `strata_tokenizer.py` | `terminal/tools/strata_tokenizer.py` | `d12a0a81b6a12115362b5516371d67bd54bbcffd28ea9a1a7174a0686a563685` |

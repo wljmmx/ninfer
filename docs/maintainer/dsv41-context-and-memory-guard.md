@@ -124,13 +124,15 @@ parallel 2, and parallel=4 short conversations; this table adds near-limit
 ### Safe concurrency
 
 - **Verified up to 8 concurrent near-32K conversations at `--parallel 8`**
-  (8/8 HTTP 200, batch 246.96 s); memory stayed within guard, but peak tree
-  commit reached **48,670.2 MiB**, only 1.3 GiB below the 50,000 MiB watchdog
-  cap, and available RAM fell to 27.6 GiB.  **Recommended production maximum
-  for 32K near-limit prompts is 4** (peak tree commit 44.2 GiB, 5.8 GiB below
-  the cap), and default remains `--parallel 1`.  Do not set parallel above 8
-  on this host without a new gate; higher concurrency/very long contexts were
-  not tested.
+  (8/8 HTTP 200, batch 246.96 s); memory stayed within guard, peak tree
+  commit was **48,670.2 MiB**, and available RAM was still 27.6 GiB.
+  Task-107 later showed that the 50,000 MiB tree-commit cap is not an
+  exhaustion proxy (normal multi-request workloads reach ~60 GiB tree commit
+  while host available RAM/commit remain above 17/12 GiB).  **The highest
+  concurrency tested is 8; 4 is the conservative recommended operating point,
+  default remains `--parallel 1`**.  Do not set parallel above 8 on this
+  host without a new gate; higher concurrency/very long contexts were not
+  tested.
 - For short prompts, 8 queued clients on `--parallel 2` was already validated
   in phase 2 (all 200).  Queue limits: `--max-queued 64`,
   `--queue-timeout 300 s` (service defaults).
@@ -144,11 +146,14 @@ parallel 2, and parallel=4 short conversations; this table adds near-limit
   around the service CLI (or your service manager).  Recommended for this
   host: start floor 16,000 MiB available; kill floors **available RAM 6,000
   MiB, commit available 8,000 MiB, VRAM free 64–128 MiB**; tree RSS
-  40,000 MiB, tree commit 50,000 MiB; poll 250 ms.  The measurement runs used
+  40,000 MiB, tree commit 65,000 MiB (task-107 revision; 50,000 proved too
+  strict for normal multi-request warming); poll 250 ms.  The measurement runs used
   the 64 MiB VRAM floor and all passed; observed minimum was 169 MiB, so
   128 MiB is a reasonable stricter production floor.  Keep a guard for
-  contexts above 128K and for any parallel >1; never let 8×32K run without
-  the 50 GiB commit cap.
+  contexts above 128K and for any parallel >1.  Host available-RAM / commit
+  floors are the primary exhaustion guards; see
+  [dsv41-task107-production-validation.md](dsv41-task107-production-validation.md)
+  for the task-107 threshold finding.
 - DSpark adds ~7.23 GiB host RAM (and vision adds ~319 MiB VRAM when loaded);
   this ladder was run with both off.  Re-run the guard gates before using
   1M context or concurrency 4–8 together with DSpark/vision.
