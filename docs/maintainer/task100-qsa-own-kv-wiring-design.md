@@ -38,10 +38,27 @@ arm, not just a new state allocation:
 | `mtp_forward_tail` batch/single attention | dense `causal_softmax_attention` on `batch_mtp_kv_->batch_layer_view(0)` | same QSA sequence for non-HC MTP |
 | `mtp_forward_batch` / `mtp_forward_ar_step` / `mtp_forward_decode_batch` | all route through the two tail functions above | one gated QSA branch in those tails; do not duplicate in each caller |
 
-Also verify `qsa_kv_storage_admitted(plan.kv_storage)` before attempting the switch. The current
-tuned recipe uses its normal KV policy; the first QSA prototype must either prove that storage is
-admitted (today `qsa_sparse_gqa` refuses non-BF16 without the sparse-quant env) or plan a
-separate BF16 MTP main-KV cache. This is a blocking design decision before any attention code.
+Also verify `qsa_kv_storage_admitted(plan.kv_storage)` before attempting the switch. The QSA
+storage table admits BF16 plus the quantized int8/fp8/nvfp4/rk variants (rk4v4 is the tuned
+recipe's family), so MTP's existing storage may already be usable; still check the runtime
+predicate and the hardware-qualified arm rather than assuming it.
+
+### Index norm gamma convention — needs a decision before qsa_prepare
+
+`ops::QsaPrepareParameters` documents and its kernel hardcodes `gain = 1 + FP32(weight)` for all
+four norms (`norm_rope.cuh` `norm_rotate`). The Qwen4 MTP sidecar sets
+`MtpWeights::norm_unit_offset = false` (raw checkpoint gammas; the main MTP tails apply them
+directly with unit-norm=false). The text QSA prepare path therefore cannot be fed the MTP
+indexer norms unchanged without either:
+
+* adding a unit-offset=false option to `QsaPrepareParameters`/the prepare kernel (touches the
+  QSA kernel family and needs its own GPU exactness gate), or
+* materialising folded `1 + raw` BF16 indexer norm copies for the MTP layer at load/startup
+  (small tensors, but needs a device-side add and lifetime in the parameter tree).
+
+This is unresolved and is the next blocker after egress/workspace. Do not call `qsa_prepare` with
+the raw MTP indexer norms by accident: it would silently shift every index score. The main
+MTP query/key norms likewise take the existing `unit_norm` branch; the index path must match.
 
 ## Slot mapping and persistence
 
@@ -65,7 +82,7 @@ separate BF16 MTP main-KV cache. This is a blocking design decision before any a
 `decode_mtp_batch` runs `VerifyAccept` (captured, maybe graph) and then eager `Draft` bodies
 separately. The host cannot see accepted counts while the verify phase is running.
 
-1. **Expose egress after VerifyAccept (implemented, awaiting GPU validation).**
+1. **Expose egress after VerifyAccept (implemented; GPU-validated in the captured graph).**
    `mtp_decode_batch_body` now copies egress before returning from the VerifyAccept branch
    (the Round graph already copied it) so after the existing `device.synchronize()` the host
    can have `licensed_counts`, `accepted_drafts`, and next extents. The Host-side use of those
