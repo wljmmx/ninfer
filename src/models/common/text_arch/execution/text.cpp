@@ -3496,6 +3496,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         Tensor gate_output =
             z.view({dimension(config_.gdn->value_width()), width, active_sequence_batch_});
         Tensor conv_states = state_.layer_view(static_cast<std::uint32_t>(gidx)).conv;
+        const std::int64_t conv_state_stride =
+            state_.conv_slot_stride_bytes() /
+            static_cast<std::int64_t>(sizeof(std::uint16_t));
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         if (loop_hook) {
             // v3 gated_workspace hooks: the fused projection+convolution paths below hide the
@@ -3516,7 +3519,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 // launch reads it and leaves the history alone.
                 ops::detail::gdn_projected_conv_record_launch(
                     records.conv, p.convolution, conv_states, valid,
-                    *active_linear_state_source_slots_, query_output, key_output, value_output, s);
+                    *active_linear_state_source_slots_, query_output, key_output, value_output, s,
+                    conv_state_stride);
             } else {
                 Tensor qkv = workspace::gdn_prefill_conv(work_, config_, T);
                 gdn_projection(h, p, qkv, z_flat_hook, work_, s);
@@ -3526,7 +3530,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 ops::detail::gdn_projected_conv_snapshot_launch(
                     projected, p.convolution, conv_states, valid,
                     *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
-                    query_output, key_output, value_output, s);
+                    query_output, key_output, value_output, s, conv_state_stride);
             }
         } else if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
             if (replay_records_ == nullptr) {
@@ -3535,7 +3539,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
             gdn_projection_record(projection_input, p, *config_.gdn, conv_states, valid,
                                   *active_linear_state_source_slots_, records.conv, query_output,
-                                  key_output, value_output, gate_output, work_, s);
+                                  key_output, value_output, gate_output, work_, s,
+                                  conv_state_stride);
         } else if (width > 1) {
             // The merged prefill rectangle (UpdateInPlace, W>1; only prefill_batch binds this).
             // It runs the single-lane prefill chunk's own conv form per row: the aggregate
@@ -3585,7 +3590,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 gdn_projection_snapshot(projection_input, p, *config_.gdn, conv_states, valid,
                                         *active_linear_state_source_slots_,
                                         *active_linear_state_destination_slots_, query_output,
-                                        key_output, value_output, gate_output, work_, s);
+                                        key_output, value_output, gate_output, work_, s,
+                                        conv_state_stride);
             }
         }
     } else {
@@ -3644,6 +3650,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                           dimension(config_.gdn->linear_num_value_heads), T});
     if (ph == Phase::Verify) {
         Tensor recurrent_states  = state_.layer_view(static_cast<std::uint32_t>(gidx)).recurrent;
+        const std::int64_t recurrent_state_stride =
+            state_.recurrent_slot_stride_bytes() / static_cast<std::int64_t>(sizeof(float));
         const std::int32_t width = active_sequence_width_;
         Tensor q_batch           = q_recurrent.view({dimension(config_.gdn->linear_key_head_dim),
                                                      dimension(config_.gdn->linear_num_key_heads), width,
@@ -3669,7 +3677,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 static_cast<float>(
                     1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
                 recurrent_states, valid, *active_linear_state_source_slots_, records.key,
-                records.value, records.gate, out_batch, s);
+                records.value, records.gate, out_batch, s, recurrent_state_stride);
         } else if (width > 1) {
             // The merged rectangle's recurrence runs each row through the same kernel its
             // single-lane counterpart runs (chunked above the minimum, sequential below), with
@@ -3681,7 +3689,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
                 /*normalize_qk=*/true, work_, recurrent_states, valid,
                 *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
-                out_batch, ctx_.execution_view());
+                out_batch, ctx_.execution_view(), recurrent_state_stride);
         } else {
             if (!(gdn_skip_rec && T == 1)) {
                 ops::gated_delta_net_batch_update(
@@ -3689,7 +3697,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     static_cast<float>(
                         1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
                     /*normalize_qk=*/true, recurrent_states, *active_linear_state_source_slots_,
-                    *active_linear_state_destination_slots_, out_batch, s);
+                    *active_linear_state_destination_slots_, out_batch, s,
+                    recurrent_state_stride);
             }
         }
     } else {

@@ -25,11 +25,12 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
                              const Tensor& valid_columns, const Tensor& initial_slots,
                              const Tensor& destination_slots, Tensor& query, Tensor& key,
                              Tensor& value, Tensor& z, WorkspaceArena& workspace,
-                             cudaStream_t stream);
+                             cudaStream_t stream, std::int64_t conv_slot_stride = 0);
 void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters,
                            const GdnConfig& config, const Tensor& conv_states,
                            const Tensor& valid_columns, const Tensor& initial_slots,
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                           Tensor& z, WorkspaceArena& workspace, cudaStream_t stream);
+                           Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                           std::int64_t conv_slot_stride = 0);
 
 } // namespace ninfer::models::text_arch::execution

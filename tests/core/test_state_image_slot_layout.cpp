@@ -109,6 +109,31 @@ int main() {
                         backing.data() +
                             layout.component(StateImageSlotKind::ContinuationHidden, 0)->offset,
                 "descriptor maps continuation hidden Tensor with explicit slot stride");
+        const LinearAttentionStateSlotBinding binding{
+            .spec = layout.linear,
+            .max_slots = layout.max_slots,
+            .conv_base_offset_bytes = static_cast<std::int64_t>(c0->offset),
+            .recurrent_base_offset_bytes = static_cast<std::int64_t>(r0->offset),
+            .conv_layer_stride_bytes = all_layers.conv_layer_stride_bytes,
+            .recurrent_layer_stride_bytes = all_layers.recurrent_layer_stride_bytes,
+            .conv_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes),
+            .recurrent_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes),
+        };
+        LinearAttentionStatePool slot_major_pool(DeviceSpan{backing.data(), backing.size()}, binding);
+        require(slot_major_pool.slot_count() == layout.max_slots &&
+                    slot_major_pool.layer_count() == 2 &&
+                    slot_major_pool.conv_slot_stride_bytes() ==
+                        static_cast<std::int64_t>(layout.slot_bytes) &&
+                    slot_major_pool.recurrent_slot_stride_bytes() ==
+                        static_cast<std::int64_t>(layout.slot_bytes),
+                "slot-major LinearAttentionStatePool exposes descriptor slot stride");
+        const auto conv_slot_1 = slot_major_pool.conv_slot(0, 1);
+        require(static_cast<std::byte*>(conv_slot_1.data) ==
+                        backing.data() + c0->offset + layout.slot_bytes &&
+                    static_cast<std::byte*>(slot_major_pool.layer_view(0).conv.data) ==
+                        backing.data() + c0->offset &&
+                    slot_major_pool.slot_view(1).conv_layer0.data == conv_slot_1.data,
+                "slot-major pool per-slot views use explicit block stride while layer0 stays fixed");
     }
 
     // 2) GDN + DFlash local (Qwen4-like family, arbitrary geometry): K/V components per layer.

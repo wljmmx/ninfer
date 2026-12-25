@@ -151,7 +151,7 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
                              const Tensor& valid_columns, const Tensor& initial_slots,
                              const Tensor& destination_slots, Tensor& query, Tensor& key,
                              Tensor& value, Tensor& z, WorkspaceArena& workspace,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, std::int64_t conv_slot_stride) {
     auto scope = workspace.scope();
     WorkspaceArena scratch(workspace.alloc_bytes(gdn_snapshot_workspace_bytes(
         parameters, config, hidden.ne[2], hidden.ne[1], hidden.ne[1])));
@@ -165,18 +165,21 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
                                           separate->rows[2].weight, separate->rows[3].weight,
                                           parameters.convolution, conv_states, valid_columns,
                                           initial_slots, destination_slots, query, key, value, z,
-                                          separate->rows[0].policy, scratch, stream);
+                                          separate->rows[0].policy, scratch, stream,
+                                          conv_slot_stride);
         return;
     }
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_snapshot(hidden, pair->first, pair->second, parameters.convolution,
                                           conv_states, valid_columns, initial_slots,
-                                          destination_slots, query, key, value, z, scratch, stream);
+                                          destination_slots, query, key, value, z, scratch, stream,
+                                          conv_slot_stride);
     } else {
         const auto& single = std::get<LinearParameters>(parameters.projection);
         ops::gdn_input_proj_conv_snapshot(
             hidden, single.weight, parameters.convolution, conv_states, valid_columns,
-            initial_slots, destination_slots, query, key, value, z, single.policy, scratch, stream);
+            initial_slots, destination_slots, query, key, value, z, single.policy, scratch, stream,
+            conv_slot_stride);
     }
 }
 
@@ -184,7 +187,8 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
                            const GdnConfig& config, const Tensor& conv_states,
                            const Tensor& valid_columns, const Tensor& initial_slots,
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                           Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+                           Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                           std::int64_t conv_slot_stride) {
     auto scope = workspace.scope();
     WorkspaceArena scratch(workspace.alloc_bytes(
         gdn_record_workspace_bytes(parameters, config, hidden.ne[2], hidden.ne[1], hidden.ne[1])));
@@ -219,18 +223,18 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
                             gate_flat, separate->rows[0].policy, scratch, stream);
         ops::detail::gdn_projected_conv_record_launch(conv_record, parameters.convolution,
                                                       conv_states, valid_columns, initial_slots,
-                                                      query, key, value, stream);
+                                                      query, key, value, stream, conv_slot_stride);
         return;
     }
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_record(hidden, pair->first, pair->second, parameters.convolution,
                                         conv_states, valid_columns, initial_slots, conv_record,
-                                        query, key, value, z, scratch, stream);
+                                        query, key, value, z, scratch, stream, conv_slot_stride);
     } else {
         const auto& single = std::get<LinearParameters>(parameters.projection);
         ops::gdn_input_proj_conv_record(hidden, single.weight, parameters.convolution, conv_states,
                                         valid_columns, initial_slots, conv_record, query, key,
-                                        value, z, single.policy, scratch, stream);
+                                        value, z, single.policy, scratch, stream, conv_slot_stride);
     }
 }
 

@@ -147,6 +147,75 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
     (void)all_layers_view();
 }
 
+LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
+                                                   const LinearAttentionStateSlotBinding& binding)
+    : spec_(binding.spec), slot_major_(true), conv_base_offset_bytes_(binding.conv_base_offset_bytes),
+      recurrent_base_offset_bytes_(binding.recurrent_base_offset_bytes),
+      conv_layer_stride_bytes_(binding.conv_layer_stride_bytes),
+      recurrent_layer_stride_bytes_(binding.recurrent_layer_stride_bytes),
+      conv_slot_stride_bytes_(binding.conv_slot_stride_bytes),
+      recurrent_slot_stride_bytes_(binding.recurrent_slot_stride_bytes) {
+    if (backing.data == nullptr || binding.max_slots == 0 || spec_.layers == 0) {
+        throw std::invalid_argument("LinearAttentionStatePool slot-major binding is empty");
+    }
+    spec_.slot_count = static_cast<std::int32_t>(binding.max_slots);
+    const Tensor conv_shape(nullptr, spec_.conv_dtype,
+                            {spec_.conv_channels, spec_.conv_width, spec_.slot_count});
+    const Tensor recurrent_shape(
+        nullptr, DType::FP32,
+        {spec_.key_head_dim, spec_.value_head_dim, spec_.value_heads, spec_.slot_count});
+    const auto conv_layer_slot_bytes =
+        static_cast<std::int64_t>(spec_.conv_channels) * spec_.conv_width *
+        static_cast<std::int64_t>(sizeof(std::uint16_t));
+    const auto recurrent_layer_slot_bytes =
+        static_cast<std::int64_t>(spec_.key_head_dim) * spec_.value_head_dim *
+        spec_.value_heads * static_cast<std::int64_t>(sizeof(float));
+    if (conv_base_offset_bytes_ < 0 || recurrent_base_offset_bytes_ < 0 ||
+        conv_layer_stride_bytes_ < conv_layer_slot_bytes ||
+        recurrent_layer_stride_bytes_ < recurrent_layer_slot_bytes ||
+        conv_slot_stride_bytes_ < conv_layer_slot_bytes ||
+        recurrent_slot_stride_bytes_ < recurrent_layer_slot_bytes ||
+        conv_slot_stride_bytes_ % static_cast<std::int64_t>(sizeof(std::uint16_t)) != 0 ||
+        recurrent_slot_stride_bytes_ % static_cast<std::int64_t>(sizeof(float)) != 0 ||
+        conv_layer_stride_bytes_ % static_cast<std::int64_t>(sizeof(std::uint16_t)) != 0 ||
+        recurrent_layer_stride_bytes_ % static_cast<std::int64_t>(sizeof(float)) != 0) {
+        throw std::invalid_argument("LinearAttentionStatePool slot-major binding strides are invalid");
+    }
+    const auto last_end = [&](std::int64_t base, std::int64_t layer_stride,
+                              std::int64_t slot_stride, std::int64_t slot_bytes) {
+        return base + layer_stride * (spec_.layers - 1) +
+               slot_stride * (binding.max_slots - 1) + slot_bytes;
+    };
+    if (static_cast<std::uint64_t>(last_end(conv_base_offset_bytes_, conv_layer_stride_bytes_,
+                                            conv_slot_stride_bytes_, conv_layer_slot_bytes)) >
+            backing.bytes ||
+        static_cast<std::uint64_t>(last_end(recurrent_base_offset_bytes_,
+                                            recurrent_layer_stride_bytes_,
+                                            recurrent_slot_stride_bytes_,
+                                            recurrent_layer_slot_bytes)) > backing.bytes) {
+        throw std::invalid_argument("LinearAttentionStatePool slot-major binding exceeds backing");
+    }
+    auto* bytes = static_cast<std::byte*>(backing.data);
+    conv_.reserve(spec_.layers);
+    recurrent_.reserve(spec_.layers);
+    for (std::uint32_t layer = 0; layer < spec_.layers; ++layer) {
+        conv_.emplace_back(bytes + conv_base_offset_bytes_ +
+                               static_cast<std::int64_t>(layer) * conv_layer_stride_bytes_,
+                           spec_.conv_dtype,
+                           std::initializer_list<std::int32_t>{spec_.conv_channels,
+                                                               spec_.conv_width, spec_.slot_count});
+        recurrent_.emplace_back(
+            bytes + recurrent_base_offset_bytes_ +
+                static_cast<std::int64_t>(layer) * recurrent_layer_stride_bytes_,
+            DType::FP32,
+            std::initializer_list<std::int32_t>{spec_.key_head_dim, spec_.value_head_dim,
+                                                spec_.value_heads, spec_.slot_count});
+    }
+    (void)conv_shape;
+    (void)recurrent_shape;
+    (void)all_layers_view();
+}
+
 std::uint32_t LinearAttentionStatePool::layer_count() const noexcept {
     return static_cast<std::uint32_t>(conv_.size());
 }
@@ -191,19 +260,34 @@ LinearAttentionStateAllLayersView LinearAttentionStatePool::all_layers_view() co
     return LinearAttentionStateAllLayersView{
         .conv_layer0                  = conv_.front(),
         .recurrent_layer0             = recurrent_.front(),
-        .conv_layer_stride_bytes      = layer_stride_bytes(conv_, "conv"),
-        .recurrent_layer_stride_bytes = layer_stride_bytes(recurrent_, "recurrent"),
+        .conv_layer_stride_bytes =
+            slot_major_ ? conv_layer_stride_bytes_ : layer_stride_bytes(conv_, "conv"),
+        .recurrent_layer_stride_bytes =
+            slot_major_ ? recurrent_layer_stride_bytes_ : layer_stride_bytes(recurrent_, "recurrent"),
+        .conv_slot_stride_bytes      = slot_major_ ? conv_slot_stride_bytes_ : 0,
+        .recurrent_slot_stride_bytes = slot_major_ ? recurrent_slot_stride_bytes_ : 0,
         .spec                         = spec_,
     };
 }
 
 Tensor LinearAttentionStatePool::conv_slot(std::uint32_t layer, std::int32_t slot) const {
     validate_layer_slot(*this, layer, slot, "LinearAttentionStatePool conv_slot");
+    if (slot_major_) {
+        auto* data = static_cast<std::byte*>(conv_.at(layer).data) +
+                     static_cast<std::int64_t>(slot) * conv_slot_stride_bytes_;
+        return Tensor(data, spec_.conv_dtype, {spec_.conv_channels, spec_.conv_width});
+    }
     return conv_.at(layer).slice(2, slot, 1).view({spec_.conv_channels, spec_.conv_width});
 }
 
 Tensor LinearAttentionStatePool::recurrent_slot(std::uint32_t layer, std::int32_t slot) const {
     validate_layer_slot(*this, layer, slot, "LinearAttentionStatePool recurrent_slot");
+    if (slot_major_) {
+        auto* data = static_cast<std::byte*>(recurrent_.at(layer).data) +
+                     static_cast<std::int64_t>(slot) * recurrent_slot_stride_bytes_;
+        return Tensor(data, DType::FP32,
+                      {spec_.key_head_dim, spec_.value_head_dim, spec_.value_heads});
+    }
     return recurrent_.at(layer)
         .slice(3, slot, 1)
         .view({spec_.key_head_dim, spec_.value_head_dim, spec_.value_heads});
@@ -265,6 +349,10 @@ void LinearAttentionStatePool::zero_slot(std::int32_t slot, cudaStream_t stream)
 }
 
 void LinearAttentionStatePool::zero_all(cudaStream_t stream) {
+    if (slot_major_) {
+        for (std::int32_t slot = 0; slot < spec_.slot_count; ++slot) { zero_slot(slot, stream); }
+        return;
+    }
     for (const Tensor& state : conv_) {
         CUDA_CHECK(cudaMemsetAsync(state.data, 0, state.bytes(), stream));
     }
