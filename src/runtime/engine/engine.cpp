@@ -1045,18 +1045,27 @@ Engine::LoopControlState Engine::set_loop_mode(std::string_view mode) {
             if (target < 1 || target > adapter.num_passes) target = adapter.default_passes;
         }
     }
+    // A captured whole-step graph baked the effective schedule: T=1 bypass vs the looped T>=2
+    // body. Auto-loaded capacity is already 2, so toggling bypass true -> t2 does NOT change
+    // adapter.active_passes; the old code therefore kept the T1-captured DFlash2 finish graph and
+    // T2 silently produced T1 output. Release on a bypass transition too (and on T2 -> T1).
+    const bool loop_was_bypass = ninfer::loop::loop_adapter_bypass();
+    const bool loop_schedule_changed =
+        target >= 2 ? (loop_was_bypass || adapter.active_passes != target) : !loop_was_bypass;
+    if (loop_schedule_changed) {
+        std::visit(
+            [&](auto& core) {
+                using CoreState = std::remove_cvref_t<decltype(core)>;
+                if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
+                    core->release_decode_graphs_for_loop_depth_switch();
+                }
+            },
+            impl_->core);
+    }
     if (target >= 2) {
         if (adapter.active_passes != target) {
-            // A captured whole-step graph baked the old T schedule. Release it before the adapter
-            // store is re-folded; decode then runs eager for the rest of this process.
-            std::visit(
-                [&](auto& core) {
-                    using CoreState = std::remove_cvref_t<decltype(core)>;
-                    if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
-                        core->release_decode_graphs_for_loop_depth_switch();
-                    }
-                },
-                impl_->core);
+            // Re-fold only when the folded depth actually changes; bypass t1->t2 keeps the same
+            // active_passes=2 but still needed the graph release above.
             std::string summary, error;
             if (!ninfer::loop::loop_adapter_set_active_passes(target, summary, error)) {
                 throw std::runtime_error("loop depth reload failed: " + error);

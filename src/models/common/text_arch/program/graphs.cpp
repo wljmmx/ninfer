@@ -384,7 +384,8 @@ void ProgramImpl::prepare_graphs() {
     // this build they would have no graphs to run. Mtp is not such a case: config().draft is empty
     // for it, so its family is built exactly as before.
     if (speculative_backend == SpeculativeBackend::None ||
-        draft_needs_ordinary_fallback(parameters, capacity)) {
+        draft_needs_ordinary_fallback(parameters, capacity) ||
+        ninfer::loop::loop_adapter().loaded()) {
         const auto ordinary_profiles = ordinary_graph_profiles(capacity);
         validate_graph_profiles(ordinary_profiles, capacity - 1, "ordinary");
         // A row of an ordinary batch borrows one column slot of the Linear Attention state image as

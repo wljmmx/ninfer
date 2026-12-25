@@ -440,8 +440,14 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
     // appendix FS: the ordinary round also serves a draft backend whose positions have left the
     // draft's trained range (decode_raw routes those batches here), so only refuse when the engine
     // as a whole was planned around the draft.
+    // task-38: when LOOP is active (loaded and not T1 bypass), the speculative verify path has no
+    // per-pass GDN/QSA replay bindings. Route decode_raw here to the ordinary round instead; the
+    // draft is intentionally disabled for this execution (the ordinary round is the existing
+    // fallback machinery, also used when the draft range is exceeded).
+    const bool loop_ordinary =
+        ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass();
     if (speculative_backend != SpeculativeBackend::None &&
-        !draft_needs_ordinary_fallback(parameters, capacity)) {
+        !draft_needs_ordinary_fallback(parameters, capacity) && !loop_ordinary) {
         throw std::logic_error("ordinary batch execution requires the ordinary backend");
     }
     if (lanes.empty() || lanes.size() > max_concurrency || budgets.size() != lanes.size()) {
@@ -2483,6 +2489,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_raw(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
     runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
     if (speculative_backend == SpeculativeBackend::None) {
+        return decode_ordinary_batch(lanes, budgets, failed_timing, masks);
+    }
+    // task-38: LOOP T2 under DFlash2/MTP speculative backends: the verify path has no per-pass
+    // replay/slot bindings, so run the existing ordinary batch machinery instead and disable the
+    // draft for this round (allowed tradeoff: functionality over draft throughput). T1 bypass
+    // stays on the normal speculative path, so off/auto keeps its original output.
+    if (ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass()) {
         return decode_ordinary_batch(lanes, budgets, failed_timing, masks);
     }
     // appendix FS (S-A): the masked draft is worth running only while the positions it would touch

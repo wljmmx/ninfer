@@ -408,9 +408,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .draft_window   = plan.draft_window,
                                          .backend        = plan.speculative_backend,
                                          .causal_scoring = plan.causal_scoring,
+                                         // task-38: LOOP T2 under a speculative backend falls
+                                         // back to the ordinary round at decode_raw; allocate its
+                                         // frame whenever an adapter is loaded (the adapter can
+                                         // be switched to T2 after startup without restarting).
                                          .ordinary_fallback =
                                              draft_needs_ordinary_fallback(parameters,
-                                                                           plan.capacity)});
+                                                                           plan.capacity) ||
+                                             ninfer::loop::loop_adapter().loaded()});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {frame_width, effective_prefill_chunk},
                    "step prefill hidden");
