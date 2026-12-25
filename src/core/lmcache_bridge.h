@@ -13,6 +13,7 @@
 #pragma once
 
 #include "core/lmcache_client.h"
+#include "core/lmcache_state_payload.h"
 #include "core/lmcache_wire.h"
 
 #include <algorithm>
@@ -101,6 +102,11 @@ struct BridgeConfig {
     std::size_t page_bytes{0};
     GroupSpec kv;
     GroupSpec state;
+    // Opt-in LMCache state v2: the state group above is registered with the fixed per-shard
+    // object size (StateShardV2GroupLayout::object_bytes) and each pass slot is addressed by
+    // state_shard_v2_salt(base, slot). Zero keeps the historical v1 whole-state object and key.
+    // `state` must be sized to the v2 shard for this bridge; open() refuses a mix.
+    std::uint32_t state_v2_slots{0};
 
     [[nodiscard]] std::int64_t chunk_tokens() const { return page_tokens * pages_per_chunk; }
 };
@@ -125,6 +131,7 @@ public:
     [[nodiscard]] const std::string& error() const { return error_; }
     [[nodiscard]] std::int64_t instance_id() const { return instance_id_; }
     [[nodiscard]] const BridgeConfig& config() const { return config_; }
+    [[nodiscard]] bool state_v2_enabled() const noexcept { return config_.state_v2_slots != 0; }
 
     // The bridge refuses a configuration whose shapes do not describe the bytes it will be handed.
     // That is a startup error with a visible reason; the alternative is every payload rejected at
@@ -180,6 +187,16 @@ public:
         if (config_.state.object_bytes() == 0) {
             error_ = "state shape describes no bytes";
             return false;
+        }
+        if (config_.state_v2_slots != 0) {
+            if (config_.state.object_bytes() <= kStateShardHeaderBytes) {
+                error_ = "state v2 shard shape describes no payload";
+                return false;
+            }
+            if (config_.state_v2_slots > 64) {
+                error_ = "state v2 slot count is implausible";
+                return false;
+            }
         }
         if (!pool_.open(options, static_cast<std::size_t>(connections))) {
             error_ = pool_.error();
@@ -247,6 +264,157 @@ public:
                                      config_.state.shape, first_chunk, with_state);
         if (!ok) { error_ = lease->error(); }
         return ok;
+    }
+
+    // State v2: publish one pass-slot shard. The KV argument is the ordinary chunk slice (the same
+    // slice the slot-0 call gets, because LMCache's lookup is per whole key and the salt is part of
+    // the key), but the key salt gets the shard's slot suffix. Only the final store part carries
+    // state; slot >= 1 then carries its own pass shard under the same chunk range.
+    bool publish_v2(const BridgeKey& key, std::span<const std::byte> kv, std::uint32_t slot_index,
+                    std::span<const std::byte> state, std::int64_t first_chunk = 0,
+                    bool with_state = true) {
+        if (!state_v2_enabled()) {
+            error_ = "state v2 is not enabled on this bridge";
+            return false;
+        }
+        if (slot_index >= config_.state_v2_slots) {
+            error_ = "state v2 slot index is out of range";
+            return false;
+        }
+        if (!pool_.size() || instance_id_ == 0) {
+            error_ = "bridge is not open";
+            return false;
+        }
+        if (kv.empty() || kv.size() % config_.page_bytes != 0 ||
+            kv.size() % chunk_bytes() != 0) {
+            error_ = "KV bytes are not a whole number of chunks";
+            return false;
+        }
+        if (with_state && state.size() != config_.state.object_bytes()) {
+            error_ = "state v2 shard size does not match its registered shape";
+            return false;
+        }
+
+        std::vector<std::string> chunks;
+        chunks.reserve(kv.size() / chunk_bytes());
+        for (std::size_t offset = 0; offset < kv.size(); offset += chunk_bytes()) {
+            chunks.emplace_back(reinterpret_cast<const char*>(kv.data() + offset), chunk_bytes());
+        }
+        const std::string payload =
+            with_state ? std::string(reinterpret_cast<const char*>(state.data()), state.size())
+                       : std::string();
+        CacheKey cache_key    = make_key(key);
+        cache_key.cache_salt  = state_shard_v2_salt(cache_key.cache_salt, slot_index);
+        auto lease            = pool_.acquire();
+        if (!lease) {
+            error_ = "no connection available";
+            return false;
+        }
+        const bool ok = lease->store(cache_key, chunks, config_.kv.shape, payload,
+                                     config_.state.shape, first_chunk, with_state);
+        if (!ok) { error_ = lease->error(); }
+        return ok;
+    }
+
+    // Header/streamed restore of the KV-owning shard (slot 0).
+    bool restore_header_v2(const BridgeKey& key, std::uint32_t slot_index,
+                           std::vector<std::byte>* state) {
+        if (!state_v2_enabled()) {
+            error_ = "state v2 is not enabled on this bridge";
+            return false;
+        }
+        if (slot_index >= config_.state_v2_slots) {
+            error_ = "state v2 slot index is out of range";
+            return false;
+        }
+        return restore_header(key_for_state_slot(key, slot_index), state);
+    }
+
+    // Whole-payload restore of the KV-owning shard (used when NINFER_LMCACHE_STREAM=0).
+    bool restore_v2(const BridgeKey& key, std::uint32_t slot_index, std::vector<std::byte>* kv,
+                    std::vector<std::byte>* state) {
+        if (!state_v2_enabled()) {
+            error_ = "state v2 is not enabled on this bridge";
+            return false;
+        }
+        if (slot_index >= config_.state_v2_slots) {
+            error_ = "state v2 slot index is out of range";
+            return false;
+        }
+        return restore(key_for_state_slot(key, slot_index), kv, state);
+    }
+
+    bool restore_into_v2(const BridgeKey& key, std::uint32_t slot_index, std::span<std::byte> dest) {
+        if (!state_v2_enabled()) {
+            error_ = "state v2 is not enabled on this bridge";
+            return false;
+        }
+        if (slot_index >= config_.state_v2_slots) {
+            error_ = "state v2 slot index is out of range";
+            return false;
+        }
+        return restore_into(key_for_state_slot(key, slot_index), dest);
+    }
+
+    // Fetch only one extra pass shard. Every call takes its own pool lease, so callers may run
+    // several of these concurrently with independent lookups; the request id is per-slot because
+    // the server's prefetch session is consumed once per request id.
+    bool fetch_state_shard_v2(const BridgeKey& key, std::uint32_t slot_index,
+                              std::vector<std::byte>* state) {
+        if (!state_v2_enabled()) {
+            error_ = "state v2 is not enabled on this bridge";
+            return false;
+        }
+        if (slot_index >= config_.state_v2_slots) {
+            error_ = "state v2 slot index is out of range";
+            return false;
+        }
+        if (state == nullptr) {
+            error_ = "state v2 shard destination is null";
+            return false;
+        }
+        const std::int64_t chunk_tok = config_.chunk_tokens();
+        const std::size_t chunks =
+            chunk_tok > 0 ? key.tokens.size() / static_cast<std::size_t>(chunk_tok) : 0;
+        if (chunks == 0) {
+            error_ = "state v2 shard lookup has no complete chunk";
+            return false;
+        }
+        const auto state_bytes = static_cast<std::int64_t>(config_.state.object_bytes());
+        CacheKey cache_key   = make_key(key);
+        cache_key.cache_salt = state_shard_v2_salt(cache_key.cache_salt, slot_index);
+        cache_key.request_id = key.request_id + "-v2s" + std::to_string(slot_index);
+        auto lease           = pool_.acquire();
+        if (!lease) {
+            error_ = "no connection available";
+            return false;
+        }
+        RestorePayload got;
+        const auto began = std::chrono::steady_clock::now();
+        if (!lease->has(cache_key)) {
+            error_ = lease->error().empty() ? "state v2 shard lookup missed" : lease->error();
+            return false;
+        }
+        // The state group lives under the trailing chunk. Request exactly that chunk range plus
+        // the whole state object so the response carries one chunk instead of the full KV run.
+        if (!lease->fetch(cache_key, &got, static_cast<std::int64_t>(chunks) - 1,
+                          static_cast<std::int64_t>(chunks), 0, state_bytes)) {
+            error_ = lease->error().empty() ? "state v2 shard fetch failed" : lease->error();
+            return false;
+        }
+        if (static_cast<std::int64_t>(got.state.size()) != state_bytes) {
+            error_ = "state v2 shard is " + std::to_string(got.state.size()) + " B, expected " +
+                     std::to_string(state_bytes) + " B";
+            return false;
+        }
+        state->assign(reinterpret_cast<const std::byte*>(got.state.data()),
+                      reinterpret_cast<const std::byte*>(got.state.data()) + got.state.size());
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        std::fprintf(stderr, "[lmcache] v2 shard slot=%u: state %zu B in %.3f s\n", slot_index,
+                     state->size(), seconds);
+        std::fflush(stderr);
+        return true;
     }
 
     bool has(const BridgeKey& key) {
@@ -755,6 +923,15 @@ private:
 
     static std::int64_t hidden_of(const GroupSpec& spec) {
         return spec.shape.empty() ? 0 : spec.shape.back();
+    }
+
+    [[nodiscard]] BridgeKey key_for_state_slot(const BridgeKey& key,
+                                               std::uint32_t slot_index) const {
+        BridgeKey out = key;
+        const std::string& base =
+            key.cache_salt.empty() ? config_.cache_salt : key.cache_salt;
+        out.cache_salt = state_shard_v2_salt(base, slot_index);
+        return out;
     }
 
     [[nodiscard]] CacheKey make_key(const BridgeKey& key) const {

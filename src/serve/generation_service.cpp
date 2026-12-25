@@ -17,6 +17,7 @@
 #include "core/lmcache_layout.h"
 #include "core/lmcache_prefix_registry.h"
 #include "core/lmcache_state_payload.h"
+#include "core/lmcache_state_v2.h"
 #include "core/lmcache_wal.h"
 #endif
 
@@ -27,6 +28,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -86,6 +88,14 @@ void log_process_memory(const char*) {}
     case 9: return "rk4v2-e8";
     default: return "unknown";
     }
+}
+
+// The opt-in state v2 path rides the same switch the StateImage slot-major layout is gated by:
+// when that experiment is on, a checkpoint's pass slots are addressable shards instead of one
+// whole-state object. Unset/0 keeps the historical v1 payload, shape and salt byte for byte.
+[[nodiscard]] bool state_image_slot_major_enabled() {
+    const char* value = std::getenv("NINFER_STATE_IMAGE_SLOT_MAJOR");
+    return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
 }
 
 // The engine's whole view of the cache: one lookup, no transport types. Kept separate from Bridge so
@@ -165,10 +175,57 @@ public:
                 }
             }
         }
-        config.state = ninfer::core::lmcache::GroupSpec::exact(
-            "uint8",
-            ninfer::core::lmcache::state_object_bytes(geometry.state_image_bytes, chunk_bytes,
-                                                       sidecar_capacity_));
+        state_v2_ = state_image_slot_major_enabled();
+        v2_slots_ = 1;
+        v2_tail_bytes_ = chunk_bytes;
+        v2_sidecar_bytes_ = 0;
+        if (state_v2_) {
+            if (geometry.state_image_bytes > std::numeric_limits<std::uint32_t>::max() ||
+                chunk_bytes > std::numeric_limits<std::uint32_t>::max()) {
+                error_ = "state v2 shard geometry exceeds uint32";
+                return false;
+            }
+            const auto& loop_now = ninfer::loop::loop_adapter();
+            if (loop_now.loaded() && loop_now.num_passes >= 2) {
+                v2_slots_ = static_cast<std::uint32_t>(
+                    std::min(loop_now.num_passes, 64));
+            }
+            if (sidecar_capacity_ != 0) {
+                // A v2 shard carries only the shared sidecar fields (slot 0) or its own QSA tail
+                // (pass >= 1), never the whole-state zero padding. The group is registered once,
+                // so this is a fixed per-shard capacity: 64 MiB covers the measured ~12 MiB QSA
+                // sidecar of a T=1 2k prompt and a T=2 record's ~31 MiB pass-1 KV run plus rows,
+                // while cutting the old ~149-447 MiB zero-padded region. A T=1-only gate can set
+                // NINFER_LMCACHE_V2_SIDECAR_MB lower (e.g. 16) for a larger saving; longer
+                // prompts can raise it, up to the v1 sidecar capacity.
+                constexpr std::size_t kDefault = 64ULL * 1024 * 1024;
+                std::size_t cap = std::min(sidecar_capacity_, kDefault);
+                if (const char* mb = std::getenv("NINFER_LMCACHE_V2_SIDECAR_MB");
+                    mb != nullptr && *mb != '\0') {
+                    const long long parsed = std::strtoll(mb, nullptr, 10);
+                    if (parsed > 0) {
+                        cap = static_cast<std::size_t>(parsed) * 1024ULL * 1024ULL;
+                    }
+                }
+                v2_sidecar_bytes_ = std::min(cap, sidecar_capacity_);
+            }
+            config.state_v2_slots = v2_slots_;
+        }
+        if (state_v2_) {
+            const ninfer::core::lmcache::StateShardV2GroupLayout shard_layout{
+                .slots               = v2_slots_,
+                .slot_bytes          = static_cast<std::uint32_t>(geometry.state_image_bytes),
+                .sidecar_slice_bytes = static_cast<std::uint32_t>(v2_sidecar_bytes_),
+                .tail_bytes          = static_cast<std::uint32_t>(v2_tail_bytes_),
+            };
+            config.state = ninfer::core::lmcache::GroupSpec::exact(
+                "uint8", shard_layout.object_bytes());
+        } else {
+            config.state = ninfer::core::lmcache::GroupSpec::exact(
+                "uint8",
+                ninfer::core::lmcache::state_object_bytes(geometry.state_image_bytes, chunk_bytes,
+                                                           sidecar_capacity_));
+        }
         config.state.window_chunks = 1;
         config.state.recurrent     = true;
         // The key is the model and the tokens; the geometry is what changes when the format or the
@@ -241,8 +298,10 @@ public:
         // Unconditional build tag. Twice now a freshly linked binary on R: kept behaving like the
         // previous one (512 MB store parts, no probe output) while the file's hash matched the build,
         // so the first question for any measurement is "which build is this".
-        std::fprintf(stderr, "[lmcache] BUILD TAG auto1 | store part %zu B | restore split derived=%d\n",
-                     publish_part_bytes(),
+        std::fprintf(stderr,
+                     "[lmcache] BUILD TAG auto1 | state v2=%d (%u slot(s)) | store part %zu B | "
+                     "restore split derived=%d\n",
+                     state_v2_ ? 1 : 0, v2_slots_, publish_part_bytes(),
                      std::getenv("NINFER_RESTORE_SPLIT") == nullptr ? 1 : 0);
         std::fflush(stderr);
         // 13.4: jobs the previous process accepted and did not confirm. Replaying after ready means
@@ -271,6 +330,11 @@ public:
 
     [[nodiscard]] const std::string& error() const { return error_; }
     [[nodiscard]] std::size_t chunk_tokens() const { return chunk_tokens_; }
+    [[nodiscard]] bool state_v2_active() const noexcept { return state_v2_; }
+    [[nodiscard]] std::uint32_t state_v2_slots() const noexcept { return v2_slots_; }
+    [[nodiscard]] std::size_t state_v2_sidecar_bytes() const noexcept {
+        return v2_sidecar_bytes_;
+    }
 
     // LMCache's CacheKey carries cache_salt; the loop execution mode is part of the KV identity
     // (Strata loop_cache_key). loop_key 0 keeps the historical salt byte-for-byte.
@@ -373,9 +437,18 @@ public:
         // reaches the worker, whose response to any exception is to fail every future request.
         bool header_ok = false;
         bool payload_ok = false;
+        // v2 only: the assembled pass image/sidecar/tail live here and outlive the spans below.
+        std::vector<std::byte> v2_image;
+        std::vector<std::byte> v2_sidecar;
+        std::vector<std::byte> v2_tail;
         try {
-            header_ok = want_stream && bridge_->restore_header(key, &state);
-            if (!header_ok) { payload_ok = bridge_->restore(key, &kv, &state); }
+            if (state_v2_) {
+                header_ok = want_stream && bridge_->restore_header_v2(key, 0, &state);
+                if (!header_ok) { payload_ok = bridge_->restore_v2(key, 0, &kv, &state); }
+            } else {
+                header_ok = want_stream && bridge_->restore_header(key, &state);
+                if (!header_ok) { payload_ok = bridge_->restore(key, &kv, &state); }
+            }
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr,
                          "[lmcache] restore abandoned: host allocation failed for the header/payload "
@@ -408,13 +481,103 @@ public:
 
         const std::size_t chunk_bytes_total = chunk_bytes_;
         if (chunk_bytes_total == 0) { return std::nullopt; }
-        // L7-b: [u32 valid_tokens][state image][tail chunk]. The size is exact, so an object that
-        // does not have it is not one this client wrote (or one written before the salt version
-        // changed) -- a miss, not a guess at where the image starts.
-        const auto object = ninfer::core::lmcache::decode_state_object(
-            state, image_bytes_, chunk_bytes_total, sidecar_capacity_);
-        if (!object) { return std::nullopt; }
-        const std::uint32_t valid_tokens = object->valid_tokens;
+        std::span<const std::byte> state_image;
+        std::span<const std::byte> state_tail;
+        std::span<const std::byte> state_sidecar;
+        std::uint32_t valid_tokens = 0;
+        if (state_v2_) {
+            // The header fetched only the KV-owning slot-0 shard. Its sidecar says how many
+            // loop-pass shards the record has; fetch the rest concurrently, each on its own lease.
+            const auto view0 = ninfer::core::lmcache::decode_state_shard_v2(state);
+            if (!view0 || view0->slot_index != 0 || view0->slot_bytes != image_bytes_ ||
+                view0->image.size() != image_bytes_ || view0->tail.size() != v2_tail_bytes_) {
+                std::fprintf(stderr, "[lmcache] v2 restore miss: slot 0 shard is malformed\n");
+                std::fflush(stderr);
+                ++misses_;
+                return std::nullopt;
+            }
+            std::string v2_error;
+            const auto lookups =
+                ninfer::core::lmcache::state_v2_pass_count(view0->sidecar, &v2_error);
+            if (!lookups) {
+                std::fprintf(stderr, "[lmcache] v2 restore miss: %s\n", v2_error.c_str());
+                std::fflush(stderr);
+                ++misses_;
+                return std::nullopt;
+            }
+            if (*lookups > v2_slots_) {
+                std::fprintf(stderr,
+                             "[lmcache] v2 restore miss: record has %u pass slot(s), the group "
+                             "registered %u\n",
+                             *lookups, v2_slots_);
+                std::fflush(stderr);
+                ++misses_;
+                return std::nullopt;
+            }
+            std::vector<std::vector<std::byte>> shards(*lookups);
+            shards[0] = std::move(state);
+            bool all_ok = true;
+            {
+                std::vector<std::future<bool>> tasks;
+                for (std::uint32_t pass = 1; pass < *lookups; ++pass) {
+                    tasks.push_back(std::async(
+                        std::launch::async, [this, &key, pass, &shards]() {
+                            try {
+                                return bridge_->fetch_state_shard_v2(key, pass, &shards[pass]);
+                            } catch (...) {
+                                return false;
+                            }
+                        }));
+                }
+                for (auto& task : tasks) {
+                    bool ok = false;
+                    try {
+                        ok = task.get();
+                    } catch (...) {
+                        ok = false;
+                    }
+                    all_ok = all_ok && ok;
+                }
+            }
+            if (!all_ok) {
+                std::fprintf(stderr,
+                             "[lmcache] v2 restore miss: a loop-pass shard was not fetched\n");
+                std::fflush(stderr);
+                ++misses_;
+                return std::nullopt;
+            }
+            auto assembly = ninfer::core::lmcache::decode_state_v2_shards(
+                shards, image_bytes_, v2_tail_bytes_, &v2_error);
+            if (!assembly) {
+                std::fprintf(stderr, "[lmcache] v2 restore miss: %s\n", v2_error.c_str());
+                std::fflush(stderr);
+                ++misses_;
+                return std::nullopt;
+            }
+            v2_image   = std::move(assembly->image);
+            v2_sidecar = std::move(assembly->sidecar);
+            v2_tail    = std::move(assembly->tail);
+            valid_tokens = assembly->valid_tokens;
+            state_image   = std::span<const std::byte>(v2_image);
+            state_tail    = std::span<const std::byte>(v2_tail);
+            state_sidecar = std::span<const std::byte>(v2_sidecar);
+            std::fprintf(stderr,
+                         "[lmcache] v2 restore: %u pass shard(s), image %zu B, sidecar %zu B, "
+                         "tail %zu B\n",
+                         assembly->slots, v2_image.size(), v2_sidecar.size(), v2_tail.size());
+            std::fflush(stderr);
+        } else {
+            // L7-b: [u32 valid_tokens][state image][tail chunk]. The size is exact, so an object that
+            // does not have it is not one this client wrote (or one written before the salt version
+            // changed) -- a miss, not a guess at where the image starts.
+            const auto object = ninfer::core::lmcache::decode_state_object(
+                state, image_bytes_, chunk_bytes_total, sidecar_capacity_);
+            if (!object) { return std::nullopt; }
+            valid_tokens  = object->valid_tokens;
+            state_image   = object->image;
+            state_tail    = object->tail;
+            state_sidecar = object->sidecar;
+        }
         // Zero is "no length recorded", and a length longer than the prompt describes a prefix this
         // request does not have. Adopting either would claim coverage that is not there.
         if (valid_tokens == 0 || valid_tokens > prompt_tokens.size()) { return std::nullopt; }
@@ -436,22 +599,22 @@ public:
             static_cast<std::size_t>(valid_tokens) / static_cast<std::size_t>(chunk_tokens_);
         const std::size_t kv_total = run_chunks * chunk_bytes_total;
         const auto plan = ninfer::core::lmcache::plan_restore(
-            kv_total, valid_tokens, object->tail.size(), chunk_bytes_total, chunk_tokens_,
+            kv_total, valid_tokens, state_tail.size(), chunk_bytes_total, chunk_tokens_,
             page_bytes_, page_tokens_);
         if (std::getenv("NINFER_KVT_DEBUG") != nullptr) {
             std::fprintf(stderr,
                          "[kvt-debug] restore prompt=%zu valid=%u kv_bytes=%zu chunks=%zu "
                          "frontier=%zu tail_pages=%zu tail_bytes=%zu page=%zu streamed=%d\n",
                          prompt_tokens.size(), valid_tokens, kv_total, plan.chunks, plan.frontier,
-                         plan.tail_pages, object->tail.size(), page_bytes_, streamed ? 1 : 0);
+                         plan.tail_pages, state_tail.size(), page_bytes_, streamed ? 1 : 0);
             std::fflush(stderr);
         }
         if (plan.chunks == 0) { return std::nullopt; }
         out.frontier = static_cast<std::uint32_t>(plan.frontier);
         if (streamed) {
             const std::size_t tail_bytes = plan.tail_pages * page_bytes_;
-            std::vector<std::byte> tail(object->tail.begin(),
-                                        object->tail.begin() +
+            std::vector<std::byte> tail(state_tail.begin(),
+                                        state_tail.begin() +
                                             static_cast<std::ptrdiff_t>(tail_bytes));
             out.page_count = static_cast<std::uint32_t>((kv_total + tail.size()) / page_bytes_);
             out.fill       = [this, key, kv_total, tail](std::span<std::byte> dest,
@@ -467,9 +630,14 @@ public:
                     if (error != nullptr) { *error = "destination is smaller than the record"; }
                     return false;
                 }
-                if (kv_total != 0 && !bridge_->restore_into(key, dest.first(kv_total))) {
-                    if (error != nullptr) { *error = bridge_->error(); }
-                    return false;
+                if (kv_total != 0) {
+                    const bool filled = state_v2_
+                                            ? bridge_->restore_into_v2(key, 0, dest.first(kv_total))
+                                            : bridge_->restore_into(key, dest.first(kv_total));
+                    if (!filled) {
+                        if (error != nullptr) { *error = bridge_->error(); }
+                        return false;
+                    }
                 }
                 if (!tail.empty()) { std::memcpy(dest.data() + kv_total, tail.data(), tail.size()); }
                 log_process_memory("fill-done");
@@ -482,7 +650,7 @@ public:
             if (kv.size() % page_bytes_ != 0) { return std::nullopt; }
             out.kv_bytes = std::move(kv);
             if (plan.tail_pages != 0) {
-                const auto tail = object->tail.first(plan.tail_pages * page_bytes_);
+                const auto tail = state_tail.first(plan.tail_pages * page_bytes_);
                 out.kv_bytes.insert(out.kv_bytes.end(), tail.begin(), tail.end());
             }
             out.page_count = static_cast<std::uint32_t>(out.kv_bytes.size() / page_bytes_);
@@ -491,10 +659,10 @@ public:
         // One element: the image travels whole (v6 1n). The sharded layout exists for transport
         // sizing, not for import. The header and the tail stay here -- neither is part of the image.
         log_process_memory("restore-ready");
-        out.state_shards.emplace_back(reinterpret_cast<const char*>(object->image.data()),
-                                      object->image.size());
-        if (!object->sidecar.empty()) {
-            out.sidecar.assign(object->sidecar.begin(), object->sidecar.end());
+        out.state_shards.emplace_back(reinterpret_cast<const char*>(state_image.data()),
+                                      state_image.size());
+        if (!state_sidecar.empty()) {
+            out.sidecar.assign(state_sidecar.begin(), state_sidecar.end());
         }
         return out;
     }
@@ -598,6 +766,10 @@ public:
             if (chunk_tokens != 0) { first_chunk = *known / chunk_tokens; }
             }
         }
+        // v2 keeps the whole KV run under every pass slot's salt: an extra pass slot has no
+        // independent prefix registry, so an incremental slice could leave its leading chunks
+        // absent. Full stores keep slot p's key readable by the same LMCache lookup as slot 0.
+        if (state_v2_) { first_chunk = 0; }
         const auto total_chunks =
             chunk_bytes_ == 0 ? 0 : checkpoint.kv_bytes.size() / chunk_bytes_;
         if (std::getenv("NINFER_PUBLISH_PROBE") != nullptr) {
@@ -864,6 +1036,7 @@ public:
     bool publish_parts(std::span<const TokenId> prompt_tokens,
                        const ninfer::CachedCheckpoint& checkpoint, std::size_t first_chunk,
                        std::uint64_t loop_key) {
+        if (state_v2_) { first_chunk = 0; }
         const std::size_t total_chunks =
             chunk_bytes_ == 0 ? 0 : checkpoint.kv_bytes.size() / chunk_bytes_;
         const std::size_t part_chunks =
@@ -1011,6 +1184,8 @@ public:
 
         std::string state;
         std::vector<std::byte> payload;
+        std::vector<std::vector<std::byte>> v2_shards;
+        std::size_t v2_passes = 1;
         if (with_state) {
             for (const std::string& shard : checkpoint.state_shards) { state += shard; }
             if (state.size() != image_bytes_) {
@@ -1029,12 +1204,64 @@ public:
                 carried == 0 ? std::span<const std::byte>{}
                              : std::span<const std::byte>(checkpoint.kv_bytes.data() + tail_begin,
                                                           carried);
-            payload = ninfer::core::lmcache::encode_state_object(
-                std::span<const std::byte>(reinterpret_cast<const std::byte*>(state.data()),
-                                           state.size()),
-                valid_tokens, tail, chunk_bytes_total,
-                std::span<const std::byte>(checkpoint.sidecar.data(), checkpoint.sidecar.size()),
-                sidecar_capacity_);
+            if (state_v2_) {
+                // v2: one fixed-shape shard per state pass slot. The tail region stays a whole
+                // chunk so plan_restore sees the same geometry as v1; only the shard's actual
+                // carried pages are copied into its front (the rest is zero padding).
+                std::vector<std::byte> tail_region(chunk_bytes_total, std::byte{0});
+                if (!tail.empty()) { std::copy(tail.begin(), tail.end(), tail_region.begin()); }
+                std::string v2_error;
+                auto shards = ninfer::core::lmcache::encode_state_v2_shards(
+                    std::span<const std::byte>(reinterpret_cast<const std::byte*>(state.data()),
+                                               state.size()),
+                    std::span<const std::byte>(checkpoint.sidecar.data(),
+                                               checkpoint.sidecar.size()),
+                    tail_region, valid_tokens, image_bytes_, v2_sidecar_bytes_, &v2_error);
+                if (!shards) {
+                    std::fprintf(stderr, "[lmcache] publish v2 refused: %s\n", v2_error.c_str());
+                    std::fflush(stderr);
+                    return false;
+                }
+                if (shards->size() > v2_slots_) {
+                    std::fprintf(stderr,
+                                 "[lmcache] publish v2 refused: record has %zu pass shard(s), "
+                                 "the group registered %u slot(s)\n",
+                                 shards->size(), v2_slots_);
+                    std::fflush(stderr);
+                    return false;
+                }
+                v2_shards = std::move(*shards);
+                v2_passes = v2_shards.size();
+            } else {
+                payload = ninfer::core::lmcache::encode_state_object(
+                    std::span<const std::byte>(reinterpret_cast<const std::byte*>(state.data()),
+                                               state.size()),
+                    valid_tokens, tail, chunk_bytes_total,
+                    std::span<const std::byte>(checkpoint.sidecar.data(),
+                                               checkpoint.sidecar.size()),
+                    sidecar_capacity_);
+            }
+        }
+        if (state_v2_ && !with_state && !checkpoint.sidecar.empty()) {
+            // KV-only parts still have to cover every pass slot's key: the server's lookup has to
+            // see the whole run under each slot salt, not just the trailing chunk. The sidecar's
+            // loop count says how many slots this checkpoint uses.
+            const auto sidecar = ninfer::core::lmcache::decode_sidecar(
+                std::span<const std::byte>(checkpoint.sidecar.data(), checkpoint.sidecar.size()));
+            if (!sidecar) {
+                std::fprintf(stderr, "[lmcache] publish v2 refused: source sidecar is malformed\n");
+                std::fflush(stderr);
+                return false;
+            }
+            v2_passes = sidecar->loop_passes == 0 ? 1 : 1 + sidecar->loop_passes;
+        }
+        if (state_v2_ && v2_passes > v2_slots_) {
+            std::fprintf(stderr,
+                         "[lmcache] publish v2 refused: record has %zu pass slot(s), the group "
+                         "registered %u slot(s)\n",
+                         v2_passes, v2_slots_);
+            std::fflush(stderr);
+            return false;
         }
 
         // No backend-wide lock: publish_parts runs on the writer thread and Bridge::publish leases
@@ -1060,10 +1287,41 @@ public:
         }
         const std::span<const std::byte> kv_slice(checkpoint.kv_bytes.data() + begin_byte,
                                                   end_byte - begin_byte);
-        std::span<const std::byte> state_slice;
-        if (with_state) { state_slice = std::span<const std::byte>(payload.data(), payload.size()); }
-        const bool written = bridge_->publish(key, kv_slice, state_slice,
-                                              static_cast<std::int64_t>(first_chunk), with_state);
+        bool written = false;
+        if (state_v2_) {
+            const std::span<const std::byte> shard0 =
+                with_state ? std::span<const std::byte>(v2_shards[0].data(), v2_shards[0].size())
+                           : std::span<const std::byte>{};
+            written = bridge_->publish_v2(key, kv_slice, 0, shard0,
+                                          static_cast<std::int64_t>(first_chunk), with_state);
+            if (written) {
+                // Extra pass shards live under their own slot salt and get the same KV slice as
+                // slot 0, because LMCache's lookup is per whole key and keys include the salt.
+                // Only the final part carries each slot's state shard.
+                for (std::size_t pass = 1; pass < v2_passes; ++pass) {
+                    const std::span<const std::byte> pass_state =
+                        with_state ? std::span<const std::byte>(v2_shards[pass].data(),
+                                                                v2_shards[pass].size())
+                                   : std::span<const std::byte>{};
+                    if (!bridge_->publish_v2(key, kv_slice, static_cast<std::uint32_t>(pass),
+                                             pass_state,
+                                             static_cast<std::int64_t>(first_chunk), with_state)) {
+                        written = false;
+                        std::fprintf(stderr, "[lmcache] publish v2 failed at slot %zu | %s\n", pass,
+                                     bridge_->error().c_str());
+                        std::fflush(stderr);
+                        break;
+                    }
+                }
+            }
+        } else {
+            std::span<const std::byte> state_slice;
+            if (with_state) {
+                state_slice = std::span<const std::byte>(payload.data(), payload.size());
+            }
+            written = bridge_->publish(key, kv_slice, state_slice,
+                                       static_cast<std::int64_t>(first_chunk), with_state);
+        }
         if (!written) {
             // A publish that fails is invisible from the engine side: the request already answered,
             // and the next lookup simply misses. That is why "the cache never answers" survived this
@@ -1135,6 +1393,12 @@ private:
     std::size_t chunk_tokens_ = 0;
     // Q54: fixed sidecar region inside the state object (0 = historical L7-b object, env off).
     std::size_t sidecar_capacity_ = 0;
+    // Opt-in state v2 (NINFER_STATE_IMAGE_SLOT_MAJOR): per-pass shards instead of one whole state
+    // object. v2_slots_ is the registered maximum number of pass slots (1 without loop passes).
+    bool state_v2_ = false;
+    std::uint32_t v2_slots_ = 1;
+    std::size_t v2_tail_bytes_ = 0;
+    std::size_t v2_sidecar_bytes_ = 0;
     std::int64_t instance_tag_ =
         static_cast<std::int64_t>(std::chrono::system_clock::now().time_since_epoch().count());
     std::string cache_salt_;
@@ -1333,6 +1597,17 @@ bool GenerationService::attach_checkpoint_cache() {
             ninfer::core::lmcache::state_object_bytes(geometry.state_image_bytes, chunk_bytes),
             geometry.state_image_bytes, ninfer::core::lmcache::kStateLengthBytes, chunk_bytes,
             connections);
+  if (checkpoint_cache_->backend->state_v2_active()) {
+    std::fprintf(stderr,
+                 "[lmcache] state v2: %u pass slot(s), shard %zu B = %zu B image + %zu B tail + "
+                 "%zu B sidecar, per-slot salt; no whole-state padding\n",
+                 checkpoint_cache_->backend->state_v2_slots(),
+                 ninfer::core::lmcache::kStateShardHeaderBytes + geometry.state_image_bytes +
+                     chunk_bytes + checkpoint_cache_->backend->state_v2_sidecar_bytes(),
+                 geometry.state_image_bytes, chunk_bytes,
+                 checkpoint_cache_->backend->state_v2_sidecar_bytes());
+    std::fflush(stderr);
+  }
   {
     auto state = ninfer::lmcache_policy_state_get();
     state.available = true;
