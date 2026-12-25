@@ -1,5 +1,29 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 concurrency correction (task136): real prefill/decode lanes on 262k/C4
+
+- **Root cause:** the tuned preset / q4native default allocated only **one physical StateImage**
+  (`NINFER_STATE_IMAGE_DEVICE_SLOTS=1`). Even with `max_concurrency=4` and controller
+  `active_concurrency=4`, admission reported `state_slots=1 ... held state 1/1`; all other
+  sessions waited and prefills ran strictly serially. A second stall (50 s boundary wait with
+  `rem7` unchanged / `tx_busy`) came from the prefill hold being open-ended while pending; a
+  third (state2/3 only) was LMCache whole-state restore: 149 MB state fetches repeated for each
+  request, 50–98 s bursts with one lane running.
+- **Fix:** prefill hold is bounded to the merge window; near-memory 262k/C4 tuned runs now use
+  **2 physical state images**; for multi-image tuned scenes `NINFER_LMCACHE_RESTORE=0` (LMCache
+  state restore was serialising; local prefix/checkpoint reuse and controller remain; one-image
+  low-memory scenes keep old auto restore). Low-memory 1-image branch and healthy 4-image branch
+  keep their geometry. LMCache restore for concurrent images remains future work.
+- **Measured:** four distinct ~1.5–2k-token prompts: old 1-image serial **5.7 s, max_running=1**;
+  new 2-image config **4.63 s**, `running=2/prefilling=1/waiting=2`, all 200, TTFT
+  0.86/2.1/3.3/4.4 s. 3 images no WDDM but max_running still 2; 4 images + LOOP/graph causes
+  WDDM shrink (free 486 MiB) and is not default. Final live: 2 state images, k12, LOOP loaded
+  bypass/T2 max2, Finish graph 605.1 MiB/allowance640, no WDDM enter/shrink, free ~960 MiB,
+  LMCache local/restore off, health ok. See `docs/task136-concurrency-prefill-decode-scheduling.md`.
+- **Limit stated:** two lanes are genuinely concurrent; configured C4 has two further sessions
+  queue behind the two physical slots until a memory-safe four-image (or LMCache-restore-safe)
+  path is validated.
+
 ## 2026-12-25 — final7 live correction (task135): DFlash2 long-context draft back to k12 + decode curve basis
 
 - The live launcher had been passing an explicit `--draft-tokens 4`, so the console's tuned q4native
