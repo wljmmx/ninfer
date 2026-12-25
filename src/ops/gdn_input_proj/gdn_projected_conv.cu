@@ -19,7 +19,7 @@ __launch_bounds__(256) __global__ void gdn_projected_conv_kernel(
     const __nv_bfloat16* __restrict__ state_read, const std::int32_t* __restrict__ valid_columns,
     const std::int32_t* __restrict__ initial_state_slots, __nv_bfloat16* __restrict__ query,
     __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t width,
-    Publish publish) {
+    std::int64_t slot_stride, Publish publish) {
     static_assert(Channels == QueryRows + KeyRows + ValueRows);
     const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= Channels) { return; }
@@ -28,9 +28,10 @@ __launch_bounds__(256) __global__ void gdn_projected_conv_kernel(
 
     std::int32_t valid                 = valid_columns == nullptr ? width : valid_columns[batch];
     valid                              = valid < 0 ? 0 : (valid > width ? width : valid);
-    constexpr std::int64_t slot_stride = static_cast<std::int64_t>(Channels) * 3;
+    const std::int64_t stride =
+        slot_stride != 0 ? slot_stride : static_cast<std::int64_t>(Channels) * 3;
     const std::int64_t initial_base =
-        static_cast<std::int64_t>(initial_state_slots[batch]) * slot_stride;
+        static_cast<std::int64_t>(initial_state_slots[batch]) * stride;
     float s0       = __bfloat162float(state_read[initial_base + row]);
     float s1       = __bfloat162float(state_read[initial_base + Channels + row]);
     float s2       = __bfloat162float(state_read[initial_base + 2LL * Channels + row]);
@@ -75,7 +76,8 @@ __launch_bounds__(256) __global__ void gdn_projected_conv_kernel(
 template <int Channels, int QueryRows, int KeyRows, int ValueRows, class Publish>
 void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& state_read,
             const Tensor& valid_columns, const Tensor& initial_state_slots, Tensor& query,
-            Tensor& key, Tensor& value, Publish publish, cudaStream_t stream) {
+            Tensor& key, Tensor& value, Publish publish, cudaStream_t stream,
+            std::int64_t state_slot_stride) {
     constexpr int kDefaultThreads = 256;
     const std::int32_t width      = projected.ne[1];
     const std::int32_t batch      = projected.ne[2];
@@ -92,7 +94,7 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& st
                         : static_cast<const std::int32_t*>(valid_columns.data),
                     static_cast<const std::int32_t*>(initial_state_slots.data),
                     static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-                    static_cast<__nv_bfloat16*>(value.data), width, publish);
+                    static_cast<__nv_bfloat16*>(value.data), width, state_slot_stride, publish);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -108,24 +110,33 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& st
                                           : static_cast<const std::int32_t*>(valid_columns.data),
             static_cast<const std::int32_t*>(initial_state_slots.data),
             static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), width, publish);
+            static_cast<__nv_bfloat16*>(value.data), width, state_slot_stride, publish);
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <class Publish>
 void dispatch(const Tensor& projected, const Tensor& conv_weight, const Tensor& state_read,
               const Tensor& valid_columns, const Tensor& initial_state_slots, Tensor& query,
-              Tensor& key, Tensor& value, Publish publish, cudaStream_t stream) {
+              Tensor& key, Tensor& value, Publish publish, cudaStream_t stream,
+              std::int64_t state_slot_stride) {
+    if (state_slot_stride < 0 ||
+        (state_slot_stride != 0 &&
+         state_slot_stride < static_cast<std::int64_t>(projected.ne[0]) * 3)) {
+        throw std::invalid_argument(
+            "gdn_projected_conv: state_slot_stride must be 0 or at least one natural BF16 record");
+    }
     if (projected.ne[0] == 10240 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
         value.ne[0] == 6144) {
         launch<10240, 2048, 2048, 6144>(projected, conv_weight, state_read, valid_columns,
-                                        initial_state_slots, query, key, value, publish, stream);
+                                        initial_state_slots, query, key, value, publish, stream,
+                                        state_slot_stride);
         return;
     }
     if (projected.ne[0] == 8192 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
         value.ne[0] == 4096) {
         launch<8192, 2048, 2048, 4096>(projected, conv_weight, state_read, valid_columns,
-                                       initial_state_slots, query, key, value, publish, stream);
+                                       initial_state_slots, query, key, value, publish, stream,
+                                       state_slot_stride);
         return;
     }
     throw std::invalid_argument("GDN projected-conv received an unregistered geometry");
@@ -137,21 +148,23 @@ void gdn_projected_conv_snapshot_launch(const Tensor& projected, const Tensor& c
                                         Tensor& conv_states, const Tensor& valid_columns,
                                         const Tensor& initial_state_slots,
                                         const Tensor& snapshot_base_slots, Tensor& query,
-                                        Tensor& key, Tensor& value, cudaStream_t stream) {
+                                        Tensor& key, Tensor& value, cudaStream_t stream,
+                                        std::int64_t state_slot_stride) {
     dispatch(projected, conv_weight, conv_states, valid_columns, initial_state_slots, query, key,
              value,
              SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                     static_cast<const std::int32_t*>(snapshot_base_slots.data),
-                                    projected.ne[0]},
-             stream);
+                                    projected.ne[0], state_slot_stride},
+             stream, state_slot_stride);
 }
 
 void gdn_projected_conv_record_launch(const Tensor& conv_record, const Tensor& conv_weight,
                                       const Tensor& conv_states, const Tensor& valid_columns,
                                       const Tensor& initial_state_slots, Tensor& query, Tensor& key,
-                                      Tensor& value, cudaStream_t stream) {
+                                      Tensor& value, cudaStream_t stream,
+                                      std::int64_t state_slot_stride) {
     dispatch(conv_record, conv_weight, conv_states, valid_columns, initial_state_slots, query, key,
-             value, NoHistoryPublish{}, stream);
+             value, NoHistoryPublish{}, stream, state_slot_stride);
 }
 
 } // namespace ninfer::ops::detail
