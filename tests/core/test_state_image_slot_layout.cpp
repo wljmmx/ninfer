@@ -76,6 +76,39 @@ int main() {
             require(c.offset >= end, "components are packed in ascending non-overlapping order");
             end = c.offset + c.bytes;
         }
+        std::vector<std::byte> backing(layout.reserved_bytes());
+        const auto all_layers =
+            make_linear_attention_all_layers_view(layout, backing.data(), 2);
+        require(all_layers.spec.layers == 2 && all_layers.spec.slot_count == layout.max_slots &&
+                    all_layers.conv_slot_stride_bytes ==
+                        static_cast<std::int64_t>(layout.slot_bytes) &&
+                    all_layers.recurrent_slot_stride_bytes ==
+                        static_cast<std::int64_t>(layout.slot_bytes),
+                "descriptor maps to all-layers view with explicit slot stride bytes");
+        require(all_layers.conv_layer_stride_bytes ==
+                        static_cast<std::int64_t>(layout.component(StateImageSlotKind::GdnConv, 1)
+                                                      ->offset -
+                                                  layout.component(StateImageSlotKind::GdnConv, 0)
+                                                      ->offset) &&
+                    all_layers.recurrent_layer_stride_bytes ==
+                        static_cast<std::int64_t>(
+                            layout.component(StateImageSlotKind::GdnRecurrent, 1)->offset -
+                            layout.component(StateImageSlotKind::GdnRecurrent, 0)->offset),
+                "descriptor maps conv/recurrent layer pitch to all-layers view");
+        require(static_cast<std::byte*>(all_layers.conv_layer0.data) ==
+                        backing.data() + layout.component(StateImageSlotKind::GdnConv, 0)->offset &&
+                    static_cast<std::byte*>(all_layers.recurrent_layer0.data) ==
+                        backing.data() +
+                            layout.component(StateImageSlotKind::GdnRecurrent, 0)->offset,
+                "descriptor maps layer0 pointers into the slot-major backing");
+        const auto hidden_view =
+            make_continuation_hidden_slot_view(layout, backing.data(), 2);
+        require(hidden_view.slot_stride_bytes ==
+                        static_cast<std::int64_t>(layout.slot_bytes) &&
+                    static_cast<std::byte*>(hidden_view.tensor.data) ==
+                        backing.data() +
+                            layout.component(StateImageSlotKind::ContinuationHidden, 0)->offset,
+                "descriptor maps continuation hidden Tensor with explicit slot stride");
     }
 
     // 2) GDN + DFlash local (Qwen4-like family, arbitrary geometry): K/V components per layer.
@@ -97,6 +130,28 @@ int main() {
                 "DFlash local layer 0 uses the padded capacity and per-slot bytes");
         require(layout.slot_bytes % 2048 == 0 && layout.reserved_bytes() == layout.slot_bytes * 8,
                 "DFlash family slot block is generic VMM padded and reserved for max slots");
+        std::vector<std::byte> dflash_backing(layout.reserved_bytes());
+        const auto dflash_view =
+            make_dflash_local_slot_view(layout, dflash_backing.data(), 2);
+        require(dflash_view.k_layer0.dtype == DType::BF16 &&
+                    dflash_view.v_layer0.dtype == DType::FP16 &&
+                    dflash_view.k_layer0.ne[2] == 2 && dflash_view.padded_capacity == 256 &&
+                    dflash_view.layers == 2 &&
+                    dflash_view.k_slot_stride_bytes ==
+                        static_cast<std::int64_t>(layout.slot_bytes) &&
+                    dflash_view.v_slot_stride_bytes ==
+                        static_cast<std::int64_t>(layout.slot_bytes),
+                "DFlash local view keeps K BF16 / V FP16 and explicit slot stride");
+        require(dflash_view.k_layer0.data ==
+                        dflash_backing.data() +
+                            layout.component(StateImageSlotKind::DFlashLocalK, 0)->offset &&
+                    dflash_view.v_layer0.data ==
+                        dflash_backing.data() +
+                            layout.component(StateImageSlotKind::DFlashLocalV, 0)->offset &&
+                    dflash_view.k_layer_pitch_bytes ==
+                        layout.component(StateImageSlotKind::DFlashLocalK, 1)->offset -
+                            layout.component(StateImageSlotKind::DFlashLocalK, 0)->offset,
+                "DFlash local view maps K/V layer0 pointers and constant layer pitch");
     }
 
     // 3) Non-GDN dense family: no linear attention components, hidden only.
@@ -143,7 +198,6 @@ int main() {
                 "VMM block plan reserves max slots and maps only the initial prefix");
         require(plan.slot_offset(0) == 0 && plan.slot_offset(1) == layout.slot_bytes,
                 "slot blocks are contiguous and fixed-offset");
-
         std::vector<std::byte> host(plan.capacity_bytes());
         const StateImageSlotBlockView view(&layout, host.data(), 2);
         const auto* c0 = layout.component(StateImageSlotKind::GdnConv, 0);
@@ -173,6 +227,13 @@ int main() {
         try { (void)view.component(0, StateImageSlotKind::DFlashLocalK, 0); }
         catch (const std::out_of_range&) { threw = true; }
         require(threw, "slot block view rejects an absent component");
+        const auto extra_view = make_state_image_extra_slot_view(
+            layout, host.data(), StateImageSlotKind::QsaState, 1, 2);
+        require(extra_view.component_at(0, 0) ==
+                        view.component(0, StateImageSlotKind::QsaState, 0) &&
+                    extra_view.slot_stride_bytes ==
+                        static_cast<std::int64_t>(layout.slot_bytes),
+                "generic extra slot view maps QSA/other components with explicit slot stride");
 
         std::vector<std::byte> full(layout.reserved_bytes());
         StateImageSlotPool pool(DeviceSpan{full.data(), full.size()}, layout, 2);

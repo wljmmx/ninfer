@@ -9,6 +9,7 @@
 
 #include "core/device.h"
 #include "core/layout.h"
+#include "core/linear_attention_state.h"
 #include "core/vmm_pool.h"
 #include "models/common/text_arch/state/state_image.h"
 
@@ -16,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +33,8 @@ enum class StateImageSlotKind : std::uint8_t {
     DFlashLocalK = 4,
     DFlashLocalV = 5,
     Other = 6,
+    QsaTailKeys = 7,
+    QsaTailFirstRope = 8,
 };
 
 // Caller-supplied component for a family-specific state not covered by StateImageSpec (for
@@ -74,6 +78,9 @@ struct StateImageSlotLayout {
     std::size_t payload_bytes = 0; // sum of component bytes before block padding
     std::size_t vmm_granularity = 0;
     std::size_t host_image_bytes = 0;
+    LinearAttentionStatePoolSpec linear;
+    std::int32_t hidden = 0;
+    std::optional<DFlashLocalStateSpec> dflash_local;
     std::vector<StateImageSlotComponent> components;
 
     [[nodiscard]] std::size_t reserved_bytes() const noexcept {
@@ -245,8 +252,8 @@ plan_state_image_slot_layout(const StateImageSlotLayoutSpec& spec) {
         for (std::uint32_t layer = 0; layer < d.layers; ++layer) {
             add_component(components, StateImageSlotKind::DFlashLocalK, layer, DType::BF16,
                           layer_bytes, 256, "dflash.k." + std::to_string(layer));
-            add_component(components, StateImageSlotKind::DFlashLocalV, layer, DType::BF16,
-                          layer_bytes, 256, "dflash.v." + std::to_string(layer));
+        add_component(components, StateImageSlotKind::DFlashLocalV, layer, DType::FP16,
+                      layer_bytes, 256, "dflash.v." + std::to_string(layer));
         }
     }
     for (const auto& extra : spec.extras) {
@@ -271,6 +278,10 @@ plan_state_image_slot_layout(const StateImageSlotLayoutSpec& spec) {
     }
     out.max_slots = static_cast<std::uint32_t>(max_slots64);
     out.vmm_granularity = spec.vmm_granularity;
+    out.linear = spec.state.linear;
+    out.linear.slot_count = out.max_slots;
+    out.hidden = spec.state.hidden;
+    out.dflash_local = spec.state.dflash_local;
 
     std::size_t offset = 0;
     for (auto& component : components) {
@@ -292,6 +303,219 @@ plan_state_image_slot_layout(const StateImageSlotLayoutSpec& spec) {
     out.host_image_bytes = plan_host_image_bytes(spec.state);
     out.components = std::move(components);
     return out;
+}
+
+// Descriptor -> runtime tensor/view adapters. Pure host pointer/shape construction; no allocation
+// or launch. Slot-indexed consumers must use the explicit stride fields, never Tensor.ne.
+[[nodiscard]] inline LinearAttentionStateAllLayersView
+make_linear_attention_all_layers_view(const StateImageSlotLayout& layout, void* base,
+                                      std::uint32_t active_slots) {
+    if (base == nullptr || active_slots == 0 || active_slots > layout.max_slots ||
+        layout.slot_bytes == 0) {
+        throw std::invalid_argument("StateImage all-layers view has invalid base/active slots");
+    }
+    LinearAttentionStateAllLayersView view;
+    view.spec = layout.linear;
+    view.spec.slot_count = layout.max_slots;
+    const auto layers = layout.linear.layers;
+    if (layers == 0) { return view; }
+    const auto* conv0 = layout.component(StateImageSlotKind::GdnConv, 0);
+    const auto* recurrent0 = layout.component(StateImageSlotKind::GdnRecurrent, 0);
+    if (conv0 == nullptr || recurrent0 == nullptr) {
+        throw std::invalid_argument("StateImage all-layers view is missing GDN components");
+    }
+    const auto conv_layer_stride =
+        layers > 1
+            ? [&]() -> std::size_t {
+                  const auto* conv1 = layout.component(StateImageSlotKind::GdnConv, 1);
+                  if (conv1 == nullptr || conv1->offset <= conv0->offset) {
+                      throw std::invalid_argument("StateImage conv layer offsets are not increasing");
+                  }
+                  return conv1->offset - conv0->offset;
+              }()
+            : conv0->bytes;
+    const auto recurrent_layer_stride =
+        layers > 1
+            ? [&]() -> std::size_t {
+                  const auto* recurrent1 =
+                      layout.component(StateImageSlotKind::GdnRecurrent, 1);
+                  if (recurrent1 == nullptr || recurrent1->offset <= recurrent0->offset) {
+                      throw std::invalid_argument(
+                          "StateImage recurrent layer offsets are not increasing");
+                  }
+                  return recurrent1->offset - recurrent0->offset;
+              }()
+            : recurrent0->bytes;
+    for (std::uint32_t layer = 1; layer < layers; ++layer) {
+        const auto* conv = layout.component(StateImageSlotKind::GdnConv, layer);
+        const auto* recurrent = layout.component(StateImageSlotKind::GdnRecurrent, layer);
+        if (conv == nullptr || recurrent == nullptr ||
+            conv->offset - conv0->offset != conv_layer_stride * layer ||
+            recurrent->offset - recurrent0->offset != recurrent_layer_stride * layer) {
+            throw std::invalid_argument("StateImage GDN layers do not have a constant pitch");
+        }
+    }
+    auto* bytes = static_cast<std::byte*>(base);
+    view.conv_layer0 = Tensor(bytes + conv0->offset, DType::BF16,
+                              {layout.linear.conv_channels, layout.linear.conv_width,
+                               static_cast<std::int32_t>(layout.max_slots)});
+    view.recurrent_layer0 = Tensor(bytes + recurrent0->offset, DType::FP32,
+                                   {layout.linear.key_head_dim, layout.linear.value_head_dim,
+                                    layout.linear.value_heads,
+                                    static_cast<std::int32_t>(layout.max_slots)});
+    view.conv_layer_stride_bytes      = static_cast<std::int64_t>(conv_layer_stride);
+    view.recurrent_layer_stride_bytes = static_cast<std::int64_t>(recurrent_layer_stride);
+    view.conv_slot_stride_bytes       = static_cast<std::int64_t>(layout.slot_bytes);
+    view.recurrent_slot_stride_bytes  = static_cast<std::int64_t>(layout.slot_bytes);
+    return view;
+}
+
+struct StateImageHiddenSlotView {
+    Tensor tensor;
+    std::int64_t slot_stride_bytes = 0;
+};
+
+[[nodiscard]] inline StateImageHiddenSlotView
+make_continuation_hidden_slot_view(const StateImageSlotLayout& layout, void* base,
+                                   std::uint32_t active_slots) {
+    if (base == nullptr || active_slots == 0 || active_slots > layout.max_slots ||
+        layout.slot_bytes == 0) {
+        throw std::invalid_argument("StateImage hidden view has invalid base/active slots");
+    }
+    const auto* hidden = layout.component(StateImageSlotKind::ContinuationHidden, 0);
+    if (hidden == nullptr || layout.hidden <= 0) {
+        throw std::invalid_argument("StateImage hidden view is missing the continuation component");
+    }
+    return {.tensor = Tensor(static_cast<std::byte*>(base) + hidden->offset, DType::BF16,
+                             {layout.hidden, static_cast<std::int32_t>(layout.max_slots)}),
+            .slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes)};
+}
+
+// Descriptor view for DFlash local cyclic KV. K is BF16 and V is FP16 (same per-slot bytes but a
+// distinct dtype); layers use a constant pitch within a slot and slots use the explicit block stride.
+struct StateImageDflashLocalSlotView {
+    Tensor k_layer0;
+    Tensor v_layer0;
+    std::size_t k_layer_bytes          = 0;
+    std::size_t v_layer_bytes          = 0;
+    std::ptrdiff_t k_layer_pitch_bytes = 0;
+    std::ptrdiff_t v_layer_pitch_bytes = 0;
+    std::int64_t k_slot_stride_bytes   = 0;
+    std::int64_t v_slot_stride_bytes   = 0;
+    std::uint32_t layers               = 0;
+    std::uint32_t capacity             = 0;
+    std::uint32_t padded_capacity      = 0;
+    std::int32_t kv_heads              = 0;
+    std::int32_t head_dim              = 0;
+};
+
+[[nodiscard]] inline StateImageDflashLocalSlotView
+make_dflash_local_slot_view(const StateImageSlotLayout& layout, void* base,
+                            std::uint32_t active_slots) {
+    if (base == nullptr || active_slots == 0 || active_slots > layout.max_slots ||
+        layout.slot_bytes == 0 || !layout.dflash_local) {
+        throw std::invalid_argument("StateImage DFlash local view is invalid or absent");
+    }
+    const auto& dflash = *layout.dflash_local;
+    const auto* k0 = layout.component(StateImageSlotKind::DFlashLocalK, 0);
+    const auto* v0 = layout.component(StateImageSlotKind::DFlashLocalV, 0);
+    if (k0 == nullptr || v0 == nullptr || dflash.layers == 0) {
+        throw std::invalid_argument("StateImage DFlash local view is missing K/V components");
+    }
+    const auto k_pitch = dflash.layers > 1
+                             ? layout.component(StateImageSlotKind::DFlashLocalK, 1)->offset -
+                                   k0->offset
+                             : k0->bytes;
+    const auto v_pitch = dflash.layers > 1
+                             ? layout.component(StateImageSlotKind::DFlashLocalV, 1)->offset -
+                                   v0->offset
+                             : v0->bytes;
+    for (std::uint32_t layer = 1; layer < dflash.layers; ++layer) {
+        const auto* k = layout.component(StateImageSlotKind::DFlashLocalK, layer);
+        const auto* v = layout.component(StateImageSlotKind::DFlashLocalV, layer);
+        if (k == nullptr || v == nullptr || k->offset - k0->offset != k_pitch * layer ||
+            v->offset - v0->offset != v_pitch * layer) {
+            throw std::invalid_argument("StateImage DFlash layers do not have a constant pitch");
+        }
+    }
+    const std::uint32_t padded =
+        static_cast<std::uint32_t>((static_cast<std::uint64_t>(dflash.capacity) + 127U) / 128U *
+                                   128U);
+    auto* bytes = static_cast<std::byte*>(base);
+    StateImageDflashLocalSlotView view;
+    view.k_layer0 = Tensor(bytes + k0->offset, DType::BF16,
+                           {dflash.head_dim, static_cast<std::int32_t>(padded), dflash.kv_heads,
+                            static_cast<std::int32_t>(layout.max_slots)});
+    view.v_layer0 = Tensor(bytes + v0->offset, DType::FP16,
+                           {dflash.head_dim, static_cast<std::int32_t>(padded), dflash.kv_heads,
+                            static_cast<std::int32_t>(layout.max_slots)});
+    view.k_layer_bytes = k0->bytes;
+    view.v_layer_bytes = v0->bytes;
+    view.k_layer_pitch_bytes = static_cast<std::ptrdiff_t>(k_pitch);
+    view.v_layer_pitch_bytes = static_cast<std::ptrdiff_t>(v_pitch);
+    view.k_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes);
+    view.v_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes);
+    view.layers = dflash.layers;
+    view.capacity = dflash.capacity;
+    view.padded_capacity = padded;
+    view.kv_heads = dflash.kv_heads;
+    view.head_dim = dflash.head_dim;
+    return view;
+}
+
+// Generic view for caller-added components (QSA tail keys/first-RoPE, future family state). The
+// descriptor supplies the per-component offset and the same-kind layer pitch; callers still own the
+// actual QSA tail tensors until the PagedKVCache tail is moved under the StateImage descriptor.
+struct StateImageExtraSlotView {
+    const StateImageSlotComponent* component = nullptr;
+    std::byte* layer0                        = nullptr;
+    std::int64_t layer_stride_bytes          = 0;
+    std::int64_t slot_stride_bytes           = 0;
+    std::uint32_t layers                     = 1;
+    std::uint32_t active_slots               = 0;
+
+    [[nodiscard]] void* component_at(std::uint32_t slot, std::uint32_t layer = 0) const {
+        if (component == nullptr || layer0 == nullptr || slot >= active_slots || layer >= layers) {
+            throw std::out_of_range("StateImage extra slot view index is out of range");
+        }
+        return layer0 + static_cast<std::size_t>(layer) *
+                            static_cast<std::size_t>(layer_stride_bytes) +
+               static_cast<std::size_t>(slot) * static_cast<std::size_t>(slot_stride_bytes);
+    }
+};
+
+[[nodiscard]] inline StateImageExtraSlotView
+make_state_image_extra_slot_view(const StateImageSlotLayout& layout, void* base,
+                                 StateImageSlotKind kind, std::uint32_t layers,
+                                 std::uint32_t active_slots) {
+    if (base == nullptr || layers == 0 || active_slots == 0 || active_slots > layout.max_slots ||
+        layout.slot_bytes == 0) {
+        throw std::invalid_argument("StateImage extra slot view is invalid");
+    }
+    const auto* first = layout.component(kind, 0);
+    if (first == nullptr) {
+        throw std::invalid_argument("StateImage extra slot view component is absent");
+    }
+    const auto pitch = layers > 1
+                           ? layout.component(kind, 1) != nullptr
+                                 ? layout.component(kind, 1)->offset - first->offset
+                                 : 0
+                           : first->bytes;
+    if (pitch == 0) {
+        throw std::invalid_argument("StateImage extra slot view has no constant layer pitch");
+    }
+    for (std::uint32_t layer = 1; layer < layers; ++layer) {
+        const auto* current = layout.component(kind, layer);
+        if (current == nullptr || current->offset - first->offset != pitch * layer) {
+            throw std::invalid_argument("StateImage extra slot view layers are not constant pitch");
+        }
+    }
+    return {.component = first,
+            .layer0 = static_cast<std::byte*>(base) + first->offset,
+            .layer_stride_bytes = static_cast<std::int64_t>(pitch),
+            .slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes),
+            .layers = layers,
+            .active_slots = active_slots};
 }
 
 // Pure host-side VMM geometry for the slot-major arena. Kept separate from the CUDA owner below so
