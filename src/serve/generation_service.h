@@ -176,6 +176,9 @@ public:
         const ninfer::Engine::HotSetControlRequest& request) {
         return engine_->apply_hot_set_control(request);
     }
+    [[nodiscard]] bool resize_state_image_slots(std::uint32_t target_base_slots) {
+        return engine_->resize_state_image_slots(target_base_slots);
+    }
 
     // Loop adapter runtime switch (Engine::set_loop_bypass): the control plane forwards it,
     // so the forward path's bypass can be changed while the server is running.

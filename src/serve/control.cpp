@@ -487,6 +487,39 @@ void HttpServer::register_control_routes() {
             write_control_error(res, 500, "freeze policy change failed", error.what());
         }
     });
+    // task-39 manual operator gate: {"base_slots":N} or ?base_slots=N.
+    server_.Post("/control/state-image-slots",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+        if (service_ == nullptr) {
+            write_control_error(res, 503, "engine is not attached yet");
+            return;
+        }
+        long base_slots = -1;
+        try {
+            const std::string q = req.get_param_value("base_slots");
+            if (!q.empty()) {
+                char* end = nullptr;
+                base_slots = std::strtol(q.c_str(), &end, 10);
+                if (end == q.c_str() || *end != '\0') base_slots = -1;
+            } else if (!req.body.empty()) {
+                const Json body = Json::parse(req.body);
+                if (body.is_object() && body.contains("base_slots") &&
+                    body["base_slots"].is_number_integer()) {
+                    base_slots = body["base_slots"].get<long>();
+                }
+            }
+            if (base_slots <= 0) {
+                write_control_error(res, 400, "base_slots must be a positive integer", "");
+                return;
+            }
+            const bool ok = service_->resize_state_image_slots(
+                static_cast<std::uint32_t>(base_slots));
+            Json out{{"ok", ok}, {"base_slots", base_slots}};
+            res.set_content(out.dump(), "application/json");
+        } catch (const std::exception& error) {
+            write_control_error(res, 409, "state image slot resize failed", error.what());
+        }
+    });
     // POST /control/loop {"mode":"auto"|"off"|"t2".."t8"}  or legacy {"passes":1..capacity}
     // or {"bypass": true|false}. `mode` is the persistent T selection (auto follows the requested
     // controller mode: auto->startup default, performance->capacity, stable->T1). An explicit T
