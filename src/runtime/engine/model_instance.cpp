@@ -2766,10 +2766,24 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
     if (found.empty()) { return; }
     set_env_default("NINFER_LOOP_ADAPTER", found.string().c_str());
     set_env_default("NINFER_LOOP_BYPASS", "1");
+    // task-35: auto-loaded LOOP is a base capability, but its startup memory must not turn a
+    // stock 262k/C4 scene into a WDDM pressure case. Default the planned capacity to T=2 (one
+    // extra pass set) instead of the adapter metadata maximum (3 for dual-coda, up to 8 for v3).
+    // An explicit operator NINFER_LOOP_PASSES / NINFER_LOOP_MAX_PASSES still wins.
+    int auto_cap = 2;
+    if (const char* passes_env = std::getenv("NINFER_LOOP_PASSES");
+        passes_env != nullptr && *passes_env != '\0') {
+        const int parsed = std::atoi(passes_env);
+        if (parsed > auto_cap) { auto_cap = std::min(parsed, 8); }
+    }
+    set_env_default("NINFER_LOOP_PASSES", "2");
+    const std::string auto_cap_text = std::to_string(auto_cap);
+    set_env_default("NINFER_LOOP_MAX_PASSES", auto_cap_text.c_str());
     std::fprintf(stderr,
                  "[loop] auto-discovered adapter %s (stock T=1 bypass by default; "
-                 "/control/loop can switch modes; explicit NINFER_LOOP_ADAPTER wins)\n",
-                 found.string().c_str());
+                 "default capacity T=%d; /control/loop can switch modes; "
+                 "explicit NINFER_LOOP_ADAPTER/PASSES/MAX_PASSES wins)\n",
+                 found.string().c_str(), auto_cap);
     std::fflush(stderr);
 }
 

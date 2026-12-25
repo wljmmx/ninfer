@@ -75,20 +75,42 @@ const fleetMetric = fleetHtml.slice(fleetHtml.indexOf('<select id="fleetMetric"'
 assert.match(fleetMetric, /value="decode"/);
 assert.match(fleetMetric, /value="prefill5"/);
 assert.doesNotMatch(fleetMetric, /value="cover"|value="capt"|value="prefetch"|value="miss"/);
-// Decode and prefill each get their own chart and their own scale; the shared chart only
-// carries the remaining metrics (OTHER_SERIES).
-for (const id of ['instDecChart', 'instPreChart', 'instChart', 'instDecRange', 'instPreRange',
-  'instDecLegend', 'instPreLegend', 'seriesPicker'])
+// Decode and prefill share one dual-axis throughput chart: left axis only decode/decode5,
+// right axis only prefill/prefill5, each with its own scale. The other chart keeps OTHER_SERIES.
+for (const id of ['instPerfChart', 'instPerfHover', 'instPerfLegend', 'instChart',
+  'instDecRange', 'instPreRange', 'seriesPicker'])
   assert.match(instHtml, new RegExp(`id="${id}"`), `model chart element ${id} missing`);
+for (const id of ['instDecChart', 'instPreChart', 'instDecHover', 'instPreHover',
+  'instDecLegend', 'instPreLegend'])
+  assert.doesNotMatch(html, new RegExp(`id="${id}"`), `old split chart id ${id} must be gone`);
+assert.match(instHtml, /id="instPerfChart"[^>]*viewBox="0 0 920 240"[^>]*style="height:280px"/,
+  'merged throughput chart must be compact');
+assert.match(instHtml, /id="instChart"[^>]*viewBox="0 0 920 200"[^>]*style="height:200px"/,
+  'other-metrics chart must be shorter');
 assert.match(html, /const OTHER_SERIES = \['ttft','upload','cover','prefetch','publish','spill','capt','miss'\];/);
 const drawStart = html.indexOf('function instSeriesFor(');
 const drawEnd = html.indexOf('function toggleSeries(', drawStart);
-assert.ok(drawStart > 0 && drawEnd > drawStart, 'independent chart block must exist');
+assert.ok(drawStart > 0 && drawEnd > drawStart, 'dual-axis chart block must exist');
 const drawBlock = html.slice(drawStart, drawEnd);
 assert.match(drawBlock, /instSeriesMax\(dec, norm\)/, 'decode scale only from decode series');
 assert.match(drawBlock, /instSeriesMax\(pre, norm\)/, 'prefill scale only from prefill series');
-assert.match(drawBlock, /drawChart\(\$\('instDecChart'\),\s*\{[\s\S]*?left:\{min:0, max:decMax/);
-assert.match(drawBlock, /drawChart\(\$\('instPreChart'\),\s*\{[\s\S]*?left:\{min:0, max:preMax/);
+assert.match(drawBlock, /const perf = dec\.concat\(pre\);/);
+assert.match(drawBlock, /for \(const s of dec\) s\.axis = 'L';/);
+assert.match(drawBlock, /for \(const s of pre\) s\.axis = 'R';/);
+const perfCallStart = drawBlock.indexOf("drawChart($('instPerfChart')");
+const perfCallEnd = drawBlock.indexOf('});', perfCallStart);
+assert.ok(perfCallStart > 0 && perfCallEnd > perfCallStart, 'dual-axis drawChart call must exist');
+const perfCall = drawBlock.slice(perfCallStart, perfCallEnd + 3);
+assert.match(perfCall, /height:240/);
+assert.match(perfCall, /series: perf/);
+assert.match(perfCall, /left:\{min:0, max:decMax/);
+assert.match(perfCall, /rightAxis:\{min:0, max:preMax/);
+const otherCallStart = drawBlock.indexOf("drawChart($('instChart')");
+const otherCallEnd = drawBlock.indexOf('});', otherCallStart);
+assert.ok(otherCallStart > 0 && otherCallEnd > otherCallStart, 'other-metrics drawChart call must exist');
+const otherCall = drawBlock.slice(otherCallStart, otherCallEnd + 3);
+assert.match(otherCall, /height:200/);
+assert.match(otherCall, /series: oth/);
 assert.match(drawBlock, /OTHER_SERIES\.map\(k => instSeriesFor\(inst, k, win, norm\)\)/);
 const readme = fs.readFileSync(path.join(here, 'README.md'), 'utf8');
 assert.match(readme, /Vision-span checkpoint reuse is re-enabled by default \(task65\)/);

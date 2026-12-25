@@ -499,14 +499,13 @@ th.c,td.c{text-align:center}
 
   <div class="card" id="instPerfCard" style="margin-top:12px">
     <h3>性能曲线 <span class="r" id="instWinLbl">近 180 s · 每个实例独立保留</span></h3>
-    <div class="sub" style="display:flex;justify-content:space-between"><span>Decode 曲线</span><span id="instDecRange" style="color:var(--dim)"></span></div>
-    <div class="chartwrap"><svg class="chart" id="instDecChart" viewBox="0 0 920 220" preserveAspectRatio="none"></svg></div>
-    <div class="readout" id="instDecHover"></div>
-    <div class="legend" id="instDecLegend"></div>
-    <div class="sub" style="display:flex;justify-content:space-between;margin-top:12px"><span>Prefill 曲线</span><span id="instPreRange" style="color:var(--dim)"></span></div>
-    <div class="chartwrap"><svg class="chart" id="instPreChart" viewBox="0 0 920 220" preserveAspectRatio="none"></svg></div>
-    <div class="readout" id="instPreHover"></div>
-    <div class="legend" id="instPreLegend"></div>
+    <div class="sub" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <span style="color:var(--accent)">左轴 · Decode <span id="instDecRange" style="color:var(--dim)"></span></span>
+      <span style="color:var(--good)">右轴 · Prefill <span id="instPreRange" style="color:var(--dim)"></span></span>
+    </div>
+    <div class="chartwrap"><svg class="chart" id="instPerfChart" viewBox="0 0 920 240" preserveAspectRatio="none" style="height:280px"></svg></div>
+    <div class="readout" id="instPerfHover"></div>
+    <div class="legend" id="instPerfLegend"></div>
     <div class="controls">
       <span class="lbl">窗口</span>
       <select id="instWin" onchange="drawInst()">
@@ -524,13 +523,13 @@ th.c,td.c{text-align:center}
       <button class="btn ghost sm" onclick="togglePause()" id="pauseBtn2">暂停</button>
       <button class="btn ghost sm" onclick="exportSeries()">导出 CSV</button>
     </div>
-    <div class="note">Decode 与 Prefill 分图、各自 Y 轴；带 = 5 s 窗口内逐秒采样的 min–max，不是置信区间；断档不插值。</div>
+    <div class="note">同一张图双 Y 轴：左轴只画 Decode、右轴只画 Prefill，各自独立 max；带 = 5 s 窗口内逐秒采样的 min–max，不是置信区间；断档不插值。</div>
   </div>
 
   <div class="grid g2" style="margin-top:12px">
     <div class="card">
       <h3>其他指标 <span class="r">TTFT / 缓存 / 上传</span></h3>
-      <div class="chartwrap"><svg class="chart" id="instChart" viewBox="0 0 920 240" preserveAspectRatio="none"></svg></div>
+      <div class="chartwrap"><svg class="chart" id="instChart" viewBox="0 0 920 200" preserveAspectRatio="none" style="height:200px"></svg></div>
       <div class="readout" id="instHover"></div>
       <div class="legend" id="instLegend"></div>
       <div class="controls">
@@ -2385,8 +2384,9 @@ function enterInstance(id){
   pickInstance(id);
   view('inst');
 }
-/* ---- 模型页吞吐曲线：decode / prefill 各自独立图 + 独立 Y 轴（数值量级差大，不能共用比例尺）。
-   其他指标（TTFT / 上传 / 覆盖率 / 预取 / capt）仍在同一张双轴图里。 ---- */
+/* ---- 模型页吞吐曲线：同一张图、双 Y 轴。左轴只画 decode/decode5，右轴只画
+   prefill/prefill5，各自独立 max（数值量级差大，不能共用比例尺）。
+   其他指标（TTFT / 上传 / 覆盖率 / 预取 / capt）仍在另一张双轴图里。 ---- */
 function instSeriesFor(inst, k, win, norm){
   const M = METRICS[k];
   const t = trip(inst.series[k], win);
@@ -2429,20 +2429,21 @@ function drawInst(){
   const norm = $('instNorm').value === '1';
   const dec = ['decode','decode5'].map(k => instSeriesFor(inst, k, win, norm));
   const pre = ['prefill','prefill5'].map(k => instSeriesFor(inst, k, win, norm));
+  const perf = dec.concat(pre);
+  for (const s of dec) s.axis = 'L';
+  for (const s of pre) s.axis = 'R';
   const oth = OTHER_SERIES.map(k => instSeriesFor(inst, k, win, norm));
   for (const s of oth) s.axis = (s.key === 'ttft') ? 'L' : 'R';
 
-  // Independent scales: each chart takes its max only from its own series.
+  // independent scales: left max comes only from decode, right max only from prefill
   const decMax = instSeriesMax(dec, norm), preMax = instSeriesMax(pre, norm);
-  const decN = instSeriesN(dec, win), preN = instSeriesN(pre, win), othN = instSeriesN(oth, win);
+  const perfN = instSeriesN(perf, win), othN = instSeriesN(oth, win);
   const unit = norm ? '% 归一化' : 'tok/s';
-  drawChart($('instDecChart'), {
-    n: decN, height:220, series:dec, left:{min:0, max:decMax, unit:unit},
-    hover:{el:$('instDecHover'), cb:idx => instHoverText(dec, decN, idx)}
-  });
-  drawChart($('instPreChart'), {
-    n: preN, height:220, series:pre, left:{min:0, max:preMax, unit:unit},
-    hover:{el:$('instPreHover'), cb:idx => instHoverText(pre, preN, idx)}
+  drawChart($('instPerfChart'), {
+    n: perfN, height:240, series: perf,
+    left:{min:0, max:decMax, unit:'左轴 · Decode · ' + unit},
+    rightAxis:{min:0, max:preMax, unit:'右轴 · Prefill · ' + unit},
+    hover:{el:$('instPerfHover'), cb:idx => instHoverText(perf, perfN, idx)}
   });
 
   const onOth = oth.filter(s=>s.on);
@@ -2451,7 +2452,7 @@ function drawInst(){
   const leftMax = norm ? 100 : niceMax(Math.max(1, ...leftVals) * 1.08);
   const rightMax = norm ? 100 : niceMax(Math.max(1, ...rightVals) * 1.08);
   drawChart($('instChart'), {
-    n: othN, height:240, series: oth,
+    n: othN, height:200, series: oth,
     left:{min:0, max:leftMax, unit: norm ? '% 归一化' : '左轴 · TTFT (ms)'},
     rightAxis:{min:0, max:rightMax, unit:'右轴 · MB / % / 槽'},
     hover:{el:$('instHover'), cb:idx => instHoverText(oth, othN, idx)}
@@ -2459,8 +2460,7 @@ function drawInst(){
   $('instWinLbl').textContent = '近 ' + win + ' s · ' + inst.id + ' · ' + inst.series.decode.length + '/' + HIST + ' 点';
   $('instDecRange').textContent = 'Y 0–' + fmtAxis(decMax) + (norm ? '%' : ' tok/s');
   $('instPreRange').textContent = 'Y 0–' + fmtAxis(preMax) + (norm ? '%' : ' tok/s');
-  $('instDecLegend').innerHTML = instLegendHtml(dec);
-  $('instPreLegend').innerHTML = instLegendHtml(pre);
+  $('instPerfLegend').innerHTML = instLegendHtml(perf);
   $('instLegend').innerHTML = onOth.length
     ? onOth.map(s => '<span class="chip"><i style="background:'+s.color+'"></i>'+s.label+'</span>').join('')
     : '<span class="sub">未选择序列</span>';
