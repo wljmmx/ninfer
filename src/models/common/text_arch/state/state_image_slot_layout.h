@@ -382,6 +382,56 @@ private:
     std::uint32_t active_slots_ = 0;
 };
 
+// Host/device-agnostic descriptor-backed slot pool. It does not own the backing or perform VMM
+// mapping; it is the step-2 binding surface that turns a StateImageSlotLayout into per-slot,
+// per-component pointers. StateImageVmmBlockArena is one possible backing owner; a host test can
+// pass a std::vector<std::byte> through DeviceSpan to validate the exact same pointer rules.
+class StateImageSlotPool {
+public:
+    StateImageSlotPool(DeviceSpan backing, StateImageSlotLayout layout, std::uint32_t active_slots)
+        : layout_(std::move(layout)), backing_(backing), active_slots_(active_slots) {
+        if (active_slots_ == 0 || active_slots_ > layout_.max_slots || layout_.slot_bytes == 0 ||
+            backing_.data == nullptr ||
+            backing_.bytes < layout_.slot_bytes * static_cast<std::size_t>(active_slots_)) {
+            throw std::invalid_argument("StateImage slot pool backing/active slot geometry is invalid");
+        }
+    }
+
+    StateImageSlotPool(const StateImageSlotPool&)            = delete;
+    StateImageSlotPool& operator=(const StateImageSlotPool&) = delete;
+
+    [[nodiscard]] const StateImageSlotLayout& layout() const noexcept { return layout_; }
+    [[nodiscard]] std::uint32_t active_slots() const noexcept { return active_slots_; }
+    [[nodiscard]] std::uint32_t max_slots() const noexcept { return layout_.max_slots; }
+    [[nodiscard]] std::size_t slot_stride_bytes() const noexcept { return layout_.slot_bytes; }
+    [[nodiscard]] DeviceSpan backing() const noexcept { return backing_; }
+    [[nodiscard]] StateImageSlotBlockView block_view() const noexcept {
+        return StateImageSlotBlockView(&layout_, backing_.data, active_slots_);
+    }
+    [[nodiscard]] void* component(std::uint32_t slot, StateImageSlotKind kind,
+                                  std::uint32_t layer = 0) const {
+        return block_view().component(slot, kind, layer);
+    }
+
+    // Logical active-slot ceiling for the binding phase. The physical VMM owner must have mapped
+    // the new tail blocks before this is raised; lowering it is allowed only while those tail slots
+    // are free in StateImageStore (enforced by the idle executor, not by this view).
+    void set_active_slots(std::uint32_t active_slots) {
+        if (active_slots == 0 || active_slots > layout_.max_slots) {
+            throw std::out_of_range("StateImage slot pool active count is outside max_slots");
+        }
+        if (backing_.bytes < layout_.slot_bytes * static_cast<std::size_t>(active_slots)) {
+            throw std::invalid_argument("StateImage slot pool backing is smaller than active slots");
+        }
+        active_slots_ = active_slots;
+    }
+
+private:
+    StateImageSlotLayout layout_;
+    DeviceSpan backing_{};
+    std::uint32_t active_slots_ = 0;
+};
+
 // Thin device owner for the generated slot-major layout. Slot blocks are contiguous, so VmmPool's
 // existing top-down acquire/release maps exactly the tail slots: grow maps new blocks after the
 // active prefix, shrink returns only tail blocks. Callers must quiesce state transfers and zero a

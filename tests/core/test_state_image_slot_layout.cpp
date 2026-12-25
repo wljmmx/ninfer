@@ -173,6 +173,26 @@ int main() {
         try { (void)view.component(0, StateImageSlotKind::DFlashLocalK, 0); }
         catch (const std::out_of_range&) { threw = true; }
         require(threw, "slot block view rejects an absent component");
+
+        std::vector<std::byte> full(layout.reserved_bytes());
+        StateImageSlotPool pool(DeviceSpan{full.data(), full.size()}, layout, 2);
+        require(pool.slot_stride_bytes() == layout.slot_bytes &&
+                    pool.component(1, StateImageSlotKind::GdnConv, 0) ==
+                        static_cast<std::byte*>(full.data()) + layout.slot_bytes + c0->offset,
+                "descriptor slot pool exposes per-slot component pointers at explicit stride");
+        pool.set_active_slots(layout.max_slots);
+        require(pool.active_slots() == layout.max_slots, "slot pool active slots can grow to max");
+        threw = false;
+        try { pool.set_active_slots(layout.max_slots + 1); }
+        catch (const std::out_of_range&) { threw = true; }
+        require(threw, "slot pool rejects active slots above the descriptor max");
+        threw = false;
+        try {
+            std::vector<std::byte> small(layout.slot_bytes);
+            StateImageSlotPool bad(DeviceSpan{small.data(), small.size()}, layout, 2);
+            (void)bad;
+        } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "slot pool rejects backing smaller than its active slots");
     }
 
     // 5) Tiny, non-aligned family geometry is padded generically; never refused or silently fixed.
