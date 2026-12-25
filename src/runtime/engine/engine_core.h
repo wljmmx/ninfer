@@ -3033,8 +3033,12 @@ public:
         std::unique_lock execution(execution_mutex_, std::defer_lock);
         if (!execution.try_lock()) { return false; }
         std::unique_lock queue(queue_mutex_);
+        const bool holding_decision =
+            admission_decision_.has_value() || context_owner_ != nullptr ||
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); });
         if (pending_.empty() || !resident_empty() || !paused_.empty() ||
-            instance_.program->has_context_transaction()) {
+            instance_.program->has_context_transaction() || holding_decision) {
             return false;
         }
         const auto active = instance_.program->state_image_active_base_slots();
