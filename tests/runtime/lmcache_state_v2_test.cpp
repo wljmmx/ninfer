@@ -7,6 +7,7 @@
 #include "core/lmcache_state_payload.h"
 #include "core/lmcache_retry.h"
 #include "core/lmcache_lane_hint.h"
+#include "core/lmcache_publish_policy.h"
 #include "core/lmcache_sidecar.h"
 #include "core/lmcache_state_v2.h"
 #include "models/common/text_arch/program/storage/checkpoint_stream_export.h"
@@ -41,6 +42,7 @@ using ninfer::core::lmcache::lmcache_fetch_miss_retryable;
 using ninfer::core::lmcache::lmcache_fetch_retry_allowed;
 using ninfer::core::lmcache::lmcache_fetch_retry_delay_ms;
 using ninfer::core::lmcache::lmcache_prefetch_hit_covers;
+using ninfer::core::lmcache::lmcache_publishable_prefix;
 using ninfer::core::lmcache::state_object_bytes;
 using ninfer::core::lmcache::state_shard_v2_salt;
 using ninfer::core::lmcache::state_v2_padded_sidecar_bytes;
@@ -325,6 +327,17 @@ int main() {
         }
         expect(lane_fetch_concurrency(0) == 1 && destination_lane_slot(0, 0) == 0,
                "a zero concurrency configuration clamps to one connection and lane 0");
+    }
+
+    {
+        // A byte record with valid_tokens == prompt covers the whole prompt and cannot be restored
+        // (no final hidden activation); publishing it would hide the shorter usable capture.
+        expect(lmcache_publishable_prefix(2496, 2503) &&
+                   lmcache_publishable_prefix(2503, 2504) &&
+                   !lmcache_publishable_prefix(2503, 2503) &&
+                   !lmcache_publishable_prefix(2534, 2503) &&
+                   !lmcache_publishable_prefix(0, 2503),
+               "only a byte record with a real suffix is publishable");
     }
 
     {

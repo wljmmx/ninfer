@@ -325,7 +325,11 @@ public:
             state_v2_    = false;
         } else if (state_v2_) {
             bridge_v1_ = std::make_unique<ninfer::core::lmcache::Bridge>();
-            if (!bridge_v1_->open(client, 1, v1_config, instance + 1)) {
+            // Fallback restores run concurrently on multi-request bursts; a one-connection old
+            // bridge serialised four 299 MB fallback heads behind each other. Use the same C
+            // connection budget as v2 (no fixed lane count).
+            if (!bridge_v1_->open(client, static_cast<std::size_t>(max_concurrency_), v1_config,
+                                  instance + 1)) {
                 std::fprintf(stderr,
                              "[lmcache] v1 fallback bridge unavailable (%s); old whole-state "
                              "entries will miss\n",

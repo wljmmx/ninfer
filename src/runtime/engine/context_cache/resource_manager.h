@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/lmcache_sidecar.h"
+#include "core/lmcache_publish_policy.h"
 #include "core/prefetch.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/program/storage/loop_checkpoint_sidecar.h"
@@ -905,6 +906,21 @@ public:
         }
         if (!state || state->bytes.empty()) {
             if (probe) { std::fprintf(stderr, "[publish] sink: export_state produced nothing\n"); }
+            return;
+        }
+        // A byte record cannot serve a zero-suffix restore: it has no final hidden activation.
+        // Publishing a record whose committed length is the whole prompt overwrites a shorter,
+        // usable capture at the same key and makes the next identical request decline it. The
+        // default slot-major path can reach this after restoring a suffix and capturing the full
+        // prompt; skip it so a real suffix record survives.
+        const std::uint32_t effective_valid =
+            state->valid_tokens != 0 ? state->valid_tokens : summary.frontier;
+        if (!ninfer::core::lmcache::lmcache_publishable_prefix(effective_valid, tokens.size())) {
+            std::fprintf(stderr,
+                         "[lmcache] publish skipped: record covers %u of %zu token(s); a byte "
+                         "record needs a suffix\n",
+                         effective_valid, tokens.size());
+            std::fflush(stderr);
             return;
         }
         // Diagnostics only: write the exact image that would go on the wire, so a compression ratio
