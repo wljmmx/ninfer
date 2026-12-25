@@ -344,8 +344,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     // changing the legacy layer-major state_images path. This is intentionally not consumed by
     // execution yet; it lets the allocation/descriptor be exercised under an explicit experiment
     // while the old default stays byte-for-byte on its existing path.
-    if (const char* slot_major = std::getenv("NINFER_STATE_IMAGE_SLOT_MAJOR");
-        slot_major != nullptr && *slot_major != '\0' && std::strtol(slot_major, nullptr, 10) != 0) {
+    {
         const auto max_base = std::max<std::uint64_t>(
             static_cast<std::uint64_t>(plan.max_concurrency), physical_state_images);
         if (max_base > std::numeric_limits<std::uint32_t>::max() ||
