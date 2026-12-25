@@ -164,6 +164,45 @@ state_image_slot_target(const StateImageDemand& in, ninfer::ControllerMode mode)
     return demand;
 }
 
+// task-39 controller decision + memory trade ordering. Pure host policy: first decide the target
+// from StateImageDemand, then release QSA bytes, then expert-pool bytes, then commit the state
+// image grow. `bytes_per_base_slot` includes all loop-pass slot blocks for one base image.
+struct StateImageElasticPlan {
+    std::uint32_t active_slots = 1;
+    std::uint32_t target_slots = 1;
+    bool          grow         = false;
+    bool          shrink       = false;
+    bool          feasible     = true;
+    std::size_t   bytes_needed = 0;
+    std::size_t   bytes_free   = 0;
+    std::size_t   qsa_release_bytes    = 0;
+    std::size_t   expert_release_bytes = 0;
+};
+
+[[nodiscard]] inline StateImageElasticPlan plan_state_image_elastic(
+    const StateImageDemand& demand, ninfer::ControllerMode mode, std::size_t bytes_per_base_slot,
+    std::size_t free_bytes, std::size_t qsa_releasable_bytes,
+    std::size_t expert_releasable_bytes) noexcept {
+    StateImageElasticPlan plan;
+    const std::uint32_t max_slots = std::max(1U, demand.max_slots);
+    plan.active_slots = std::min(max_slots, std::max(1U, demand.active_slots));
+    plan.target_slots = state_image_slot_target(demand, mode);
+    plan.grow         = plan.target_slots > plan.active_slots;
+    plan.shrink       = plan.target_slots < plan.active_slots;
+    plan.bytes_free   = free_bytes;
+    if (!plan.grow) { return plan; }
+    plan.bytes_needed =
+        static_cast<std::size_t>(plan.target_slots - plan.active_slots) * bytes_per_base_slot;
+    if (plan.bytes_needed <= free_bytes) { return plan; }
+    std::size_t deficit = plan.bytes_needed - free_bytes;
+    plan.qsa_release_bytes = std::min(deficit, qsa_releasable_bytes);
+    deficit -= plan.qsa_release_bytes;
+    plan.expert_release_bytes = std::min(deficit, expert_releasable_bytes);
+    deficit -= plan.expert_release_bytes;
+    plan.feasible = deficit == 0;
+    return plan;
+}
+
 struct PolicyActuator {
     bool enabled  = false; // value in force
     bool wired    = false; // false: shadow, the switch does not exist yet

@@ -204,6 +204,39 @@ int main() {
                 "state target is always clamped to the configured max");
     }
 
+    // task-39 automatic demand -> state grow with ordered memory trade (QSA then expert).
+    {
+        StateImageDemand d{.max_slots = 4, .active_slots = 1, .busy_lanes = 3,
+                           .waiting_lanes = 1};
+        const auto grow = plan_state_image_elastic(d, ninfer::ControllerMode::Auto, 100,
+                                                   0, 150, 200);
+        require(grow.grow && grow.target_slots == 4 && grow.bytes_needed == 300 &&
+                    grow.feasible && grow.qsa_release_bytes == 150 &&
+                    grow.expert_release_bytes == 150,
+                "controller grows state slots by releasing QSA first then expert bytes");
+        const auto short_plan = plan_state_image_elastic(d, ninfer::ControllerMode::Auto, 100,
+                                                         100, 50, 100);
+        require(!short_plan.feasible && short_plan.qsa_release_bytes == 50 &&
+                    short_plan.expert_release_bytes == 100,
+                "memory trade reports infeasible when QSA+expert bytes cannot cover the grow");
+        const auto covered = plan_state_image_elastic(d, ninfer::ControllerMode::Auto, 100,
+                                                      300, 200, 200);
+        require(covered.feasible && covered.qsa_release_bytes == 0 &&
+                    covered.expert_release_bytes == 0,
+                "free device bytes cover the grow without releasing QSA/expert");
+        StateImageDemand low{.max_slots = 4, .active_slots = 4, .busy_lanes = 1};
+        const auto shrink = plan_state_image_elastic(low, ninfer::ControllerMode::Auto, 100,
+                                                     0, 200, 200);
+        require(shrink.shrink && shrink.target_slots == 1 && shrink.feasible &&
+                    shrink.bytes_needed == 0 && shrink.qsa_release_bytes == 0,
+                "low demand shrinks the tail without any memory trade");
+        StateImageDemand stable{.max_slots = 4, .active_slots = 2, .busy_lanes = 4};
+        const auto hold = plan_state_image_elastic(stable, ninfer::ControllerMode::Stable, 100,
+                                                   0, 200, 200);
+        require(!hold.grow && !hold.shrink && hold.target_slots == 2,
+                "stable controller keeps its current state slots against burst demand");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
