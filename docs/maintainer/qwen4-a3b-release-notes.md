@@ -1,5 +1,26 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 task139: default-on state-image elasticity, LMCache v2, async prefetch
+
+The env-gated experiment is now the default: `NINFER_STATE_IMAGE_SLOT_MAJOR` is gone; QSA tail
+max reservation, slot-major VMM StateImage, dynamic grow/shrink, admission-pre demand and
+LMCache v2 are active for supported models. Legacy layer-major state-image persistent block is
+no longer allocated (host metadata preserved; Device reservation includes VMM bytes). LMCache
+v2 is default; old v1 whole-object entries are read via a second v1 Bridge with C connections;
+full-prompt records cannot overwrite usable shorter captures. New async checkpoint prefetch
+starts LMCache work at submission (cache/workers = max_concurrency C, dedupe, ready tickets,
+independent leases), removing blocking fetch from admission. C is taken from
+--max-concurrency (no hardcoded4): C×C connections, per-request header lease, parts≤connections/C,
+and tuned memory preset applies to C2..C4 (C4 near EC14500 for WDDM headroom; C2 14900).
+Final default gates: C4 warm burst 4/4 prefix hits TTFT 1.05/1.05/0.21/1.05s, peak4, WDDM0,
+no fallback/retry/publish-skip; C4 cold burst peak3 (prefetch startup fill) TTFT
+5.24/7.44/6.34/3.09s. C2 peak2 both rounds, warm 0.36/0.19s. 24id/PPL baseline match; tail
+shrink base4→1→2 all200. Residual: C4 cold peak3 vs warm4; old path no longer selectable for
+old-vs-new hash comparison (known cross-round drift; same-sequence comparisons matched before
+default switch; 24id/PPL match); streamed fill still on worker at import; prefetch count-bound
+not byte-bound; v2 per-pass shard not per-lane (checkpoint image is lane-agnostic).
+See `docs/task139-default-state-image-and-lmcache-v2.md`.
+
 ## 2026-12-25 — final7 task138: generic StateImage elasticity + LMCache v2 opt-in shards
 
 Generic (all model families, no Qwen4 constants) StateImage slot-major runtime elasticity and
