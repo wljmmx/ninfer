@@ -271,12 +271,28 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         const qsa::QsaGeometry geometry =
             qsa::qsa_geometry(config);
         if (geometry.layers != 0) {
+            // task-39: the opt-in slot-major StateImage can grow its base slots up to max_concurrency
+            // (and loop passes multiply the slot space). QSA tail lives in the same slot space, so
+            // reserve the maximum tail slots up front for that experiment; the default path keeps
+            // the original per-device-state-slot size exactly.
+            const char* slot_major_env = std::getenv("NINFER_STATE_IMAGE_SLOT_MAJOR");
+            const bool slot_major_optin =
+                slot_major_env != nullptr && *slot_major_env != '\0' &&
+                std::strtol(slot_major_env, nullptr, 10) != 0;
+            std::int32_t qsa_state_slots = state_image_slots + loop_qsa_extra_slots;
+            if (slot_major_optin) {
+                const std::int32_t max_base =
+                    std::max<std::int32_t>(state_image_slots, static_cast<std::int32_t>(plan.max_concurrency));
+                const std::int32_t passes =
+                    state_image_slots > 0 ? 1 + loop_qsa_extra_slots / state_image_slots : 1;
+                qsa_state_slots = max_base * passes;
+            }
             decoder_spec.qsa = text_arch::QsaCacheSpec{
                 .indexed_layers        = static_cast<std::uint32_t>(geometry.layers),
                 .index_head_dim        = geometry.index_head_dim,
                 .index_blocks_per_page = qsa::qsa_index_blocks_per_page(geometry),
                 .tail_columns          = geometry.tail_columns,
-                .state_slots           = state_image_slots + loop_qsa_extra_slots,
+                .state_slots           = qsa_state_slots,
             };
         }
         // Experimental P1 arm: allocate a separate own-QSA cache for the MTP draft layer.
