@@ -147,6 +147,13 @@ int main() {
         const auto layout = plan_state_image_slot_layout(spec);
         LayoutBuilder builder;
         const auto device_layout = plan_state_image_device_pool(builder, spec.state);
+        const auto host_only_layout = plan_state_image_host_layout(spec.state);
+        require(host_only_layout.image_bytes == device_layout.host.image_bytes &&
+                    host_only_layout.linear_conv.bytes ==
+                        device_layout.host.linear_conv.bytes &&
+                    host_only_layout.continuation_hidden.bytes ==
+                        device_layout.host.continuation_hidden.bytes,
+                "host-only StateImage planner matches the device planner's host geometry");
         std::vector<std::byte> slot_backing(layout.reserved_bytes());
         StateImageDevicePool pool(DeviceSpan{slot_backing.data(), slot_backing.size()}, layout,
                                   device_layout.host, 2);

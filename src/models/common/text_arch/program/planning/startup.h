@@ -71,6 +71,9 @@ struct DFlashPersistentLayout {
 
 struct PersistentLayout {
     text_arch::DecoderStateLayout decoder;
+    // Host StateImageHostLayout metadata only (spec, host regions, image_bytes). The default
+    // slot-major VMM arena owns all Device StateImage backing in ProgramImpl; the mapped bytes are
+    // priced separately by state_image_vmm_bytes and are intentionally not part of `bytes`.
     text_arch::StateImageDeviceLayout state_images;
     std::optional<GdnReplayRecordLayout> replay_records;
     std::optional<DFlashPersistentLayout> dflash;
@@ -85,6 +88,10 @@ struct PersistentLayout {
     std::optional<TensorLayout> sampling_config;
     std::optional<TensorLayout> grammar_masks;
     std::size_t bytes            = 0;
+    // Mapped startup slots of the default slot-major VMM StateImage (physical images x loop passes
+    // x one descriptor slot block). Charged to device_reservation_bytes, not to the DeviceArena
+    // `bytes` allocation, so the capacity curve still prices StateImage without a legacy copy.
+    std::size_t state_image_vmm_bytes = 0;
     std::size_t kv_payload_bytes = 0;
 };
 
@@ -126,6 +133,9 @@ struct SequencePlanningInputs {
     bool use_cuda_graph               = true;
     bool causal_scoring               = false;
     int device                        = 0;
+    // Driver minimum VMM allocation granularity, queried once by the planner so startup
+    // accounting and ProgramImpl's slot-major descriptor use the same slot-block padding.
+    std::size_t state_image_vmm_granularity = 0;
     std::int32_t multiprocessor_count = 0;
     ContextCacheOptions context_cache;
     // port (sm_89): the Device page pool this plan is built with. Zero means "fully resident": the
@@ -151,6 +161,7 @@ struct SequencePlanImpl {
     bool use_cuda_graph               = true;
     bool causal_scoring               = false;
     int device                        = 0;
+    std::size_t state_image_vmm_granularity = 0;
     std::int32_t multiprocessor_count = 0;
     ContextCacheOptions context_cache;
     PersistentLayout persistent;

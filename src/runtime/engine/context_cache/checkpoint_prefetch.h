@@ -1,0 +1,309 @@
+#pragma once
+
+// Bounded asynchronous staging for external checkpoint retrieval.
+//
+// The admission path used to call CheckpointCacheBackend::fetch inline: a 1.3 s LMCache trip per
+// request on the single engine worker meant a burst of C requests paid C trips before the first
+// token, and every lane was idle while it paid them. This cache moves only the retrieve off the
+// worker. Requests obtain an independent lease on an entry at submission; the worker later asks
+// whether that entry is Pending, Ready or Failed, and never calls the backend itself.
+//
+// The staging capacity and the number of fetch workers are both the plan's configured maximum
+// concurrency C (the engine's options.max_concurrency). A burst of C distinct prompts therefore
+// has C fetches in flight, while an arbitrary C is a parameter rather than a constant. No key is
+// evicted while Pending or while a lease is held. Ready/Failed entries are evicted least-recently
+// used when capacity is needed.
+//
+// Leases are shared_ptr<Entry>. The result is moved to the first exclusive consumer and copied to
+// every additional lease that is still alive, so one request's cancellation or admission cannot
+// invalidate another request that had joined the same key. A failed fetch is reported as Failed
+// (the request falls back to cold prefill); it is not retried for the same key while the entry
+// stays in the bounded cache.
+
+#include "ninfer/types.h"
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace ninfer::runtime {
+
+class CheckpointPrefetchCache {
+public:
+    // The whole identity of a retrieve. destination_slot is the optional lane hint added by the
+    // three-argument CheckpointCacheBackend::fetch; an entry keyed for one lane never satisfies a
+    // request for another lane (ResourceManager falls back to the lane-agnostic submit key first).
+    struct Key {
+        std::vector<TokenId> tokens;
+        std::uint64_t loop_key = 0;
+        std::optional<std::uint32_t> destination_slot;
+
+        friend bool operator==(const Key&, const Key&) = default;
+    };
+
+    struct KeyHash {
+        [[nodiscard]] static std::uint64_t mix(std::uint64_t hash, std::uint64_t value) noexcept {
+            hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+            return hash;
+        }
+
+        [[nodiscard]] std::size_t operator()(const Key& key) const noexcept {
+            std::uint64_t hash = 0x243f6a8885a308d3ULL;
+            hash = mix(hash, key.loop_key);
+            hash = mix(hash, key.destination_slot
+                                 ? 0x100000000ULL | static_cast<std::uint64_t>(*key.destination_slot)
+                                 : 0xffffffffffffffffULL);
+            hash = mix(hash, static_cast<std::uint64_t>(key.tokens.size()));
+            for (const TokenId token : key.tokens) {
+                hash = mix(hash, static_cast<std::uint64_t>(token));
+            }
+            return static_cast<std::size_t>(hash);
+        }
+    };
+
+    enum class State : std::uint8_t {
+        Pending,
+        Ready,
+        Failed,
+        Consumed,
+    };
+
+    struct Entry {
+        Key key;
+        State state = State::Pending;
+        std::optional<CachedCheckpoint> result;
+        std::uint64_t lru = 0;
+    };
+
+    using EntryPtr = std::shared_ptr<Entry>;
+    using Fetch = std::function<std::optional<CachedCheckpoint>(
+        std::span<const TokenId> tokens, std::uint64_t loop_key,
+        std::optional<std::uint32_t> destination_slot)>;
+
+    struct Stats {
+        std::uint64_t started       = 0;
+        std::uint64_t completed     = 0;
+        std::uint64_t failed        = 0;
+        std::uint64_t joined        = 0;
+        std::uint64_t refused       = 0;
+        std::uint64_t consumed      = 0;
+        std::uint64_t evicted       = 0;
+        std::uint64_t callbacks     = 0;
+    };
+
+    CheckpointPrefetchCache(std::size_t capacity, Fetch fetch)
+        : capacity_(capacity), fetch_(std::move(fetch)) {
+        if (capacity_ == 0) { throw std::invalid_argument("checkpoint prefetch capacity is zero"); }
+        if (!fetch_) { throw std::invalid_argument("checkpoint prefetch has no fetch function"); }
+        workers_.reserve(capacity_);
+        try {
+            for (std::size_t index = 0; index < capacity_; ++index) {
+                workers_.emplace_back([this] { worker_loop(); });
+            }
+        } catch (...) {
+            // Never let a joinable std::thread unwind out of a throwing constructor (that is
+            // std::terminate). Stop and join the workers that did start, then propagate.
+            {
+                std::lock_guard lock(mutex_);
+                stopping_ = true;
+            }
+            wake_.notify_all();
+            for (auto& worker : workers_) {
+                if (worker.joinable()) { worker.join(); }
+            }
+            throw;
+        }
+    }
+
+    ~CheckpointPrefetchCache() { stop(); }
+
+    CheckpointPrefetchCache(const CheckpointPrefetchCache&)            = delete;
+    CheckpointPrefetchCache& operator=(const CheckpointPrefetchCache&) = delete;
+
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
+    // For a key that is already Pending or Ready, returns a shared lease (a new independent
+    // shared_ptr to the same entry). Missing keys are started when capacity permits. A Failed or
+    // Consumed entry is not restarted here: the caller falls back to cold prefill. nullptr means
+    // the key was refused (capacity full, already failed, or stopped).
+    [[nodiscard]] EntryPtr request(const Key& key) {
+        std::lock_guard lock(mutex_);
+        if (stopping_) { return nullptr; }
+        const auto found = entries_.find(key);
+        if (found != entries_.end()) {
+            if (found->second->state == State::Ready ||
+                found->second->state == State::Pending) {
+                ++stats_.joined;
+                return found->second;
+            }
+            return nullptr;
+        }
+        if (entries_.size() >= capacity_ && !evict_one_locked()) {
+            ++stats_.refused;
+            return nullptr;
+        }
+        auto entry       = std::make_shared<Entry>();
+        entry->key       = key;
+        entry->state     = State::Pending;
+        entries_.emplace(entry->key, entry);
+        jobs_.push_back(entry);
+        ++stats_.started;
+        wake_.notify_one();
+        return entry;
+    }
+
+    [[nodiscard]] State state_of(const EntryPtr& lease) const {
+        if (!lease) { return State::Failed; }
+        std::lock_guard lock(mutex_);
+        return lease->state;
+    }
+
+    // Takes a ready result. The first consumer that is the only lease left moves the payload out
+    // (the streaming restore pays no extra full-prefix copy); consumers sharing an entry with
+    // another live lease get an independent deep copy. The entry leaves the lookup map at the
+    // first consume, so a new request after that starts its own fetch instead of seeing bytes that
+    // may already have been moved.
+    [[nodiscard]] std::optional<CachedCheckpoint> consume(const EntryPtr& lease) {
+        if (!lease) { return std::nullopt; }
+        std::lock_guard lock(mutex_);
+        if (lease->state != State::Ready || !lease->result) { return std::nullopt; }
+        const auto found = entries_.find(lease->key);
+        if (found != entries_.end() && found->second == lease) { entries_.erase(found); }
+        ++stats_.consumed;
+        if (lease.use_count() == 1) {
+            lease->state = State::Consumed;
+            auto result  = std::move(*lease->result);
+            lease->result.reset();
+            return result;
+        }
+        // Another lease is still alive: leave the original intact and give this consumer its own
+        // copy. The final remaining lease takes the move path above.
+        return *lease->result;
+    }
+
+    void set_on_complete(std::function<void()> callback) {
+        std::lock_guard lock(mutex_);
+        on_complete_ = std::move(callback);
+    }
+
+    // Idempotent. Joins workers; an in-flight backend call cannot be cancelled, so this waits for
+    // it to return (bounded by the backend's own timeout). Queued jobs are failed immediately and
+    // no completion callback runs after stop() returns.
+    void stop() {
+        std::lock_guard join(join_mutex_);
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+            for (auto& job : jobs_) { job->state = State::Failed; }
+            jobs_.clear();
+            entries_.clear();
+        }
+        wake_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
+                worker.join();
+            }
+        }
+    }
+
+    [[nodiscard]] Stats stats() const {
+        std::lock_guard lock(mutex_);
+        return stats_;
+    }
+
+private:
+    void worker_loop() {
+        for (;;) {
+            EntryPtr entry;
+            {
+                std::unique_lock lock(mutex_);
+                wake_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+                if (stopping_) { return; }
+                entry = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            std::optional<CachedCheckpoint> result;
+            try {
+                result = fetch_(entry->key.tokens, entry->key.loop_key,
+                                entry->key.destination_slot);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[prefetch] checkpoint fetch failed: %s\n", error.what());
+                std::fflush(stderr);
+            } catch (...) {
+                std::fprintf(stderr, "[prefetch] checkpoint fetch failed: non-standard exception\n");
+                std::fflush(stderr);
+            }
+            std::function<void()> notify;
+            {
+                std::lock_guard lock(mutex_);
+                if (stopping_) { return; }
+                entry->state = result ? State::Ready : State::Failed;
+                if (result) {
+                    entry->result = std::move(result);
+                    ++stats_.completed;
+                } else {
+                    ++stats_.failed;
+                }
+                entry->lru = ++clock_;
+                notify     = on_complete_;
+                if (notify) { ++stats_.callbacks; }
+            }
+            if (notify) {
+                try {
+                    notify();
+                } catch (...) {
+                }
+            }
+        }
+    }
+
+    // Only a Ready/Failed entry with no lease (map owns the only shared_ptr) may be dropped.
+    // Pending entries are either queued or on a worker and must run to completion; leased entries
+    // are protected by the independent-lease contract above.
+    bool evict_one_locked() {
+        EntryPtr victim;
+        std::uint64_t victim_lru = UINT64_MAX;
+        for (const auto& [key, entry] : entries_) {
+            (void)key;
+            if (entry->state == State::Pending) { continue; }
+            if (entry.use_count() != 1) { continue; }
+            if (entry->lru < victim_lru) {
+                victim     = entry;
+                victim_lru = entry->lru;
+            }
+        }
+        if (!victim) { return false; }
+        entries_.erase(victim->key);
+        ++stats_.evicted;
+        return true;
+    }
+
+    const std::size_t capacity_;
+    Fetch fetch_;
+    mutable std::mutex mutex_;
+    std::mutex join_mutex_;
+    std::condition_variable wake_;
+    std::deque<EntryPtr> jobs_;
+    std::unordered_map<Key, EntryPtr, KeyHash> entries_;
+    std::function<void()> on_complete_;
+    std::vector<std::thread> workers_;
+    std::uint64_t clock_ = 0;
+    bool stopping_       = false;
+    Stats stats_{};
+};
+
+} // namespace ninfer::runtime

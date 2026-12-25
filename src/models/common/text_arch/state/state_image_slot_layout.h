@@ -2,10 +2,11 @@
 
 // task-39 P1 step 1: a model-family-neutral, slot-major StateImage descriptor.
 //
-// The descriptor is pure host planning code. It does not bind kernels, allocate device memory,
-// or change any default. A slot block contains ALL state components of ONE logical state slot in a
-// contiguous, aligned byte range. Every model family goes through the same descriptor; slot blocks
-// are padded to the supplied VMM granularity rather than special-casing a geometry.
+// The descriptor is pure host planning code. It does not bind kernels or allocate device memory;
+// ProgramImpl uses it as the default slot-major StateImage layout. A slot block contains ALL state
+// components of ONE logical state slot in a contiguous, aligned byte range. Every model family
+// goes through the same descriptor; slot blocks are padded to the supplied VMM granularity rather
+// than special-casing a geometry.
 
 #include "core/device.h"
 #include "core/layout.h"
@@ -684,7 +685,7 @@ private:
 // existing top-down acquire/release maps exactly the tail slots: grow maps new blocks after the
 // active prefix, shrink returns only tail blocks. Callers must quiesce state transfers and zero a
 // newly mapped slot before publishing it. Host planning/validation is in the functions above and
-// requires no device; this class is intentionally not wired into Program yet (P1 step 1).
+// requires no device; Program's default StateImage path owns its Device backing through this class.
 class StateImageVmmBlockArena {
 public:
     StateImageVmmBlockArena(Device device, StateImageVmmBlockPlan plan)

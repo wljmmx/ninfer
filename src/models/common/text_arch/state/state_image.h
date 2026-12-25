@@ -57,6 +57,11 @@ struct StateImageDeviceLayout {
 
 [[nodiscard]] StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
                                                                   const StateImageSpec& spec);
+// Host-side metadata/regions for one StateImage. This is the same StateImageHostLayout that
+// plan_state_image_device_pool() attaches to its device layout, without adding any Device backing
+// to `builder`. The default slot-major VMM StateImage owns its Device bytes separately, so startup
+// planning keeps only this host description (StateImageStore, HostStatePool and LMCache geometry).
+[[nodiscard]] StateImageHostLayout plan_state_image_host_layout(const StateImageSpec& spec);
 
 struct HostStateImageView {
     std::byte* data                    = nullptr;

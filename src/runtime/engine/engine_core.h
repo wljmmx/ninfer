@@ -223,11 +223,19 @@ public:
           active_concurrency_(options.max_concurrency),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           resources_(options.context_cache.enabled, std::move(context_cost),
-                     options.checkpoint_cache) {
+                     options.checkpoint_cache, options.max_concurrency) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("Engine core bounds are invalid");
         }
+        // A finished external prefetch is an admission event: the pending head that was deferred
+        // instead of prefilling cold can now be offered its ready checkpoint. The callback runs on
+        // a prefetch worker, so it only raises the same atomic the resource paths use and wakes the
+        // scheduling loop; it never touches Program or a lane.
+        resources_.set_prefetch_ready_callback([this] {
+            request_admission_check();
+            queue_cv_.notify_one();
+        });
         // Controller-owned initial lane cap for a memory-tight scene: c is the configured maximum
         // and buffers stay sized for it, but admission is bounded to the active limit. Requests
         // beyond it remain in the normal pending queue until a lane below the limit frees up. The
@@ -304,6 +312,11 @@ public:
             stopping_ = true;
         }
         queue_cv_.notify_all();
+        // Stop the fetchers after the engine has already rejected new admission: a blocked backend
+        // call must not keep the engine accepting work during shutdown. No completion callback can
+        // start a new fetch; the worker itself never waits for one. Joining happens here, before the
+        // destructor later joins the engine worker.
+        resources_.stop_prefetch();
     }
 
     EngineCore(const EngineCore&)            = delete;
@@ -380,6 +393,25 @@ public:
                                "inference request expired before submission");
         }
 
+        // Start the external retrieve here, on the submitting thread, before the request becomes
+        // visible to the engine worker. This is the whole point of the async path: the worker's
+        // admission scan only ever polls the staged entry and must not pay the LMCache round trip.
+        // The key is the exact token sequence + loop identity the plan will use, so submission and
+        // admission agree without building the RequestBasePlan off the worker.
+        std::vector<TokenId> prefetch_tokens;
+        std::uint64_t prefetch_loop_key = 0;
+        if (resources_.checkpoint_prefetch_available() && options.execution.allow_prefix_reuse &&
+            instance_.program != nullptr) {
+            const auto& prepared =
+                models::text_arch::PreparedPromptAccess::view(prompt);
+            if (prepared.identity.reusable && !prepared.token_ids.empty()) {
+                prefetch_loop_key = request_loop_key(options.execution);
+                if (resources_.prefetch_eligible(*instance_.program, prefetch_loop_key)) {
+                    prefetch_tokens.assign(prepared.token_ids.begin(), prepared.token_ids.end());
+                }
+            }
+        }
+
         std::uint64_t request_id        = 0;
         std::uint64_t publication_order = 0;
         {
@@ -449,10 +481,14 @@ public:
             throw;
         }
 
+        if (!prefetch_tokens.empty()) {
+            (void)resources_.start_prefetch(request_id, prefetch_tokens, prefetch_loop_key);
+        }
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_ || failed_) {
                 --outstanding_;
+                resources_.drop_prefetch(request_id);
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
@@ -461,6 +497,19 @@ public:
         request_admission_check();
         queue_cv_.notify_one();
         return Submission(*this, std::move(request));
+    }
+
+    // The Loop identity RequestBasePlan::plan_request will derive for this execution. Kept in one
+    // place next to submit so a submission-time prefetch key cannot disagree with base.loop_key().
+    [[nodiscard]] static std::uint64_t
+    request_loop_key(const ResolvedExecutionOptions& execution) {
+        if (execution.loop_key) { return *execution.loop_key; }
+        const auto& adapter = ninfer::loop::loop_adapter();
+        const int active_passes =
+            adapter.loaded() && !ninfer::loop::loop_adapter_bypass() ? adapter.active_passes : 1;
+        return ninfer::loop::loop_cache_key_for(
+            adapter.loaded(), active_passes, adapter.cd_omega, adapter.cd_thinking,
+            adapter.think_start_id, adapter.think_end_id);
     }
 
     // The gauges a monitor reads, from the copy the worker published with the stats.
@@ -1020,6 +1069,7 @@ private:
 
     void abandon_request(std::shared_ptr<Request> request) noexcept {
         request->cancelled.store(true, std::memory_order_release);
+        resources_.drop_prefetch(request->id);
         request_admission_check();
         queue_cv_.notify_one();
         release_consumer(request);
@@ -1046,6 +1096,10 @@ private:
             request->admission.revoked_checkpoints = resources_.source_revocations(request->id);
             finish_source_wait(request, Clock::now());
         }
+        // A request leaves the queue at admission, cancellation, expiry or completion. If it never
+        // consumed its staged external checkpoint (local prefix hit, failed restore, cancellation),
+        // release the claim here; other requests sharing the entry keep their independent leases.
+        resources_.drop_prefetch(request->id);
         resources_.release_source(*instance_.program, request->id);
         if (request->continuation_owner) {
             resources_.abandon(*instance_.program, request->continuation_owner);
@@ -3921,13 +3975,27 @@ private:
                     choice.source.take_private =
                         resources_.can_transfer_private(request->continuation_owner, request->id);
                 } else {
+                    bool checkpoint_prefetch_pending = false;
                     sources = resources_.candidates(*instance_.program, *request->base_plan,
                                                     restoring ? request->suspended->frontier()
                                                               : UINT32_MAX,
                                                     restoring && request->continuation_owner
                                                         ? std::optional(request->continuation_owner)
                                                         : std::nullopt,
-                                                    request->id, request->publication_order);
+                                                    request->id, request->publication_order,
+                                                    restoring ? std::nullopt : lane,
+                                                    restoring ? nullptr
+                                                              : &checkpoint_prefetch_pending);
+                    if (!restoring && checkpoint_prefetch_pending) {
+                        // The external checkpoint is being fetched off this worker. Leave the
+                        // request queued instead of prefilling it cold; the prefetch completion
+                        // callback raises admission_check_pending and this scan retries. A cold
+                        // prefill here would make the staging useless and spend the very tokens
+                        // the retrieve is about to supply. Continue with the next queued request
+                        // so a pending retrieve never blocks someone whose source is ready.
+                        admission_deferred_ = true;
+                        continue;
+                    }
                 }
                 if (!restoring && !sources.empty()) {
                     const auto preferred = sources.front().source.reused_tokens;

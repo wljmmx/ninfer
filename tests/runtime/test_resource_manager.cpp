@@ -2,16 +2,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -72,6 +77,8 @@ struct Base {
     // be keyed by. The fixture never prepares a capture backing, so that view stays empty.
     [[nodiscard]] std::span<const ninfer::TokenId> prompt_tokens() const { return tokens; }
 
+    [[nodiscard]] std::uint64_t loop_key() const noexcept { return 0; }
+
     [[nodiscard]] std::shared_ptr<const CaptureBacking> capture_backing() const { return nullptr; }
 };
 
@@ -98,6 +105,22 @@ struct CheckpointExport {
     // A cache record that streams its payload names a producer instead of carrying the bytes;
     // the engine imports through this field the same way the production model does.
     std::function<bool(std::span<std::byte>, std::string*)> fill;
+    // The remaining fields are only read when a sidecar / loop record is present. They exist so
+    // restore_from_cache can be instantiated by the async-prefetch host tests.
+    std::vector<std::byte> qsa_index;
+    std::uint32_t qsa_index_pages = 0;
+    std::vector<std::byte> qsa_stream_kv;
+    std::vector<std::byte> qsa_stream_index;
+    std::uint32_t qsa_stream_blocks = 0;
+    std::uint32_t qsa_stream_source_row = 0;
+    std::vector<std::vector<std::byte>> loop_kv_bytes;
+    std::shared_ptr<const ninfer::models::text_arch::detail::LoopQsaStreamSidecar> qsa_stream_rows;
+    std::shared_ptr<const ninfer::models::text_arch::detail::LoopStateSidecar> loop_state;
+};
+
+struct CheckpointStateExport {
+    std::vector<std::byte> qsa_tail;
+    std::shared_ptr<const ninfer::models::ple::PleSlotSnapshot> ple;
 };
 
 // Live room in the fixture's main-KV page pool, mirroring text_arch::CheckpointPoolHeadroom.
@@ -246,10 +269,13 @@ struct Program {
     // the Device pages it holds for its whole life, which is what the headroom above counts.
     [[nodiscard]] bool accepts_byte_records() const { return true; }
 
+    [[nodiscard]] bool has_checkpoint_sidecars() const noexcept { return false; }
+
     [[nodiscard]] std::optional<Handle> import_checkpoint_current_layout(
         const CheckpointExport& kv, const std::vector<std::string>& state_shards,
         std::shared_ptr<const CaptureBacking> /*identity*/, const Key* key = nullptr,
-        std::string* error = nullptr, bool /*pin_pages*/ = false) {
+        std::string* error = nullptr, bool /*pin_pages*/ = false,
+        const CheckpointStateExport* /*sidecar*/ = nullptr) {
         if (key == nullptr || state_shards.empty() || kv.page_count == 0) {
             if (error) { *error = "fixture import needs a keyed, whole-prefix payload"; }
             return std::nullopt;
@@ -614,6 +640,7 @@ struct Model {
     // Namespace-level in the production RuntimeTypes, and the same here, because
     // restore_from_cache names it as Model::CheckpointExport.
     using CheckpointExport = ::CheckpointExport;
+    using CheckpointStateExport = ::CheckpointStateExport;
 };
 
 struct Fixture {
@@ -2093,6 +2120,225 @@ void test_prefix_retention_off_does_not_check_the_budget() {
             "the disabled policy still refused or filtered a reclaim decision");
 }
 
+// A deterministic external CheckpointCacheBackend for the async prefetch tests: fetch() records
+// the key and destination hint, then waits until release() (or returns a miss when failed). The
+// CachedCheckpoint is a small whole-prefix record the fixture Program accepts.
+struct PrefetchTestBackend final : ninfer::CheckpointCacheBackend {
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<std::vector<ninfer::TokenId>> calls;
+    std::vector<std::optional<std::uint32_t>> slots;
+    int started  = 0;
+    bool blocking = true;
+    bool failed   = false;
+
+    [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
+    fetch(std::span<const ninfer::TokenId> tokens, std::uint64_t loop_key) override {
+        return fetch(tokens, loop_key, std::nullopt);
+    }
+
+    [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
+    fetch(std::span<const ninfer::TokenId> tokens, std::uint64_t /*loop_key*/,
+          std::optional<std::uint32_t> destination_slot) override {
+        {
+            std::lock_guard lock(mutex);
+            calls.emplace_back(tokens.begin(), tokens.end());
+            slots.push_back(destination_slot);
+            ++started;
+        }
+        cv.notify_all();
+        {
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [&] { return !blocking; });
+            if (failed) { return std::nullopt; }
+        }
+        ninfer::CachedCheckpoint result;
+        result.page_bytes = 4;
+        result.page_count = 2;
+        result.frontier   = 2;
+        result.kv_bytes.assign(8, std::byte{7});
+        result.state_shards.emplace_back("state");
+        return result;
+    }
+
+    [[nodiscard]] bool wait_started(int count) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds(5), [&] { return started >= count; });
+    }
+
+    void release() {
+        {
+            std::lock_guard lock(mutex);
+            blocking = false;
+        }
+        cv.notify_all();
+    }
+
+    [[nodiscard]] std::size_t call_count() {
+        std::lock_guard lock(mutex);
+        return calls.size();
+    }
+
+    [[nodiscard]] std::optional<std::optional<std::uint32_t>>
+    slot_for(std::span<const ninfer::TokenId> tokens) {
+        std::lock_guard lock(mutex);
+        for (std::size_t index = 0; index < calls.size(); ++index) {
+            if (calls[index].size() == tokens.size() &&
+                std::equal(calls[index].begin(), calls[index].end(), tokens.begin())) {
+                return slots[index];
+            }
+        }
+        return std::nullopt;
+    }
+};
+
+void test_async_checkpoint_prefetch_moves_fetch_off_worker() {
+    using Cache = ninfer::runtime::ResourceManager<Model>;
+    auto backend = std::make_shared<PrefetchTestBackend>();
+    Program program{.host_capacity = 64};
+    Cache cache(true,
+                {.prefill = {.token_ns_q32 = ninfer::runtime::kContextCostQ32One}},
+                backend, /*max_concurrency=*/2);
+    std::atomic<int> prefetch_notified{0};
+    cache.set_prefetch_ready_callback([&] { prefetch_notified.fetch_add(1); });
+    Base base;
+    base.tokens = {1, 2, 3, 4};
+
+    require(Cache::prefetch_capacity(2) == 2 && Cache::prefetch_capacity(1) == 1,
+            "prefetch capacity is not parameterized by the configured C");
+    require(cache.start_prefetch(7, base.prompt_tokens(), base.loop_key()),
+            "submit-time prefetch was refused");
+    require(cache.start_prefetch(8, base.prompt_tokens(), base.loop_key()),
+            "a second request could not join the submit-time prefetch");
+    require(cache.start_prefetch(9, base.prompt_tokens(), base.loop_key()),
+            "a third request could not join the submit-time prefetch");
+    require(backend->wait_started(1), "the submission-time fetch did not start");
+    require(backend->call_count() == 1, "the same key + destination slot started a duplicate fetch");
+
+    // A second distinct key fills the second slot of the C=2 cache; the third distinct key must be
+    // refused. This is the check that C is a parameter and not the old hard-coded lane count.
+    Base second;
+    second.tokens = {5, 6, 7, 8};
+    require(cache.start_prefetch(10, second.prompt_tokens(), 0, /*destination_slot=*/1),
+            "a second distinct key was refused below C");
+    require(backend->wait_started(2), "two fetches did not run concurrently at C=2");
+    Base third;
+    third.tokens = {9, 10, 11, 12};
+    require(!cache.start_prefetch(11, third.prompt_tokens(), 0),
+            "prefetch capacity was not bounded by C");
+    require(backend->call_count() == 2, "work beyond C was allowed to start");
+    const auto second_slot = backend->slot_for(second.prompt_tokens());
+    require(second_slot && second_slot->has_value() && **second_slot == 1,
+            "the destination slot hint did not reach the three-argument fetch");
+
+    // One of the three requests sharing a key drops its interest. The other two keep independent
+    // leases on the same in-flight entry, so the fetch must neither restart nor be blocked by the
+    // cancelled waiter.
+    cache.drop_prefetch(9);
+
+    // The engine worker's candidates() call must return while the backend fetch is still blocked.
+    // If admission still called fetch inline this thread would never reach the flag.
+    bool pending                 = false;
+    bool has_checkpoint          = false;
+    std::atomic<bool> returned{false};
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    std::thread admission([&] {
+        const auto choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 7,
+                                              UINT64_MAX, std::nullopt, &pending);
+        has_checkpoint = std::any_of(choices.begin(), choices.end(), [](const auto& choice) {
+            return choice.source.checkpoint.has_value();
+        });
+        {
+            std::lock_guard lock(done_mutex);
+            returned.store(true, std::memory_order_release);
+        }
+        done_cv.notify_all();
+    });
+    {
+        std::unique_lock lock(done_mutex);
+        const bool done = done_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return returned.load(std::memory_order_acquire);
+        });
+        if (!done) {
+            backend->release();
+            admission.join();
+            require(false, "admission blocked on the external checkpoint fetch");
+        }
+    }
+    admission.join();
+    require(pending, "admission did not report the staged restore as pending");
+    require(!has_checkpoint, "a pending prefetch was handed to admission as a ready candidate");
+
+    backend->release();
+    for (int attempt = 0; attempt < 1000 && prefetch_notified.load() < 2; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    require(prefetch_notified.load() == 2,
+            "a completed prefetch did not notify the admission wake-up callback");
+    const auto wait_ready = [&](std::uint64_t request) {
+        for (int attempt = 0; attempt < 1000; ++attempt) {
+            bool waiting = false;
+            const auto choices = cache.candidates(program, base, UINT32_MAX, std::nullopt,
+                                                  request, UINT64_MAX, std::nullopt, &waiting);
+            if (!waiting) {
+                const auto restored = std::find_if(
+                    choices.begin(), choices.end(), [](const auto& choice) {
+                        return choice.source.checkpoint.has_value();
+                    });
+                require(restored != choices.end(),
+                        "a ready external prefetch did not become a candidate");
+                require(restored->source.reused_tokens == 2,
+                        "the restored candidate lost the record's coverage");
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        require(false, "the external prefetch never became ready");
+    };
+    wait_ready(7);
+    // Request 8 had its own lease on the same entry, so it still gets the ready record even
+    // though request 7 consumed its copy and the lookup entry was removed.
+    wait_ready(8);
+    require(backend->call_count() == 2, "a shared entry started an additional fetch");
+}
+
+void test_async_checkpoint_prefetch_failure_falls_back_to_cold() {
+    using Cache = ninfer::runtime::ResourceManager<Model>;
+    auto backend = std::make_shared<PrefetchTestBackend>();
+    backend->blocking = false;
+    backend->failed   = true;
+    Program program{.host_capacity = 64};
+    Cache cache(true,
+                {.prefill = {.token_ns_q32 = ninfer::runtime::kContextCostQ32One}},
+                backend, /*max_concurrency=*/1);
+    Base base;
+    base.tokens = {1, 2, 3, 4};
+    require(cache.start_prefetch(21, base.prompt_tokens(), base.loop_key()),
+            "submit-time prefetch was refused");
+
+    std::vector<Cache::SourceChoice> choices;
+    bool pending = true;
+    for (int attempt = 0; attempt < 1000 && pending; ++attempt) {
+        pending = false;
+        choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 21, UINT64_MAX,
+                                   std::nullopt, &pending);
+        if (pending) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+    }
+    require(!pending, "a failed external fetch stayed pending");
+    require(choices.size() == 1 && !choices.front().source.checkpoint.has_value(),
+            "a failed external fetch did not fall back to cold prefill");
+    require(backend->call_count() == 1, "a failed fetch was retried by admission");
+
+    // A later look at the same failed key is still the cold prefill; the bounded entry does not
+    // turn a miss into a retry loop.
+    bool waiting = false;
+    (void)cache.candidates(program, base, UINT32_MAX, std::nullopt, 21, UINT64_MAX,
+                           std::nullopt, &waiting);
+    require(!waiting, "the failed key became pending again");
+    require(backend->call_count() == 1, "the failed key was fetched again");
+}
+
 } // namespace
 
 int main() {
@@ -2158,6 +2404,8 @@ int main() {
         test_prefix_retention_fails_loudly_when_pinned_alone_exceeds_the_pool();
         test_prefix_retention_defaults_off_and_keeps_the_legacy_cursor();
         test_prefix_retention_off_does_not_check_the_budget();
+        test_async_checkpoint_prefetch_moves_fetch_off_worker();
+        test_async_checkpoint_prefetch_failure_falls_back_to_cold();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

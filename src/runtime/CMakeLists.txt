@@ -7,7 +7,10 @@ add_library(ninfer_runtime_support STATIC
   engine/public_types.cpp
 )
 ninfer_internal_includes(ninfer_runtime_support)
-target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core PRIVATE ninfer::json)
+# ResourceManager's public header includes the model PLE contract, whose artifact headers need the
+# vendored nlohmann json include directory. That dependency is part of this target's public header
+# surface now, so host tests that include resource_manager.h directly must inherit it.
+target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core ninfer::json)
 
 # Public Engine and common contracts; model execution remains in the model layer.
 add_library(ninfer_engine STATIC

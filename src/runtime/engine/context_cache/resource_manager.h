@@ -6,6 +6,7 @@
 #include "models/common/text_arch/program/storage/loop_checkpoint_sidecar.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/context_cache/context_cost.h"
+#include "runtime/engine/context_cache/checkpoint_prefetch.h"
 #include "runtime/engine/context_cache/joint_planning.h"
 #include "runtime/engine/context_cache/prefix_index.h"
 #include "runtime/engine/context_cache/types.h"
@@ -16,7 +17,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -94,6 +98,11 @@ public:
         std::uint64_t ordinal           = 0;
     };
 
+    struct PrefetchClaim {
+        CheckpointPrefetchCache::Key key;
+        CheckpointPrefetchCache::EntryPtr lease;
+    };
+
     // The backend is optional and only consulted when the local pool yields no candidate; an
     // empty one keeps every existing path byte-identical.
     // How many publishes may be in flight, and how many bytes they may hold between them.
@@ -127,7 +136,8 @@ public:
     }
 
     explicit ResourceManager(bool enabled, ContextMachineCostModel costs,
-                             std::shared_ptr<CheckpointCacheBackend> checkpoint_cache = nullptr)
+                             std::shared_ptr<CheckpointCacheBackend> checkpoint_cache = nullptr,
+                             std::uint32_t max_concurrency = 0)
         : enabled_(enabled), costs_(std::move(costs)),
           checkpoint_cache_(std::move(checkpoint_cache)),
           prefix_retention_(prefix_retention_requested()) {
@@ -139,6 +149,27 @@ public:
                 /*budget_bytes=*/0, /*min_usefulness=*/0.10, kPublishQueueItems,
                 publish_queue_bytes());
         }
+        // Async external restore: one bounded staging entry per lane the plan can have resident.
+        // The capacity and worker count are the configured maximum concurrency C (not a lane count
+        // measured once and written here). Zero keeps the historical synchronous path, which is
+        // what tests and callers that do not know C get when they omit the argument.
+        if (enabled_ && checkpoint_cache_ != nullptr && max_concurrency != 0) {
+            checkpoint_prefetch_ = std::make_unique<CheckpointPrefetchCache>(
+                prefetch_capacity(max_concurrency),
+                [cache = checkpoint_cache_](std::span<const TokenId> tokens,
+                                            std::uint64_t loop_key,
+                                            std::optional<std::uint32_t> destination_slot) {
+                    return cache->fetch(tokens, loop_key, destination_slot);
+                });
+            std::fprintf(stderr,
+                         "[prefetch] external checkpoint staging: depth=%zu (max_concurrency %u)\n",
+                         checkpoint_prefetch_->capacity(), max_concurrency);
+            std::fflush(stderr);
+        }
+    }
+
+    [[nodiscard]] static std::size_t prefetch_capacity(std::uint32_t max_concurrency) noexcept {
+        return std::max<std::size_t>(1, max_concurrency);
     }
 
     // V10-02 (T156/T157, retention half): the explicit opt-in for `retained_prefixes()` below.
@@ -159,7 +190,8 @@ public:
     candidates(Program& program, const Base& base, std::uint32_t maximum_frontier = UINT32_MAX,
                std::optional<OwnerToken> own_resume = std::nullopt, std::uint64_t request = 0,
                std::uint64_t publication_order = UINT64_MAX,
-               std::optional<std::uint32_t> destination_slot = std::nullopt) {
+               std::optional<std::uint32_t> destination_slot = std::nullopt,
+               bool* checkpoint_prefetch_pending = nullptr) {
         prune(program);
         std::vector<SourceChoice> result;
         // Qwen4Exp keeps its PLE n-gram history outside the StateImage (Program::has_ple_history),
@@ -224,11 +256,21 @@ public:
         // Only when the local pool has nothing reusable. candidates() always appends an empty source
         // (the prefill choice) just above, so "no candidates" is never the question -- the question
         // is whether any candidate actually carries a checkpoint.
+        const bool local_checkpoint =
+            std::any_of(result.begin(), result.end(),
+                        [](const SourceChoice& c) { return c.source.checkpoint.has_value(); });
+        // The submit-time prefetch cannot know whether a local candidate will win. Release its claim
+        // as soon as a local source is selected so the entry does not stay pinned for the request's
+        // whole generation; an in-flight fetch may still finish, but nothing waits for it here.
+        if (local_checkpoint && request != 0) { drop_prefetch(request); }
         if ((!ple_history || external_sidecars) && enabled_ && checkpoint_cache_ != nullptr &&
-            std::none_of(result.begin(), result.end(),
-                         [](const SourceChoice& c) { return c.source.checkpoint.has_value(); })) {
-            if (auto restored = restore_from_cache(program, base, destination_slot)) {
+            !local_checkpoint) {
+            bool pending = false;
+            if (auto restored =
+                    restore_from_cache(program, base, destination_slot, request, &pending)) {
                 result.push_back(std::move(*restored));
+            } else if (pending && checkpoint_prefetch_pending != nullptr) {
+                *checkpoint_prefetch_pending = true;
             }
         }
         std::erase_if(
@@ -276,23 +318,93 @@ public:
         return unique;
     }
 
+    // External restore can be staged asynchronously at submission. The same gates as the inline
+    // path below are repeated here so a request that the worker would decline is not fetched only
+    // to be thrown away. They are const reads of the live Program.
+    [[nodiscard]] static bool loop_restore_enabled(std::uint64_t loop_key) {
+        if (loop_key < 2) { return true; }
+        const char* tier_ple = std::getenv("NINFER_TIER_PLE");
+        return tier_ple != nullptr && *tier_ple != '\0' && std::strcmp(tier_ple, "0") != 0;
+    }
+
+    [[nodiscard]] static bool external_sidecars_enabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_TIER_PLE");
+            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        }();
+        return enabled;
+    }
+
+    [[nodiscard]] bool checkpoint_prefetch_available() const noexcept {
+        return checkpoint_prefetch_ != nullptr;
+    }
+
+    [[nodiscard]] bool prefetch_eligible(const Program& program,
+                                         std::uint64_t loop_key) const {
+        if (checkpoint_prefetch_ == nullptr || !loop_restore_enabled(loop_key)) { return false; }
+        if (!program.accepts_byte_records()) { return false; }
+        if (program.has_ple_history() && !external_sidecars_enabled()) { return false; }
+        return true;
+    }
+
+    // Called on the submitting thread (outside the engine worker) for request_id. If another
+    // request already asked for the same key + destination slot this joins its entry instead of
+    // starting a second retrieve; the returned shared_ptr is an independent lease. Capacity is
+    // prefetch_capacity(max_concurrency) entries, and a lease keeps its entry alive after the
+    // bounded lookup map has evicted it.
+    bool start_prefetch(std::uint64_t request_id, std::span<const TokenId> tokens,
+                        std::uint64_t loop_key,
+                        std::optional<std::uint32_t> destination_slot = std::nullopt) {
+        if (checkpoint_prefetch_ == nullptr || request_id == 0 || tokens.empty()) { return false; }
+        CheckpointPrefetchCache::Key key{
+            .tokens           = std::vector<TokenId>(tokens.begin(), tokens.end()),
+            .loop_key         = loop_key,
+            .destination_slot = destination_slot,
+        };
+        std::lock_guard lock(prefetch_mutex_);
+        if (prefetch_claims_.find(request_id) != prefetch_claims_.end()) { return true; }
+        auto lease = checkpoint_prefetch_->request(key);
+        if (!lease) { return false; }
+        prefetch_claims_.emplace(request_id, PrefetchClaim{std::move(key), std::move(lease)});
+        return true;
+    }
+
+    // Releases this request's claim; other requests that joined the same key keep their own
+    // leases. The fetch itself is not cancellable once started (the backend has no cancel call),
+    // so it is no longer tied to this request and its bounded entry simply finishes or is evicted.
+    void drop_prefetch(std::uint64_t request_id) noexcept {
+        if (checkpoint_prefetch_ == nullptr || request_id == 0) { return; }
+        std::lock_guard lock(prefetch_mutex_);
+        prefetch_claims_.erase(request_id);
+    }
+
+    void set_prefetch_ready_callback(std::function<void()> callback) {
+        if (checkpoint_prefetch_ != nullptr) {
+            checkpoint_prefetch_->set_on_complete(std::move(callback));
+        }
+    }
+
+    void stop_prefetch() noexcept {
+        if (checkpoint_prefetch_ != nullptr) { checkpoint_prefetch_->stop(); }
+    }
+
     // Fetches a checkpoint from the external cache and imports it as a candidate. Called only when
     // the local pool has nothing; a miss, a malformed payload or an import that the layout refuses
     // all mean the same thing to the caller -- prefill as before.
+    //
+    // With async prefetch configured this never calls CheckpointCacheBackend::fetch on the calling
+    // (engine worker) thread: it consults the request's claim and either returns a ready result or
+    // reports *prefetch_pending. Only the historical constructor path (max_concurrency omitted)
+    // still fetches inline, unchanged for existing callers.
     [[nodiscard]] std::optional<SourceChoice>
     restore_from_cache(Program& program, const Base& base,
-                       std::optional<std::uint32_t> destination_slot = std::nullopt) {
+                       std::optional<std::uint32_t> destination_slot = std::nullopt,
+                       std::uint64_t request_id = 0, bool* prefetch_pending = nullptr) {
+        if (prefetch_pending != nullptr) { *prefetch_pending = false; }
         // Loop A: external LMCache byte records carry the loop pass>=1 sidecars (LoopState blob
         // in the version-2 sidecar) only when NINFER_TIER_PLE=1 is on. Env off keeps the measured
         // safe miss for T>=2 (cold prefill); its local checkpoints remain reusable.
-        if (base.loop_key() >= 2) {
-            // Same gate as tier_ple_payload_enabled() in the tier header; read here directly to
-            // avoid pulling tier_source.h (which uses StateImageHandle) into this header.
-            const char* tier_ple = std::getenv("NINFER_TIER_PLE");
-            if (tier_ple == nullptr || *tier_ple == '\0' || std::strcmp(tier_ple, "0") == 0) {
-                return std::nullopt;
-            }
-        }
+        if (!loop_restore_enabled(base.loop_key())) { return std::nullopt; }
         const auto tokens = base.prompt_tokens();
         if (tokens.empty()) { return std::nullopt; }
         // Refuse before the transfer, not after it: a speculative-backend engine has no address space
@@ -310,7 +422,98 @@ public:
             }
             return std::nullopt;
         }
-        auto cached = checkpoint_cache_->fetch(tokens, base.loop_key(), destination_slot);
+        std::optional<CachedCheckpoint> cached;
+        if (checkpoint_prefetch_ != nullptr) {
+            CheckpointPrefetchCache::EntryPtr lease;
+            bool pending = false;
+            {
+                std::lock_guard lock(prefetch_mutex_);
+                if (request_id != 0) {
+                    auto claimed = prefetch_claims_.find(request_id);
+                    if (claimed != prefetch_claims_.end()) {
+                        // The claim is keyed by the identity known at submission. If the plan's
+                        // real Loop identity (or the token sequence, or a lane-specific hint) has
+                        // since changed, that staged record must not be imported: drop it and
+                        // stage the actual key below.
+                        const auto& claim_key = claimed->second.key;
+                        const bool same_tokens =
+                            claim_key.tokens.size() == tokens.size() &&
+                            std::equal(claim_key.tokens.begin(), claim_key.tokens.end(),
+                                       tokens.begin());
+                        const bool same_loop = claim_key.loop_key == base.loop_key();
+                        const bool compatible_slot =
+                            !claim_key.destination_slot ||
+                            claim_key.destination_slot == destination_slot;
+                        if (!same_tokens || !same_loop || !compatible_slot) {
+                            prefetch_claims_.erase(claimed);
+                            claimed = prefetch_claims_.end();
+                        }
+                    }
+                    if (claimed == prefetch_claims_.end()) {
+                        CheckpointPrefetchCache::Key key{
+                            .tokens = std::vector<TokenId>(tokens.begin(), tokens.end()),
+                            .loop_key = base.loop_key(),
+                            .destination_slot = destination_slot,
+                        };
+                        auto entry = checkpoint_prefetch_->request(key);
+                        if (entry) {
+                            claimed = prefetch_claims_
+                                          .emplace(request_id,
+                                                   PrefetchClaim{std::move(key), std::move(entry)})
+                                          .first;
+                        }
+                    }
+                    if (claimed != prefetch_claims_.end()) {
+                        const auto state =
+                            checkpoint_prefetch_->state_of(claimed->second.lease);
+                        if (state == CheckpointPrefetchCache::State::Ready) {
+                            lease = std::move(claimed->second.lease);
+                            prefetch_claims_.erase(claimed);
+                        } else if (state == CheckpointPrefetchCache::State::Pending) {
+                            pending = true;
+                        } else {
+                            // Failed/consumed: the request falls back to cold prefill. Drop the
+                            // claim so it does not pin an entry that can never be consumed.
+                            prefetch_claims_.erase(claimed);
+                        }
+                    }
+                } else {
+                    // Direct (non-request) callers of this API still get the bounded cache, but
+                    // without a request-scoped claim. This is used by focused host tests.
+                    CheckpointPrefetchCache::Key key{
+                        .tokens = std::vector<TokenId>(tokens.begin(), tokens.end()),
+                        .loop_key = base.loop_key(),
+                        .destination_slot = destination_slot,
+                    };
+                    lease = checkpoint_prefetch_->request(key);
+                    if (lease) {
+                        const auto state = checkpoint_prefetch_->state_of(lease);
+                        if (state == CheckpointPrefetchCache::State::Pending) {
+                            pending = true;
+                            lease.reset();
+                        } else if (state != CheckpointPrefetchCache::State::Ready) {
+                            lease.reset();
+                        }
+                    }
+                }
+            }
+            if (!lease) {
+                if (pending && prefetch_pending != nullptr) { *prefetch_pending = true; }
+                return std::nullopt;
+            }
+            // consume() takes the final lease move path, or copies if another independent lease
+            // is still waiting. The lease stays alive through this import either way.
+            cached = checkpoint_prefetch_->consume(lease);
+        } else {
+            cached = checkpoint_cache_->fetch(tokens, base.loop_key(), destination_slot);
+        }
+        // What the async path moved off this worker is CheckpointCacheBackend::fetch itself: the
+        // LMCache state header / whole payload trip. A streamed record's remaining `fill` callback
+        // is still invoked by import_checkpoint_current_layout below, on this worker, at import
+        // time. Materialising that KV run in the prefetch worker would require a second
+        // whole-prefix host copy per entry (2.5 GiB at 163k) and is left to a destination-staging
+        // follow-up; the bounded C entries hold only header-sized payloads in the default stream
+        // path.
         if (!cached || cached->page_bytes == 0) { return std::nullopt; }
         // A streamed record carries no byte vector by design; its producer fills the extent instead.
         if (!cached->fill && cached->kv_bytes.empty()) { return std::nullopt; }
@@ -2666,6 +2869,12 @@ private:
     bool enabled_;
     ContextMachineCostModel costs_;
     std::shared_ptr<CheckpointCacheBackend> checkpoint_cache_;
+    // Bounded async external-checkpoint staging. Declared after checkpoint_cache_ so it is stopped
+    // (workers joined) before the backend it calls is destroyed. Null when no backend is attached or
+    // the historical constructor path (max_concurrency omitted) was used.
+    std::unique_ptr<CheckpointPrefetchCache> checkpoint_prefetch_;
+    mutable std::mutex prefetch_mutex_;
+    std::unordered_map<std::uint64_t, PrefetchClaim> prefetch_claims_;
     // Highest prefix length already handed to the backend, per continuation owner. A request
     // publishes both its prompt-frontier capture and its finish-time record, and those are usually
     // the same prefix; the map keeps the second export from repeating the first. Entries are dropped

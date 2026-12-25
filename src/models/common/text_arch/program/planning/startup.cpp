@@ -9,6 +9,7 @@
 #include "models/common/text_arch/program/planning/startup.h"
 #include "models/common/text_arch/execution/vision.h"
 #include "models/common/text_arch/execution/workspace.h"
+#include "models/common/text_arch/state/state_image_slot_layout.h"
 #include "core/device.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "core/draft_window.h"
@@ -181,7 +182,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     // the same slot space the lanes use (strata appends them after the base range). The extra
     // slots grow every StateImage instead of adding images, so a pass never aliases a lane.
     std::int32_t loop_linear_extra_slots = 0;
-    std::int32_t loop_qsa_extra_slots    = 0;
     {
         const auto& loop_adapter_now = ninfer::loop::loop_adapter();
         if (loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2) {
@@ -194,7 +194,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 static_cast<std::uint64_t>(state_image_slots) *
                     static_cast<std::uint64_t>(extra_passes),
                 "loop: extra GDN state slots exceed int32");
-            loop_qsa_extra_slots = loop_linear_extra_slots;
             std::fprintf(stderr,
                          "[loop] state slots: +%d image slot(s) for T=%d (%d extra pass(es) of %d base slot(s))\n",
                          loop_linear_extra_slots, loop_adapter_now.num_passes,
@@ -202,6 +201,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             std::fflush(stderr);
     }
     }
+    const std::int32_t state_image_loop_passes =
+        state_image_slots > 0 ? 1 + loop_linear_extra_slots / state_image_slots : 1;
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
     const std::uint32_t logical_pages  = page_count(plan.capacity);
@@ -271,16 +272,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         const qsa::QsaGeometry geometry =
             qsa::qsa_geometry(config);
         if (geometry.layers != 0) {
-            // task-39: the opt-in slot-major StateImage can grow its base slots up to max_concurrency
-            // (and loop passes multiply the slot space). QSA tail lives in the same slot space, so
-            // reserve the maximum tail slots up front for that experiment; the default path keeps
-            // the original per-device-state-slot size exactly.
+            // task-39: the default slot-major StateImage can grow its base slots up to
+            // max_concurrency (and loop passes multiply the slot space). QSA tail lives in the same
+            // slot space, so reserve that whole slot range up front; the descriptor path's maximum
+            // tail slots have to cover every slot the VMM arena may map.
             const std::int32_t max_base =
                 std::max<std::int32_t>(state_image_slots,
                                        static_cast<std::int32_t>(plan.max_concurrency));
-            const std::int32_t passes =
-                state_image_slots > 0 ? 1 + loop_qsa_extra_slots / state_image_slots : 1;
-            const std::int32_t qsa_state_slots = max_base * passes;
+            const std::int32_t qsa_state_slots = max_base * state_image_loop_passes;
             decoder_spec.qsa = text_arch::QsaCacheSpec{
                 .indexed_layers        = static_cast<std::uint32_t>(geometry.layers),
                 .index_head_dim        = geometry.index_head_dim,
@@ -339,7 +338,34 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             };
         }
     }
-    out.state_images = text_arch::plan_state_image_device_pool(builder, state_image_spec);
+    // The Device StateImage is the default slot-major VMM arena ProgramImpl constructs; the
+    // persistent DeviceArena must not reserve or allocate a second layer-major copy. Keep only the
+    // host metadata here (StateImageStore / HostStatePool / LMCache geometry), and price the VMM
+    // bytes that the arena maps at startup through the same descriptor construction.
+    out.state_images.host = text_arch::plan_state_image_host_layout(state_image_spec);
+    {
+        if (plan.state_image_vmm_granularity == 0) {
+            throw std::logic_error("StateImage VMM allocation granularity is not planned");
+        }
+        const auto max_base = std::max<std::uint64_t>(
+            static_cast<std::uint64_t>(state_image_slots),
+            static_cast<std::uint64_t>(plan.max_concurrency));
+        if (max_base > std::numeric_limits<std::uint32_t>::max() ||
+            state_image_loop_passes <= 0) {
+            throw std::overflow_error("StateImage slot-major descriptor slot count exceeds uint32");
+        }
+        const auto slot_layout = text_arch::plan_state_image_slot_layout(
+            text_arch::StateImageSlotLayoutSpec{
+                .state = state_image_spec,
+                .max_base_slots = static_cast<std::uint32_t>(max_base),
+                .loop_passes = static_cast<std::uint32_t>(state_image_loop_passes),
+                .slot_alignment = 256,
+                .vmm_granularity = plan.state_image_vmm_granularity,
+            });
+        out.state_image_vmm_bytes =
+            slot_layout.slot_bytes *
+            static_cast<std::size_t>(state_image_spec.linear.slot_count);
+    }
     if (plan.speculative_backend != SpeculativeBackend::None) {
         out.replay_records = plan_gdn_replay_records(
             builder,
@@ -1367,6 +1393,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->use_cuda_graph       = inputs.use_cuda_graph;
     impl->causal_scoring       = inputs.causal_scoring;
     impl->device               = inputs.device;
+    impl->state_image_vmm_granularity = inputs.state_image_vmm_granularity;
     impl->multiprocessor_count = inputs.multiprocessor_count;
     impl->context_cache        = inputs.context_cache;
     impl->kv_storage           = inputs.kv_storage;
@@ -1441,15 +1468,20 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     }
 
     impl->device_reservation_bytes = checked_add(
-        checked_add(impl->persistent.bytes, impl->workspace.capacity, "sequence memory plan"),
+        checked_add(
+            checked_add(impl->persistent.bytes, impl->persistent.state_image_vmm_bytes,
+                        "sequence state image memory plan"),
+            impl->workspace.capacity, "sequence memory plan"),
         impl->graph_allowance_bytes, "sequence graph allowance");
     // P1b (KV tier plan): the candidate already knows the three terms its total is made of. A dump
     // under NINFER_DUMP_SEQUENCE_PLAN names them, so a backend that costs 7 GB more than another can
     // be attributed to persistent memory, workspace or graphs instead of argued about.
     if (std::getenv("NINFER_DUMP_SEQUENCE_PLAN") != nullptr) {
         std::fprintf(stderr,
-                     "[seq-plan] lanes=%u persistent=%zu workspace=%zu graph=%zu total=%zu\n",
-                     impl->max_concurrency, impl->persistent.bytes, impl->workspace.capacity,
+                     "[seq-plan] lanes=%u persistent=%zu state_image_vmm=%zu workspace=%zu "
+                     "graph=%zu total=%zu\n",
+                     impl->max_concurrency, impl->persistent.bytes,
+                     impl->persistent.state_image_vmm_bytes, impl->workspace.capacity,
                      impl->graph_allowance_bytes, impl->device_reservation_bytes);
         std::fflush(stderr);
     }
@@ -1620,6 +1652,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
                 "with the full arena.");
         }
     }
+    const std::size_t state_image_vmm_granularity =
+        vmm_allocation_granularity(Device::cuda(device.device));
     SequencePlanningInputs inputs{
         .parameters           = &parameters,
         .capacity             = options.max_context,
@@ -1634,6 +1668,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .use_cuda_graph       = options.use_cuda_graph,
         .causal_scoring       = options.purpose == EnginePurpose::CausalScoring,
         .device               = options.device,
+        .state_image_vmm_granularity = state_image_vmm_granularity,
         .multiprocessor_count = device.multiprocessor_count(),
         .context_cache        = options.context_cache,
     };
@@ -1859,6 +1894,7 @@ finalize_sequence_plan_impl(std::unique_ptr<text_arch::detail::SequencePlannerIm
             " ledger_stride=" +
             std::to_string(planner->residency_strides.ledger_bytes_per_logical_page_group) +
             " persistent=" + std::to_string(plan->persistent.bytes) +
+            " state_image_vmm=" + std::to_string(plan->persistent.state_image_vmm_bytes) +
             " workspace=" + std::to_string(plan->workspace.capacity) +
             " graph=" + std::to_string(plan->graph_allowance_bytes) +
             " min_persistent=" + std::to_string(min_persistent) +

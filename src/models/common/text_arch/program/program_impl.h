@@ -312,9 +312,9 @@ public:
     ProgramImpl(const execution::Parameters&, const SequencePlanImpl&, DeviceContext&,
                 const StartupObserver&);
     ~ProgramImpl() noexcept;
-    // task-39 manual-target (idle caller only): grow/shrink the opt-in slot-major state image
+    // task-39 manual-target (idle caller only): grow/shrink the default slot-major state image
     // pool tail. Uses StateImageVmmBlockArena mapping + DevicePool active slots + StateImageStore
-    // free slots as one operation; no controller trade and no default-path effect.
+    // free slots as one operation; no controller trade and no device resize outside this call.
     [[nodiscard]] bool resize_state_image_slots(std::uint32_t target_base_slots);
     [[nodiscard]] bool state_image_elastic_enabled() const noexcept;
     [[nodiscard]] std::uint32_t state_image_active_base_slots() const noexcept;
@@ -650,10 +650,10 @@ public:
     std::size_t text_host_kv_page_stride    = 0;
     std::size_t backend_host_kv_page_stride = 0;
     std::unique_ptr<text_arch::StateImageDevicePool> state_images;
-    // Opt-in task-39 slot-major VMM state-image allocation preview. Null unless the explicit
-    // NINFER_STATE_IMAGE_SLOT_MAJOR experimental switch is set; the legacy layer-major state_images
-    // remains the ownership/execution path until the kernel/consumer wiring passes runtime gates.
-    std::unique_ptr<text_arch::StateImageVmmBlockArena> state_slot_major_preview;
+    // task-39 default slot-major VMM state-image allocation. It owns the Device backing for every
+    // StateImage slot; state_images is the descriptor-backed view over this same arena. There is no
+    // legacy layer-major StateImage allocation or environment gate on this path.
+    std::unique_ptr<text_arch::StateImageVmmBlockArena> state_slot_major_arena;
     std::unique_ptr<text_arch::HostStatePool> host_state_images;
     std::unique_ptr<StateImageStore> state_store;
     // Qwen4Exp's n-gram state, when the model carries PLE: one stage (table window, per-block

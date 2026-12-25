@@ -251,7 +251,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     decoder      = std::make_unique<text_arch::DecoderState>(backing, plan.persistent.decoder);
-    state_images = std::make_unique<StateImageDevicePool>(backing, plan.persistent.state_images);
     configure_kv_l2_residency(device_in, *decoder);
     if (decoder->mtp_cache() != nullptr && decoder->mtp_cache()->has_qsa()) {
         const std::uint32_t slots = decoder->mtp_cache()->qsa_state_slots();
@@ -273,15 +272,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                      "between launches\n");
         std::fflush(stderr);
     }
-    if (plan.persistent.replay_records) {
-        replay_records.emplace(backing, *plan.persistent.replay_records);
-        replay_fold.emplace(*replay_records, state_images->linear().all_layers_view());
-    }
-    if (plan.persistent.dflash) {
-        auto* local = state_images->dflash_local();
-        if (!local) { throw std::logic_error("DFlash StateImage has no local state"); }
-        dflash.emplace(backing, *plan.persistent.dflash, *local);
-    }
     auto host_bytes = plan.context_cache.host_capacity_bytes.value();
     // Measurement knob for the spill tier: a smaller Host arena is what makes the file tier
     // actually take traffic, and the tier is off unless NINFER_KV_SPILL_MB is set.
@@ -297,7 +287,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         backend_host_kv_page_stride = layout.page_stride;
         if (layout != layouts.front()) { layouts.push_back(std::move(layout)); }
     }
-    std::size_t minimum_stride    = state_images->host_layout().image_bytes;
+    std::size_t minimum_stride    = plan.persistent.state_images.host.image_bytes;
     std::size_t minimum_kv_stride = layouts.front().page_stride;
     for (const auto& layout : layouts) {
         minimum_stride    = std::min(minimum_stride, layout.page_stride);
@@ -309,27 +299,37 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         }
         return static_cast<std::uint32_t>(value);
     };
-    // P1a: the Device pool now holds only the physical images the layout allocates
-    // (`state_images->slot_count()`), while the store has to be able to name every logical identity:
-    // each lane that may exist, plus whatever the Host tier can hold. The two numbers are passed
-    // separately on purpose - the layout's slot count is the Device side, this is the logical side -
-    // and a logical identity beyond the Device images lives as a Host replica until the engine pages
-    // it back (StateImageStore::begin_host_to_device).
-    // Loop adapter (opt-in, T>=2): the state pool carries (T-1) complete extra pass-slot sets after
-    // the base range (startup planner: slot_count = base * T). Only the base range is owned and
+    // P1a: the Device pool holds only the physical images the layout allocates
+    // (`physical_state_images * loop_passes` active slots), while the store has to be able to name
+    // every logical identity: each lane that may exist, plus whatever the Host tier can hold. The
+    // two numbers are passed separately on purpose - the layout's slot count is the Device side,
+    // this is the logical side - and a logical identity beyond the Device images lives as a Host
+    // replica until the engine pages it back (StateImageStore::begin_host_to_device).
+    // Loop adapter (T>=2): the state pool carries (T-1) complete extra pass-slot sets after the
+    // base range (startup planner: slot_count = base * T). Only the base range is owned and
     // allocatable by the state store; a recurrent pass p addresses slot base + p * base_slots.
     // The store must not hand out an extra pass slot as a lane/checkpoint image.
     const auto& loop_adapter_now = ninfer::loop::loop_adapter();
     const std::uint64_t loop_passes =
-        loop_adapter_now.loaded() ? static_cast<std::uint64_t>(loop_adapter_now.num_passes) : 1ULL;
-    if (state_images->slot_count() <= 0 ||
-        static_cast<std::uint64_t>(state_images->slot_count()) % loop_passes != 0) {
+        loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2
+            ? static_cast<std::uint64_t>(loop_adapter_now.num_passes)
+            : 1ULL;
+    if (loop_passes == 0 || loop_passes > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("StateImage loop pass count exceeds uint32");
+    }
+    const auto& state_image_host = plan.persistent.state_images.host;
+    const std::int32_t planned_state_image_slots = state_image_host.spec.linear.slot_count;
+    if (planned_state_image_slots <= 0 ||
+        static_cast<std::uint64_t>(planned_state_image_slots) % loop_passes != 0) {
         throw std::logic_error("state image pool slot count is not a multiple of the loop passes");
     }
     const std::uint64_t physical_state_images =
-        static_cast<std::uint64_t>(state_images->slot_count()) / loop_passes;
+        static_cast<std::uint64_t>(planned_state_image_slots) / loop_passes;
+    if (physical_state_images == 0) {
+        throw std::logic_error("state image pool has no physical device slots");
+    }
     const std::uint64_t host_state_image_slots =
-        static_cast<std::uint64_t>(host_bytes / state_images->host_layout().image_bytes);
+        static_cast<std::uint64_t>(host_bytes / state_image_host.image_bytes);
     if (static_cast<std::uint64_t>(plan.max_concurrency) >
         physical_state_images + host_state_image_slots) {
         throw std::invalid_argument(
@@ -340,62 +340,59 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             "context_cache.host_context_mib) or NINFER_STATE_IMAGE_DEVICE_SLOTS");
     }
     const auto logical_states = checked_count(physical_state_images + host_state_image_slots);
-    // task-39 opt-in vertical slice: construct the descriptor/VMM slot-major allocation without
-    // changing the legacy layer-major state_images path. This is intentionally not consumed by
-    // execution yet; it lets the allocation/descriptor be exercised under an explicit experiment
-    // while the old default stays byte-for-byte on its existing path.
+    // Default task-39 slot-major VMM StateImage. The persistent DeviceArena no longer contains a
+    // layer-major StateImage block: reserve the descriptor's full address space, map the physical
+    // base slots for every loop pass, and back the one StateImageDevicePool with that mapping.
     {
+        if (plan.state_image_vmm_granularity == 0) {
+            throw std::logic_error("StateImage VMM allocation granularity is not planned");
+        }
         const auto max_base = std::max<std::uint64_t>(
             static_cast<std::uint64_t>(plan.max_concurrency), physical_state_images);
-        if (max_base > std::numeric_limits<std::uint32_t>::max() ||
-            loop_passes > std::numeric_limits<std::uint32_t>::max()) {
+        if (max_base > std::numeric_limits<std::uint32_t>::max()) {
             throw std::overflow_error("StateImage slot-major descriptor slot count exceeds uint32");
         }
         text_arch::StateImageSlotLayoutSpec slot_spec{
-            .state = plan.persistent.state_images.host.spec,
+            .state = state_image_host.spec,
             .max_base_slots = static_cast<std::uint32_t>(max_base),
             .loop_passes = static_cast<std::uint32_t>(loop_passes),
             .slot_alignment = 256,
-            .vmm_granularity = vmm_allocation_granularity(Device::cuda(device_in.device)),
+            .vmm_granularity = plan.state_image_vmm_granularity,
         };
         auto slot_layout = text_arch::plan_state_image_slot_layout(slot_spec);
         auto slot_blocks = text_arch::plan_state_image_vmm_blocks(
             std::move(slot_layout), static_cast<std::uint32_t>(physical_state_images * loop_passes));
         const std::size_t initial_bytes = slot_blocks.mapped_bytes();
-        state_slot_major_preview = std::make_unique<text_arch::StateImageVmmBlockArena>(
+        state_slot_major_arena = std::make_unique<text_arch::StateImageVmmBlockArena>(
             Device::cuda(device_in.device), std::move(slot_blocks));
-        if (cudaMemset(state_slot_major_preview->data(), 0, initial_bytes) != cudaSuccess) {
-            throw std::runtime_error("StateImage slot-major preview zeroing failed");
+        if (cudaMemset(state_slot_major_arena->data(), 0, initial_bytes) != cudaSuccess) {
+            throw std::runtime_error("StateImage slot-major pool zeroing failed");
         }
         std::fprintf(stderr,
-                     "[state-slot-major] opt-in pool max_slots=%u active_slots=%u "
-                     "slot_bytes=%zu reserved=%.1f MiB (slot-major execution path active)\n",
-                     state_slot_major_preview->max_slots(),
-                     state_slot_major_preview->active_slots(),
-                     state_slot_major_preview->layout().slot_bytes,
-                     static_cast<double>(state_slot_major_preview->layout().reserved_bytes()) /
-                         (1024.0 * 1024.0));
+                     "[state-slot-major] pool max_slots=%u active_slots=%u slot_bytes=%zu "
+                     "reserved=%.1f MiB mapped=%.1f MiB\n",
+                     state_slot_major_arena->max_slots(),
+                     state_slot_major_arena->active_slots(),
+                     state_slot_major_arena->layout().slot_bytes,
+                     static_cast<double>(state_slot_major_arena->layout().reserved_bytes()) /
+                         (1024.0 * 1024.0),
+                     static_cast<double>(initial_bytes) / (1024.0 * 1024.0));
         std::fflush(stderr);
-        // The opt-in path now consumes the descriptor-backed slot-major pool. The legacy pool above
-        // is replaced; persistent backing bytes for the old layer-major state image stay unused
-        // until the default path is migrated.
         state_images = std::make_unique<StateImageDevicePool>(
-            DeviceSpan{state_slot_major_preview->data(),
-                       state_slot_major_preview->layout().reserved_bytes()},
-            state_slot_major_preview->layout(), plan.persistent.state_images.host,
+            DeviceSpan{state_slot_major_arena->data(),
+                       state_slot_major_arena->layout().reserved_bytes()},
+            state_slot_major_arena->layout(), state_image_host,
             static_cast<std::uint32_t>(physical_state_images * loop_passes));
-        // replay_fold and DFlashPersistentState were bound to the legacy layer-major pool earlier
-        // in the constructor. Rebind them to the slot-major pool before any request uses them.
-        if (plan.persistent.replay_records) {
-            replay_fold.emplace(*replay_records, state_images->linear().all_layers_view());
-        }
-        if (plan.persistent.dflash) {
-            auto* local = state_images->dflash_local();
-            if (!local) {
-                throw std::logic_error("slot-major StateImage has no DFlash local state");
-            }
-            dflash.emplace(backing, *plan.persistent.dflash, *local);
-        }
+    }
+    // Bind replay_fold and DFlashPersistentState once, to the final slot-major pool.
+    if (plan.persistent.replay_records) {
+        replay_records.emplace(backing, *plan.persistent.replay_records);
+        replay_fold.emplace(*replay_records, state_images->linear().all_layers_view());
+    }
+    if (plan.persistent.dflash) {
+        auto* local = state_images->dflash_local();
+        if (!local) { throw std::logic_error("StateImage has no DFlash local state"); }
+        dflash.emplace(backing, *plan.persistent.dflash, *local);
     }
     // One immutable image can serve private replay, an explicit anchor, a public view and an
     // exact-hit endpoint. Alias descriptors are bounded separately from physical state slots.
@@ -1589,10 +1586,10 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
 }
 
 bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
-    if (!state_slot_major_preview || !state_images || !state_store) {
-        throw std::logic_error("state image slot resize requires the opt-in slot-major path");
+    if (!state_slot_major_arena || !state_images || !state_store) {
+        throw std::logic_error("state image slot resize requires the default slot-major path");
     }
-    const auto& layout = state_slot_major_preview->layout();
+    const auto& layout = state_slot_major_arena->layout();
     const std::uint32_t passes = layout.loop_passes == 0 ? 1U : layout.loop_passes;
     if (target_base_slots == 0 || target_base_slots > layout.max_base_slots ||
         target_base_slots > state_store->max_device_capacity()) {
@@ -1608,7 +1605,7 @@ bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
     if (target_total > current_total) {
         const std::size_t want =
             static_cast<std::size_t>(target_total - current_total) * layout.slot_bytes;
-        const std::size_t mapped = state_slot_major_preview->grow_to(target_total);
+        const std::size_t mapped = state_slot_major_arena->grow_to(target_total);
         if (mapped != want) {
             throw std::runtime_error("state image VMM grow did not map the requested tail");
         }
@@ -1634,7 +1631,7 @@ bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
         throw std::runtime_error("state image store shrink failed unexpectedly");
     }
     state_images->set_active_slots(target_total);
-    const std::size_t released = state_slot_major_preview->shrink_to(target_total);
+    const std::size_t released = state_slot_major_arena->shrink_to(target_total);
     const std::size_t want =
         static_cast<std::size_t>(current_total - target_total) * layout.slot_bytes;
     if (released != want) {
@@ -1650,30 +1647,29 @@ bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
 }
 
 bool ProgramImpl::state_image_elastic_enabled() const noexcept {
-    return state_slot_major_preview != nullptr && state_images != nullptr && state_store != nullptr;
+    return state_slot_major_arena != nullptr && state_images != nullptr && state_store != nullptr;
 }
 
 std::uint32_t ProgramImpl::state_image_active_base_slots() const noexcept {
-    if (!state_images || !state_slot_major_preview) { return 0U; }
-    const auto passes = state_slot_major_preview->layout().loop_passes;
+    if (!state_images || !state_slot_major_arena) { return 0U; }
+    const auto passes = state_slot_major_arena->layout().loop_passes;
     return passes == 0 ? 0U : static_cast<std::uint32_t>(state_images->slot_count()) / passes;
 }
 
 std::uint32_t ProgramImpl::state_image_max_base_slots() const noexcept {
-    return state_slot_major_preview ? state_slot_major_preview->layout().max_base_slots : 0U;
+    return state_slot_major_arena ? state_slot_major_arena->layout().max_base_slots : 0U;
 }
 
 std::uint64_t ProgramImpl::state_image_bytes_per_base_slot() const noexcept {
-    if (!state_slot_major_preview) { return 0U; }
-    const auto& layout = state_slot_major_preview->layout();
+    if (!state_slot_major_arena) { return 0U; }
+    const auto& layout = state_slot_major_arena->layout();
     const auto passes = layout.loop_passes == 0 ? 1U : layout.loop_passes;
     return static_cast<std::uint64_t>(layout.slot_bytes) * passes;
 }
 
 std::uint64_t ProgramImpl::state_image_shard_staging_bytes() const noexcept {
-    return state_slot_major_preview ? static_cast<std::uint64_t>(
-                                          state_slot_major_preview->layout().slot_bytes)
-                                    : 0U;
+    if (!state_slot_major_arena) { return 0U; }
+    return static_cast<std::uint64_t>(state_slot_major_arena->layout().slot_bytes);
 }
 
 } // namespace ninfer::models::text_arch::detail

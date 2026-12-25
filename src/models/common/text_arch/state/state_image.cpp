@@ -253,6 +253,10 @@ CyclicKVCacheSlotBinding make_dflash_slot_binding(const StateImageSlotLayout& la
 
 } // namespace
 
+StateImageHostLayout plan_state_image_host_layout(const StateImageSpec& spec) {
+    return plan_host_state_image(spec);
+}
+
 StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
                                                     const StateImageSpec& spec) {
     if (spec.hidden <= 0) {
@@ -271,7 +275,7 @@ StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
                                  dflash.head_dim, spec.linear.slot_count);
     }
 
-    out.host = plan_host_state_image(spec);
+    out.host = plan_state_image_host_layout(spec);
     return out;
 }
 
