@@ -1,4 +1,5 @@
 #include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/program/storage/checkpoint_stream_export.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include <algorithm>
@@ -274,6 +275,24 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
                     out.qsa_stream_source_row = static_cast<std::uint32_t>(row);
                 }
             }
+        }
+    }
+    // A finish-time checkpoint has already deactivated its KV address, so bound_row() is -1 and
+    // the direct export above finds nothing. detach_checkpoint() snapshots the lane's streamed-QSA
+    // rows before deactivation into record.local_qsa_stream; use that snapshot instead. Without
+    // this fallback a streamed-QSA finish record has blocks=0 and the LMCache publish guard skips
+    // it, so the longer finish prefix is never published. Pass 0 is the main row; for a looping
+    // checkpoint the extra passes travel in qsa_stream_rows (already set above).
+    if (out.qsa_stream_blocks == 0 && record.local_qsa_stream &&
+        !record.local_qsa_stream->kv.empty() &&
+        record.local_qsa_stream->kv.size() == record.local_qsa_stream->index.size()) {
+        const auto& rows = *record.local_qsa_stream;
+        if (apply_finish_qsa_stream_fallback(out.qsa_stream_blocks, rows.blocks, rows.kv,
+                                             rows.index, &out.qsa_stream_kv,
+                                             &out.qsa_stream_index, &out.qsa_stream_blocks)) {
+            // Informational on restore: validation only requires a row below table_rows, and the
+            // imported blocks are copied into the freshly bound destination row regardless.
+            out.qsa_stream_source_row  = 0;
         }
     }
     return out;

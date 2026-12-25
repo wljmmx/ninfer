@@ -650,6 +650,25 @@ public:
                 return;
             }
         }
+        // Streamed-QSA finish records (role Continuation) are detached after decoding and cover
+        // MORE tokens than the prompt, while the store key is still the original prompt. If a
+        // capture record was already published for this owner, overwriting it with the finish
+        // record would make the same prompt's restore decline (frontier >= prompt) and lose a
+        // usable capture. The finish record is only a retry when the capture publish never
+        // happened; checkpoint_export.cpp supplies its streamed rows from the detach snapshot.
+        // The old guard skipped every finish record after building the sidecar; this avoids the
+        // misleading "has no row-bound stream state" line while keeping the capture record.
+        if (program.kv_streamed_qsa() && summary.role == runtime::CheckpointRole::Continuation &&
+            owner != 0 && published_frontiers_.find(owner) != published_frontiers_.end()) {
+            if (probe) {
+                std::fprintf(stderr,
+                             "[publish] finish record retained the published capture (frontier "
+                             "%u was already accepted)\n",
+                             summary.frontier);
+                std::fflush(stderr);
+            }
+            return;
+        }
 
         // Where the capture's wall time goes. The boundary phase of a 163k request measured 1m24.5s
         // on this box (throughput line: `phases boundary 1m24.5s`), and that phase runs on the lane,

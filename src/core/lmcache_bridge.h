@@ -13,6 +13,7 @@
 #pragma once
 
 #include "core/lmcache_client.h"
+#include "core/lmcache_retry.h"
 #include "core/lmcache_state_payload.h"
 #include "core/lmcache_wire.h"
 
@@ -26,6 +27,8 @@
 #include <future>
 #include <span>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace ninfer::core::lmcache {
@@ -381,25 +384,14 @@ public:
             return false;
         }
         const auto state_bytes = static_cast<std::int64_t>(config_.state.object_bytes());
-        CacheKey cache_key   = make_key(key);
-        cache_key.cache_salt = state_shard_v2_salt(cache_key.cache_salt, slot_index);
-        cache_key.request_id = key.request_id + "-v2s" + std::to_string(slot_index);
-        auto lease           = pool_.acquire();
-        if (!lease) {
-            error_ = "no connection available";
-            return false;
-        }
+        BridgeKey slot_key   = key_for_state_slot(key, slot_index);
+        slot_key.request_id += "-v2s" + std::to_string(slot_index);
         RestorePayload got;
         const auto began = std::chrono::steady_clock::now();
-        if (!lease->has(cache_key)) {
-            error_ = lease->error().empty() ? "state v2 shard lookup missed" : lease->error();
-            return false;
-        }
         // The state group lives under the trailing chunk. Request exactly that chunk range plus
         // the whole state object so the response carries one chunk instead of the full KV run.
-        if (!lease->fetch(cache_key, &got, static_cast<std::int64_t>(chunks) - 1,
-                          static_cast<std::int64_t>(chunks), 0, state_bytes)) {
-            error_ = lease->error().empty() ? "state v2 shard fetch failed" : lease->error();
+        if (!fetch_with_retry(slot_key, &got, static_cast<std::int64_t>(chunks) - 1,
+                              static_cast<std::int64_t>(chunks), 0, state_bytes)) {
             return false;
         }
         if (static_cast<std::int64_t>(got.state.size()) != state_bytes) {
@@ -460,28 +452,22 @@ public:
     }
 
     bool restore_header(const BridgeKey& key, std::vector<std::byte>* state) {
-        const CacheKey cache_key = make_key(key);
-        auto lease               = pool_.acquire();
-        if (!lease) {
-            error_ = "no connection available";
-            return false;
-        }
         const auto state_bytes = static_cast<std::int64_t>(config_.state.object_bytes());
         if (state_bytes <= 0) {
             error_ = "state geometry not known";
             return false;
         }
         RestorePayload got;
+        bool lookup_missed = false;
         const auto began = std::chrono::steady_clock::now();
-        if (!lease->has(cache_key)) {
-            error_ = lease->error().empty() ? "header lookup missed" : lease->error();
-            std::fprintf(stderr, "[lmcache] header: lookup missed (%s)\n", error_.c_str());
-            std::fflush(stderr);
-            return false;
-        }
-        if (!lease->fetch(cache_key, &got, 0, 1, 0, state_bytes)) {
-            error_ = lease->error().empty() ? "header fetch failed" : lease->error();
-            std::fprintf(stderr, "[lmcache] header: fetch failed (%s)\n", error_.c_str());
+        if (!fetch_with_retry(key, &got, 0, 1, 0, state_bytes, &lookup_missed)) {
+            if (lookup_missed && error_ == "not cached") { error_ = "header lookup missed"; }
+            if (!lookup_missed && error_ == "fetch failed") { error_ = "header fetch failed"; }
+            if (lookup_missed) {
+                std::fprintf(stderr, "[lmcache] header: lookup missed (%s)\n", error_.c_str());
+            } else {
+                std::fprintf(stderr, "[lmcache] header: fetch failed (%s)\n", error_.c_str());
+            }
             std::fflush(stderr);
             return false;
         }
@@ -502,16 +488,8 @@ public:
         const CacheKey cache_key = make_key(key);
         int parts                = split_parts(key);
         if (parts > 1) { return restore_split_into(key, cache_key, parts, dest, nullptr); }
-        auto lease = pool_.acquire();
-        if (!lease) {
-            error_ = "no connection available";
-            return false;
-        }
         RestorePayload got;
-        if (!lease->has(cache_key) || !lease->fetch(cache_key, &got)) {
-            error_ = lease->error().empty() ? "not cached" : lease->error();
-            return false;
-        }
+        if (!fetch_with_retry(key, &got, -1, -1, -1, -1)) { return false; }
         std::size_t written = 0;
         for (const std::string& chunk : got.kv_chunks) {
             if (written + chunk.size() > dest.size()) { break; }
@@ -554,24 +532,12 @@ public:
                          static_cast<std::size_t>(chunk_bytes()));
             std::fflush(stderr);
         }
-        auto lease = pool_.acquire();
-        if (!lease) {
-            error_ = "no connection available";
-            return false;
-        }
         RestorePayload got;
-        const auto matched_at      = std::chrono::steady_clock::now();
-        const bool matched         = lease->has(cache_key);
-        const auto transferred_at  = std::chrono::steady_clock::now();
-        if (!matched || !lease->fetch(cache_key, &got)) {
-            error_ = lease->error().empty() ? "not cached" : lease->error();
+        double match_seconds = 0.0, transfer_seconds = 0.0;
+        if (!fetch_with_retry(key, &got, -1, -1, -1, -1, nullptr, &match_seconds,
+                              &transfer_seconds)) {
             return false;
         }
-        const auto done_at = std::chrono::steady_clock::now();
-        const double match_seconds =
-            std::chrono::duration<double>(transferred_at - matched_at).count();
-        const double transfer_seconds =
-            std::chrono::duration<double>(done_at - transferred_at).count();
         std::fprintf(stderr, "[lmcache] restore: match %.3f s, transfer %.3f s\n", match_seconds,
                      transfer_seconds);
         if (kv != nullptr) {
@@ -589,6 +555,68 @@ public:
     }
 
 private:
+    // A concurrent restore can pass has() and then fail prepare_retrieve: the server's prefetch
+    // reservation is per request id and consumed once, and another branch may have taken the
+    // shared state lock between the lookup and the retrieve. The data is still there, so retry the
+    // whole lookup on a fresh connection with a fresh request id, a few times with a short
+    // backoff. There is no backend-wide lock: every attempt acquires and releases its own lease.
+    // Idempotent one-request lookup+fetch. A real miss (has()==false) is never retried; only the
+    // has()==true / fetch()==false race is. `got` is only replaced on success.
+    bool fetch_with_retry(const BridgeKey& key, RestorePayload* got, std::int64_t chunk_begin,
+                          std::int64_t chunk_end, std::int64_t state_begin,
+                          std::int64_t state_end, bool* lookup_missed = nullptr,
+                          double* match_seconds = nullptr, double* transfer_seconds = nullptr) {
+        if (lookup_missed != nullptr) { *lookup_missed = false; }
+        for (int attempt = 0; attempt < kLmcacheFetchRetryAttempts; ++attempt) {
+            BridgeKey attempt_key = key;
+            if (attempt != 0) {
+                attempt_key.request_id += "-r" + std::to_string(attempt);
+            }
+            const CacheKey cache_key = make_key(attempt_key);
+            auto lease               = pool_.acquire();
+            if (!lease) {
+                error_ = "no connection available";
+                return false;
+            }
+            const auto matched_at = std::chrono::steady_clock::now();
+            const bool matched    = lease->has(cache_key);
+            const auto transferred_at = std::chrono::steady_clock::now();
+            if (!matched) {
+                error_ = lease->error().empty() ? "not cached" : lease->error();
+                if (lookup_missed != nullptr) { *lookup_missed = true; }
+                return false;
+            }
+            RestorePayload candidate;
+            const bool fetched = lease->fetch(cache_key, &candidate, chunk_begin, chunk_end,
+                                              state_begin, state_end);
+            const auto done_at = std::chrono::steady_clock::now();
+            if (fetched) {
+                if (match_seconds != nullptr) {
+                    *match_seconds =
+                        std::chrono::duration<double>(transferred_at - matched_at).count();
+                }
+                if (transfer_seconds != nullptr) {
+                    *transfer_seconds =
+                        std::chrono::duration<double>(done_at - transferred_at).count();
+                }
+                *got = std::move(candidate);
+                return true;
+            }
+            error_ = lease->error().empty() ? "fetch failed" : lease->error();
+            if (!lmcache_fetch_retry_allowed(attempt, error_)) {
+                return false;
+            }
+            const int delay_ms = lmcache_fetch_retry_delay_ms(attempt);
+            std::fprintf(stderr,
+                         "[lmcache] per-request fetch retry %d/%d in %d ms after: %s\n",
+                         attempt + 1, kLmcacheFetchRetryAttempts - 1, delay_ms, error_.c_str());
+            std::fflush(stderr);
+            lease = {};
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        }
+        return false;
+    }
+
     // Probe only: run N retrieves of the same key on N connections at once and report what each
     // branch actually cost. If the branches overlap, the server really is running them on different
     // worker threads (affinity is the ZMQ identity, not the cache key) and a chunk range split is

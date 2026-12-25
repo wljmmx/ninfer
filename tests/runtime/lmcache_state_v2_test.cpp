@@ -5,8 +5,10 @@
 // round trip, and the v1 whole-state object stays untouched.
 
 #include "core/lmcache_state_payload.h"
+#include "core/lmcache_retry.h"
 #include "core/lmcache_sidecar.h"
 #include "core/lmcache_state_v2.h"
+#include "models/common/text_arch/program/storage/checkpoint_stream_export.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -30,6 +32,11 @@ using ninfer::core::lmcache::encode_state_v2_shards;
 using ninfer::core::lmcache::select_state_shard_v2;
 using ninfer::core::lmcache::kSidecarHeaderBytes;
 using ninfer::core::lmcache::kStateShardHeaderBytes;
+using ninfer::core::lmcache::kLmcacheFetchRetryAttempts;
+using ninfer::core::lmcache::kLmcacheFetchRetryBaseMs;
+using ninfer::core::lmcache::lmcache_fetch_miss_retryable;
+using ninfer::core::lmcache::lmcache_fetch_retry_allowed;
+using ninfer::core::lmcache::lmcache_fetch_retry_delay_ms;
 using ninfer::core::lmcache::state_object_bytes;
 using ninfer::core::lmcache::state_shard_v2_salt;
 using ninfer::core::lmcache::state_v2_padded_sidecar_bytes;
@@ -266,6 +273,61 @@ int main() {
                                          .object_bytes(),
                "v1 object geometry differs from the v2 shard geometry");
         expect(state_shard_v2_salt("l7b1", 0) != "l7b1", "v2 salt never aliases the v1 key");
+    }
+
+    {
+        // (b) prepare_retrieve missed is a transient race after has() returned true; a real lookup
+        // miss is not retried. The policy is pure so it is testable without a live server.
+        expect(lmcache_fetch_miss_retryable("prepare_retrieve missed") &&
+                   lmcache_fetch_miss_retryable("prefix: prepare_retrieve missed (row busy)"),
+               "prepare_retrieve missed is classified as a retryable fetch race");
+        expect(!lmcache_fetch_miss_retryable("not cached") &&
+                   !lmcache_fetch_miss_retryable("receive failed: Resource temporarily unavailable") &&
+                   !lmcache_fetch_miss_retryable("prepare_retrieve failed"),
+               "real lookup misses and other errors are not retried as prefetch races");
+        expect(kLmcacheFetchRetryAttempts == 5 && kLmcacheFetchRetryBaseMs == 40,
+               "the retry budget is five attempts with a 40 ms base backoff");
+        expect(lmcache_fetch_retry_delay_ms(0) == 40 && lmcache_fetch_retry_delay_ms(1) == 80 &&
+                   lmcache_fetch_retry_delay_ms(2) == 160 &&
+                   lmcache_fetch_retry_delay_ms(3) == 320 &&
+                   lmcache_fetch_retry_delay_ms(99) == 640,
+               "the backoff doubles per failed attempt and caps the shift");
+        expect(lmcache_fetch_retry_allowed(0, "prepare_retrieve missed") &&
+                   lmcache_fetch_retry_allowed(kLmcacheFetchRetryAttempts - 2,
+                                               "prepare_retrieve missed") &&
+                   !lmcache_fetch_retry_allowed(kLmcacheFetchRetryAttempts - 1,
+                                                "prepare_retrieve missed") &&
+                   !lmcache_fetch_retry_allowed(0, "not cached"),
+               "retry stops at the attempt budget and only for the prefetch race");
+    }
+
+    {
+        // (a) finish-time streamed-QSA export: a direct bound-row export wins; when it produced
+        // nothing (address already deactivated), the detach snapshot supplies pass-0 rows so the
+        // publish guard no longer sees qsa_stream_blocks == 0 and skips the record.
+        using ninfer::models::text_arch::detail::apply_finish_qsa_stream_fallback;
+        const std::vector<std::vector<std::byte>> rows_kv{bytes_of(12, 0x51), bytes_of(9, 0x61)};
+        const std::vector<std::vector<std::byte>> rows_index{bytes_of(6, 0x52),
+                                                             bytes_of(4, 0x62)};
+        std::vector<std::byte> out_kv, out_index;
+        std::uint32_t out_blocks = 0;
+        expect(apply_finish_qsa_stream_fallback(0, 634, rows_kv, rows_index, &out_kv, &out_index,
+                                                &out_blocks) &&
+                   out_blocks == 634 && out_kv == rows_kv[0] && out_index == rows_index[0],
+               "a finish export with no bound row takes the detach snapshot's pass-0 QSA rows");
+        std::vector<std::byte> keep_kv = bytes_of(3, 0x77), keep_index = bytes_of(2, 0x78);
+        std::uint32_t keep_blocks = 11;
+        expect(!apply_finish_qsa_stream_fallback(11, 634, rows_kv, rows_index, &keep_kv,
+                                                 &keep_index, &keep_blocks) &&
+                   keep_blocks == 11 && keep_kv.size() == 3 && keep_index.size() == 2,
+               "a direct bound-row export is never overwritten by the fallback");
+        expect(!apply_finish_qsa_stream_fallback(0, 0, rows_kv, rows_index, &out_kv, &out_index,
+                                                 &out_blocks) &&
+                   !apply_finish_qsa_stream_fallback(0, 634, rows_kv, {}, &out_kv, &out_index,
+                                                     &out_blocks) &&
+                   !apply_finish_qsa_stream_fallback(0, 634, {}, rows_index, &out_kv, &out_index,
+                                                     &out_blocks),
+               "empty or mismatched snapshot rows are refused");
     }
 
     std::printf("%s\n", failures == 0 ? "ALL OK" : "FAILURES");
