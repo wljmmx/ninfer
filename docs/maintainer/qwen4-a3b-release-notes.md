@@ -1,5 +1,18 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-26 — final7 task143: short v1 fallback, meaningful prefill merge, drift boundary
+
+Default-on additions: short prompt now skips waiting for a slow v1 299MB fallback and cold
+prefills (long prefixes still wait); abandoned fetches finalize/migrate in background; lazy
+prefetch starts only after local-miss admission. Prefill merge now uses the same all-lane,
+boundary-clamped candidate counts as the executor; fit gates advance_prefill_batch; KEEP tail
+capture is preserved. F fit-gate (KEEP1, tuned C4, 26,771 prompt tokens): **67.5% merged tokens**,
+lanes {2:3,3:3,4:2}, width1024 passes; repeat prefix **903/910 (99.2%) 82.7ms** unchanged; TTFT
+near old baseline; continuous batching normal; WDDM0; 24id/PPL baseline match. Hash drift
+root boundary: C1 serial stable; C4/C2 concurrent drifts even all features off; active=1 stable
+with state grow to4 — likely multi-row MoE/GEMM/attention reduction, not state slots/DFlash/
+graph/cache/sampling. See `docs/task143-v1-fallback-prefill-merge-drift.md`.
+
 ## 2026-12-25 — final7 task142: v1 fallback local reuse + v1→v2 migration
 
 Restored external prefixes are now imported as `LongAnchor` and their private carried points
