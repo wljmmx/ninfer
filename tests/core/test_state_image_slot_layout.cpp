@@ -1,0 +1,195 @@
+// task-39 P1 step 1 host checks: model-family-neutral slot-major StateImage descriptor and its
+// pure VMM block geometry. No device, CUDA allocation, Program integration or runtime default.
+#include "models/common/text_arch/state/state_image_slot_layout.h"
+
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+using namespace ninfer;
+using namespace ninfer::models::text_arch;
+
+int failures = 0;
+void require(bool condition, const char* what) {
+    if (condition) { return; }
+    ++failures;
+    std::fprintf(stderr, "FAIL: %s\n", what);
+}
+
+StateImageSpec simple_gdn(std::uint32_t layers, std::int32_t hidden) {
+    return StateImageSpec{
+        .linear = {.layers = layers,
+                   .conv_channels = 8,
+                   .conv_width = 4,
+                   .value_heads = 2,
+                   .value_head_dim = 4,
+                   .key_head_dim = 4,
+                   .slot_count = 1,
+                   .conv_dtype = DType::BF16},
+        .hidden = hidden,
+    };
+}
+
+bool aligned(std::size_t offset, std::size_t alignment) { return offset % alignment == 0; }
+
+} // namespace
+
+int main() {
+    // 1) A generic GDN family (not Qwen4): two layers, hidden only, arbitrary vmm granularity.
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(2, 16),
+                                      .max_base_slots = 2,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 4096};
+        const auto layout = plan_state_image_slot_layout(spec);
+        require(layout.max_slots == 2 && layout.loop_passes == 1,
+                "max slots = base slots * loop passes");
+        require(layout.components.size() == 5,
+                "two conv + two recurrent + continuation hidden components");
+        const auto* c0 = layout.component(StateImageSlotKind::GdnConv, 0);
+        const auto* r0 = layout.component(StateImageSlotKind::GdnRecurrent, 0);
+        require(c0 != nullptr && c0->bytes == 64 && aligned(c0->offset, 256),
+                "conv layer 0 is 64 bytes at a 256-aligned offset");
+        require(r0 != nullptr && r0->bytes == 128 && aligned(r0->offset, 256),
+                "recurrent layer 0 is 128 bytes at a 256-aligned offset");
+        require(layout.component(StateImageSlotKind::ContinuationHidden, 0) != nullptr,
+                "continuation hidden is in the descriptor");
+        require(layout.payload_bytes > 0 && layout.slot_bytes >= layout.payload_bytes &&
+                    aligned(layout.slot_bytes, 4096),
+                "slot block is padded to the supplied VMM granularity");
+        require(layout.reserved_bytes() == layout.slot_bytes * layout.max_slots,
+                "reservation is max_slots whole slot blocks");
+        // Host image: conv 2*64=128 aligned to 256, recurrent 2*128=256, hidden 16*2=32,
+        // then the final image rounds to 256 -> 768 bytes.
+        require(layout.host_image_bytes == 768,
+                "descriptor host image bytes match the host layout arithmetic");
+        for (const auto& c : layout.components) {
+            require(c.bytes != 0 && c.offset + c.bytes <= layout.payload_bytes &&
+                        c.offset + c.bytes <= layout.slot_bytes,
+                    "component lies within the slot payload/block and does not wrap");
+        }
+        // Every offset pair is non-overlapping by construction of the ascending cursor.
+        std::size_t end = 0;
+        for (const auto& c : layout.components) {
+            require(c.offset >= end, "components are packed in ascending non-overlapping order");
+            end = c.offset + c.bytes;
+        }
+    }
+
+    // 2) GDN + DFlash local (Qwen4-like family, arbitrary geometry): K/V components per layer.
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 16),
+                                      .max_base_slots = 4,
+                                      .loop_passes = 2,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 2048};
+        spec.state.dflash_local = DFlashLocalStateSpec{
+            .layers = 2, .capacity = 129, .kv_heads = 2, .head_dim = 2};
+        const auto layout = plan_state_image_slot_layout(spec);
+        require(layout.max_slots == 8, "C=4 with T=2 reserves eight slot blocks");
+        require(layout.component(StateImageSlotKind::DFlashLocalK, 1) != nullptr &&
+                    layout.component(StateImageSlotKind::DFlashLocalV, 1) != nullptr,
+                "each DFlash layer has K and V components");
+        const auto* k0 = layout.component(StateImageSlotKind::DFlashLocalK, 0);
+        require(k0 != nullptr && k0->bytes == 2048 && aligned(k0->offset, 256),
+                "DFlash local layer 0 uses the padded capacity and per-slot bytes");
+        require(layout.slot_bytes % 2048 == 0 && layout.reserved_bytes() == layout.slot_bytes * 8,
+                "DFlash family slot block is generic VMM padded and reserved for max slots");
+    }
+
+    // 3) Non-GDN dense family: no linear attention components, hidden only.
+    {
+        StateImageSpec empty{.linear = {}, .hidden = 64};
+        empty.linear.slot_count = 1;
+        StateImageSlotLayoutSpec spec{.state = empty,
+                                      .max_base_slots = 2,
+                                      .loop_passes = 1,
+                                      .vmm_granularity = 1024};
+        const auto layout = plan_state_image_slot_layout(spec);
+        require(layout.components.size() == 1 &&
+                    layout.component(StateImageSlotKind::ContinuationHidden, 0) != nullptr,
+                "a non-GDN model still gets a hidden-only slot descriptor");
+        require(layout.slot_bytes % 1024 == 0 && layout.max_slots == 2,
+                "non-GDN model is VMM-padded generically, not dispatched by model name");
+    }
+
+    // 4) Family-specific extra state (QSA/linear state) without changing the shared descriptor.
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 8),
+                                      .max_base_slots = 4,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 4096};
+        spec.extras.push_back(StateImageSlotExtra{.kind = StateImageSlotKind::QsaState,
+                                                  .label = "qsa.tail.0",
+                                                  .layer = 0,
+                                                  .dtype = DType::BF16,
+                                                  .bytes_per_slot = 1280,
+                                                  .alignment = 512});
+        const auto layout = plan_state_image_slot_layout(spec);
+        const auto* qsa = layout.component(StateImageSlotKind::QsaState, 0);
+        require(qsa != nullptr && qsa->bytes == 1280 && aligned(qsa->offset, 512),
+                "QSA/extra component is descriptor-integrated and aligned");
+        require(layout.components.size() == 4,
+                "QSA extra joins the same descriptor as GDN/hidden components");
+        require(layout.slot_bytes % 4096 == 0 && layout.max_slots == 4,
+                "extra-component family still uses the common VMM-padded slot geometry");
+        const auto plan = plan_state_image_vmm_blocks(layout, 2);
+        require(plan.valid() && plan.segment_bytes() == layout.slot_bytes &&
+                    plan.capacity_bytes() == layout.reserved_bytes() &&
+                    plan.mapped_bytes() == layout.slot_bytes * 2,
+                "VMM block plan reserves max slots and maps only the initial prefix");
+        require(plan.slot_offset(0) == 0 && plan.slot_offset(1) == layout.slot_bytes,
+                "slot blocks are contiguous and fixed-offset");
+    }
+
+    // 5) Tiny, non-aligned family geometry is padded generically; never refused or silently fixed.
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 3),
+                                      .max_base_slots = 3,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 65536};
+        const auto layout = plan_state_image_slot_layout(spec);
+        require(layout.slot_bytes == 65536 && layout.reserved_bytes() == 65536 * 3,
+                "a small/unaligned family gets padded slot blocks, not a fixed-layout fallback");
+        const auto plan = plan_state_image_vmm_blocks(layout, 1);
+        require(plan.valid() && plan.mapped_bytes() == 65536 &&
+                    plan.capacity_bytes() == 65536 * 3,
+                "VMM plan maps the initial slot and reserves the full max-slot range");
+    }
+
+    // 6) Invalid plans are rejected before any allocation can happen.
+    {
+        StateImageSlotLayoutSpec zero{.state = simple_gdn(1, 3), .max_base_slots = 0};
+        bool threw = false;
+        try { (void)plan_state_image_slot_layout(zero); } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "zero max_base_slots is rejected");
+        StateImageSlotLayout layout;
+        layout.max_slots = 2;
+        layout.slot_bytes = 4096;
+        threw = false;
+        try { (void)plan_state_image_vmm_blocks(layout, 3); } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "initial slots beyond the reserved max are rejected");
+        StateImageSlotLayoutSpec bad_align{.state = simple_gdn(1, 3),
+                                           .max_base_slots = 1,
+                                           .slot_alignment = 300};
+        threw = false;
+        try { (void)plan_state_image_slot_layout(bad_align); } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "a non-power-of-two slot alignment is rejected");
+    }
+
+    if (failures != 0) {
+        std::fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("state image slot layout: all checks passed\n");
+    return 0;
+}

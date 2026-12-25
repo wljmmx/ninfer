@@ -48,6 +48,15 @@ public:
     // bytes added.
     std::size_t acquire(std::size_t wanted_bytes);
 
+    // Sparse segment control for slot-independent reservations (task-39 state images): these do
+    // not assume a mapped prefix. `map_segment` backs one fixed-size segment if it is not already
+    // mapped; `unmap_segment` returns it to the driver. `mapped()` remains the total physically
+    // backed bytes. Existing prefix callers (expert pool) keep using acquire/release unchanged.
+    void map_segment(std::size_t index);
+    void unmap_segment(std::size_t index);
+    [[nodiscard]] bool segment_mapped(std::size_t index) const noexcept;
+    [[nodiscard]] std::size_t segment_count() const noexcept { return handles_.size(); }
+
     // Both require the range to be mapped.
     void fill(int byte_value = 0);
     void copy_from_host(const void* source, std::size_t count, std::size_t offset = 0);

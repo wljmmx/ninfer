@@ -170,6 +170,28 @@ std::size_t VmmPool::acquire(std::size_t wanted_bytes) {
     return added;
 }
 
+void VmmPool::map_segment(std::size_t index) {
+    if (base_ == nullptr || index >= handles_.size()) {
+        throw std::out_of_range("vmm_pool: segment index is out of range");
+    }
+    if (handles_[index] != nullptr) { return; }
+    map_range(index * segment_, segment_);
+    mapped_ += segment_;
+}
+
+void VmmPool::unmap_segment(std::size_t index) {
+    if (base_ == nullptr || index >= handles_.size()) {
+        throw std::out_of_range("vmm_pool: segment index is out of range");
+    }
+    if (handles_[index] == nullptr) { return; }
+    unmap_range(index * segment_, segment_);
+    mapped_ -= segment_;
+}
+
+bool VmmPool::segment_mapped(std::size_t index) const noexcept {
+    return base_ != nullptr && index < handles_.size() && handles_[index] != nullptr;
+}
+
 void VmmPool::fill(int byte_value) {
     if (mapped_ == 0) { return; }
     DeviceScope scope(device_);

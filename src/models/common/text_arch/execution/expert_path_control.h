@@ -127,6 +127,43 @@ struct PolicySignals {
     std::uint64_t host_alias_values = 0;
 };
 
+// task-39: input to the state-image physical-slot target. These are the controller signals a
+// future idle executor will feed from the scheduler; no fixed slot count lives here. `max_slots`
+// is the configured address-space/lane ceiling (e.g. max_concurrency, plus any loop pass blocks
+// accounted by the caller); `admission_shortfall` is the number of requests currently unable to
+// get a Device state image. Stable only shrinks (never grows); Auto/Performance may grow while
+// ordinary memory pressure alone must first be relieved by the pool/QSA trade before growth.
+struct StateImageDemand {
+    std::uint32_t max_slots           = 1;
+    std::uint32_t active_slots        = 1;
+    std::uint32_t busy_lanes          = 0;
+    std::uint32_t waiting_lanes       = 0;
+    std::uint32_t admission_shortfall = 0;
+    bool          memory_pressure     = false;
+};
+
+[[nodiscard]] inline std::uint32_t
+state_image_slot_target(const StateImageDemand& in, ninfer::ControllerMode mode) noexcept {
+    const std::uint32_t max_slots = std::max(1U, in.max_slots);
+    const std::uint32_t active = std::min(max_slots, std::max(1U, in.active_slots));
+    std::uint64_t wanted = static_cast<std::uint64_t>(in.busy_lanes) +
+                           static_cast<std::uint64_t>(in.waiting_lanes);
+    if (in.admission_shortfall != 0) {
+        wanted = std::max(wanted, static_cast<std::uint64_t>(active) +
+                                      static_cast<std::uint64_t>(in.admission_shortfall));
+    }
+    const std::uint32_t demand = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(max_slots, std::max<std::uint64_t>(1U, wanted)));
+    if (mode == ninfer::ControllerMode::Stable) { return std::min(active, demand); }
+    // Memory pressure alone never grows state. An explicit admission shortfall (a request waiting
+    // for a Device state image) is actionable: the executor must first free expert/QSA bytes via
+    // the existing trade, then commit this target.
+    if (in.memory_pressure && in.admission_shortfall == 0 && in.waiting_lanes == 0) {
+        return std::min(active, demand);
+    }
+    return demand;
+}
+
 struct PolicyActuator {
     bool enabled  = false; // value in force
     bool wired    = false; // false: shadow, the switch does not exist yet

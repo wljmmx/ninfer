@@ -100,15 +100,21 @@ public:
     // state store, so the store is given only the base image count and can never hand out (or
     // overwrite) a pass slot as a lane/checkpoint image.
     StateImageStore(text_arch::StateImageDevicePool& device, text_arch::HostStatePool* host,
-                    std::uint32_t logical_capacity, std::uint32_t device_capacity = 0)
+                    std::uint32_t logical_capacity, std::uint32_t device_capacity = 0,
+                    std::uint32_t max_device_capacity = 0)
         : device_(&device), host_(host), objects_(logical_capacity),
           free_objects_(logical_capacity),
           free_device_slots_(static_cast<std::size_t>(
               device_capacity == 0 ? device.slot_count() : device_capacity)),
           free_object_count_(logical_capacity),
-          free_device_count_(static_cast<std::uint32_t>(free_device_slots_.size())) {
+          free_device_count_(static_cast<std::uint32_t>(free_device_slots_.size())),
+          max_device_capacity_(max_device_capacity == 0
+                                   ? static_cast<std::uint32_t>(free_device_slots_.size())
+                                   : max_device_capacity) {
         if (logical_capacity == 0 || free_device_slots_.empty() ||
             free_device_slots_.size() > static_cast<std::size_t>(device.slot_count()) ||
+            max_device_capacity_ < free_device_slots_.size() ||
+            max_device_capacity_ > static_cast<std::uint32_t>(device.slot_count()) ||
             logical_capacity < static_cast<std::uint32_t>(free_device_slots_.size()) ||
             (host != nullptr &&
              logical_capacity < static_cast<std::uint32_t>(free_device_slots_.size()) +
@@ -149,6 +155,56 @@ public:
 
     [[nodiscard]] std::uint32_t device_capacity() const noexcept {
         return static_cast<std::uint32_t>(free_device_slots_.size());
+    }
+
+    [[nodiscard]] std::uint32_t max_device_capacity() const noexcept {
+        return max_device_capacity_;
+    }
+
+    // task-39: grow the Device-slot budget by appending tail slot ids. Slot ids are stable and
+    // monotonic; an active slot is never moved or renumbered. The physical pool maps the matching
+    // tail blocks before calling this (manual-target / idle executor order).
+    [[nodiscard]] bool grow_device_slots(std::uint32_t target_capacity) noexcept {
+        const auto current = static_cast<std::uint32_t>(free_device_slots_.size());
+        if (target_capacity <= current) { return target_capacity == current; }
+        if (target_capacity > max_device_capacity_) { return false; }
+        try {
+            for (std::uint32_t slot = current; slot < target_capacity; ++slot) {
+                free_device_slots_.push_back(static_cast<std::int32_t>(slot));
+                ++free_device_count_;
+            }
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    // Shrink only tail slots that are entirely free. Active objects, pending transfers and pinned
+    // checkpoints keep their slots; any one of those makes this return false without mutation.
+    [[nodiscard]] bool can_shrink_device_slots(std::uint32_t target_capacity) const noexcept {
+        const auto current = static_cast<std::uint32_t>(free_device_slots_.size());
+        if (target_capacity >= current) { return true; }
+        if (target_capacity == 0) { return false; }
+        std::uint32_t free_below = 0;
+        for (std::uint32_t i = 0; i < free_device_count_; ++i) {
+            if (free_device_slots_[i] < static_cast<std::int32_t>(target_capacity)) { ++free_below; }
+        }
+        return free_below == target_capacity;
+    }
+
+    [[nodiscard]] bool shrink_device_slots(std::uint32_t target_capacity) noexcept {
+        if (!can_shrink_device_slots(target_capacity)) { return false; }
+        const auto current = static_cast<std::uint32_t>(free_device_slots_.size());
+        if (target_capacity >= current) { return true; }
+        std::size_t kept = 0;
+        for (std::uint32_t i = 0; i < free_device_count_; ++i) {
+            if (free_device_slots_[i] < static_cast<std::int32_t>(target_capacity)) {
+                free_device_slots_[kept++] = free_device_slots_[i];
+            }
+        }
+        free_device_slots_.resize(target_capacity);
+        free_device_count_ = static_cast<std::uint32_t>(kept);
+        return true;
     }
 
     [[nodiscard]] std::uint32_t host_occupied() const noexcept {
@@ -808,6 +864,7 @@ private:
     std::vector<std::int32_t> free_device_slots_;
     std::uint32_t free_object_count_  = 0;
     std::uint32_t free_device_count_  = 0;
+    std::uint32_t max_device_capacity_ = 0;
     std::uint64_t next_content_epoch_ = 0;
     std::uint64_t next_transfer_id_   = 0;
 };

@@ -175,6 +175,35 @@ int main() {
                 "free below the governor high mark must not arm the alias trade");
     }
 
+    // task-39: state-image physical-slot policy is a pure controller signal mapping; no fixed
+    // slot count or EC/QSA literal is baked in. max_slots/active come from the runtime planner.
+    {
+        StateImageDemand d{.max_slots = 4, .active_slots = 2, .busy_lanes = 3,
+                           .waiting_lanes = 1};
+        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 4,
+                "auto grows state images to lane + waiting demand, capped at max_slots");
+        d.busy_lanes = 1; d.waiting_lanes = 0;
+        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 1,
+                "low demand releases tail state slots but keeps at least one");
+        require(state_image_slot_target(d, ninfer::ControllerMode::Stable) == 1,
+                "stable may shrink but never grows state images");
+        d.active_slots = 2; d.busy_lanes = 4;
+        require(state_image_slot_target(d, ninfer::ControllerMode::Stable) == 2,
+                "stable keeps its current state slots against burst demand");
+        d.memory_pressure = true; d.busy_lanes = 4; d.waiting_lanes = 0;
+        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 2,
+                "memory pressure alone does not grow state images");
+        d.busy_lanes = 0; d.waiting_lanes = 0; d.admission_shortfall = 1;
+        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 3,
+                "an explicit admission shortfall asks for growth after the memory trade");
+        d.waiting_lanes = 3; d.admission_shortfall = 0;
+        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 3,
+                "queued waiters under pressure still request growth via the memory trade");
+        d.max_slots = 1; d.active_slots = 4; d.busy_lanes = 4; d.admission_shortfall = 4;
+        require(state_image_slot_target(d, ninfer::ControllerMode::Performance) == 1,
+                "state target is always clamped to the configured max");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
