@@ -27,6 +27,7 @@ using ninfer::core::lmcache::decode_sidecar;
 using ninfer::core::lmcache::decode_state_object;
 using ninfer::core::lmcache::decode_state_shard_v2;
 using ninfer::core::lmcache::decode_state_v2_shards;
+using ninfer::core::lmcache::default_lmcache_connections;
 using ninfer::core::lmcache::destination_lane_slot;
 using ninfer::core::lmcache::encode_sidecar;
 using ninfer::core::lmcache::encode_state_object;
@@ -317,6 +318,7 @@ int main() {
         // count. The gate covers both C=2 and C=4; no hint (and an out-of-range hint) safely uses 0.
         for (const std::uint32_t c : {2U, 4U}) {
             expect(lane_fetch_concurrency(c) == c &&
+                       default_lmcache_connections(c) == c * c &&
                        destination_lane_slot(std::nullopt, c) == 0 &&
                        destination_lane_slot(0, c) == 0 &&
                        destination_lane_slot(c - 1, c) == c - 1 &&

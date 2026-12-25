@@ -215,6 +215,14 @@ public:
                     v2_header_parts_ = static_cast<std::uint32_t>(parsed);
                 }
             }
+            // Never let one request's range fan-out take more than its fair share of the pool:
+            // at most connections/C concurrent ranges per active request. With the default
+            // connections = C*C this keeps parts = C; with a smaller explicit pool it reduces
+            // parts (C=2, connections=2 -> 1 part) instead of starving another prefetch.
+            const int per_request_budget =
+                std::max(1, connections / static_cast<int>(max_concurrency_));
+            v2_header_parts_ = std::min<std::uint32_t>(
+                v2_header_parts_, static_cast<std::uint32_t>(per_request_budget));
         }
         if (state_v2_) {
             const ninfer::core::lmcache::StateShardV2GroupLayout shard_layout{
@@ -1600,6 +1608,9 @@ bool GenerationService::attach_checkpoint_cache() {
     const ninfer::CacheGeometry geometry = cache_geometry();
     const int base_connections =
         static_cast<int>(
+            ninfer::core::lmcache::default_lmcache_connections(geometry.max_concurrency));
+    const int minimum_connections =
+        static_cast<int>(
             ninfer::core::lmcache::lane_fetch_concurrency(geometry.max_concurrency));
     int connections = base_connections;
     if (const char* value = std::getenv("NINFER_LMCACHE_CONNECTIONS")) {
@@ -1626,13 +1637,13 @@ bool GenerationService::attach_checkpoint_cache() {
         // pool size that is known to work instead of leaving it disabled; the split is capped by
         // whatever actually opened.
         const std::string first_error = checkpoint_cache_->backend->error();
-        if (connections > base_connections &&
+        if (connections > minimum_connections &&
             checkpoint_cache_->backend->configure(geometry, load_summary().model_name,
-                                                  base_connections)) {
+                                                  minimum_connections)) {
             std::fprintf(stderr,
                          "[lmcache] attach failed with %d connections (%s); fell back to %d\n",
-                         connections, first_error.c_str(), base_connections);
-            connections = base_connections;
+                         connections, first_error.c_str(), minimum_connections);
+            connections = minimum_connections;
             if (const char* split = std::getenv("NINFER_RESTORE_SPLIT")) {
                 if (std::atoi(split) > connections) {
                     std::fprintf(stderr,

@@ -351,6 +351,18 @@ public:
         if (static_cast<std::int64_t>(width) > state_bytes) {
             width = static_cast<std::uint32_t>(state_bytes);
         }
+        // Reserve one connection for THIS request before launching the extra range tasks. Without
+        // this, a request that starts two range tasks first can occupy the whole pool and starve
+        // another request's prefetch until it finishes (observed as C=2 running=1/waiting=1).
+        // Every active request now holds one lease and advances one range; spare connections are
+        // still used opportunistically by the other ranges, so C=4 single-request warmth keeps
+        // its fan-out. No fixed lane count is assumed.
+        auto first_lease = pool_.acquire();
+        if (!first_lease) {
+            error_ = "no connection available";
+            return false;
+        }
+        auto first_lease_ptr = std::make_shared<Pool::Lease>(std::move(first_lease));
         std::vector<std::vector<std::byte>> slices(width);
         std::vector<std::future<bool>> tasks;
         tasks.reserve(width);
@@ -360,10 +372,20 @@ public:
             const std::int64_t begin = state_bytes * i / width;
             const std::int64_t end   = state_bytes * (i + 1) / width;
             tasks.push_back(std::async(
-                std::launch::async, [this, piece, begin, end, &slices, i]() {
+                std::launch::async, [this, piece, begin, end, &slices, i,
+                                     first_lease_ptr]() {
+                    const auto release_first = [&] {
+                        if (i == 0) { *first_lease_ptr = Pool::Lease{}; }
+                    };
                     try {
                         RestorePayload got;
-                        if (!fetch_with_retry(piece, &got, 0, 1, begin, end)) { return false; }
+                        if (!fetch_with_retry(piece, &got, 0, 1, begin, end, nullptr, nullptr,
+                                              nullptr,
+                                              i == 0 ? first_lease_ptr.get() : nullptr)) {
+                            release_first();
+                            return false;
+                        }
+                        release_first();
                         if (static_cast<std::int64_t>(got.state.size()) != end - begin) {
                             return false;
                         }
@@ -372,6 +394,7 @@ public:
                                              got.state.size());
                         return true;
                     } catch (...) {
+                        release_first();
                         return false;
                     }
                 }));
@@ -645,7 +668,8 @@ private:
     bool fetch_with_retry(const BridgeKey& key, RestorePayload* got, std::int64_t chunk_begin,
                           std::int64_t chunk_end, std::int64_t state_begin,
                           std::int64_t state_end, bool* lookup_missed = nullptr,
-                          double* match_seconds = nullptr, double* transfer_seconds = nullptr) {
+                          double* match_seconds = nullptr, double* transfer_seconds = nullptr,
+                          Pool::Lease* initial_lease = nullptr) {
         if (lookup_missed != nullptr) { *lookup_missed = false; }
         for (int attempt = 0; attempt < kLmcacheFetchRetryAttempts; ++attempt) {
             BridgeKey attempt_key = key;
@@ -653,7 +677,9 @@ private:
                 attempt_key.request_id += "-r" + std::to_string(attempt);
             }
             const CacheKey cache_key = make_key(attempt_key);
-            auto lease               = pool_.acquire();
+            auto lease = attempt == 0 && initial_lease != nullptr
+                             ? std::move(*initial_lease)
+                             : pool_.acquire();
             if (!lease) {
                 error_ = "no connection available";
                 return false;

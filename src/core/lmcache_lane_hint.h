@@ -25,4 +25,16 @@ lane_fetch_concurrency(std::uint32_t max_concurrency) noexcept {
     return std::max<std::uint32_t>(1, max_concurrency);
 }
 
+// Default LMCache pool for the v2 path: each of the C concurrent requests may fan its header
+// fetch into C ranges, so the pool must hold C*C leases or a request's second range can starve
+// another request's first prefetch (the C=2 running=1/waiting=1 case). The configure step caps
+// the per-request range count to connections/C, so an explicit smaller pool still cannot
+// oversubscribe.
+[[nodiscard]] inline std::uint32_t
+default_lmcache_connections(std::uint32_t max_concurrency) noexcept {
+    const auto c = static_cast<std::uint64_t>(lane_fetch_concurrency(max_concurrency));
+    const auto total = c * c;
+    return total > 0xffffffffULL ? 0xffffffffU : static_cast<std::uint32_t>(total);
+}
+
 } // namespace ninfer::core::lmcache
