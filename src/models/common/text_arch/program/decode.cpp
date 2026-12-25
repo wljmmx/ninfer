@@ -2134,45 +2134,6 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         DecodeGraphExecutable* finish        = nullptr;
         execution::DFlashEnvelopes envelopes = dflash_envelopes(maximum_frontier, draft_window);
         ops::CausalAttentionExecutionEnvelope target_envelope{1, maximum_target_tokens};
-        if (use_cuda_graph && !decode_graphs_released) {
-            const auto batch          = static_cast<std::uint32_t>(lanes.size());
-            // task-57 P2: the captured Finish body places its verify routes with the device-only
-            // admission/seat kernels. A batch with no captured profile (capacity fallback at
-            // capture) or a failed host pre-stage runs the eager Finish body with the exact
-            // envelopes above.
-            if (speculative_finish_graphs.covers(batch, maximum_frontier) &&
-                execution::spec_verify_device_prepare(parameters, device.stream)) {
-                const auto forward_profiles =
-                    dflash_graph_profiles(speculative_backend, capacity, draft_window);
-                const GraphExecutionProfile* chosen = nullptr;
-                for (const auto& candidate : forward_profiles) {
-                    if (candidate.min <= maximum_frontier && maximum_frontier <= candidate.max) {
-                        chosen = &candidate;
-                        break;
-                    }
-                }
-                if (chosen == nullptr) {
-                    throw std::logic_error("DFlash graph profile coverage is incomplete");
-                }
-                finish = &speculative_finish_graphs.install(
-                    speculative_finish_graphs.select(batch, maximum_frontier));
-                envelopes       = dflash_envelopes(chosen->max, draft_window);
-                target_envelope = {
-                    1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                           capacity, static_cast<std::uint64_t>(chosen->max) +
-                                         draft_window + 1ULL))};
-            } else {
-                static bool told = false;
-                if (!told) {
-                    told = true;
-                    std::fprintf(stderr,
-                                 "[spec-graph] DFlash2 batch=%u has no captured verify profile / "
-                                 "device placement; this round runs eagerly\n",
-                                 batch);
-                    std::fflush(stderr);
-                }
-            }
-        }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = active_sequence(lanes[row]);
@@ -2235,6 +2196,23 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         }
 
         trace("ingress");
+        // NINFER_SPEC_ROUND_TIMING: host-side clock stamps for the DFlash2 round boundary. This is
+        // deliberately outside the captured body; it distinguishes Forward queue, Finish prepare,
+        // draft handoff, QSA pre-pin, PLE staging, graph launch and the final device wait.
+        const bool round_timing = std::getenv("NINFER_SPEC_ROUND_TIMING") != nullptr;
+        const auto round_timing_start = Clock::now();
+        static std::uint64_t round_timing_next = 0;
+        const std::uint64_t round_timing_id = round_timing_next++;
+        const auto round_stamp = [&](const char* what) {
+            if (!round_timing) { return; }
+            const double ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - round_timing_start).count();
+            std::fprintf(stderr, "[spec-round] id=%llu graph=%d what=%s ms=%.3f\n",
+                         static_cast<unsigned long long>(round_timing_id),
+                         finish != nullptr ? 1 : 0, what, ms);
+            std::fflush(stderr);
+        };
+        round_stamp("ingress");
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
@@ -2254,6 +2232,50 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                        target_envelope, forward,
                                        execution::SpeculativePhase::Forward);
         trace("forward");
+        round_stamp("forward_queued");
+        // The Finish graph's host pre-stage (partition rebase, admission seed and its final stream
+        // sync) depends only on state the target layers own. DFlash2 Forward is the draft-only
+        // pack pass and does not touch those target streams, so queue it first and let the host
+        // prepare while the draft pass runs on the GPU. The prepare's stream sync also publishes
+        // the draft D2H copy, so the handoff wait below is already satisfied. Forward keeps the
+        // exact frontier envelope; only Finish widens to the captured profile.
+        execution::DFlashEnvelopes finish_envelopes = envelopes;
+        if (use_cuda_graph && !decode_graphs_released) {
+            const auto graph_batch = static_cast<std::uint32_t>(lanes.size());
+            if (speculative_finish_graphs.covers(graph_batch, maximum_frontier) &&
+                execution::spec_verify_device_prepare(parameters, device.stream)) {
+                const auto forward_profiles =
+                    dflash_graph_profiles(speculative_backend, capacity, draft_window);
+                const GraphExecutionProfile* chosen = nullptr;
+                for (const auto& candidate : forward_profiles) {
+                    if (candidate.min <= maximum_frontier && maximum_frontier <= candidate.max) {
+                        chosen = &candidate;
+                        break;
+                    }
+                }
+                if (chosen == nullptr) {
+                    throw std::logic_error("DFlash graph profile coverage is incomplete");
+                }
+                finish = &speculative_finish_graphs.install(
+                    speculative_finish_graphs.select(graph_batch, maximum_frontier));
+                finish_envelopes = dflash_envelopes(chosen->max, draft_window);
+                target_envelope = {
+                    1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                           capacity, static_cast<std::uint64_t>(chosen->max) +
+                                         draft_window + 1ULL))};
+            } else {
+                static bool told = false;
+                if (!told) {
+                    told = true;
+                    std::fprintf(stderr,
+                                 "[spec-graph] DFlash2 batch=%u has no captured verify profile / "
+                                 "device placement; this round runs eagerly\n",
+                                 graph_batch);
+                    std::fflush(stderr);
+                }
+            }
+        }
+        round_stamp("finish_prepare_done");
         if (constrained) {
             // The Forward pass signals draft readiness; the constrained verifier needs the drafts
             // on the Host to refresh its grammar masks before the Finish launch.
@@ -2273,6 +2295,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             // (recorded as an external event at the end of the proposal) before reading host_drafts.
             dflash_draft_handoff->ready.synchronize();
         }
+        round_stamp("draft_ready");
         if (finish != nullptr && execution::o1_take_prefill_rearm()) {
             for (const auto& layer : parameters.text.layers) {
                 const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
@@ -2307,6 +2330,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                 }
             }
         }
+        round_stamp("qsa_prepin_done");
         const bool spec_ple_finish = finish != nullptr && ple != nullptr && ple->present();
         if (spec_ple_finish) {
             std::vector<std::int32_t> ids(lanes.size() * width);
@@ -2337,13 +2361,15 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             ple->stage().begin(window, device.execution_view(), /*defer_ready=*/false);
             ple->window_opened(static_cast<std::int32_t>(width), /*deferred=*/true);
         }
+        round_stamp("ple_staged");
         trace("forward");
         {
             ::SpecVerifyGraphScope verify_scope(finish != nullptr);
-            execution::dflash_decode_batch(schedule_state, batch, draft_window, envelopes,
+            execution::dflash_decode_batch(schedule_state, batch, draft_window, finish_envelopes,
                                            target_envelope, finish,
                                            execution::SpeculativePhase::Finish);
         }
+        round_stamp("finish_queued");
         if (spec_ple_finish) { ple->stage().set_capture_embedding(false); }
         trace("finish");
         submit_range.reset();
@@ -2353,6 +2379,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
+        round_stamp("device_done");
         trace("sync");
         timing.end_wait();
         if (ple != nullptr && ple->present() && ple->window_deferred()) {

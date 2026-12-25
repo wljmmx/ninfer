@@ -620,6 +620,8 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
                                   ops::CausalAttentionExecutionEnvelope{visible, visible},
                                   next_tokens, std::span<Tensor* const>(tails.data(), batch));
     device.synchronize();
+    const double merged_seconds =
+        std::chrono::duration<double>(Clock::now() - batch_started).count();
     if (std::getenv("NINFER_PREFILL_BATCH_TIMING") != nullptr) {
         const double wall_ms =
             std::chrono::duration<double, std::milli>(Clock::now() - batch_started).count();
@@ -650,6 +652,11 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         SequenceState& sequence          = active_sequence(row.lane);
         RequestControl& request          = requests[row.lane];
         RequestControl::Prefill& staged  = *request.prefill;
+        // This merged pass owns the work for every selected row, so its wall time belongs in each
+        // row's prefill total. Only the single-lane path accumulated this field before, leaving
+        // rows finished by a merged pass with just an earlier fragment (or zero) and hiding
+        // seconds of prefill from request timing and benchmarks.
+        staged.elapsed_seconds += merged_seconds;
         const std::uint32_t prompt_tokens = staged.prompt_tokens;
         const std::uint32_t reused_base   = staged.base;
         const PrefixReusePath reused_path = staged.reuse;

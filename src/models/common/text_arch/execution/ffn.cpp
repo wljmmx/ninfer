@@ -1773,10 +1773,12 @@ public:
         std::uint32_t count = 0;
         std::uint32_t max_ids = static_cast<std::uint32_t>(kAdmitMaxIds);
         std::uint32_t last_values = 0;
-        // Persistent pinned staging for admit_seed's H2D copies. A deferred seed (or one batched
+        // Persistent pinned staging for admit_seed's H2D copy. A deferred seed (or one batched
         // by spec_verify_device_prepare) must keep these bytes alive until the caller's single
         // stream synchronization; a local vector would be freed while the copy is in flight.
-        std::array<std::unique_ptr<PinnedHostBuffer>, 3> staging;
+        // The three runs share one contiguous buffer, mirroring the device allocation, so the
+        // whole layer is published by one copy instead of three.
+        std::unique_ptr<PinnedHostBuffer> staging;
         bool valid = false;
         bool seat_valid = false;
     };
@@ -1841,11 +1843,19 @@ public:
         }
         bool valid = true;
         bool seat_valid = true;
+        if (!entry->staging || entry->staging->size() < total) {
+            entry->staging = std::make_unique<PinnedHostBuffer>(total);
+        }
+        auto* const staging_base = static_cast<std::uint8_t*>(entry->staging->data());
+        std::memset(staging_base, 0, total);
+        // The admission shadow exists only for NINFER_POOL_ADMIT_CHECK. Building its vectors on
+        // every round was pure host work on the production path (120 vector assignments plus the
+        // slot/free-list copies) and no runtime code reads it without that diagnostic enabled.
+        static const bool build_shadow = std::getenv("NINFER_POOL_ADMIT_CHECK") != nullptr;
+        std::vector<std::int32_t> host_slots;
+        std::vector<std::uint32_t> host_free;
         for (int r = 0; r < 3; ++r) {
-            if (!entry->staging[r] || entry->staging[r]->size() < run_bytes) {
-                entry->staging[r] = std::make_unique<PinnedHostBuffer>(run_bytes);
-            }
-            auto* const staging = static_cast<std::uint8_t*>(entry->staging[r]->data());
+            auto* const staging = staging_base + static_cast<std::size_t>(r) * run_bytes;
             const auto host_set = stream.split_set_host(kRoles[r]);
             const std::uint32_t capacity = stream.split_resident_capacity(kRoles[r]);
             static const bool seat_debug = std::getenv("NINFER_SEAT_DEBUG") != nullptr;
@@ -1858,24 +1868,24 @@ public:
             }
             entry->runs[r].capacity = capacity;
             if (host_set.empty() || capacity == 0) { valid = false; }
-            std::memset(staging, 0, run_bytes);
             const std::size_t size = std::min<std::size_t>(host_set.size(), std::size_t(count));
             std::memcpy(staging, host_set.data(), size * sizeof(std::uint32_t));
             const auto size32 = static_cast<std::uint32_t>(size);
             std::memcpy(staging + size_off, &size32, sizeof(size32));
             auto& shadow = admit_shadow_[layer];
-            shadow.set[r].assign(host_set.begin(), host_set.begin() + static_cast<std::ptrdiff_t>(size));
-            shadow.chosen[r].assign(static_cast<std::size_t>(count), std::uint8_t{0});
+            if (build_shadow) {
+                shadow.set[r].assign(host_set.begin(),
+                                     host_set.begin() + static_cast<std::ptrdiff_t>(size));
+                shadow.chosen[r].assign(static_cast<std::size_t>(count), std::uint8_t{0});
+            }
             for (std::size_t i = 0; i < size; ++i) {
                 if (host_set[i] < static_cast<std::uint32_t>(count)) {
                     staging[chosen_off + host_set[i]] = 1;
-                    shadow.chosen[r][host_set[i]] = 1;
+                    if (build_shadow) { shadow.chosen[r][host_set[i]] = 1; }
                 }
             }
-            shadow.capacity[r] = {capacity};
+            if (build_shadow) { shadow.capacity[r] = {capacity}; }
             // Seat state (NINFER_POOL_SEAT): expert->slot + the per-bank LIFO free list.
-            std::vector<std::int32_t> host_slots;
-            std::vector<std::uint32_t> host_free;
             if (!stream.split_seat_snapshot(kRoles[r], host_slots, host_free) ||
                 host_free.size() > kFreeCap) {
                 seat_valid = false;
@@ -1894,17 +1904,19 @@ public:
                     std::memcpy(staging + free_slots_off, host_free.data(),
                                 host_free.size() * 4);
                 }
-                shadow.slots[r] = host_slots;
-                shadow.free_slots[r] = host_free;
+                if (build_shadow) {
+                    shadow.slots[r] = host_slots;
+                    shadow.free_slots[r] = host_free;
+                }
                 const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
                 if (layer_slot < kAdmitLayerSlots) {
                     seat_upload_streams_[layer_slot] = &stream;
                     seat_upload_previous_[layer_slot * 3 + static_cast<std::size_t>(r)] = host_slots;
                 }
             }
-            core::copy_bytes(entry->runs[r].set, staging, run_bytes,
-                             core::TransferDirection::HostToDevice, copy_stream);
         }
+        core::copy_bytes(entry->buffer->p, staging_base, total,
+                         core::TransferDirection::HostToDevice, copy_stream);
         entry->valid = valid;
         entry->seat_valid = seat_valid && valid;
         if (synchronize) { (void)cudaStreamSynchronize(copy_stream); }
@@ -2472,7 +2484,15 @@ private:
         if (!graph_enabled_ && !seat_upload_active_) { return; }
         if (graph_service_.joinable() || seat_upload_thread_.joinable()) { return; }
         graph_workers_stop_.store(false, std::memory_order_release);
-        if (graph_enabled_) {
+        // The work-ring poller serves only the O1 route-fetch capture (begin_graph is called from
+        // the o1_skip_armed branch). DFlash2 Finish and MTP VerifyAccept use the width-independent
+        // spec_verify_place path instead; starting this extra tight-poll thread there burned a CPU
+        // core throughout prefill and decoding without ever serving a request.
+        static const bool o1_ring_requested = [] {
+            return std::getenv("NINFER_O1_GRAPH") != nullptr &&
+                   std::getenv("NINFER_O1_SKIP") != nullptr;
+        }();
+        if (graph_enabled_ && o1_ring_requested) {
             graph_service_ = std::thread([this] { graph_service_loop(); });
         }
         if (seat_upload_active_) {

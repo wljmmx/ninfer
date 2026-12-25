@@ -228,3 +228,22 @@ hash/acceptance, no WDDM pressure or capture overrun, deterministic C1/C4 repeat
   DFlash2 pack, new vision mmproj), DFlash2 k4 from task120 single-rep C1 text curves, live
   long vision samples single-run. DSV41 non-claims carry forward. Final5/final6 absent at task119
   start; old models untouched. Never use the wrong-SHA Xunlei shard1 file.
+
+## 8. Post-handoff correction — task130 (2026-12-25)
+
+Read `task130-prefill-accounting-and-graph-tuning.md` before using the old C4 prefill figures.
+The task126 C4 benches under-reported prefill time because the merged prefill path never added
+its wall time to `RequestControl::Prefill::elapsed_seconds`; `ninfer_bench` then divided the
+prompt by a zero/short single-lane fragment and averaged only the non-zero samples. The 7–8k
+“prefill” values were therefore not real: after accounting, C4 4K measures ~589 tok/s per lane
+(~2.3–2.4k aggregate), matching the live ~2k experience; warm C1 4K is ~2.0k.
+
+Task130 also batched the graph admission seed to one H2D copy per layer (seed host work
+~1.29 → 0.36 ms/round), moved DFlash2 Finish preparation to overlap the eager draft pass, and
+avoided starting the O1-only poller for spec graph paths. These do **not** yet make the Finish
+or MTP graph beat eager: warmed C1/C4 DFlash2 still lose on total (C1 k4 graph decode 116.3
+vs eager 122.7 tok/s; MTP C1 k3 graph 94.4 vs eager 105.2); only C1 k1 decode wins (+3.1%) but
+prefill/total still lose. Natural-server C1 k4 graph/eager hashes and acceptance are exact
+(`96475b5d9c09b7ef`, 142/451), gates exact. **Keep the six Finish envs off and pack-block graph
+on; do not enable Finish/MTP graphs as a default on the evidence at this HEAD.** The full
+measurements and remaining device-side/prefill-memory work are in the task130 report.
