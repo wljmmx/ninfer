@@ -139,6 +139,12 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
         static_cast<__nv_bfloat16*>(states.conv_layer0.data),
         states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(float)),
         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+        states.recurrent_slot_stride_bytes != 0
+            ? states.recurrent_slot_stride_bytes / static_cast<std::int64_t>(sizeof(float))
+            : static_cast<std::int64_t>(Geometry::kValueHeads) * kStateDim * kStateDim,
+        states.conv_slot_stride_bytes != 0
+            ? states.conv_slot_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 3LL * Geometry::kConvChannels,
         records.spec.record_capacity,
         records.spec.width,
         rows,

@@ -8,11 +8,11 @@ namespace ninfer::ops {
 
 __launch_bounds__(128) __global__ void
 scatter_bf16x8_kernel(const uint4* src, const std::int32_t* indices, uint4* dst,
-                      std::int32_t vectors_per_column) {
+                      std::int32_t vectors_per_column, std::int64_t destination_stride) {
     const std::int32_t src_col  = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t dst_col  = indices[src_col];
     const std::int64_t src_base = static_cast<std::int64_t>(src_col) * vectors_per_column;
-    const std::int64_t dst_base = static_cast<std::int64_t>(dst_col) * vectors_per_column;
+    const std::int64_t dst_base = static_cast<std::int64_t>(dst_col) * destination_stride;
     for (std::int32_t vector = static_cast<std::int32_t>(threadIdx.x); vector < vectors_per_column;
          vector += static_cast<std::int32_t>(blockDim.x)) {
         dst[dst_base + vector] = src[src_base + vector];
@@ -21,12 +21,12 @@ scatter_bf16x8_kernel(const uint4* src, const std::int32_t* indices, uint4* dst,
 
 __launch_bounds__(256) __global__ void
 scatter_bf16x2_kernel(const __nv_bfloat162* src, const std::int32_t* indices,
-                      __nv_bfloat162* dst, std::int32_t pairs) {
+                      __nv_bfloat162* dst, std::int32_t pairs, std::int64_t destination_stride) {
     const std::int32_t src_col = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t dst_col = indices[src_col];
 
     const std::int64_t src_base = static_cast<std::int64_t>(src_col) * pairs;
-    const std::int64_t dst_base = static_cast<std::int64_t>(dst_col) * pairs;
+    const std::int64_t dst_base = static_cast<std::int64_t>(dst_col) * destination_stride;
     for (std::int32_t pair = static_cast<std::int32_t>(threadIdx.x); pair < pairs;
          pair += static_cast<std::int32_t>(blockDim.x)) {
         dst[dst_base + pair] = src[src_base + pair];
@@ -35,12 +35,12 @@ scatter_bf16x2_kernel(const __nv_bfloat162* src, const std::int32_t* indices,
 
 __launch_bounds__(256) __global__ void
 scatter_scalar_kernel(const __nv_bfloat16* src, const std::int32_t* indices,
-                      __nv_bfloat16* dst, std::int32_t d) {
+                      __nv_bfloat16* dst, std::int32_t d, std::int64_t destination_stride) {
     const std::int32_t src_col = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t dst_col = indices[src_col];
 
     const std::int64_t src_base = static_cast<std::int64_t>(src_col) * d;
-    const std::int64_t dst_base = static_cast<std::int64_t>(dst_col) * d;
+    const std::int64_t dst_base = static_cast<std::int64_t>(dst_col) * destination_stride;
     for (std::int32_t row = static_cast<std::int32_t>(threadIdx.x); row < d;
          row += static_cast<std::int32_t>(blockDim.x)) {
         dst[dst_base + row] = src[src_base + row];

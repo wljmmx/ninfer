@@ -74,6 +74,25 @@ MemoryRange layer_range(const Tensor& layer0, std::int64_t stride_bytes, std::in
     return make_range(reinterpret_cast<const void*>(base + offset), layer0.bytes(), label);
 }
 
+MemoryRange layer_slot_range(const Tensor& layer0, std::int64_t layer_stride_bytes,
+                             std::int64_t slot_stride_bytes, std::int32_t layer,
+                             std::int32_t slot, std::size_t slot_bytes, const char* label) {
+    const auto base = reinterpret_cast<std::uintptr_t>(layer0.data);
+    if (layer < 0 || slot < 0 || layer_stride_bytes <= 0 || slot_stride_bytes <= 0) {
+        throw std::invalid_argument(std::string(label) + " invalid slot-major offset");
+    }
+    const auto layer_offset = static_cast<std::uint64_t>(layer_stride_bytes) *
+                              static_cast<std::uint64_t>(layer);
+    const auto slot_offset = static_cast<std::uint64_t>(slot_stride_bytes) *
+                             static_cast<std::uint64_t>(slot);
+    if (layer_offset > std::numeric_limits<std::uintptr_t>::max() - base ||
+        slot_offset > std::numeric_limits<std::uintptr_t>::max() - base - layer_offset) {
+        throw std::overflow_error(std::string(label) + " slot-major address overflows");
+    }
+    return make_range(reinterpret_cast<const void*>(base + layer_offset + slot_offset), slot_bytes,
+                      label);
+}
+
 bool overlaps(MemoryRange lhs, MemoryRange rhs) {
     return lhs.begin < rhs.end && rhs.begin < lhs.end;
 }
@@ -209,6 +228,42 @@ void validate_fold_states(const GdnReplayRecords& records,
     require_tensor(states.recurrent_layer0, DType::FP32,
                    {kStateDim, kStateDim, record.value_heads, state.slot_count}, 256, kOp,
                    "recurrent state layer 0");
+    const bool slot_major = states.conv_slot_stride_bytes != 0 ||
+                            states.recurrent_slot_stride_bytes != 0;
+    if (slot_major) {
+        const std::size_t conv_slot = static_cast<std::size_t>(record.conv_channels) * 3U *
+                                      sizeof(std::uint16_t);
+        const std::size_t recurrent_slot =
+            static_cast<std::size_t>(kStateDim) * kStateDim *
+            static_cast<std::size_t>(record.value_heads) * sizeof(float);
+        if (states.conv_slot_stride_bytes <= 0 || states.recurrent_slot_stride_bytes <= 0 ||
+            states.conv_slot_stride_bytes % static_cast<std::int64_t>(sizeof(std::uint16_t)) != 0 ||
+            states.recurrent_slot_stride_bytes % static_cast<std::int64_t>(sizeof(float)) != 0 ||
+            states.conv_layer_stride_bytes <
+                static_cast<std::int64_t>(conv_slot) ||
+            states.recurrent_layer_stride_bytes <
+                static_cast<std::int64_t>(recurrent_slot) ||
+            static_cast<std::uint64_t>(states.conv_slot_stride_bytes) < conv_slot ||
+            static_cast<std::uint64_t>(states.recurrent_slot_stride_bytes) < recurrent_slot) {
+            throw std::invalid_argument(std::string(kOp) + ": invalid slot-major state stride");
+        }
+        for (std::int32_t layer = 0; layer < record.layers; ++layer) {
+            for (std::int32_t slot = 0; slot < state.slot_count; ++slot) {
+                const MemoryRange conv = layer_slot_range(
+                    states.conv_layer0, states.conv_layer_stride_bytes,
+                    states.conv_slot_stride_bytes, layer, slot, conv_slot,
+                    "gdn_replay_fold conv state");
+                const MemoryRange recurrent = layer_slot_range(
+                    states.recurrent_layer0, states.recurrent_layer_stride_bytes,
+                    states.recurrent_slot_stride_bytes, layer, slot, recurrent_slot,
+                    "gdn_replay_fold recurrent state");
+                if (overlaps(conv, recurrent)) {
+                    throw std::invalid_argument("gdn_replay_fold: state slot regions overlap");
+                }
+            }
+        }
+        return;
+    }
     if (states.conv_layer_stride_bytes <= 0 || states.recurrent_layer_stride_bytes <= 0 ||
         states.conv_layer_stride_bytes % static_cast<std::int64_t>(sizeof(std::uint16_t)) != 0 ||
         states.recurrent_layer_stride_bytes % static_cast<std::int64_t>(sizeof(float)) != 0 ||
@@ -250,8 +305,31 @@ void require_records_disjoint_from_states(const GdnReplayRecords& records,
         tensor_range(records.key, "gdn_replay_fold key records"),
         tensor_range(records.value, "gdn_replay_fold value records"),
         tensor_range(records.gate, "gdn_replay_fold gate records")};
+    const bool slot_major = states.conv_slot_stride_bytes != 0 ||
+                            states.recurrent_slot_stride_bytes != 0;
+    const std::size_t conv_slot = static_cast<std::size_t>(records.spec.conv_channels) * 3U *
+                                  sizeof(std::uint16_t);
+    const std::size_t recurrent_slot =
+        static_cast<std::size_t>(kStateDim) * kStateDim *
+        static_cast<std::size_t>(records.spec.value_heads) * sizeof(float);
     for (const MemoryRange record : record_ranges) {
         for (std::int32_t layer = 0; layer < records.spec.layers; ++layer) {
+            if (slot_major) {
+                for (std::int32_t slot = 0; slot < states.spec.slot_count; ++slot) {
+                    const MemoryRange conv = layer_slot_range(
+                        states.conv_layer0, states.conv_layer_stride_bytes,
+                        states.conv_slot_stride_bytes, layer, slot, conv_slot,
+                        "gdn_replay_fold conv state");
+                    const MemoryRange recurrent = layer_slot_range(
+                        states.recurrent_layer0, states.recurrent_layer_stride_bytes,
+                        states.recurrent_slot_stride_bytes, layer, slot, recurrent_slot,
+                        "gdn_replay_fold recurrent state");
+                    if (overlaps(record, conv) || overlaps(record, recurrent)) {
+                        throw std::invalid_argument("gdn_replay_fold: records overlap state storage");
+                    }
+                }
+                continue;
+            }
             const MemoryRange conv = layer_range(states.conv_layer0, states.conv_layer_stride_bytes,
                                                  layer, "gdn_replay_fold conv state");
             const MemoryRange recurrent =

@@ -33,6 +33,10 @@ struct LinearAttentionStateAllLayersView {
     Tensor recurrent_layer0;
     std::int64_t conv_layer_stride_bytes      = 0;
     std::int64_t recurrent_layer_stride_bytes = 0;
+    // Explicit slot strides for a slot-major StateImage descriptor view. 0 keeps the legacy
+    // contiguous slot stride derived from the layer0 tensor geometry.
+    std::int64_t conv_slot_stride_bytes      = 0;
+    std::int64_t recurrent_slot_stride_bytes = 0;
     LinearAttentionStatePoolSpec spec;
 };
 

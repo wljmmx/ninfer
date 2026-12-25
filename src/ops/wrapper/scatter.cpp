@@ -8,7 +8,8 @@
 
 namespace ninfer::ops {
 
-void scatter(const Tensor& src, const Tensor& indices, Tensor& dst, cudaStream_t stream) {
+void scatter(const Tensor& src, const Tensor& indices, Tensor& dst, cudaStream_t stream,
+             std::int64_t destination_slot_stride_bytes) {
     if (src.dtype != DType::BF16 || dst.dtype != DType::BF16 || indices.dtype != DType::I32) {
         throw std::invalid_argument("scatter: src/dst must be BF16 and indices must be I32");
     }
@@ -27,7 +28,7 @@ void scatter(const Tensor& src, const Tensor& indices, Tensor& dst, cudaStream_t
     if (src.data == nullptr || indices.data == nullptr || dst.data == nullptr) {
         throw std::invalid_argument("scatter: tensor data must be non-null");
     }
-    detail::scatter_launch(src, indices, dst, stream);
+    detail::scatter_launch(src, indices, dst, stream, destination_slot_stride_bytes);
 }
 
 void scatter_bf16_batch(const Tensor& source, const Tensor& lanes, const Tensor& valid_columns,
