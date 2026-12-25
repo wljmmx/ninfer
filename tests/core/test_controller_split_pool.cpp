@@ -66,9 +66,10 @@ int main() {
     require(c.signals.host_alias_pct == 20.0 && c.signals.host_alias_routes == 4 &&
                 c.signals.host_alias_values == 20,
             "host-alias signal did not record routes/values");
-    c.observe_host_alias(2, 20);
-    require(c.signals.host_alias_pct == 10.0 && c.host_alias_excess_pct() < 0.0,
-            "host-alias excess did not fall below its EWMA");
+        c.observe_host_alias(2, 20);
+        require(c.signals.host_alias_pct == 10.0 && c.signals.host_alias_peak_pct == 20.0 &&
+                    c.host_alias_excess_pct() > 0.0,
+                "cold-chunk alias peak did not stay visible above the settled ratio");
     c.observe_host_alias(5, 20);
     require(c.host_alias_excess_pct() > 0.0,
             "host-alias excess did not become positive after a spike");
@@ -106,6 +107,69 @@ int main() {
                 "split_path_window grew while WDDM pressure was active");
         require(p.pool_dial.blocked_pressure > 0,
                 "the pressure gate was not the blocker on the split path");
+    }
+
+    // task-23: alias excess -> QSA slot-down request -> ack measures freed bytes -> pool step.
+    {
+        double trade_pool = 8192.0;
+        param_bus().attach_applier("expert_pool_mb", trade_pool, 1024.0, 10240.0,
+                                   [&trade_pool](double value) {
+                                       trade_pool = value;
+                                       return true;
+                                   });
+        std::int32_t cap_slots = 100;
+        std::uint64_t cap_slot_bytes = 100ULL * 1024ULL;
+        std::int32_t requested_slots = 0;
+        PolicyController t;
+        t.mode = ninfer::ControllerMode::Auto;
+        t.clock_now = fake_clock;
+        t.signals.decode_tps = 40.0;
+        t.signals.miss_per_layer = 0.0; // no miss benefit: the alias trade is the only growth reason
+        t.signals.upload_us_per_expert = 500.0;
+        t.observe_device_pressure(false, 1100.0, 1000.0);
+        t.observe_host_alias(4, 20);
+        t.observe_host_alias(5, 20); // jump above its own EWMA
+        t.qsa_capacity_reader = [&] {
+            PolicyController::QsaCapacity cap;
+            cap.enabled = true;
+            cap.slots = cap_slots;
+            cap.slot_bytes = cap_slot_bytes;
+            cap.table_rows = 4;
+            return cap;
+        };
+        t.qsa_resize_executor = [&](std::int32_t slots, std::uint64_t) {
+            requested_slots = slots;
+            cap_slots = slots;
+            cap_slot_bytes = static_cast<std::uint64_t>(slots) * 1024ULL;
+            return true;
+        };
+        auto trade_window = [&] {
+            for (int i = 0; i < 32; ++i) {
+                t.note_layer();
+                t.split_path_window();
+            }
+        };
+        trade_window(); // start epoch
+        fake_now += std::chrono::seconds{61};
+        trade_window(); // requests QSA down; must not grow pool yet
+        require(t.pool_dial.trade_pending && requested_slots == 50,
+                "alias trade did not park the QSA slot reduction");
+        require(!t.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8192.0,
+                "the pool stepped before the QSA resize ack");
+        fake_now += std::chrono::seconds{61};
+        trade_window(); // ack reads the lowered capacity, then the +512 pool step
+        require(t.pool_dial.trade_freed_bytes == 51200ULL && t.pool_dial.trade_steps == 1,
+                "the QSA ack did not measure the actual freed slot bytes");
+        require(t.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8704.0,
+                "the alias trade did not spend the +512 MiB pool step after the ack");
+        t.mode = ninfer::ControllerMode::Stable;
+        require(!t.want_prefill_alias_trade(), "stable must not arm the alias trade");
+        t.mode = ninfer::ControllerMode::Auto;
+        t.observe_device_pressure(true, 1100.0, 1000.0);
+        require(!t.want_prefill_alias_trade(), "pressure must cancel the alias trade");
+        t.observe_device_pressure(false, 900.0, 1000.0);
+        require(!t.want_prefill_alias_trade(),
+                "free below the governor high mark must not arm the alias trade");
     }
 
     if (failures != 0) {

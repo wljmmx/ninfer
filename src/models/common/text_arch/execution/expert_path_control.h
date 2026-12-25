@@ -112,12 +112,17 @@ struct PolicySignals {
     // is asking for the opposite direction.
     bool device_pressure = false;
     double device_free_mib = -1.0; // last cudaMemGetInfo sample, -1 = not measured
+    // The governor's high/release mark (its existing configurable threshold). The task-19
+    // memory trade only arms when free is at/above this measured mark, not a new literal.
+    double device_high_mib = -1.0;
     // task-19 prefill host-alias evidence, fed by the split path once per layer: how many of the
     // last layer's gate-run routes the pinned host tier served, out of that layer's route values.
     // The controller keeps its own slow baseline (the EWMA), so no measured 26.6%/10% literal is
     // baked in; a future memory trade asks for the excess relative to this history.
     double host_alias_pct = -1.0;      // 100 * routes / values, -1 = not measured
     double host_alias_ewma_pct = -1.0; // slow baseline over the split layers
+    double host_alias_peak_pct = -1.0; // max since the last trade; keeps a cold-chunk spike visible
+                                        // after the stream settles to its steady ratio
     std::uint64_t host_alias_routes = 0;
     std::uint64_t host_alias_values = 0;
 };
@@ -221,20 +226,40 @@ public:
                 ? signals.host_alias_pct
                 : signals.host_alias_ewma_pct +
                       (signals.host_alias_pct - signals.host_alias_ewma_pct) / 64.0;
+        if (signals.host_alias_peak_pct < 0.0 ||
+            signals.host_alias_pct > signals.host_alias_peak_pct) {
+            signals.host_alias_peak_pct = signals.host_alias_pct;
+        }
     }
     [[nodiscard]] double host_alias_excess_pct() const {
-        return signals.host_alias_pct < 0.0 || signals.host_alias_ewma_pct < 0.0
+        const double peak = std::max(signals.host_alias_pct, signals.host_alias_peak_pct);
+        return peak < 0.0 || signals.host_alias_ewma_pct < 0.0
                    ? -1.0
-                   : signals.host_alias_pct - signals.host_alias_ewma_pct;
+                   : peak - signals.host_alias_ewma_pct;
+    }
+    // task-23: whether the no-pressure prefill-alias memory trade is armed. Stable never grows;
+    // a measured pressure makes the governor the only pool/QSA owner; free must be at/above the
+    // governor's own high mark (an existing configurable threshold, never a hard-coded EC value);
+    // and the alias excess must be measured relative to its own EWMA.
+    [[nodiscard]] bool want_prefill_alias_trade() const {
+        if (mode == ninfer::ControllerMode::Stable) return false;
+        if (signals.device_pressure) return false;
+        if (signals.device_high_mib <= 0.0 ||
+            signals.device_free_mib < signals.device_high_mib) {
+            return false;
+        }
+        if (signals.host_alias_values == 0) return false;
+        return host_alias_excess_pct() > 0.0;
     }
 
     // The engine worker's WDDM governor publishes its hysteretic pressure state and the sample
     // that produced it. The pool dial may only grow when this is false (auto/performance); the
     // shrink itself stays with the governor, whose idle-contract and graph-release path is the
     // existing safety mechanism. One producer (the worker thread) and one consumer (the dial).
-    void observe_device_pressure(bool active, double free_mib) {
+    void observe_device_pressure(bool active, double free_mib, double high_mib = -1.0) {
         signals.device_pressure = active;
         signals.device_free_mib = free_mib;
+        signals.device_high_mib = high_mib;
     }
 
     // 13.5: what a merged prefill pass would cost against running the same rows one lane at a time.
@@ -582,6 +607,16 @@ public:
         std::uint64_t blocked_period = 0;
         std::uint64_t blocked_pressure = 0; // windows the WDDM signal forbade growth in
         std::uint64_t pressure_shrinks  = 0; // governor shrinks the dial observed and reset for
+        // task-23 prefill-alias trade state: QSA stream slots are parked down first, then the
+        // actual freed slot bytes are measured from the runtime ack before a pool +step.
+        bool trade_pending = false;
+        std::int32_t trade_from_slots = 0;
+        std::int32_t trade_target_slots = 0;
+        std::uint64_t trade_from_bytes = 0;
+        std::uint64_t trade_freed_bytes = 0;
+        std::uint64_t trade_steps = 0;
+        std::uint64_t blocked_alias = 0;
+        std::chrono::steady_clock::time_point trade_requested_at{};
     } pool_dial;
 
     // 13.4 - the KV half of the L1 slow dial. Same lifecycle as the pool dial (one step per
@@ -712,6 +747,7 @@ public:
         if (!bus.has_applier("expert_pool_mb")) { return; } // no engine worker on this thread
         const PoolGrowthRule rule = pool_growth_rule();
         if (!rule.allow_growth) {
+            dial.trade_pending = false; // stable never grows and never spends QSA slots
             return; // stable: the dial never grows; the WDDM safety shrink is the only movement
         }
         if (signals.device_pressure) {
@@ -719,6 +755,7 @@ public:
             // compete with it: in loop runtime the effective mode stays auto/performance here,
             // so this gate is the only thing that stops the dial from parking a grow.
             if (dial.in_flight) { dial.in_flight = false; dial.up_paid = false; }
+            dial.trade_pending = false; // pressure cancels the no-pressure trade; governor owns QSA
             ++dial.blocked_pressure;
             return;
         }
@@ -806,12 +843,89 @@ public:
             dial.refused_streak = 0;
         }
 
+        // task-23: prefill-alias memory trade. The alias excess is only useful when the host
+        // tier is serving many prefill routes; auto/performance may first park a QSA stream-slot
+        // reduction (derived from the observed slot bytes and the existing +step), wait for the
+        // runtime's ack, and only then spend the pool +step. No EC/QSA literal: the target is
+        // computed from qsa_capacity_reader() and the controller's own kStepMb.
+        bool alias_granted = false;
+        if (dial.trade_pending) {
+            if (!qsa_capacity_reader) {
+                dial.trade_pending = false;
+            } else {
+                const auto cap = qsa_capacity_reader();
+                if (!cap.enabled) {
+                    dial.trade_pending = false;
+                } else if (cap.slots <= dial.trade_target_slots) {
+                    dial.trade_freed_bytes =
+                        dial.trade_from_bytes > cap.slot_bytes
+                            ? dial.trade_from_bytes - cap.slot_bytes
+                            : 0;
+                    dial.trade_pending = false;
+                    ++dial.trade_steps;
+                    alias_granted = dial.trade_freed_bytes != 0 && want_prefill_alias_trade();
+                    signals.host_alias_peak_pct = signals.host_alias_pct;
+                    std::fprintf(stderr,
+                                 "[ctl] prefill alias trade ack: QSA slots %d -> %d, freed %llu B "
+                                 "(%.1f MiB); pool step %s (mode=%s)\n",
+                                 dial.trade_from_slots, cap.slots,
+                                 static_cast<unsigned long long>(dial.trade_freed_bytes),
+                                 static_cast<double>(dial.trade_freed_bytes) / 1048576.0,
+                                 alias_granted ? "eligible" : "withheld",
+                                 ninfer::controller_mode_name(mode));
+                    std::fflush(stderr);
+                } else {
+                    // The QSA executor only parks a target. Its idle-window apply can still be
+                    // deferred (busy request lifecycle) and clear the pending slot; re-park the
+                    // same target after a short cooldown so the trade eventually acks.
+                    if (now - dial.trade_requested_at >= std::chrono::seconds{5} &&
+                        qsa_resize_executor) {
+                        dial.trade_requested_at = now;
+                        (void)qsa_resize_executor(dial.trade_target_slots, 0);
+                    }
+                    ++dial.blocked_alias;
+                    return; // parked QSA resize has not applied yet; wait for its idle-window ack
+                }
+            }
+        }
+        if (!alias_granted && want_prefill_alias_trade() && qsa_capacity_reader &&
+            qsa_resize_executor &&
+            now_mb + SlowPoolDial::kStepMb <= bus.hi_of("expert_pool_mb")) {
+            const auto cap = qsa_capacity_reader();
+            const double bytes_per_slot =
+                cap.slots > 0 ? static_cast<double>(cap.slot_bytes) / cap.slots : 0.0;
+            if (cap.enabled && bytes_per_slot > 0.0) {
+                const double step_bytes = SlowPoolDial::kStepMb * 1048576.0;
+                const auto need_slots =
+                    static_cast<std::int32_t>(std::ceil(step_bytes / bytes_per_slot));
+                const auto policy_target =
+                    ninfer::qsa_stream_pressure_slots_target(cap.slots, cap.table_rows);
+                const auto target = std::max(policy_target, cap.slots - need_slots);
+                if (target > 0 && target < cap.slots && qsa_resize_executor(target, 0)) {
+                    dial.trade_pending = true;
+                    dial.trade_from_slots = cap.slots;
+                    dial.trade_target_slots = target;
+                    dial.trade_from_bytes = cap.slot_bytes;
+                    dial.trade_freed_bytes = 0;
+                    dial.trade_requested_at = now;
+                    std::fprintf(stderr,
+                                 "[ctl] prefill alias trade: host_alias=%.1f%% excess=%.1f%% -> "
+                                 "park QSA slots %d -> %d (mode=%s)\n",
+                                 signals.host_alias_pct, host_alias_excess_pct(), cap.slots,
+                                 target, ninfer::controller_mode_name(mode));
+                    std::fflush(stderr);
+                    ++dial.blocked_alias;
+                    return; // never spend the pool step before the QSA ack
+                }
+            }
+            ++dial.blocked_alias;
+        }
         // Direction: the only pool-related cost the score can see is misses (v8 12.4 step 3's
         // "would moving back be better"), and the dial only moves UP on its own - a step down
         // exists as the revert above, which is where "both directions" get their measurement.
         // No miss cost means the pool already answers everything: turning the dial can only
-        // introduce misses, so it holds.
-        if (miss_cost_ms_per_token() <= 0.0) {
+        // introduce misses, so it holds. The alias trade grant is an explicit exception.
+        if (!alias_granted && miss_cost_ms_per_token() <= 0.0) {
             ++dial.blocked_miss;
             return;
         }

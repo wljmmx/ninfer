@@ -688,8 +688,9 @@ int main() {
                     c.signals.host_alias_values == 20,
                 "host-alias signal did not record routes/values");
         c.observe_host_alias(2, 20);
-        require(c.signals.host_alias_pct == 10.0 && c.host_alias_excess_pct() < 0.0,
-                "host-alias excess did not fall below its EWMA");
+        require(c.signals.host_alias_pct == 10.0 && c.signals.host_alias_peak_pct == 20.0 &&
+                    c.host_alias_excess_pct() > 0.0,
+                "cold-chunk alias peak did not stay visible above the settled ratio");
         c.observe_host_alias(5, 20);
         require(c.host_alias_excess_pct() > 0.0,
                 "host-alias excess did not become positive after a spike");

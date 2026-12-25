@@ -11,6 +11,7 @@
 #include "runtime/engine/kv_capacity.h"
 
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -26,6 +27,13 @@ class HostExpertResidency;
 }
 
 namespace ninfer::runtime {
+
+// The idle window is real, but the host tier still has live upload leases. A static-seat replan
+// must not drop mappings under those leases, so the engine keeps the parked pool target and
+// retries at the next idle cycle. This is a transient deferral, not a measured dial refusal.
+struct ExpertPoolLeaseBusy : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 // Opt-in controller recipe: set the gated profile's startup env defaults/options exactly once.

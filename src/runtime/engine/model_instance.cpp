@@ -41,6 +41,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 #if defined(_WIN32)
@@ -2835,6 +2836,13 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
         (allow_graph_release || !expert_pool_pinned)) {
         const auto resized = resize_expert_pool_with_static_replan(target_bytes);
         if (resized == 0) {
+            // A live host lease is a transient deferral: the engine catches this type and re-parks
+            // the target for the next idle cycle (no capacity is noted back, so the dial keeps its
+            // in-flight verdict instead of recording a measured refusal).
+            if (expert_host_residency->slot_budget().in_flight != 0) {
+                throw ExpertPoolLeaseBusy(
+                    "expert pool static-seat replan deferred: host tier has in-flight leases");
+            }
             // The helper uses 0 ("no resize happened") for the vision caller. The pool resize
             // contract, and the WDDM apply path that notes the returned MiB back into the bus,
             // need a refusal instead: after_mb == 0 would poison expert_pool_mb.
@@ -2948,6 +2956,11 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t
     // return without clearing the old table, and a resized device pool would then leave the
     // seat plan naming the wrong held counts. Refuse before any mutation; the WDDM caller
     // retries at its next idle window (resize_expert_pool turns this 0 into an exception).
+    // First give the uploader a brief chance to settle: the idle contract is real but the host
+    // tier's own fill leases can trail the request count by a few milliseconds.
+    for (int wait = 0; wait < 20 && host->slot_budget().in_flight != 0; ++wait) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     const auto host_budget = host->slot_budget();
     if (host_budget.in_flight != 0) {
         std::fprintf(stderr,

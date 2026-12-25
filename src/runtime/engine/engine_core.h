@@ -17,6 +17,7 @@
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/model_instance.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/program/program.h"
 #include "ops/loop/loop_adapter.hpp"
@@ -2713,6 +2714,7 @@ public:
             value > static_cast<double>(instance_.expert_pool_capacity() >> 20) + 0.5) {
             return false;
         }
+        pending_pool_resize_lease_retries_ = 0;
         pending_pool_resize_mb_.store(value, std::memory_order_release);
         {
             // Take the lock so a worker sitting in the wait predicate cannot miss the store
@@ -3105,6 +3107,7 @@ public:
                 resize_expert_pool_checked(target, /*allow_graph_release=*/wddm_governor_active_,
                                            /*drop_retained_context=*/wddm_governor_active_);
             const double after_mb = static_cast<double>(after >> 20);
+            pending_pool_resize_lease_retries_ = 0;
             // A moved layout invalidates every captured layer graph - the baked offset-table
             // addresses are the exact illegal-address trap expert_cache.cpp's resize note
             // describes - so they are dropped here and the next layer captures fresh.
@@ -3137,7 +3140,37 @@ public:
                 publish_control_state(nullptr, 0);
             }
             std::fflush(stderr);
+        } catch (const ExpertPoolLeaseBusy& error) {
+            constexpr std::uint32_t kLeaseRetries = 20;
+            if (pending_pool_resize_lease_retries_ < kLeaseRetries) {
+                ++pending_pool_resize_lease_retries_;
+                // Let the worker process queued work (whose uploads settle the host leases) before
+                // the next idle scheduling point; the target is re-parked unchanged.
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                pending_pool_resize_mb_.store(mb, std::memory_order_release);
+                std::fprintf(stderr,
+                             "[ctl] expert pool resize deferred: %s; retry %u/%u at the next idle "
+                             "window (capacity stays %.0f MiB)\n",
+                             error.what(), pending_pool_resize_lease_retries_, kLeaseRetries,
+                             from_mb);
+                std::fflush(stderr);
+                return;
+            }
+            pending_pool_resize_lease_retries_ = 0;
+            models::text_arch::execution::param_bus().note_value("expert_pool_mb", from_mb);
+            std::fprintf(stderr,
+                         "[ctl] expert pool resize deferred too long: %s (capacity stays %.0f MiB)\n",
+                         error.what(), from_mb);
+            if (wddm_governor_active_) {
+                std::fprintf(stderr,
+                             "[wddm-governor] expert_pool shrink deferred too long: host leases did "
+                             "not settle (capacity stays %.0f MiB)\n",
+                             from_mb);
+                publish_control_state(nullptr, 0);
+            }
+            std::fflush(stderr);
         } catch (const std::exception& error) {
+            pending_pool_resize_lease_retries_ = 0;
             models::text_arch::execution::param_bus().note_value("expert_pool_mb", from_mb);
             std::fprintf(stderr,
                          "[ctl] expert pool resize refused: %s (capacity stays %.0f MiB)\n",
@@ -4798,7 +4831,7 @@ private:
             // The pool dial reads this before it may grow: the governor is the sampler, the
             // controller owns the growth direction (auto/performance), stable never grows.
             models::text_arch::execution::policy_controller().observe_device_pressure(
-                wddm_governor_active_, free_mib);
+                wddm_governor_active_, free_mib, wddm_high_mib_);
             // Refresh the public live view (free_mib / active / effective vs requested mode).
             publish_control_state(nullptr, 0);
         } catch (const std::exception& error) {
@@ -5592,6 +5625,9 @@ private:
     // for contention. resize_mutex_ serializes the two entry points of the idle contract
     // (external Engine::resize_expert_pool and the worker's apply_pending_pool_resize).
     std::atomic<double> pending_pool_resize_mb_{0.0};
+    // task-23: an idle window deferred by host upload leases re-parks the same target for the
+    // next idle cycle; bounded so a live lease cannot spin the worker forever.
+    std::uint32_t pending_pool_resize_lease_retries_ = 0;
     // 13.4: the parked KV page target (0 = none). Same handshake as the pool one; kept in page
     // groups because that is the unit the pool's edge is measured in.
     std::atomic<double> pending_kv_pages_{0.0};
