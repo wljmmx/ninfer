@@ -3003,7 +3003,8 @@ public:
             demand, static_cast<ninfer::ControllerMode>(
                         models::text_arch::execution::policy_controller().mode),
             instance_.program->state_image_bytes_per_base_slot(), free_bytes,
-            qsa_releasable, expert_releasable);
+            qsa_releasable, expert_releasable,
+            static_cast<std::size_t>((wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0) * 1048576.0));
         if (!plan.grow) { return false; }
         if (!plan.feasible) {
             std::fprintf(stderr,

@@ -175,6 +175,7 @@ struct StateImageElasticPlan {
     bool          feasible     = true;
     std::size_t   bytes_needed = 0;
     std::size_t   bytes_free   = 0;
+    std::size_t   reserve_bytes = 0;
     std::size_t   qsa_release_bytes    = 0;
     std::size_t   expert_release_bytes = 0;
 };
@@ -188,10 +189,11 @@ struct StateImageElasticPlan {
     StateImageDemand demand;
     demand.max_slots = std::max(1U, max_slots);
     demand.active_slots = std::min(demand.max_slots, std::max(1U, active_slots));
-    demand.busy_lanes = 0;
+    // At quiescent admission-pre all currently mapped base slots are occupied/protected, so the
+    // target must be active + queued (not queued alone). waiting_lanes still carries the real queue.
+    demand.busy_lanes = demand.active_slots;
     demand.waiting_lanes = queued_lanes;
-    demand.admission_shortfall =
-        queued_lanes > demand.active_slots ? queued_lanes - demand.active_slots : 0U;
+    demand.admission_shortfall = queued_lanes;
     demand.memory_pressure = memory_pressure;
     return demand;
 }
@@ -199,19 +201,20 @@ struct StateImageElasticPlan {
 [[nodiscard]] inline StateImageElasticPlan plan_state_image_elastic(
     const StateImageDemand& demand, ninfer::ControllerMode mode, std::size_t bytes_per_base_slot,
     std::size_t free_bytes, std::size_t qsa_releasable_bytes,
-    std::size_t expert_releasable_bytes) noexcept {
+    std::size_t expert_releasable_bytes, std::size_t reserve_bytes = 0) noexcept {
     StateImageElasticPlan plan;
     const std::uint32_t max_slots = std::max(1U, demand.max_slots);
     plan.active_slots = std::min(max_slots, std::max(1U, demand.active_slots));
     plan.target_slots = state_image_slot_target(demand, mode);
     plan.grow         = plan.target_slots > plan.active_slots;
     plan.shrink       = plan.target_slots < plan.active_slots;
-    plan.bytes_free   = free_bytes;
+    plan.reserve_bytes = reserve_bytes;
+    plan.bytes_free   = free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0;
     if (!plan.grow) { return plan; }
     plan.bytes_needed =
         static_cast<std::size_t>(plan.target_slots - plan.active_slots) * bytes_per_base_slot;
-    if (plan.bytes_needed <= free_bytes) { return plan; }
-    std::size_t deficit = plan.bytes_needed - free_bytes;
+    if (plan.bytes_needed <= plan.bytes_free) { return plan; }
+    std::size_t deficit = plan.bytes_needed - plan.bytes_free;
     plan.qsa_release_bytes = std::min(deficit, qsa_releasable_bytes);
     deficit -= plan.qsa_release_bytes;
     plan.expert_release_bytes = std::min(deficit, expert_releasable_bytes);

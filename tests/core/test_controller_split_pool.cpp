@@ -236,13 +236,21 @@ int main() {
         require(!hold.grow && !hold.shrink && hold.target_slots == 2,
                 "stable controller keeps its current state slots against burst demand");
         const auto adm = admission_pre_state_image_demand(4, 1, 4, false);
-        require(adm.busy_lanes == 0 && adm.waiting_lanes == 4 &&
-                    adm.admission_shortfall == 3 &&
+        require(adm.busy_lanes == 1 && adm.waiting_lanes == 4 &&
                     state_image_slot_target(adm, ninfer::ControllerMode::Auto) == 4,
-                "admission-pre demand keeps queued lanes and grows active 1 to C=4");
+                "admission-pre demand counts active+queued and grows active 1 to C=4");
         const auto adm_pressure = admission_pre_state_image_demand(4, 1, 4, true);
         require(state_image_slot_target(adm_pressure, ninfer::ControllerMode::Auto) == 1,
                 "admission-pre demand under pressure does not grow");
+        const auto reserved = plan_state_image_elastic(d, ninfer::ControllerMode::Auto, 100,
+                                                       1000, 0, 0, 1000);
+        require(!reserved.feasible && reserved.bytes_free == 0,
+                "planner reserves WDDM safety headroom before spending free bytes");
+        const auto traded = plan_state_image_elastic(d, ninfer::ControllerMode::Auto, 100,
+                                                     1000, 200, 200, 1000);
+        require(traded.feasible && traded.qsa_release_bytes == 200 &&
+                    traded.expert_release_bytes == 100,
+                "headroom deficit is covered by QSA then expert release (QSA 200 + expert 100)");
     }
 
     if (failures != 0) {
