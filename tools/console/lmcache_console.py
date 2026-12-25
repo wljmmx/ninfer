@@ -1051,7 +1051,11 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
     free_mib = gpu_free_mib()
     if free_mib is not None and free_mib < full_below:
         if free_mib >= 22000.0:
-            env["NINFER_EXPERT_CACHE_MB"] = "14900"
+            # C4 now dynamically holds up to four StateImage slots and runs async
+            # LMCache prefetch. The old 14900 tier left <700 MiB transiently during
+            # the 4x2k warm burst (WDDM invalidated the cache); 14500 keeps the whole
+            # burst above low without WDDM. C2 has more headroom and keeps 14900.
+            env["NINFER_EXPERT_CACHE_MB"] = "14500" if max_concurrency >= 4 else "14900"
             env["NINFER_QSA_STREAM_SLOTS"] = "49152"
             env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
             env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
