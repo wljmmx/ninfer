@@ -1,5 +1,18 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 task142: v1 fallback local reuse + v1→v2 migration
+
+Restored external prefixes are now imported as `LongAnchor` and their private carried points
+survive `prepare_source()`, so the 302-token prefix enters the local owner/index. After a
+successful v1 fallback with usable suffix, the restored state is asynchronously migrated to v2
+shards. Submit no longer unconditionally starts an external fetch; the first admission with no
+local candidate starts prefetch on the worker, while local hits avoid the 299MB fetch entirely.
+Live (default-on, graph ON): same old 309-token v1 prompt: request1 5.4s (v1 fallback299MB,
+`migrate v1->v2`), request2 **120ms**, request3 **96.3ms** local 302/309 checkpoint; graph
+recaptured after3 grows, WDDM0, health ok. Release refreshed; live console87508 engine87476.
+Residual: first old-v1 hit still ~5s once; later hits local/v2. See
+`docs/task142-local-reuse-and-v1-migration.md`.
+
 ## 2026-12-25 — final7 task141: graph recapture restored; local-hit admission fixed; old-v1 fallback still slow
 
 `Program::recapture_decode_graphs_for_memory()` now rebuilds the host-leg pivot allocation before
