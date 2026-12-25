@@ -77,6 +77,10 @@ struct CacheGeometry {
     // it can both give 136 B per vector, and then a key made of sizes would collide.
     std::uint32_t kv_dtype_tag    = 0;
     std::uint32_t kv_planes       = 0;
+    // Configured serving concurrency C. External-cache per-lane addressing (destination-slot
+    // hint validation) and its connection/fan-out budget are parameterized by this, never by a
+    // fixed number of lanes.
+    std::uint32_t max_concurrency = 1;
 };
 
 class Engine {

@@ -158,7 +158,8 @@ public:
     [[nodiscard]] std::vector<SourceChoice>
     candidates(Program& program, const Base& base, std::uint32_t maximum_frontier = UINT32_MAX,
                std::optional<OwnerToken> own_resume = std::nullopt, std::uint64_t request = 0,
-               std::uint64_t publication_order = UINT64_MAX) {
+               std::uint64_t publication_order = UINT64_MAX,
+               std::optional<std::uint32_t> destination_slot = std::nullopt) {
         prune(program);
         std::vector<SourceChoice> result;
         // Qwen4Exp keeps its PLE n-gram history outside the StateImage (Program::has_ple_history),
@@ -226,7 +227,7 @@ public:
         if ((!ple_history || external_sidecars) && enabled_ && checkpoint_cache_ != nullptr &&
             std::none_of(result.begin(), result.end(),
                          [](const SourceChoice& c) { return c.source.checkpoint.has_value(); })) {
-            if (auto restored = restore_from_cache(program, base)) {
+            if (auto restored = restore_from_cache(program, base, destination_slot)) {
                 result.push_back(std::move(*restored));
             }
         }
@@ -278,7 +279,9 @@ public:
     // Fetches a checkpoint from the external cache and imports it as a candidate. Called only when
     // the local pool has nothing; a miss, a malformed payload or an import that the layout refuses
     // all mean the same thing to the caller -- prefill as before.
-    [[nodiscard]] std::optional<SourceChoice> restore_from_cache(Program& program, const Base& base) {
+    [[nodiscard]] std::optional<SourceChoice>
+    restore_from_cache(Program& program, const Base& base,
+                       std::optional<std::uint32_t> destination_slot = std::nullopt) {
         // Loop A: external LMCache byte records carry the loop pass>=1 sidecars (LoopState blob
         // in the version-2 sidecar) only when NINFER_TIER_PLE=1 is on. Env off keeps the measured
         // safe miss for T>=2 (cold prefill); its local checkpoints remain reusable.
@@ -307,7 +310,7 @@ public:
             }
             return std::nullopt;
         }
-        auto cached = checkpoint_cache_->fetch(tokens, base.loop_key());
+        auto cached = checkpoint_cache_->fetch(tokens, base.loop_key(), destination_slot);
         if (!cached || cached->page_bytes == 0) { return std::nullopt; }
         // A streamed record carries no byte vector by design; its producer fills the extent instead.
         if (!cached->fill && cached->kv_bytes.empty()) { return std::nullopt; }

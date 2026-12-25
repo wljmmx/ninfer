@@ -196,10 +196,6 @@ public:
                 error_ = "state v2 shard shape describes no payload";
                 return false;
             }
-            if (config_.state_v2_slots > 64) {
-                error_ = "state v2 slot count is implausible";
-                return false;
-            }
         }
         if (!pool_.open(options, static_cast<std::size_t>(connections))) {
             error_ = pool_.error();
@@ -351,7 +347,10 @@ public:
         if (state_bytes <= 1 || parts <= 1 || state == nullptr) {
             return restore_header_v2(key, slot_index, state);
         }
-        const std::uint32_t width = std::min<std::uint32_t>(parts, 8);
+        std::uint32_t width = std::max<std::uint32_t>(1, parts);
+        if (static_cast<std::int64_t>(width) > state_bytes) {
+            width = static_cast<std::uint32_t>(state_bytes);
+        }
         std::vector<std::vector<std::byte>> slices(width);
         std::vector<std::future<bool>> tasks;
         tasks.reserve(width);

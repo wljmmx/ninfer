@@ -14,6 +14,7 @@
 #if NINFER_HAVE_LMCACHE
 #include "core/controller_mode.h"
 #include "core/lmcache_bridge.h"
+#include "core/lmcache_lane_hint.h"
 #include "core/lmcache_layout.h"
 #include "core/lmcache_prefix_registry.h"
 #include "core/lmcache_state_payload.h"
@@ -90,14 +91,6 @@ void log_process_memory(const char*) {}
     }
 }
 
-// The opt-in state v2 path rides the same switch the StateImage slot-major layout is gated by:
-// when that experiment is on, a checkpoint's pass slots are addressable shards instead of one
-// whole-state object. Unset/0 keeps the historical v1 payload, shape and salt byte for byte.
-[[nodiscard]] bool state_image_slot_major_enabled() {
-    const char* value = std::getenv("NINFER_STATE_IMAGE_SLOT_MAJOR");
-    return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
-}
-
 // The engine's whole view of the cache: one lookup, no transport types. Kept separate from Bridge so
 // the engine side never sees a key, a connection or a chunk.
 class LmcacheBackend final : public ninfer::CheckpointCacheBackend {
@@ -119,6 +112,8 @@ public:
             error_ = "KV plane count is not known";
             return false;
         }
+        max_concurrency_ =
+            ninfer::core::lmcache::lane_fetch_concurrency(geometry.max_concurrency);
         ninfer::core::lmcache::BridgeConfig config;
         config.model_name = model_name;
         config.page_tokens = geometry.page_tokens;
@@ -175,11 +170,13 @@ public:
                 }
             }
         }
-        state_v2_ = state_image_slot_major_enabled();
+        // LMCache v2 per-pass shards are the default. Old v1 whole-state records remain readable
+        // through bridge_v1_ (opened below with the v1 state shape and the original base salt).
+        state_v2_ = true;
         v2_slots_ = 1;
         v2_tail_bytes_ = chunk_bytes;
         v2_sidecar_bytes_ = 0;
-        v2_header_parts_ = 2;
+        v2_header_parts_ = max_concurrency_;
         if (state_v2_) {
             if (geometry.state_image_bytes > std::numeric_limits<std::uint32_t>::max() ||
                 chunk_bytes > std::numeric_limits<std::uint32_t>::max()) {
@@ -214,7 +211,7 @@ public:
             if (const char* parts = std::getenv("NINFER_LMCACHE_V2_HEADER_PARTS");
                 parts != nullptr && *parts != '\0') {
                 const long parsed = std::strtol(parts, nullptr, 10);
-                if (parsed >= 1 && parsed <= 8) {
+                if (parsed >= 1 && parsed <= 1024) {
                     v2_header_parts_ = static_cast<std::uint32_t>(parsed);
                 }
             }
@@ -296,11 +293,46 @@ public:
         // knows.
         const std::int64_t instance =
             static_cast<std::int64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+        // The v1 registration is deliberately a separate Bridge: LMCache registers one state-group
+        // shape per instance, so old whole-state entries can only be read through this shape. The
+        // base cache_salt (and its q54s capacity) is unchanged, so existing v1 keys still match.
+        ninfer::core::lmcache::BridgeConfig v1_config = config;
+        v1_config.state_v2_slots = 0;
+        v1_config.state = ninfer::core::lmcache::GroupSpec::exact(
+            "uint8",
+            ninfer::core::lmcache::state_object_bytes(geometry.state_image_bytes, chunk_bytes,
+                                                       sidecar_capacity_));
+        v1_config.state.window_chunks = 1;
+        v1_config.state.recurrent     = true;
+        // LMCache keeps ONE layout descriptor per (model_name, world_size). Two registrations
+        // with different state shapes under the same model name would overwrite each other, so
+        // v2 entries live under a distinct model alias. Old v1 entries and the v1 fallback keep
+        // the original model name and base salt byte for byte.
+        config.model_name = model_name + ":lmcache-v2";
         bridge_ = std::make_unique<ninfer::core::lmcache::Bridge>();
         if (!bridge_->open(client, connections, config, instance)) {
             error_ = bridge_->error();
             bridge_.reset();
-            return false;
+            if (!state_v2_) { return false; }
+            // A v2 registration failure must not disable LMCache: fall back to the old whole-state
+            // bridge as the primary path for this process.
+            auto v1 = std::make_unique<ninfer::core::lmcache::Bridge>();
+            if (!v1->open(client, connections, v1_config, instance + 2)) {
+                error_ = v1->error();
+                return false;
+            }
+            bridge_      = std::move(v1);
+            state_v2_    = false;
+        } else if (state_v2_) {
+            bridge_v1_ = std::make_unique<ninfer::core::lmcache::Bridge>();
+            if (!bridge_v1_->open(client, 1, v1_config, instance + 1)) {
+                std::fprintf(stderr,
+                             "[lmcache] v1 fallback bridge unavailable (%s); old whole-state "
+                             "entries will miss\n",
+                             bridge_v1_->error().c_str());
+                std::fflush(stderr);
+                bridge_v1_.reset();
+            }
         }
         ready_.store(true);
         // Unconditional build tag. Twice now a freshly linked binary on R: kept behaving like the
@@ -359,6 +391,12 @@ public:
 
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
     fetch(std::span<const TokenId> prompt_tokens, uint64_t loop_key) override {
+        return fetch(prompt_tokens, loop_key, std::nullopt);
+    }
+
+    [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
+    fetch(std::span<const TokenId> prompt_tokens, uint64_t loop_key,
+          std::optional<std::uint32_t> destination_slot) override {
         if (!ready_.load() || bridge_ == nullptr || prompt_tokens.empty()) { return std::nullopt; }
         // Fewer tokens than one chunk means no complete chunk to look up. The server replies to such
         // a lookup with nothing at all, so asking costs a full receive timeout.
@@ -381,10 +419,18 @@ public:
         if (std::getenv("NINFER_PUBLISH_PROBE") != nullptr) {
             std::fprintf(stderr, "[lmcache] fetch candidates:");
             for (const std::size_t value : attempts) { std::fprintf(stderr, " %zu", value); }
-            std::fprintf(stderr, " (prompt %zu, chunk %zu)\n", prompt_tokens.size(),
-                         chunk_tokens_);
+            std::fprintf(stderr, " (prompt %zu, chunk %zu, hint %s%u)\n", prompt_tokens.size(),
+                         chunk_tokens_, destination_slot.has_value() ? "slot " : "none ",
+                         destination_slot.value_or(0));
             std::fflush(stderr);
         }
+
+        // The engine's admission chooses the destination lane/state slot. Today's state shards are
+        // per pass and lane-agnostic, so the hint does not change which bytes are fetched; it is
+        // validated against the configured C and carried through for the binding-side placement
+        // (controller-pool owns passing it from the chosen admission slot).
+        const std::uint32_t lane_hint =
+            ninfer::core::lmcache::destination_lane_slot(destination_slot, max_concurrency_);
 
         for (const std::size_t length : attempts) {
             const auto attempt = prompt_tokens.first(length);
@@ -396,7 +442,7 @@ public:
                              prompt_tokens.size());
                 std::fflush(stderr);
             }
-            if (auto restored = restore_prefix(attempt, loop_key)) {
+            if (auto restored = restore_prefix(attempt, loop_key, lane_hint)) {
                 // The run that came from the cache is not captured: record its coverage so the next
                 // request in this process can find it without another round trip.
                 const std::vector<std::int64_t> prefix(attempt.begin(), attempt.end());
@@ -413,7 +459,9 @@ public:
     // One lookup at one frontier. Split out of fetch() because Q54 makes a hit consist of several
     // candidate lengths; everything below is the single-prompt behaviour that was measured.
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
-    restore_prefix(std::span<const TokenId> prompt_tokens, uint64_t loop_key) {
+    restore_prefix(std::span<const TokenId> prompt_tokens, uint64_t loop_key,
+                   std::uint32_t destination_slot = 0) {
+        (void)destination_slot;
         ninfer::core::lmcache::BridgeKey key;
         key.tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
         key.cache_salt = cache_salt_for(loop_key);
@@ -448,6 +496,7 @@ public:
         // reaches the worker, whose response to any exception is to fail every future request.
         bool header_ok = false;
         bool payload_ok = false;
+        bool v1_fallback = false;
         // v2 only: the assembled pass image/sidecar/tail live here and outlive the spans below.
         std::vector<std::byte> v2_image;
         std::vector<std::byte> v2_sidecar;
@@ -465,6 +514,14 @@ public:
             } else {
                 header_ok = want_stream && bridge_->restore_header(key, &state);
                 if (!header_ok) { payload_ok = bridge_->restore(key, &kv, &state); }
+            }
+            // In v2 mode the primary registration only knows the shard shape. A miss (or a malformed
+            // shard) falls through to the v1 bridge, whose state group has the old whole-object
+            // shape and the original base salt, so pre-v2 entries stay readable.
+            if (state_v2_ && !header_ok && !payload_ok && bridge_v1_ != nullptr) {
+                header_ok = want_stream && bridge_v1_->restore_header(key, &state);
+                if (!header_ok) { payload_ok = bridge_v1_->restore(key, &kv, &state); }
+                if (header_ok || payload_ok) { v1_fallback = true; }
             }
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr,
@@ -502,7 +559,8 @@ public:
         std::span<const std::byte> state_tail;
         std::span<const std::byte> state_sidecar;
         std::uint32_t valid_tokens = 0;
-        if (state_v2_) {
+        const bool v2_payload = state_v2_ && !v1_fallback;
+        if (v2_payload) {
             // The header fetched only the KV-owning slot-0 shard. Its sidecar says how many
             // loop-pass shards the record has; fetch the rest concurrently, each on its own lease.
             const auto view0 = ninfer::core::lmcache::decode_state_shard_v2(state);
@@ -634,7 +692,7 @@ public:
                                         state_tail.begin() +
                                             static_cast<std::ptrdiff_t>(tail_bytes));
             out.page_count = static_cast<std::uint32_t>((kv_total + tail.size()) / page_bytes_);
-            out.fill       = [this, key, kv_total, tail](std::span<std::byte> dest,
+            out.fill       = [this, key, kv_total, tail, v1_fallback](std::span<std::byte> dest,
                                                    std::string* error) {
                 if (std::getenv("NINFER_LMCACHE_PROBE") != nullptr) {
                     std::fprintf(stderr, "[lmcache] fill enter: dest %zu B, kv %zu B, tail %zu B\n",
@@ -648,9 +706,11 @@ public:
                     return false;
                 }
                 if (kv_total != 0) {
-                    const bool filled = state_v2_
-                                            ? bridge_->restore_into_v2(key, 0, dest.first(kv_total))
-                                            : bridge_->restore_into(key, dest.first(kv_total));
+                    const bool filled =
+                        v1_fallback
+                            ? bridge_v1_->restore_into(key, dest.first(kv_total))
+                            : (state_v2_ ? bridge_->restore_into_v2(key, 0, dest.first(kv_total))
+                                         : bridge_->restore_into(key, dest.first(kv_total)));
                     if (!filled) {
                         if (error != nullptr) { *error = bridge_->error(); }
                         return false;
@@ -1365,6 +1425,9 @@ public:
 
 private:
     std::unique_ptr<ninfer::core::lmcache::Bridge> bridge_;
+    // Old v1 whole-state entries stay readable in v2 mode through a second registration with the
+    // v1 state shape and base salt. One connection is enough for the fallback.
+    std::unique_ptr<ninfer::core::lmcache::Bridge> bridge_v1_;
     // Q54: which prefix lengths this process knows the cache can answer. Written on store and on a
     // successful restore, read by fetch before it spends a lookup timeout.
     ninfer::core::lmcache::PrefixRegistry registry_;
@@ -1417,6 +1480,7 @@ private:
     std::size_t v2_tail_bytes_ = 0;
     std::size_t v2_sidecar_bytes_ = 0;
     std::uint32_t v2_header_parts_ = 2;
+    std::uint32_t max_concurrency_ = 1;
     std::int64_t instance_tag_ =
         static_cast<std::int64_t>(std::chrono::system_clock::now().time_since_epoch().count());
     std::string cache_salt_;
@@ -1530,7 +1594,10 @@ bool GenerationService::attach_checkpoint_cache() {
     }
 
     const ninfer::CacheGeometry geometry = cache_geometry();
-    int connections = 4;
+    const int base_connections =
+        static_cast<int>(
+            ninfer::core::lmcache::lane_fetch_concurrency(geometry.max_concurrency));
+    int connections = base_connections;
     if (const char* value = std::getenv("NINFER_LMCACHE_CONNECTIONS")) {
         const int parsed = std::atoi(value);
         if (parsed > 0) { connections = parsed; }
@@ -1555,12 +1622,13 @@ bool GenerationService::attach_checkpoint_cache() {
         // pool size that is known to work instead of leaving it disabled; the split is capped by
         // whatever actually opened.
         const std::string first_error = checkpoint_cache_->backend->error();
-        if (connections > 4 &&
-            checkpoint_cache_->backend->configure(geometry, load_summary().model_name, 4)) {
+        if (connections > base_connections &&
+            checkpoint_cache_->backend->configure(geometry, load_summary().model_name,
+                                                  base_connections)) {
             std::fprintf(stderr,
-                         "[lmcache] attach failed with %d connections (%s); fell back to 4\n",
-                         connections, first_error.c_str());
-            connections = 4;
+                         "[lmcache] attach failed with %d connections (%s); fell back to %d\n",
+                         connections, first_error.c_str(), base_connections);
+            connections = base_connections;
             if (const char* split = std::getenv("NINFER_RESTORE_SPLIT")) {
                 if (std::atoi(split) > connections) {
                     std::fprintf(stderr,

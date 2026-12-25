@@ -6,6 +6,7 @@
 
 #include "core/lmcache_state_payload.h"
 #include "core/lmcache_retry.h"
+#include "core/lmcache_lane_hint.h"
 #include "core/lmcache_sidecar.h"
 #include "core/lmcache_state_v2.h"
 #include "models/common/text_arch/program/storage/checkpoint_stream_export.h"
@@ -25,6 +26,7 @@ using ninfer::core::lmcache::decode_sidecar;
 using ninfer::core::lmcache::decode_state_object;
 using ninfer::core::lmcache::decode_state_shard_v2;
 using ninfer::core::lmcache::decode_state_v2_shards;
+using ninfer::core::lmcache::destination_lane_slot;
 using ninfer::core::lmcache::encode_sidecar;
 using ninfer::core::lmcache::encode_state_object;
 using ninfer::core::lmcache::encode_state_shard_v2;
@@ -33,6 +35,7 @@ using ninfer::core::lmcache::select_state_shard_v2;
 using ninfer::core::lmcache::kSidecarHeaderBytes;
 using ninfer::core::lmcache::kStateShardHeaderBytes;
 using ninfer::core::lmcache::kLmcacheFetchRetryAttempts;
+using ninfer::core::lmcache::lane_fetch_concurrency;
 using ninfer::core::lmcache::kLmcacheFetchRetryBaseMs;
 using ninfer::core::lmcache::lmcache_fetch_miss_retryable;
 using ninfer::core::lmcache::lmcache_fetch_retry_allowed;
@@ -305,6 +308,23 @@ int main() {
                    !lmcache_prefetch_hit_covers(2432, 4480) &&
                    !lmcache_prefetch_hit_covers(0, 2432),
                "a prefetch hit must cover the requested range; a shorter prefix is a miss");
+    }
+
+    {
+        // Destination lane hints are validated against the configured C, not a hardcoded lane
+        // count. The gate covers both C=2 and C=4; no hint (and an out-of-range hint) safely uses 0.
+        for (const std::uint32_t c : {2U, 4U}) {
+            expect(lane_fetch_concurrency(c) == c &&
+                       destination_lane_slot(std::nullopt, c) == 0 &&
+                       destination_lane_slot(0, c) == 0 &&
+                       destination_lane_slot(c - 1, c) == c - 1 &&
+                       destination_lane_slot(c, c) == 0 &&
+                       destination_lane_slot(c + 3, c) == 0,
+                   c == 2 ? "C=2 lane hint and fetch concurrency resolve from C"
+                          : "C=4 lane hint and fetch concurrency resolve from C");
+        }
+        expect(lane_fetch_concurrency(0) == 1 && destination_lane_slot(0, 0) == 0,
+               "a zero concurrency configuration clamps to one connection and lane 0");
     }
 
     {

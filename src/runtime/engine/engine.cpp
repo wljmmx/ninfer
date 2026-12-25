@@ -637,7 +637,7 @@ LoadSummary Engine::load_summary() const {
 CacheGeometry Engine::cache_geometry() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(
-        [](const auto& core) -> CacheGeometry {
+        [this](const auto& core) -> CacheGeometry {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
                 return {};
@@ -648,6 +648,7 @@ CacheGeometry Engine::cache_geometry() const {
                 out.state_image_bytes = core->cache_state_image_bytes();
                 out.kv_dtype_tag      = core->cache_kv_dtype_tag();
                 out.kv_planes         = core->cache_kv_planes();
+                out.max_concurrency   = impl_->options.max_concurrency;
                 return out;
             }
         },

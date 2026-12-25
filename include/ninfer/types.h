@@ -241,6 +241,17 @@ public:
     [[nodiscard]] virtual std::optional<CachedCheckpoint>
     fetch(std::span<const TokenId> prompt_tokens, std::uint64_t loop_key = 0) = 0;
 
+    // Optional restore hint: the lane/state slot the admission chose for this request. A transport
+    // that shards state per lane can use it to fetch only that lane's shard; a lane-agnostic
+    // transport ignores it. The default forwards to the historical two-argument call so existing
+    // backends and tests stay valid, and callers that do not know the lane yet can omit it.
+    [[nodiscard]] virtual std::optional<CachedCheckpoint>
+    fetch(std::span<const TokenId> prompt_tokens, std::uint64_t loop_key,
+          std::optional<std::uint32_t> destination_slot) {
+        (void)destination_slot;
+        return fetch(prompt_tokens, loop_key);
+    }
+
     // Optional. Called when a checkpoint is worth keeping; the default keeps nothing, so a
     // restore-only backend stays valid. Takes the same struct fetch returns, because the two are the
     // same shape and a backend that stores what it can serve is the only kind that stays consistent
