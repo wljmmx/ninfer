@@ -65,6 +65,20 @@ void require_scale(float scale) {
     }
 }
 
+// `state_slot_stride` is in elements of the FP32 state pool (0 = derive the legacy contiguous
+// stride from ssm_states.ne[2]). A slot-major StateImage descriptor passes its padded block stride
+// divided by sizeof(float); it must not be smaller than one natural state record.
+std::int64_t accept_state_slot_stride(std::int64_t value, std::int32_t value_heads) {
+    const std::int64_t natural =
+        static_cast<std::int64_t>(detail::gated_delta_net::kStateDim) *
+        detail::gated_delta_net::kStateDim * value_heads;
+    if (value < 0 || (value != 0 && value < natural)) {
+        throw std::invalid_argument(
+            "gated_delta_net: state_slot_stride must be 0 or at least one natural FP32 state record");
+    }
+    return value != 0 ? value : natural;
+}
+
 Geometry validate_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                             const Tensor& beta, float scale, const Tensor& ssm_state,
                             const Tensor& out) {
@@ -270,20 +284,23 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
                                   bool normalize_qk, Tensor& ssm_states,
                                   const Tensor& source_state_slots,
                                   const Tensor& destination_state_slots, Tensor& out,
-                                  cudaStream_t stream) {
-    validate_recurrent_batch_update(q, k, v, g, beta, scale, ssm_states, source_state_slots,
-                                    destination_state_slots, out);
+                                  cudaStream_t stream, std::int64_t state_slot_stride) {
+    const Geometry geometry = validate_recurrent_batch_update(
+        q, k, v, g, beta, scale, ssm_states, source_state_slots, destination_state_slots, out);
+    const std::int64_t slot_stride =
+        accept_state_slot_stride(state_slot_stride, geometry.value_heads);
 
     detail::gated_delta_net::launch_recurrent_batch_update(
         q, k, v, g, beta, scale, normalize_qk, ssm_states, source_state_slots,
-        destination_state_slots, Tensor{}, out, stream);
+        destination_state_slots, Tensor{}, out, stream, slot_stride);
 }
 
 void gated_delta_net_batch(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                           const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
                           Tensor& ssm_states, const Tensor& valid_columns,
                           const Tensor& source_state_slots, const Tensor& destination_state_slots,
-                          Tensor& out, DeviceExecutionView execution) {
+                          Tensor& out, DeviceExecutionView execution,
+                          std::int64_t state_slot_stride) {
     const Geometry geometry = validate_batch(q, k, v, g, beta, scale, ssm_states, valid_columns,
                                              source_state_slots, destination_state_slots, out);
     if (execution.multiprocessor_count <= 0) {
@@ -291,6 +308,8 @@ void gated_delta_net_batch(const Tensor& q, const Tensor& k, const Tensor& v, co
     }
     const std::int32_t width = geometry.tokens;
     const std::int32_t batch = q.ne[3];
+    const std::int64_t slot_stride =
+        accept_state_slot_stride(state_slot_stride, geometry.value_heads);
     namespace chunked        = detail::gated_delta_net::chunked;
     // The physical width declares the rectangle; each row's live prefix comes out of the mask (or
     // is the whole width when the call is dense). Both kernels launch over every row and each
@@ -315,8 +334,7 @@ void gated_delta_net_batch(const Tensor& q, const Tensor& k, const Tensor& v, co
             : static_cast<const std::int32_t*>(valid_columns.data),
         static_cast<const std::int32_t*>(source_state_slots.data),
         static_cast<const std::int32_t*>(destination_state_slots.data),
-        static_cast<std::int64_t>(detail::gated_delta_net::kStateDim) *
-            detail::gated_delta_net::kStateDim * geometry.value_heads,
+        slot_stride,
         scale,
     };
     // The chunked packets and scan only exist when the physical width can reach the chunked
@@ -334,7 +352,7 @@ void gated_delta_net_batch(const Tensor& q, const Tensor& k, const Tensor& v, co
     }
     detail::gated_delta_net::launch_recurrent_batch_update(
         q, k, v, g, beta, scale, normalize_qk, ssm_states, source_state_slots,
-        destination_state_slots, valid_columns, out, execution.stream);
+        destination_state_slots, valid_columns, out, execution.stream, slot_stride);
 }
 
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,

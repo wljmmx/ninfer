@@ -36,13 +36,15 @@ void launch_recurrent_batch_update(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& source_state_slots,
                                    const Tensor& destination_state_slots,
                                    const Tensor& valid_columns, Tensor& out,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream,
+                                   std::int64_t state_slot_stride = 0);
 
 void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                              const Tensor& beta, float scale, const Tensor& ssm_states,
                              const Tensor& valid_columns, const Tensor& initial_state_slots,
                              Tensor& key_record, Tensor& value_record, Tensor& gate_record,
-                             Tensor& out, cudaStream_t stream);
+                             Tensor& out, cudaStream_t stream,
+                             std::int64_t state_slot_stride = 0);
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,

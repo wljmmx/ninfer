@@ -70,14 +70,17 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
  * [128,128,Hv,Slots], and both selector tensors are contiguous device I32 [B]. B is in [1,8].
  * Row b reads source_state_slots[b] and publishes the transition to
  * destination_state_slots[b]; selectors may be equal for an in-place row. Destination slots are
- * distinct across active rows. This form uses no arena allocation.
+ * distinct across active rows. `state_slot_stride` is in FP32 elements; 0 keeps the legacy
+ * contiguous stride derived from ssm_states.ne[2], while a slot-major StateImage descriptor passes
+ * its padded slot block stride divided by sizeof(float). This form uses no arena allocation.
  */
 void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor& v,
                                   const Tensor& g, const Tensor& beta, float scale,
                                   bool normalize_qk, Tensor& ssm_states,
                                   const Tensor& source_state_slots,
                                   const Tensor& destination_state_slots, Tensor& out,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  std::int64_t state_slot_stride = 0);
 
 /**
  * Returns the transient arena capacity the batch form below requires for the given rectangle.
@@ -108,6 +111,7 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
  * The mask is load-bearing, not hygiene: a rectangle's padding columns carry real g/beta (the
  * fill seeds every padding column with a live token), and an unmasked transition would decay the
  * row state by exp(g). Invalid-tail output columns are exact BF16 zero and do not touch the state.
+ * `state_slot_stride` has the same meaning as for gated_delta_net_batch_update.
  * `execution` supplies the stream and physical SM count; `ws` supplies the transient storage
  * reported by gated_delta_net_batch_workspace_capacity_bytes.
  */
@@ -115,7 +119,8 @@ void gated_delta_net_batch(const Tensor& q, const Tensor& k, const Tensor& v, co
                           const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
                           Tensor& ssm_states, const Tensor& valid_columns,
                           const Tensor& source_state_slots, const Tensor& destination_state_slots,
-                          Tensor& out, DeviceExecutionView execution);
+                          Tensor& out, DeviceExecutionView execution,
+                          std::int64_t state_slot_stride = 0);
 
 /**
  * Op: gated_delta_net_replay_record
@@ -139,6 +144,7 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& ssm_states, const Tensor& valid_columns,
                                    const Tensor& initial_state_slots, Tensor& key_record,
                                    Tensor& value_record, Tensor& gate_record, Tensor& out,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream,
+                                   std::int64_t state_slot_stride = 0);
 
 } // namespace ninfer::ops

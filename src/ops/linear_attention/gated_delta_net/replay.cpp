@@ -302,12 +302,20 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& ssm_states, const Tensor& valid_columns,
                                    const Tensor& initial_state_slots, Tensor& key_record,
                                    Tensor& value_record, Tensor& gate_record, Tensor& out,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, std::int64_t state_slot_stride) {
     validate_replay_record(q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots,
                            key_record, value_record, gate_record, out);
+    const std::int64_t natural =
+        static_cast<std::int64_t>(detail::gated_delta_net::kStateDim) *
+        detail::gated_delta_net::kStateDim * v.ne[1];
+    if (state_slot_stride < 0 || (state_slot_stride != 0 && state_slot_stride < natural)) {
+        throw std::invalid_argument(
+            "gated_delta_net_replay_record: state_slot_stride must be 0 or at least one natural FP32 state record");
+    }
     detail::gated_delta_net::launch_recurrent_record(q, k, v, g, beta, scale, ssm_states,
                                                      valid_columns, initial_state_slots, key_record,
-                                                     value_record, gate_record, out, stream);
+                                                     value_record, gate_record, out, stream,
+                                                     state_slot_stride);
 }
 
 GdnReplayFoldPlan::GdnReplayFoldPlan(const GdnReplayRecords& records,

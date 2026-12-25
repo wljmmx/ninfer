@@ -42,13 +42,16 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
                                           Tensor& ssm_states, const Tensor& source_state_slots,
                                           const Tensor& destination_state_slots,
                                           const Tensor& valid_columns, Tensor& out,
-                                          cudaStream_t stream) {
+                                          cudaStream_t stream,
+                                          std::int64_t state_slot_stride_override) {
     const auto heads = head_map::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
                     static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
     const std::int64_t state_slot_stride =
-        static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
+        state_slot_stride_override != 0
+            ? state_slot_stride_override
+            : static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
     const BatchUpdateAccess access{
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(k.data),
@@ -90,13 +93,16 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& ssm_states, const Tensor& valid_columns,
                                    const Tensor& initial_state_slots, Tensor& key_record,
                                    Tensor& value_record, Tensor& gate_record, Tensor& out,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream,
+                                   std::int64_t state_slot_stride_override) {
     const auto heads = head_map::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
                     static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
     const std::int64_t state_slot_stride =
-        static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
+        state_slot_stride_override != 0
+            ? state_slot_stride_override
+            : static_cast<std::int64_t>(kStateDim) * kStateDim * ssm_states.ne[2];
     const RecordAccess<Masked> access{
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(k.data),
@@ -178,15 +184,18 @@ void launch_recurrent_batch_update(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& source_state_slots,
                                    const Tensor& destination_state_slots,
                                    const Tensor& valid_columns, Tensor& out,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream,
+                                   std::int64_t state_slot_stride) {
     if (normalize_qk) {
         launch_recurrent_batch_update_fixed<true>(q, k, v, g, beta, scale, ssm_states,
                                                    source_state_slots, destination_state_slots,
-                                                   valid_columns, out, stream);
+                                                   valid_columns, out, stream,
+                                                   state_slot_stride);
     } else {
         launch_recurrent_batch_update_fixed<false>(q, k, v, g, beta, scale, ssm_states,
                                                    source_state_slots, destination_state_slots,
-                                                   valid_columns, out, stream);
+                                                   valid_columns, out, stream,
+                                                   state_slot_stride);
     }
 }
 
@@ -194,15 +203,16 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& beta, float scale, const Tensor& ssm_states,
                              const Tensor& valid_columns, const Tensor& initial_state_slots,
                              Tensor& key_record, Tensor& value_record, Tensor& gate_record,
-                             Tensor& out, cudaStream_t stream) {
+                             Tensor& out, cudaStream_t stream,
+                             std::int64_t state_slot_stride) {
     if (valid_columns.data == nullptr) {
         launch_recurrent_record_fixed<false>(q, k, v, g, beta, scale, ssm_states, valid_columns,
                                              initial_state_slots, key_record, value_record,
-                                             gate_record, out, stream);
+                                             gate_record, out, stream, state_slot_stride);
     } else {
         launch_recurrent_record_fixed<true>(q, k, v, g, beta, scale, ssm_states, valid_columns,
                                             initial_state_slots, key_record, value_record,
-                                            gate_record, out, stream);
+                                            gate_record, out, stream, state_slot_stride);
     }
 }
 
