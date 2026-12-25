@@ -78,4 +78,7 @@ private:
     int device_ordinal_   = 0;
 };
 
+// Driver allocation granularity for pinned device VMM (queried, never hard-coded).
+[[nodiscard]] std::size_t vmm_allocation_granularity(Device device);
+
 } // namespace ninfer

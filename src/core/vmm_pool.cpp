@@ -200,6 +200,21 @@ void VmmPool::fill(int byte_value) {
     }
 }
 
+std::size_t vmm_allocation_granularity(Device device) {
+    DeviceScope scope(device);
+    check(cuInit(0), "cuInit");
+    int index = 0;
+    if (cudaGetDevice(&index) != cudaSuccess) { throw std::runtime_error("vmm_pool: no device"); }
+    CUmemAllocationProp property{};
+    property.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    property.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    property.location.id   = index;
+    std::size_t granularity = 0;
+    check(cuMemGetAllocationGranularity(&granularity, &property, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+          "cuMemGetAllocationGranularity");
+    return granularity;
+}
+
 void VmmPool::copy_from_host(const void* source, std::size_t count, std::size_t offset) {
     if (count > mapped_ || offset > mapped_ - count) {
         throw std::out_of_range("vmm_pool: copy exceeds the mapped range");

@@ -16,6 +16,7 @@
 #include "core/transfer.h"
 #include "ninfer/ops/target_logprobs.h"
 #include "ninfer/ops/logits_topk.h"
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -339,6 +340,44 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             "context_cache.host_context_mib) or NINFER_STATE_IMAGE_DEVICE_SLOTS");
     }
     const auto logical_states = checked_count(physical_state_images + host_state_image_slots);
+    // task-39 opt-in vertical slice: construct the descriptor/VMM slot-major allocation without
+    // changing the legacy layer-major state_images path. This is intentionally not consumed by
+    // execution yet; it lets the allocation/descriptor be exercised under an explicit experiment
+    // while the old default stays byte-for-byte on its existing path.
+    if (const char* slot_major = std::getenv("NINFER_STATE_IMAGE_SLOT_MAJOR");
+        slot_major != nullptr && *slot_major != '\0' && std::strtol(slot_major, nullptr, 10) != 0) {
+        const auto max_base = std::max<std::uint64_t>(
+            static_cast<std::uint64_t>(plan.max_concurrency), physical_state_images);
+        if (max_base > std::numeric_limits<std::uint32_t>::max() ||
+            loop_passes > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::overflow_error("StateImage slot-major descriptor slot count exceeds uint32");
+        }
+        text_arch::StateImageSlotLayoutSpec slot_spec{
+            .state = plan.persistent.state_images.host.spec,
+            .max_base_slots = static_cast<std::uint32_t>(max_base),
+            .loop_passes = static_cast<std::uint32_t>(loop_passes),
+            .slot_alignment = 256,
+            .vmm_granularity = vmm_allocation_granularity(Device::cuda(device_in.device)),
+        };
+        auto slot_layout = text_arch::plan_state_image_slot_layout(slot_spec);
+        auto slot_blocks = text_arch::plan_state_image_vmm_blocks(
+            std::move(slot_layout), static_cast<std::uint32_t>(physical_state_images * loop_passes));
+        const std::size_t initial_bytes = slot_blocks.mapped_bytes();
+        state_slot_major_preview = std::make_unique<text_arch::StateImageVmmBlockArena>(
+            Device::cuda(device_in.device), std::move(slot_blocks));
+        if (cudaMemset(state_slot_major_preview->data(), 0, initial_bytes) != cudaSuccess) {
+            throw std::runtime_error("StateImage slot-major preview zeroing failed");
+        }
+        std::fprintf(stderr,
+                     "[state-slot-major] opt-in preview layout max_slots=%u active_slots=%u "
+                     "slot_bytes=%zu reserved=%.1f MiB (legacy layer-major still active)\n",
+                     state_slot_major_preview->max_slots(),
+                     state_slot_major_preview->active_slots(),
+                     state_slot_major_preview->layout().slot_bytes,
+                     static_cast<double>(state_slot_major_preview->layout().reserved_bytes()) /
+                         (1024.0 * 1024.0));
+        std::fflush(stderr);
+    }
     // One immutable image can serve private replay, an explicit anchor, a public view and an
     // exact-hit endpoint. Alias descriptors are bounded separately from physical state slots.
     checkpoints.resize(checked_count(4ULL * logical_states + 2ULL * max_concurrency));

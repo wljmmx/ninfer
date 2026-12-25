@@ -19,6 +19,7 @@
 #include "models/common/text_arch/program/storage/state_store.h"
 #include "models/common/text_arch/program/storage/ple_state.h"
 #include "models/common/text_arch/program/storage/tier_source.h"
+#include "models/common/text_arch/state/state_image_slot_layout.h"
 #include "models/common/text_arch/program/prefix_identity.h"
 #include "core/host_context_arena.h"
 #include "models/common/text_arch/execution/text.h"
@@ -640,6 +641,10 @@ public:
     std::size_t text_host_kv_page_stride    = 0;
     std::size_t backend_host_kv_page_stride = 0;
     std::unique_ptr<text_arch::StateImageDevicePool> state_images;
+    // Opt-in task-39 slot-major VMM state-image allocation preview. Null unless the explicit
+    // NINFER_STATE_IMAGE_SLOT_MAJOR experimental switch is set; the legacy layer-major state_images
+    // remains the ownership/execution path until the kernel/consumer wiring passes runtime gates.
+    std::unique_ptr<text_arch::StateImageVmmBlockArena> state_slot_major_preview;
     std::unique_ptr<text_arch::HostStatePool> host_state_images;
     std::unique_ptr<StateImageStore> state_store;
     // Qwen4Exp's n-gram state, when the model carries PLE: one stage (table window, per-block
