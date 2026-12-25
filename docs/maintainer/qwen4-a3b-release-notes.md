@@ -1,5 +1,21 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 task141: graph recapture restored; local-hit admission fixed; old-v1 fallback still slow
+
+`Program::recapture_decode_graphs_for_memory()` now rebuilds the host-leg pivot allocation before
+capture (and again after dry-run seat churn), does not flip loop bypass during recapture, and
+limits capture to free state slots with an exception-safe guard. QSA resize / StateImage grow now
+recapture instead of permanently disabling graphs. Graph-ON default C4 startup: three grows,
+three successful recaptures, ready; short-chat decode 74–112 tok/s with all DFlash2 finish rounds
+graph=1; WDDM0; 24id/PPL/tail shrink unchanged. Manual 2→1→4 shrink/grow recaptures succeed.
+Local-checkpoint admission now rechecks every 20ms during pending prefetch and never defers when
+a checkpoint candidate is usable; host tests cover local hit + pending external fetch.
+Residual: a pre-existing 309-token prompt stored only in old v1 LMCache still takes ~4.8s TTFT
+every repeat (v2 primary miss → v1 299MB whole-object fallback; v1 read itself is enabled). The
+local 302-token checkpoint generated from that restore is not selected on the next request;
+fast local reuse / v1→v2 migration for previously cached prompts remains open. See
+`docs/graph-recovery-startup-recapture.md` and task140 caveats.
+
 ## 2026-12-25 — final7 task140: default-on live started; graph-eager and old-v1-fallback caveats
 
 Default-on startup was verified with graphs ON after adding a safe fallback: after QSA idle
