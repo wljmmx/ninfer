@@ -108,6 +108,45 @@ CyclicKVCache::CyclicKVCache(DeviceSpan backing, const CyclicKVCacheLayout& layo
     }
 }
 
+CyclicKVCache::CyclicKVCache(DeviceSpan backing, const CyclicKVCacheSlotBinding& binding)
+    : capacity_(binding.capacity), padded_capacity_(binding.padded_capacity),
+      num_kv_heads_(binding.num_kv_heads), head_dim_(binding.head_dim),
+      lane_capacity_(static_cast<std::int32_t>(binding.max_slots)), slot_major_(true),
+      k_layer_stride_bytes_(binding.k_layer_stride_bytes),
+      v_layer_stride_bytes_(binding.v_layer_stride_bytes),
+      k_slot_stride_bytes_(binding.k_slot_stride_bytes),
+      v_slot_stride_bytes_(binding.v_slot_stride_bytes) {
+    const std::size_t k_layer_bytes =
+        static_cast<std::size_t>(binding.head_dim) * binding.padded_capacity *
+        static_cast<std::size_t>(binding.num_kv_heads) * sizeof(std::uint16_t);
+    if (backing.data == nullptr || binding.layers == 0 || binding.max_slots == 0 ||
+        binding.num_kv_heads <= 0 || binding.head_dim <= 0 || k_layer_bytes == 0 ||
+        binding.k_base_offset_bytes < 0 || binding.v_base_offset_bytes < 0 ||
+        static_cast<std::uint64_t>(binding.k_layer_stride_bytes) < k_layer_bytes ||
+        static_cast<std::uint64_t>(binding.v_layer_stride_bytes) < k_layer_bytes ||
+        static_cast<std::uint64_t>(binding.k_slot_stride_bytes) < k_layer_bytes ||
+        static_cast<std::uint64_t>(binding.v_slot_stride_bytes) < k_layer_bytes) {
+        throw std::invalid_argument("Cyclic KV slot-major binding is invalid");
+    }
+    auto* bytes = static_cast<std::byte*>(backing.data);
+    k_.reserve(binding.layers);
+    v_.reserve(binding.layers);
+    for (std::uint32_t layer = 0; layer < binding.layers; ++layer) {
+        k_.emplace_back(static_cast<void*>(bytes + binding.k_base_offset_bytes +
+                            static_cast<std::int64_t>(layer) * k_layer_stride_bytes_),
+                        DType::BF16,
+                        std::initializer_list<std::int32_t>{
+                            binding.head_dim, static_cast<std::int32_t>(binding.padded_capacity),
+                            binding.num_kv_heads, static_cast<std::int32_t>(binding.max_slots)});
+        v_.emplace_back(static_cast<void*>(bytes + binding.v_base_offset_bytes +
+                            static_cast<std::int64_t>(layer) * v_layer_stride_bytes_),
+                        DType::FP16,
+                        std::initializer_list<std::int32_t>{
+                            binding.head_dim, static_cast<std::int32_t>(binding.padded_capacity),
+                            binding.num_kv_heads, static_cast<std::int32_t>(binding.max_slots)});
+    }
+}
+
 std::uint32_t CyclicKVCache::layer_count() const noexcept {
     return static_cast<std::uint32_t>(k_.size());
 }
@@ -122,6 +161,8 @@ CyclicKVCacheLayerView CyclicKVCache::layer_view(std::uint32_t layer) const {
         .num_kv_heads    = num_kv_heads_,
         .head_dim        = head_dim_,
         .lane_capacity   = lane_capacity_,
+        .k_slot_stride_bytes = slot_major_ ? k_slot_stride_bytes_ : 0,
+        .v_slot_stride_bytes = slot_major_ ? v_slot_stride_bytes_ : 0,
     };
 }
 
@@ -129,21 +170,32 @@ CyclicKVCacheSlotView CyclicKVCache::slot_view(std::int32_t slot) const {
     if (slot < 0 || slot >= lane_capacity_) {
         throw std::out_of_range("Cyclic KV slot is out of range");
     }
-    const Tensor k =
-        k_.front()
-            .slice(3, slot, 1)
-            .view({head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_});
-    const Tensor v =
-        v_.front()
-            .slice(3, slot, 1)
-            .view({head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_});
+    Tensor k;
+    Tensor v;
+    if (slot_major_) {
+        k = Tensor(static_cast<std::byte*>(k_.front().data) +
+                       static_cast<std::int64_t>(slot) * k_slot_stride_bytes_,
+                   DType::BF16,
+                   {head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_});
+        v = Tensor(static_cast<std::byte*>(v_.front().data) +
+                       static_cast<std::int64_t>(slot) * v_slot_stride_bytes_,
+                   DType::FP16,
+                   {head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_});
+    } else {
+        k = k_.front()
+                .slice(3, slot, 1)
+                .view({head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_});
+        v = v_.front()
+                .slice(3, slot, 1)
+                .view({head_dim_, static_cast<std::int32_t>(padded_capacity_), num_kv_heads_});
+    }
     return {
         .k_layer0            = k,
         .v_layer0            = v,
         .k_layer_bytes       = k.bytes(),
         .v_layer_bytes       = v.bytes(),
-        .k_layer_pitch_bytes = layer_pitch(k_, "K"),
-        .v_layer_pitch_bytes = layer_pitch(v_, "V"),
+        .k_layer_pitch_bytes = slot_major_ ? k_layer_stride_bytes_ : layer_pitch(k_, "K"),
+        .v_layer_pitch_bytes = slot_major_ ? v_layer_stride_bytes_ : layer_pitch(v_, "V"),
         .layers              = layer_count(),
     };
 }
@@ -163,10 +215,39 @@ void CyclicKVCache::copy_slot_from(const CyclicKVCache& source, std::int32_t sou
     }
     if (&source == this && source_slot == destination_slot) { return; }
     for (std::size_t layer = 0; layer < k_.size(); ++layer) {
-        Tensor destination_k = k_[layer].slice(3, destination_slot, 1);
-        Tensor destination_v = v_[layer].slice(3, destination_slot, 1);
-        Tensor source_k      = source.k_[layer].slice(3, source_slot, 1);
-        Tensor source_v      = source.v_[layer].slice(3, source_slot, 1);
+        Tensor destination_k;
+        Tensor destination_v;
+        Tensor source_k;
+        Tensor source_v;
+        if (slot_major_) {
+            destination_k = Tensor(static_cast<std::byte*>(k_[layer].data) +
+                                       static_cast<std::int64_t>(destination_slot) *
+                                           k_slot_stride_bytes_,
+                                   DType::BF16,
+                                   {head_dim_, static_cast<std::int32_t>(padded_capacity_),
+                                    num_kv_heads_});
+            destination_v = Tensor(static_cast<std::byte*>(v_[layer].data) +
+                                       static_cast<std::int64_t>(destination_slot) *
+                                           v_slot_stride_bytes_,
+                                   DType::FP16,
+                                   {head_dim_, static_cast<std::int32_t>(padded_capacity_),
+                                    num_kv_heads_});
+            source_k = Tensor(static_cast<std::byte*>(source.k_[layer].data) +
+                                  static_cast<std::int64_t>(source_slot) * source.k_slot_stride_bytes_,
+                              DType::BF16,
+                              {head_dim_, static_cast<std::int32_t>(padded_capacity_),
+                               num_kv_heads_});
+            source_v = Tensor(static_cast<std::byte*>(source.v_[layer].data) +
+                                  static_cast<std::int64_t>(source_slot) * source.v_slot_stride_bytes_,
+                              DType::FP16,
+                              {head_dim_, static_cast<std::int32_t>(padded_capacity_),
+                               num_kv_heads_});
+        } else {
+            destination_k = k_[layer].slice(3, destination_slot, 1);
+            destination_v = v_[layer].slice(3, destination_slot, 1);
+            source_k      = source.k_[layer].slice(3, source_slot, 1);
+            source_v      = source.v_[layer].slice(3, source_slot, 1);
+        }
         // V10-12: direction named at the call site.
         core::copy_bytes(destination_k.data, source_k.data, destination_k.bytes(),
                          core::TransferDirection::DeviceToDevice, stream);

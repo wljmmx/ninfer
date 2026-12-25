@@ -440,7 +440,8 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ counts,
     const std::int32_t* __restrict__ lanes, __nv_bfloat16* __restrict__ cache_k,
-    __half* __restrict__ cache_v, int min_count, int max_count, int width, int padded_capacity) {
+    __half* __restrict__ cache_v, int min_count, int max_count, int width, int padded_capacity,
+    std::int64_t k_slot_stride, std::int64_t v_slot_stride) {
     static_assert(Capacity == 2048 || Capacity == 4096);
     static_assert((Capacity & (Capacity - 1)) == 0);
     constexpr int UnitsPerToken = Heads * kKVCacheAppendPrefixHeadDim / 8;
@@ -453,13 +454,16 @@ __global__ void kv_cache_append_prefix_cyclic_kernel(
 
     constexpr std::int64_t ElementsPerToken = kKVCacheAppendPrefixHeadDim * Heads;
     const std::int64_t input_offset = ElementsPerToken * width * batch;
-    const std::int64_t cache_offset =
-        ElementsPerToken * static_cast<std::int64_t>(padded_capacity) * lanes[batch];
+    const std::int64_t default_stride = ElementsPerToken * padded_capacity;
+    const std::int64_t cache_k_offset =
+        (k_slot_stride > 0 ? k_slot_stride : default_stride) * lanes[batch];
+    const std::int64_t cache_v_offset =
+        (v_slot_stride > 0 ? v_slot_stride : default_stride) * lanes[batch];
     k += input_offset;
     v += input_offset;
     positions += static_cast<std::int64_t>(width) * batch;
-    cache_k += cache_offset;
-    cache_v += cache_offset;
+    cache_k += cache_k_offset;
+    cache_v += cache_v_offset;
 
     const int position = positions[token];
     const int slot     = position & (Capacity - 1);

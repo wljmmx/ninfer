@@ -45,7 +45,8 @@ __global__ __launch_bounds__(kWarps * 32) void qwen4_block_attention_kernel(
     const std::int32_t* __restrict__ valid_columns, const std::int32_t* __restrict__ lanes,
     const __nv_bfloat16* __restrict__ context_k, const __half* __restrict__ context_v,
     int padded_capacity, int capacity, int window, float scale, bool block_causal,
-    __nv_bfloat16* __restrict__ out, int tokens) {
+    __nv_bfloat16* __restrict__ out, int tokens, std::int64_t k_slot_stride,
+    std::int64_t v_slot_stride) {
     const int token  = static_cast<int>(blockIdx.x);
     const int batch  = static_cast<int>(blockIdx.z);
     const int warp   = static_cast<int>(threadIdx.x) >> 5;
@@ -75,10 +76,13 @@ __global__ __launch_bounds__(kWarps * 32) void qwen4_block_attention_kernel(
     const int context_count             = anchor < window - 1 ? anchor : window - 1;
     const int context_start             = anchor - context_count;
     const int radial_floor              = position - window + 1;
-    const std::int64_t lane_k =
-        static_cast<std::int64_t>(kD) * padded_capacity * kKvHeads * lanes[batch];
-    const __nv_bfloat16* ring_k = context_k + lane_k;
-    const __half* ring_v        = context_v + lane_k;
+    const std::int64_t lane_elements =
+        static_cast<std::int64_t>(kD) * padded_capacity * kKvHeads;
+    const std::int64_t state_slot = lanes[batch];
+    const __nv_bfloat16* ring_k =
+        context_k + (k_slot_stride > 0 ? k_slot_stride : lane_elements) * state_slot;
+    const __half* ring_v =
+        context_v + (v_slot_stride > 0 ? v_slot_stride : lane_elements) * state_slot;
 
     float m    = -CUDART_INF_F;
     float l    = 0.0f;
@@ -163,6 +167,14 @@ void qwen4_block_attention_launch(const Tensor& q, const Tensor& query_k, const 
     }
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kQHeads / kWarps),
                     static_cast<unsigned>(batch));
+    const std::int64_t k_slot_stride =
+        context.k_slot_stride_bytes != 0
+            ? context.k_slot_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0;
+    const std::int64_t v_slot_stride =
+        context.v_slot_stride_bytes != 0
+            ? context.v_slot_stride_bytes / static_cast<std::int64_t>(sizeof(__half))
+            : 0;
     qwen4_block_attention_kernel<<<grid, kWarps * 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(query_k.data),
@@ -173,7 +185,7 @@ void qwen4_block_attention_launch(const Tensor& q, const Tensor& query_k, const 
         static_cast<const __nv_bfloat16*>(context.k.data),
         static_cast<const __half*>(context.v.data), static_cast<int>(context.padded_capacity),
         static_cast<int>(context.capacity), static_cast<int>(window), scale, block_causal,
-        static_cast<__nv_bfloat16*>(out.data), tokens);
+        static_cast<__nv_bfloat16*>(out.data), tokens, k_slot_stride, v_slot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

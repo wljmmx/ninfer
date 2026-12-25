@@ -138,13 +138,22 @@ void launch_cyclic_profile(const Tensor& k, const Tensor& v, const Tensor& posit
     const auto* count   = static_cast<const std::int32_t*>(counts.data);
     const auto* lane    = static_cast<const std::int32_t*>(lanes.data);
     const int padded    = static_cast<int>(cache.padded_capacity);
+    const std::int64_t k_slot_stride =
+        cache.k_slot_stride_bytes != 0
+            ? cache.k_slot_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0;
+    const std::int64_t v_slot_stride =
+        cache.v_slot_stride_bytes != 0
+            ? cache.v_slot_stride_bytes / static_cast<std::int64_t>(sizeof(__half))
+            : 0;
 
     const auto launch = [&]<int Heads, int Threads>() {
         constexpr int UnitsPerToken = Heads * 128 / 8;
         const dim3 grid((plan.max_count * UnitsPerToken + Threads - 1) / Threads, k.ne[3], 1);
         kv_cache_append_prefix_cyclic_kernel<Capacity, Heads, Threads>
             <<<grid, Threads, 0, stream>>>(input_k, input_v, pos, count, lane, cache_k, cache_v,
-                                           plan.min_count, plan.max_count, plan.tokens, padded);
+                                           plan.min_count, plan.max_count, plan.tokens, padded,
+                                           k_slot_stride, v_slot_stride);
         CUDA_CHECK(cudaGetLastError());
     };
     const auto launch_heads = [&]<int Heads>() {
@@ -338,4 +347,3 @@ void kv_cache_append_prefix_launch(const Tensor& k, const Tensor& v, const Tenso
 }
 
 } // namespace ninfer::ops::detail
-

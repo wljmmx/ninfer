@@ -213,6 +213,21 @@ int main() {
                         layout.component(StateImageSlotKind::DFlashLocalK, 1)->offset -
                             layout.component(StateImageSlotKind::DFlashLocalK, 0)->offset,
                 "DFlash local view maps K/V layer0 pointers and constant layer pitch");
+        LayoutBuilder dflash_builder;
+        const auto dflash_device = plan_state_image_device_pool(dflash_builder, spec.state);
+        std::vector<std::byte> dflash_pool_backing(layout.reserved_bytes());
+        StateImageDevicePool dflash_pool(DeviceSpan{dflash_pool_backing.data(),
+                                                    dflash_pool_backing.size()},
+                                         layout, dflash_device.host, 2);
+        require(dflash_pool.dflash_local() != nullptr && dflash_pool.slot_major(),
+                "slot-major StateImageDevicePool accepts a DFlash local component");
+        const auto dflash_slot = dflash_pool.slot_view(1);
+        require(dflash_slot.dflash_local.has_value() &&
+                    static_cast<std::byte*>(dflash_slot.dflash_local->k_layer0.data) ==
+                        dflash_pool_backing.data() +
+                            layout.component(StateImageSlotKind::DFlashLocalK, 0)->offset +
+                            layout.slot_bytes,
+                "slot-major DFlash local slot 1 pointer uses the explicit block stride");
     }
 
     // 3) Non-GDN dense family: no linear attention components, hidden only.

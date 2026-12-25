@@ -25,6 +25,10 @@ struct CyclicKVCacheLayerView {
     std::int32_t num_kv_heads     = 0;
     std::int32_t head_dim         = 0;
     std::int32_t lane_capacity    = 0;
+    // Explicit lane/state-slot strides for a slot-major StateImage descriptor view. 0 keeps the
+    // legacy contiguous lane_capacity-derived stride.
+    std::int64_t k_slot_stride_bytes = 0;
+    std::int64_t v_slot_stride_bytes = 0;
 };
 
 struct CyclicKVCacheSlotView {
@@ -49,6 +53,21 @@ struct CyclicKVCacheLayout {
     [[nodiscard]] std::size_t payload_bytes() const noexcept;
 };
 
+struct CyclicKVCacheSlotBinding {
+    std::uint32_t layers           = 0;
+    std::uint32_t capacity         = 0;
+    std::uint32_t padded_capacity  = 0;
+    std::int32_t num_kv_heads      = 0;
+    std::int32_t head_dim          = 0;
+    std::uint32_t max_slots        = 0;
+    std::int64_t k_base_offset_bytes = 0;
+    std::int64_t v_base_offset_bytes = 0;
+    std::int64_t k_layer_stride_bytes = 0;
+    std::int64_t v_layer_stride_bytes = 0;
+    std::int64_t k_slot_stride_bytes = 0;
+    std::int64_t v_slot_stride_bytes = 0;
+};
+
 [[nodiscard]] CyclicKVCacheLayout
 plan_cyclic_kv_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
                      std::int32_t num_kv_heads, std::int32_t head_dim, std::int32_t lane_capacity);
@@ -56,6 +75,7 @@ plan_cyclic_kv_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t
 class CyclicKVCache {
 public:
     CyclicKVCache(DeviceSpan backing, const CyclicKVCacheLayout& layout);
+    CyclicKVCache(DeviceSpan backing, const CyclicKVCacheSlotBinding& binding);
 
     CyclicKVCache(const CyclicKVCache&)            = delete;
     CyclicKVCache& operator=(const CyclicKVCache&) = delete;
@@ -89,6 +109,11 @@ private:
     std::int32_t num_kv_heads_     = 0;
     std::int32_t head_dim_         = 0;
     std::int32_t lane_capacity_    = 0;
+    bool slot_major_               = false;
+    std::int64_t k_layer_stride_bytes_ = 0;
+    std::int64_t v_layer_stride_bytes_ = 0;
+    std::int64_t k_slot_stride_bytes_  = 0;
+    std::int64_t v_slot_stride_bytes_  = 0;
 };
 
 } // namespace ninfer

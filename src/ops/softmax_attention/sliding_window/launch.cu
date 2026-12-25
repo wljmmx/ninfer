@@ -133,6 +133,14 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                              : 0;
     // NINFER_DFLASH2_BLOCK_PROBE: read once per launch; the kernel prints the block tile's rows.
     static const int block_probe = std::getenv("NINFER_DFLASH2_BLOCK_PROBE") != nullptr ? 1 : 0;
+    const std::int64_t k_slot_stride =
+        context.k_slot_stride_bytes != 0
+            ? context.k_slot_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16))
+            : 0;
+    const std::int64_t v_slot_stride =
+        context.v_slot_stride_bytes != 0
+            ? context.v_slot_stride_bytes / static_cast<std::int64_t>(sizeof(__half))
+            : 0;
     dispatch_tokens(q.ne[2], [&]<int Tokens, int Warps>() {
         constexpr int KeyBlock = 32;
         constexpr std::size_t SmemBytes =
@@ -159,7 +167,8 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                     block_causal ? 1 : 0,
                     block_key != nullptr ? static_cast<const __nv_bfloat16*>(block_key->data) : nullptr,
                     block_value != nullptr ? static_cast<const __nv_bfloat16*>(block_value->data) : nullptr,
-                    block_width, block_row_stride, block_batch_stride, block_probe);
+                    block_width, block_row_stride, block_batch_stride, block_probe,
+                    k_slot_stride, v_slot_stride);
             CUDA_CHECK(cudaGetLastError());
         };
         if (direct) {

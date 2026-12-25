@@ -148,6 +148,16 @@ void validate_slot(std::int32_t slot, std::int32_t slot_count, const char* label
     if (slot < 0 || slot >= slot_count) { throw std::out_of_range(label); }
 }
 
+Tensor dflash_local_layer_slot(const CyclicKVCache& cache, std::int32_t slot,
+                               std::uint32_t layer, bool key) {
+    const auto view = cache.slot_view(slot);
+    const Tensor& base = key ? view.k_layer0 : view.v_layer0;
+    const auto pitch = key ? view.k_layer_pitch_bytes : view.v_layer_pitch_bytes;
+    return Tensor(static_cast<std::byte*>(base.data) +
+                      static_cast<std::int64_t>(layer) * pitch,
+                  base.dtype, {base.ne[0], base.ne[1], base.ne[2]});
+}
+
 LinearAttentionStateSlotBinding make_slot_binding(const StateImageSlotLayout& layout) {
     if (layout.linear.layers == 0 || layout.slot_bytes == 0 || layout.max_slots == 0) {
         throw std::invalid_argument("StateImage slot-major layout is empty");
@@ -194,6 +204,48 @@ Tensor make_slot_hidden(const StateImageSlotLayout& layout, DeviceSpan backing) 
     }
     return Tensor(static_cast<std::byte*>(backing.data) + hidden->offset, DType::BF16,
                   {layout.hidden, static_cast<std::int32_t>(layout.max_slots)});
+}
+
+CyclicKVCacheSlotBinding make_dflash_slot_binding(const StateImageSlotLayout& layout) {
+    if (!layout.dflash_local) {
+        throw std::invalid_argument("StateImage slot-major DFlash spec is absent");
+    }
+    const auto& spec = *layout.dflash_local;
+    const auto* k0 = layout.component(StateImageSlotKind::DFlashLocalK, 0);
+    const auto* v0 = layout.component(StateImageSlotKind::DFlashLocalV, 0);
+    if (k0 == nullptr || v0 == nullptr || spec.layers == 0) {
+        throw std::invalid_argument("StateImage slot-major DFlash components are missing");
+    }
+    const auto k_pitch = spec.layers > 1
+                             ? layout.component(StateImageSlotKind::DFlashLocalK, 1)->offset -
+                                   k0->offset
+                             : k0->bytes;
+    const auto v_pitch = spec.layers > 1
+                             ? layout.component(StateImageSlotKind::DFlashLocalV, 1)->offset -
+                                   v0->offset
+                             : v0->bytes;
+    for (std::uint32_t layer = 1; layer < spec.layers; ++layer) {
+        const auto* k = layout.component(StateImageSlotKind::DFlashLocalK, layer);
+        const auto* v = layout.component(StateImageSlotKind::DFlashLocalV, layer);
+        if (k == nullptr || v == nullptr || k->offset - k0->offset != k_pitch * layer ||
+            v->offset - v0->offset != v_pitch * layer) {
+            throw std::invalid_argument("StateImage slot-major DFlash layer pitch is not constant");
+        }
+    }
+    const auto padded = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(spec.capacity) + 127U) / 128U * 128U);
+    return {.layers = spec.layers,
+            .capacity = spec.capacity,
+            .padded_capacity = padded,
+            .num_kv_heads = spec.kv_heads,
+            .head_dim = spec.head_dim,
+            .max_slots = layout.max_slots,
+            .k_base_offset_bytes = static_cast<std::int64_t>(k0->offset),
+            .v_base_offset_bytes = static_cast<std::int64_t>(v0->offset),
+            .k_layer_stride_bytes = static_cast<std::int64_t>(k_pitch),
+            .v_layer_stride_bytes = static_cast<std::int64_t>(v_pitch),
+            .k_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes),
+            .v_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes)};
 }
 
 } // namespace
@@ -412,9 +464,8 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing,
     if (active_slots_ == 0 || active_slots_ > max_slots_) {
         throw std::invalid_argument("StateImage slot-major active slot count is out of range");
     }
-    if (slot_layout.dflash_local || host_layout_.spec.dflash_local) {
-        throw std::invalid_argument(
-            "StateImage slot-major DFlash local is not yet supported (opt-in path)");
+    if (slot_layout.dflash_local.has_value() != host_layout_.spec.dflash_local.has_value()) {
+        throw std::invalid_argument("StateImage slot-major DFlash layout is inconsistent");
     }
     if (continuation_hidden_.dtype != DType::BF16 || !continuation_hidden_.is_contiguous() ||
         continuation_hidden_.ne[0] != slot_layout.hidden ||
@@ -430,6 +481,15 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing,
         host_layout_.image_bytes != slot_layout.host_image_bytes) {
         throw std::invalid_argument(
             "StateImage slot-major host layout does not match its descriptor components");
+    }
+    if (slot_layout.dflash_local) {
+        const auto& d = *slot_layout.dflash_local;
+        const auto& h = *host_layout_.spec.dflash_local;
+        if (d.layers != h.layers || d.capacity != h.capacity || d.kv_heads != h.kv_heads ||
+            d.head_dim != h.head_dim) {
+            throw std::invalid_argument("StateImage slot-major DFlash host geometry differs");
+        }
+        dflash_local_.emplace(backing, make_dflash_slot_binding(slot_layout));
     }
 }
 
@@ -467,9 +527,8 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
     CUDA_CHECK(cudaMemsetAsync(hidden.data, 0, hidden.bytes(), stream));
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
-            const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
-            const Tensor k                    = view.k.slice(3, slot, 1);
-            const Tensor v                    = view.v.slice(3, slot, 1);
+            const Tensor k = dflash_local_layer_slot(*dflash_local_, slot, layer, true);
+            const Tensor v = dflash_local_layer_slot(*dflash_local_, slot, layer, false);
             CUDA_CHECK(cudaMemsetAsync(k.data, 0, k.bytes(), stream));
             CUDA_CHECK(cudaMemsetAsync(v.data, 0, v.bytes(), stream));
         }
@@ -546,9 +605,8 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
                      hidden.data, hidden.bytes(), core::TransferDirection::DeviceToHost, stream);
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
-            const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
-            const Tensor k                    = view.k.slice(3, source, 1);
-            const Tensor v                    = view.v.slice(3, source, 1);
+            const Tensor k = dflash_local_layer_slot(*dflash_local_, source, layer, true);
+            const Tensor v = dflash_local_layer_slot(*dflash_local_, source, layer, false);
             core::copy_bytes(
                 byte_offset(destination.data, host_layout_.dflash_local_k->offset +
                                                   layer * host_layout_.dflash_local_layer_bytes),
@@ -585,9 +643,8 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
                      hidden.bytes(), core::TransferDirection::HostToDevice, stream);
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
-            const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
-            const Tensor k                    = view.k.slice(3, destination, 1);
-            const Tensor v                    = view.v.slice(3, destination, 1);
+            const Tensor k = dflash_local_layer_slot(*dflash_local_, destination, layer, true);
+            const Tensor v = dflash_local_layer_slot(*dflash_local_, destination, layer, false);
             core::copy_bytes(
                 k.data,
                 byte_offset(source.data, host_layout_.dflash_local_k->offset +

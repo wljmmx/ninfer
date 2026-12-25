@@ -49,12 +49,13 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
         float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out, int block_causal,
         const __nv_bfloat16* __restrict__ block_k, const __nv_bfloat16* __restrict__ block_v,
         int block_width, std::int64_t block_row_stride, std::int64_t block_batch_stride,
-        int block_probe) {
+        int block_probe, std::int64_t k_slot_stride, std::int64_t v_slot_stride) {
     const int batch = static_cast<int>(blockIdx.z);
     const std::int64_t lane_elements =
         static_cast<std::int64_t>(kContextQueryHeadDim) * padded_context * kContextQueryKVHeads;
-    context_k += lane_elements * lanes[batch];
-    context_v += lane_elements * lanes[batch];
+    const std::int64_t state_slot = lanes[batch];
+    context_k += (k_slot_stride > 0 ? k_slot_stride : lane_elements) * state_slot;
+    context_v += (v_slot_stride > 0 ? v_slot_stride : lane_elements) * state_slot;
     const std::int32_t* batch_positions = positions + static_cast<std::int64_t>(Tokens) * batch;
     SlidingWindowAttentionPolicy policy{
         .positions      = batch_positions,

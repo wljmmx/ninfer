@@ -30,6 +30,8 @@ struct DeviceLayerView {
     __nv_bfloat16* cache_k;
     __half* cache_v;
     std::int32_t padded_capacity;
+    std::int64_t k_slot_stride_elems;
+    std::int64_t v_slot_stride_elems;
 };
 
 struct DeviceLayers {
@@ -51,8 +53,12 @@ __device__ __forceinline__ void store_key_head(const float* input, DeviceLayerVi
     float sin0, cos0, sin1, cos1;
     ninfer::ops::dflash_rope_sincos(positions, column, j, theta, &sin0, &cos0);
     ninfer::ops::dflash_rope_sincos(positions, column, j + 1, theta, &sin1, &cos1);
-    const auto dst = 128LL * ((positions[column] & 2047) + (long long)layer.padded_capacity *
-                                                               (head + 8 * slots[column / width]));
+    const std::int64_t state_slot = slots[column / width];
+    const std::int64_t head_stride = 128LL * layer.padded_capacity;
+    const std::int64_t k_slot_stride =
+        layer.k_slot_stride_elems != 0 ? layer.k_slot_stride_elems : head_stride * 8;
+    const auto dst = 128LL * (positions[column] & 2047) + head * head_stride +
+                     state_slot * k_slot_stride;
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
     out[lane]      = __floats2bfloat162_rn(x0 * cos0 - y0 * sin0, x1 * cos1 - y1 * sin1);
     out[lane + 32] = __floats2bfloat162_rn(y0 * cos0 + x0 * sin0, y1 * cos1 + x1 * sin1);
@@ -292,9 +298,12 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
                 key_scratch[row + 1024LL * (packed_column + max_count * batch * layer_index)] =
                     result;
             } else {
-                const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
-                                                      (long long)layer.padded_capacity *
-                                                          (row / 128 + 8 * slots[request]));
+                const std::int64_t state_slot = slots[request];
+                const std::int64_t head_stride = 128LL * layer.padded_capacity;
+                const std::int64_t v_slot_stride =
+                    layer.v_slot_stride_elems != 0 ? layer.v_slot_stride_elems : head_stride * 8;
+                const auto dst = row % 128 + 128LL * (positions[column] & 2047) +
+                                 (row / 128) * head_stride + state_slot * v_slot_stride;
                 layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
             }
         }
@@ -336,9 +345,12 @@ struct MaterializeProjectionEpilogue {
         if (!value)
             scratch[row + 1024LL * (packed_column + max_count * batch * layer_index)] = result;
         else {
-            const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
-                                                  (long long)layer.padded_capacity *
-                                                      (row / 128 + 8 * slots[request]));
+            const std::int64_t state_slot = slots[request];
+            const std::int64_t head_stride = 128LL * layer.padded_capacity;
+            const std::int64_t v_slot_stride =
+                layer.v_slot_stride_elems != 0 ? layer.v_slot_stride_elems : head_stride * 8;
+            const auto dst = row % 128 + 128LL * (positions[column] & 2047) +
+                             (row / 128) * head_stride + state_slot * v_slot_stride;
             layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
         }
     }
@@ -438,6 +450,14 @@ DeviceLayers make_device_layers(
             static_cast<__nv_bfloat16*>(source.cache.k.data),
             static_cast<__half*>(source.cache.v.data),
             static_cast<std::int32_t>(source.cache.padded_capacity),
+            source.cache.k_slot_stride_bytes != 0
+                ? source.cache.k_slot_stride_bytes /
+                      static_cast<std::int64_t>(sizeof(std::uint16_t))
+                : 0,
+            source.cache.v_slot_stride_bytes != 0
+                ? source.cache.v_slot_stride_bytes /
+                      static_cast<std::int64_t>(sizeof(std::uint16_t))
+                : 0,
         };
     }
     return result;
