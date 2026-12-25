@@ -1,5 +1,24 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 live correction (task135): DFlash2 long-context draft back to k12 + decode curve basis
+
+- The live launcher had been passing an explicit `--draft-tokens 4`, so the console's tuned q4native
+  262k/C4 default (`cap_console_draft_tokens`, k12) correctly did not override it. The launcher now
+  omits the flag; the new live launch command contains `--draft-tokens 12` and the engine log
+  reports `draft_tokens 12`.
+- Same-build k4→k12 bench: C1 decode **132.6→145.5 tok/s**, C4 decode **79.6→124.3 tok/s**
+  (+56%), C4 total 9.420→9.284 s. C1 short-4K prefill is lower with k12 (1667 vs 1987 tok/s), but
+  task50's long-context measurement established k12 as the 262k tuned default (k4/k6 were slower).
+- Curve clarification: the console line is **service-interval wall average** (`Δcommitted_decode_
+  tokens/Δwall`, idle/prefill wait included), not request active-work speed. A 128-token live
+  request after restart completed in 0.83 s (~150+ active tok/s) while the 5 s wall curve fell to
+  ~25 tok/s in the following idle samples; the 1 s peak was 101 tok/s. The chart's left/right axes
+  are independent, so scale flattening is fixed; compare a request's active speed in the "最近完成
+  请求" line, not directly with the idle-inclusive curve.
+- Live after correction: console PID 73592, engine PID 74888, k12, Loop loaded/bypass T1 max2,
+  Finish graph captured +620.0 MiB/allowance640, WDDM active=false/shrinks=0, health ok. See
+  `docs/task135-k12-draft-default-and-decode-curve.md`.
+
 ## 2026-12-25 — final7 update (task134): LOOP auto-load/runtime switch + console dashboard rework
 
 Source code HEAD: **`ce9230177`** (docs commit follows). This update is applied in place to
