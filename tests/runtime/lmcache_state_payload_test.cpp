@@ -316,6 +316,11 @@ int main() {
         bad[4] = std::byte{3};
         expect(!ninfer::core::lmcache::decode_state_shard_v2(bad).has_value(),
                "wrong state shard version is refused");
+        const ninfer::core::lmcache::StateShardV2GroupLayout group{4, 64, 32, 8};
+        expect(group.object_bytes() == 48 + 64 + 32 + 8 &&
+                   ninfer::core::lmcache::state_shard_v2_salt("l7b1", 2) !=
+                       ninfer::core::lmcache::state_shard_v2_salt("l7b1", 3),
+               "v2 group registers one fixed shard shape and a distinct salt per slot");
     }
 
     std::printf("%s\n", failures == 0 ? "ALL OK" : "FAILURES");

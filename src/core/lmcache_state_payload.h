@@ -23,6 +23,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::core::lmcache {
@@ -44,6 +46,25 @@ struct StateShardV2View {
     std::span<const std::byte> tail;
     std::span<const std::byte> sidecar;
 };
+
+// A v2 state group addresses one shard per slot via a distinct cache salt suffix. Every shard has
+// the same registered shape so the LMCache exact-group registration can stay single-shape.
+struct StateShardV2GroupLayout {
+    std::uint32_t slots               = 0;
+    std::uint32_t slot_bytes          = 0;
+    std::uint32_t sidecar_slice_bytes = 0;
+    std::uint32_t tail_bytes          = 0;
+
+    [[nodiscard]] std::size_t object_bytes() const noexcept {
+        return kStateShardHeaderBytes + slot_bytes + tail_bytes + sidecar_slice_bytes;
+    }
+};
+
+[[nodiscard]] inline std::string state_shard_v2_salt(std::string_view base_salt,
+                                                     std::uint32_t slot_index) {
+    return std::string(base_salt) + ":v2s" + std::to_string(slot_index) + ":" +
+           std::to_string(kStateShardVersion);
+}
 
 inline std::vector<std::byte> encode_state_shard_v2(
     std::uint32_t slot_index, std::uint32_t slot_bytes, std::span<const std::byte> image,
