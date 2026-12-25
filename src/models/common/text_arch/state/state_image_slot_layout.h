@@ -328,6 +328,60 @@ inline StateImageVmmBlockPlan plan_state_image_vmm_blocks(StateImageSlotLayout l
     return {.layout = std::move(layout), .initial_slots = initial_slots};
 }
 
+// A non-owning, per-slot view over a slot-major backing. This is the runtime-facing shape of the
+// descriptor: every component pointer is `base + slot * slot_bytes + component.offset`, so a kernel
+// or API can receive the explicit `slot_stride_bytes()` instead of deriving it from Tensor.ne.
+// It is usable unchanged with a host fake buffer in tests (no CUDA calls).
+class StateImageSlotBlockView {
+public:
+    StateImageSlotBlockView() noexcept = default;
+    StateImageSlotBlockView(const StateImageSlotLayout* layout, void* base,
+                            std::uint32_t active_slots) noexcept
+        : layout_(layout), base_(static_cast<std::byte*>(base)), active_slots_(active_slots) {}
+
+    [[nodiscard]] const StateImageSlotLayout* layout() const noexcept { return layout_; }
+    [[nodiscard]] void* data() const noexcept { return base_; }
+    [[nodiscard]] std::uint32_t active_slots() const noexcept { return active_slots_; }
+    [[nodiscard]] std::size_t slot_stride_bytes() const noexcept {
+        return layout_ != nullptr ? layout_->slot_bytes : 0;
+    }
+
+    [[nodiscard]] void* slot_base(std::uint32_t slot) const {
+        if (layout_ == nullptr || base_ == nullptr || slot >= active_slots_) {
+            throw std::out_of_range("StateImage slot block view slot is out of range");
+        }
+        return base_ + static_cast<std::size_t>(slot) * layout_->slot_bytes;
+    }
+
+    [[nodiscard]] void* component(std::uint32_t slot, StateImageSlotKind kind,
+                                  std::uint32_t layer = 0) const {
+        if (layout_ == nullptr) {
+            throw std::logic_error("StateImage slot block view has no descriptor");
+        }
+        const auto* item = layout_->component(kind, layer);
+        if (item == nullptr) {
+            throw std::out_of_range("StateImage slot block view component is absent");
+        }
+        return static_cast<std::byte*>(slot_base(slot)) + item->offset;
+    }
+
+    [[nodiscard]] std::size_t component_offset_bytes(StateImageSlotKind kind,
+                                                     std::uint32_t layer = 0) const {
+        if (layout_ == nullptr) { return 0; }
+        const auto* item = layout_->component(kind, layer);
+        return item != nullptr ? item->offset : 0;
+    }
+
+    [[nodiscard]] bool has_component(StateImageSlotKind kind, std::uint32_t layer = 0) const {
+        return layout_ != nullptr && layout_->component(kind, layer) != nullptr;
+    }
+
+private:
+    const StateImageSlotLayout* layout_ = nullptr;
+    std::byte* base_ = nullptr;
+    std::uint32_t active_slots_ = 0;
+};
+
 // Thin device owner for the generated slot-major layout. Slot blocks are contiguous, so VmmPool's
 // existing top-down acquire/release maps exactly the tail slots: grow maps new blocks after the
 // active prefix, shrink returns only tail blocks. Callers must quiesce state transfers and zero a
@@ -358,6 +412,10 @@ public:
     [[nodiscard]] void* slot_pointer(std::uint32_t slot) const noexcept {
         return static_cast<std::byte*>(pool_.data()) +
                static_cast<std::size_t>(slot) * plan_.layout.slot_bytes;
+    }
+
+    [[nodiscard]] StateImageSlotBlockView block_view() const noexcept {
+        return StateImageSlotBlockView(&plan_.layout, pool_.data(), active_slots_);
     }
 
     // Map tail slot blocks up to target, returning the bytes newly mapped (0 if unchanged/failed

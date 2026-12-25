@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace {
 using namespace ninfer;
@@ -142,6 +143,36 @@ int main() {
                 "VMM block plan reserves max slots and maps only the initial prefix");
         require(plan.slot_offset(0) == 0 && plan.slot_offset(1) == layout.slot_bytes,
                 "slot blocks are contiguous and fixed-offset");
+
+        std::vector<std::byte> host(plan.capacity_bytes());
+        const StateImageSlotBlockView view(&layout, host.data(), 2);
+        const auto* c0 = layout.component(StateImageSlotKind::GdnConv, 0);
+        const auto* r0 = layout.component(StateImageSlotKind::GdnRecurrent, 0);
+        require(c0 != nullptr && r0 != nullptr, "view test components exist");
+        require(view.slot_stride_bytes() == layout.slot_bytes &&
+                    view.component_offset_bytes(StateImageSlotKind::GdnConv, 0) ==
+                        (c0 != nullptr ? c0->offset : 0),
+                "slot block view exposes explicit slot stride and component offset");
+        auto* conv0_slot0 = view.component(0, StateImageSlotKind::GdnConv, 0);
+        auto* conv0_slot1 = view.component(1, StateImageSlotKind::GdnConv, 0);
+        auto* rec0_slot0 = view.component(0, StateImageSlotKind::GdnRecurrent, 0);
+        require(static_cast<std::byte*>(conv0_slot1) -
+                            static_cast<std::byte*>(conv0_slot0) ==
+                        static_cast<std::ptrdiff_t>(layout.slot_bytes),
+                "the same component in adjacent slots differs by the slot block stride");
+        require(static_cast<std::byte*>(rec0_slot0) - host.data() >= 0 &&
+                    static_cast<std::size_t>(static_cast<std::byte*>(rec0_slot0) - host.data()) +
+                            (r0 != nullptr ? r0->bytes : 0) <=
+                        host.size(),
+                "component view lies inside the host backing without overlap/wrap");
+        bool threw = false;
+        try { (void)view.component(2, StateImageSlotKind::GdnConv, 0); }
+        catch (const std::out_of_range&) { threw = true; }
+        require(threw, "slot block view rejects a slot past active_slots");
+        threw = false;
+        try { (void)view.component(0, StateImageSlotKind::DFlashLocalK, 0); }
+        catch (const std::out_of_range&) { threw = true; }
+        require(threw, "slot block view rejects an absent component");
     }
 
     // 5) Tiny, non-aligned family geometry is padded generically; never refused or silently fixed.
