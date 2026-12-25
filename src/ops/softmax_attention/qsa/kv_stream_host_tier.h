@@ -7,6 +7,20 @@
 
 namespace ninfer::ops::detail::qsa {
 
+// task-18: outcome of a runtime pinned-window rebuild (KvStreamHostTier::resize_window).
+struct KvStreamHostWindowResize {
+    std::uint64_t before_blocks  = 0;
+    std::uint64_t after_blocks   = 0;
+    std::uint64_t retained_blocks = 0; // mappings copied into the new window unchanged
+    std::uint64_t flushed_blocks  = 0; // mappings that no longer fit, flushed to backing
+};
+
+// task-18: process-wide epoch bumped by every successful runtime window rebuild. Consumers that
+// cache window-derived state (the incremental pin-prefix cache in decode.cpp) compare it with
+// their last-seen value and drop that cache when it moves: the host_tier object identity does
+// not change on a resize, so pointer identity alone cannot invalidate them.
+[[nodiscard]] std::uint64_t qsa_host_tier_window_epoch() noexcept;
+
 // Phase A scaffold for the 1m host-KV architecture.
 //
 // The existing KvStreamHostPool allocates one pinned UVA allocation for every possible
@@ -74,6 +88,17 @@ public:
     // Copy a mapped block's pinned bytes back to pageable backing (keeps the mapping).
     void flush_block(std::uint64_t global);
     void flush_all();
+
+    // task-18 runtime resize: rebuild the pinned UVA window at a new block count while preserving
+    // every mapped block. Blocks that no longer fit are copied to the pageable backing authority
+    // first (unconditionally - a kernel write through the mapped window is not always marked
+    // dirty); retained mappings keep their slot index and bytes. The slot table (n_blocks-sized)
+    // and the backing store are not reallocated, but window_device_base() changes whenever the
+    // size changes, so the caller must release any captured graph that baked the old pointer.
+    // Idle contract: this synchronizes the device before freeing the old window; no kernel or
+    // capture may be using the tier concurrently. Throws without changing state when the new
+    // allocation fails; a target above n_blocks is clamped, zero is refused.
+    [[nodiscard]] KvStreamHostWindowResize resize_window(std::uint64_t new_window_blocks);
 
     // Copy the CPU slot table to the device mirror used by future streamed kernels.
     void publish_mapping();

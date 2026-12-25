@@ -3,6 +3,8 @@
 #include "models/common/text_arch/frontend/prepared_prompt.h"
 #include "models/common/text_arch/program/planning/startup.h"
 #include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/state/decoder_state.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "models/common/text_arch/execution/expert_stream.h"
 #include "ops/loop/loop_adapter.hpp"
 #include <cstdio>
@@ -591,6 +593,51 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
 void Program::repivot_experts_for_pool_resize() noexcept {
     if (!impl_) return;
     (void)execution::repivot_experts_for_decode(impl_->device.stream);
+}
+
+QsaStreamResizeReport Program::qsa_stream_capacity() const noexcept {
+    QsaStreamResizeReport out;
+    if (!impl_ || !impl_->decoder) return out;
+    const auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
+    if (runtime == nullptr || !runtime->enabled()) return out;
+    const auto snapshot = runtime->qsa_stream_capacity();
+    out.enabled = true;
+    out.slots_before = out.slots_after = snapshot.slots;
+    out.window_blocks_before_min = out.window_blocks_after_min = snapshot.window_blocks_min;
+    out.window_blocks_before_max = out.window_blocks_after_max = snapshot.window_blocks_max;
+    out.table_rows = snapshot.table_rows;
+    out.n_blocks = snapshot.n_blocks;
+    out.block_bytes = snapshot.block_bytes;
+    out.layers = snapshot.layers;
+    out.slot_bytes_before = out.slot_bytes_after =
+        static_cast<std::uint64_t>(snapshot.slots) * snapshot.block_bytes * snapshot.layers;
+    return out;
+}
+
+QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
+                                                           std::uint64_t window_blocks) {
+    QsaStreamResizeReport out;
+    if (!impl_ || !impl_->decoder) return out;
+    auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
+    if (runtime == nullptr || !runtime->enabled()) return out;
+    const auto before = runtime->qsa_stream_capacity();
+    const auto after = runtime->resize_capacity(slots, window_blocks);
+    out.enabled = true;
+    out.slots_before = before.slots;
+    out.slots_after = after.slots;
+    out.window_blocks_before_min = before.window_blocks_min;
+    out.window_blocks_before_max = before.window_blocks_max;
+    out.window_blocks_after_min = after.window_blocks_min;
+    out.window_blocks_after_max = after.window_blocks_max;
+    out.table_rows = after.table_rows;
+    out.n_blocks = after.n_blocks;
+    out.block_bytes = after.block_bytes;
+    out.layers = after.layers;
+    out.slot_bytes_before =
+        static_cast<std::uint64_t>(before.slots) * before.block_bytes * before.layers;
+    out.slot_bytes_after =
+        static_cast<std::uint64_t>(after.slots) * after.block_bytes * after.layers;
+    return out;
 }
 
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,

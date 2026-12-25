@@ -149,7 +149,21 @@ int run(DeviceContext& device, int tokens, int rows, int axes, int alias, int la
                               stream_cache, f.write, f.query_output, f.iq_output,
                               device.execution_view());
     device.synchronize();
-    if (tiered) tier->flush_all();
+    if (tiered) {
+        // task-18: rebuild the pinned window after the kernel wrote through its mapped device
+        // view. Evicted blocks must be flushed to the backing authority and retained slots copied
+        // into the new window, so every prepare-written byte still reaches the host readback.
+        const std::uint64_t target =
+            n_blocks > 1 ? static_cast<std::uint64_t>(n_blocks) / 2 : std::uint64_t(1);
+        const auto shrunk = tier->resize_window(target);
+        if (shrunk.after_blocks != target ||
+            shrunk.retained_blocks + shrunk.flushed_blocks !=
+                static_cast<std::uint64_t>(n_blocks)) {
+            std::cerr << "streamed prepare: window resize lost its mappings\n";
+            return 1;
+        }
+        tier->flush_all();
+    }
 
     const auto new_q = from_device<std::uint16_t>(f.query_output.data, f.q.host.size());
     const auto new_iq = from_device<std::uint16_t>(f.iq_output.data, f.iq.host.size());

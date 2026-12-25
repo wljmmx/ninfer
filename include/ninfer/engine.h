@@ -192,6 +192,40 @@ public:
     // Returns the capacity in pages (64 tokens each) actually in effect.
     std::uint32_t resize_kv_pages(std::uint32_t target_pages);
 
+    // task-18: runtime QSA streamed host-tier capacity. The pinned window can now be rebuilt
+    // (background blocks flushed to the pageable backing authority, retained slots copied into
+    // the new pinned allocation) and the device slot pool reallocated, both at the SAME idle
+    // contract as the expert pool. Captured whole-step graphs bake the old window/slot pointers,
+    // so the executor releases them before the rebuild and recaptures after it; an eager scene
+    // simply stays eager. `target_slots == 0` keeps the current device slot count,
+    // `target_window_blocks == 0` keeps the current pinned window. The returned state reports
+    // both directions (slots_before/after, window bounds, and the device bytes the slot pool
+    // owns) so a controller can trade QSA slots against an expert-pool step from measurement.
+    struct QsaStreamResizeState {
+        bool enabled = false;
+        std::int32_t slots_before = 0;
+        std::int32_t slots_after = 0;
+        std::uint64_t window_blocks_before_min = 0;
+        std::uint64_t window_blocks_before_max = 0;
+        std::uint64_t window_blocks_after_min = 0;
+        std::uint64_t window_blocks_after_max = 0;
+        std::uint64_t table_rows = 0;
+        std::uint64_t n_blocks = 0;
+        std::uint64_t block_bytes = 0;
+        std::uint32_t layers = 0;
+        std::uint64_t slot_bytes_before = 0;
+        std::uint64_t slot_bytes_after = 0;
+    };
+    [[nodiscard]] QsaStreamResizeState qsa_stream_capacity() const;
+    // Synchronous idle-contract resize (throws when the engine is not idle). Returns observed
+    // before/after; a no-op with enabled=false when the model has no enabled streamed QSA runtime.
+    QsaStreamResizeState resize_qsa_stream_capacity(std::int32_t target_slots,
+                                                    std::uint64_t target_window_blocks);
+    // Non-blocking: park the target for the worker's idle scheduling point. False when there is
+    // no streamed QSA runtime (or the target is out of the live geometry).
+    [[nodiscard]] bool park_qsa_stream_resize(std::int32_t target_slots,
+                                              std::uint64_t target_window_blocks);
+
     // T131: the control plane. The three deployment modes are a RUNTIME decision of this engine
     // (v8 12.1: the environment/CLI flag is the initial value; after startup the owner is the
     // controller), and so is the expert freeze policy the modes steer. Both are park-and-apply:

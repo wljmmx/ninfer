@@ -6,6 +6,15 @@ ninfer_add_test(ninfer_qsa_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_plan.cpp"
   LIBRARIES ninfer_model_runtime ninfer_ops)
 
+# task-18: runtime resize of the streamed QSA host tier - pinned window rebuild + device slot
+# reallocation on a tiny geometry (no weights); GPU-only, skips cleanly without a device.
+ninfer_add_test(ninfer_qsa_stream_runtime_resize_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_stream_runtime_resize.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_ops)
+set_tests_properties(ninfer_qsa_stream_runtime_resize_test PROPERTIES
+  SKIP_RETURN_CODE 77
+  LABELS "gpu")
+
 ninfer_add_test(ninfer_qwen3_8_flash_config_bindings_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_config_bindings.cpp"
   LIBRARIES ninfer_model_runtime)

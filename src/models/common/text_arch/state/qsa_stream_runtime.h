@@ -78,6 +78,31 @@ public:
     [[nodiscard]] QsaStreamLayerRuntime& layer(std::uint32_t index);
     [[nodiscard]] const QsaStreamLayerRuntime& layer(std::uint32_t index) const;
 
+    // task-18: observed runtime capacity of the streamed host tier. window_blocks_min/max cover
+    // the per-layer pinned windows (the constructor's allocation fallback can leave them
+    // different); table_rows is the live table geometry the demand pager's floor derives from.
+    struct CapacitySnapshot {
+        std::int32_t  slots              = 0;
+        std::uint64_t window_blocks_min  = 0;
+        std::uint64_t window_blocks_max  = 0;
+        std::uint64_t table_rows         = 0;
+        std::uint64_t n_blocks           = 0;
+        std::uint64_t block_bytes        = 0;
+        std::uint32_t layers             = 0;
+    };
+    [[nodiscard]] CapacitySnapshot qsa_stream_capacity() const noexcept;
+    // Runtime resize (task-18): rebuild each tiered layer's pinned window at new_window_blocks
+    // (0 keeps the current window) and each layer's device slot pool at new_slots (0 keeps the
+    // current count). Needs the idle contract: no kernel may reference the old window/slots and
+    // the caller must have released captured graphs that baked the old device pointers. This
+    // method synchronizes the device before replacing anything, preserves all mapped window bytes
+    // (see KvStreamHostTier::resize_window), and rebuilds the device residency state cold; the
+    // next resolver step re-uploads from the host authority. On failure the already-applied
+    // window steps are rolled back to their previous size where possible and the exception is
+    // rethrown; the slot count changes only after every layer's new state was allocated.
+    [[nodiscard]] CapacitySnapshot resize_capacity(std::int32_t new_slots,
+                                                    std::uint64_t new_window_blocks);
+
     // Put every layer's streamed-QSA residency map back to the cold state. The map evolves on the
     // Device with every resolver call and is not part of StateImage; a restored map snapshot would
     // still be unsafe because the skipped body may have overwritten a slot it names. A cold map

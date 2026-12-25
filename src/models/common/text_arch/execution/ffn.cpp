@@ -4655,8 +4655,35 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 std::chrono::duration<double, std::milli>(ffn_t_fetch - ffn_t0).count() * 1000.0);
             control.observe_upload(cost.upload_ms * 1000.0, cost.uploaded);
             control.observe_misses(cost.uploaded);
+            // task-20: the split form now feeds the same controller clock the streamed form
+            // uses. The slow pool dial reads decode_tps and the 32-layer window; before this the
+            // split path only advanced layers (so every pool window stayed blocked at tps=0).
+            {
+                static std::chrono::steady_clock::time_point last_tick{};
+                static double ewma_layer_ms = 0.0;
+                const auto tick = std::chrono::steady_clock::now();
+                if (last_tick.time_since_epoch().count() != 0) {
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(tick - last_tick).count();
+                    if (ms > 0.0) {
+                        ewma_layer_ms =
+                            ewma_layer_ms == 0.0 ? ms : ewma_layer_ms + (ms - ewma_layer_ms) / 16.0;
+                        control.observe_decode(1000.0 / (ewma_layer_ms * 40.0));
+                    }
+                }
+                last_tick = tick;
+            }
+            // task-19: expose host_routes_gate / values to the controller as a relative prefill
+            // host-alias signal (the future memory trade reads the excess over its own EWMA).
+            if (const auto route_values = moe.stream->split_route_values(); route_values != 0) {
+                control.observe_host_alias(moe.stream->split_host_routes(), route_values);
+            }
         }
         control.note_layer();
+        // Same bus tick and 32-layer slow-pool window the fused path gets from step(); the split
+        // form has no step() call. in_prefill is set by the engine dispatch for both path
+        // families, so it is not inferred from a split cost heuristic here.
+        control.split_path_window();
         if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) { control.report(); }
     }
     // ledger 109: the same stamps the `[ffn]` line averages, printed per layer as deltas under

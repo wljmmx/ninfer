@@ -985,12 +985,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         const void* owner = nullptr;
                         std::vector<const void*> tiers;
                         std::vector<std::vector<std::uint64_t>> prefix;
+                        // task-18: a runtime window rebuild keeps the same host_tier object but
+                        // drops mappings/slot indices, so the cached prefix counts must reset.
+                        std::uint64_t window_epoch = 0;
                     };
                     static PinPrefixState pin_prefix_state;
                     const std::uint32_t layers = stream_runtime->layers();
                     bool shape_ok =
                         pin_prefix_state.owner == stream_runtime &&
-                        pin_prefix_state.tiers.size() == static_cast<std::size_t>(layers);
+                        pin_prefix_state.tiers.size() == static_cast<std::size_t>(layers) &&
+                        pin_prefix_state.window_epoch ==
+                            ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
                     if (shape_ok) {
                         for (std::uint32_t index = 0; index < layers; ++index) {
                             auto& layer = stream_runtime->layer(index);
@@ -1003,6 +1008,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     }
                     if (!shape_ok) {
                         pin_prefix_state.owner = stream_runtime;
+                        pin_prefix_state.window_epoch =
+                            ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
                         pin_prefix_state.tiers.assign(layers, nullptr);
                         pin_prefix_state.prefix.assign(layers, {});
                         for (std::uint32_t index = 0; index < layers; ++index) {

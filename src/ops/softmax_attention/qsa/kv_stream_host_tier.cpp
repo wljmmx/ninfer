@@ -24,6 +24,14 @@
 
 namespace ninfer::ops::detail::qsa {
 
+namespace {
+std::atomic<std::uint64_t> g_window_epoch{0};
+} // namespace
+
+std::uint64_t qsa_host_tier_window_epoch() noexcept {
+    return g_window_epoch.load(std::memory_order_acquire);
+}
+
 KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
                                    std::uint64_t window_blocks) {
     if (n_blocks == 0 || block_bytes == 0 ||
@@ -388,6 +396,85 @@ void KvStreamHostTier::flush_all() {
             slot_dirty_[s] = 0;
         }
     }
+}
+
+KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_window_blocks) {
+    if (n_blocks_ == 0 || block_bytes_ == 0)
+        throw std::logic_error("kv stream host tier: resize on a moved-from tier");
+    if (new_window_blocks == 0)
+        throw std::invalid_argument("kv stream host tier: window target must be positive");
+    if (new_window_blocks > n_blocks_) new_window_blocks = n_blocks_;
+    KvStreamHostWindowResize result;
+    result.before_blocks = window_blocks_;
+    result.after_blocks = new_window_blocks;
+    if (new_window_blocks == window_blocks_) return result;
+    // Idle contract: drain every stream that can still read the old window/slot table before the
+    // old pinned allocation is freed. A capture active on this thread makes this fail, which is
+    // exactly the refusal we want (a captured graph cannot be resized in place).
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("kv stream host tier: window resize device sync failed");
+    window_release_pending_ = false;
+
+    // Allocate every replacement object before mutating the live window.
+    std::uint8_t* new_host = nullptr;
+    void* new_device_view = nullptr;
+    if (cudaHostAlloc(reinterpret_cast<void**>(&new_host), new_window_blocks * block_bytes_,
+                      cudaHostAllocMapped) != cudaSuccess) {
+        throw std::runtime_error("kv stream host tier: window resize allocation failed");
+    }
+    if (cudaHostGetDevicePointer(&new_device_view, new_host, 0) != cudaSuccess) {
+        (void)cudaFreeHost(new_host);
+        throw std::runtime_error("kv stream host tier: window resize device view failed");
+    }
+    std::int32_t* new_slot_block = static_cast<std::int32_t*>(
+        std::malloc(static_cast<std::size_t>(new_window_blocks) * sizeof(std::int32_t)));
+    std::uint8_t* new_slot_dirty = static_cast<std::uint8_t*>(
+        std::calloc(static_cast<std::size_t>(new_window_blocks), sizeof(std::uint8_t)));
+    if (new_slot_block == nullptr || new_slot_dirty == nullptr) {
+        std::free(new_slot_block);
+        std::free(new_slot_dirty);
+        (void)cudaFreeHost(new_host);
+        throw std::bad_alloc();
+    }
+    std::fill_n(new_slot_block, new_window_blocks, std::int32_t(-1));
+    const std::uint64_t keep = std::min<std::uint64_t>(window_blocks_, new_window_blocks);
+    std::uint64_t retained = 0, flushed = 0;
+    for (std::uint64_t s = 0; s < window_blocks_; ++s) {
+        const std::int32_t global = slot_block_[s];
+        if (global < 0) continue;
+        if (s < keep) {
+            std::memcpy(new_host + s * block_bytes_, window_host_ + s * block_bytes_, block_bytes_);
+            new_slot_block[s] = global;
+            new_slot_dirty[s] = slot_dirty_[s];
+            ++retained;
+        } else {
+            // The window may hold the only up-to-date copy (prepare writes through the mapped
+            // pointer and the direct branch does not mark every block dirty): always flush.
+            std::memcpy(backing_block(static_cast<std::uint64_t>(global)),
+                        window_host_ + s * block_bytes_, block_bytes_);
+            slot_table_host_[static_cast<std::uint64_t>(global)] = -1;
+            ++flushed;
+        }
+    }
+    // Commit. Every allocation succeeded and the GPU is idle by the sync above.
+    (void)cudaFreeHost(window_host_);
+    window_host_ = new_host;
+    window_device_ = static_cast<std::uint8_t*>(new_device_view);
+    window_blocks_ = new_window_blocks;
+    std::free(slot_block_);
+    slot_block_ = new_slot_block;
+    std::free(slot_dirty_);
+    slot_dirty_ = new_slot_dirty;
+    slot_guard_.assign(static_cast<std::size_t>(new_window_blocks), std::uint64_t(0));
+    pinned_count_ = retained;
+    pager_batch_blocks_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        std::max<std::uint32_t>(pager_batch_blocks_, 1U), window_blocks_));
+    if (clock_ >= window_blocks_) clock_ = 0;
+    publish_mapping();
+    g_window_epoch.fetch_add(1, std::memory_order_release);
+    result.retained_blocks = retained;
+    result.flushed_blocks = flushed;
+    return result;
 }
 
 void KvStreamHostTier::publish_mapping() {

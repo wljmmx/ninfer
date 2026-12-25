@@ -19,7 +19,9 @@
 // the controller). set_controller_mode_initial() therefore refuses to run once any thread has read
 // the mode: a mode that could be changed under a running engine is a different feature.
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -263,6 +265,44 @@ qsa_host_tier_policy(ControllerMode mode) noexcept {
     }
     return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 32768,
             .demand_paging = true, .pager_batch_blocks = 8192};
+}
+
+// task-18: the one owner of the mode/geometry host-tier window ceiling. The constructor
+// (tier_window_blocks in qsa_stream_runtime.cpp) and the runtime resize executor both call this,
+// so a runtime shrink/grow can never disagree with the startup policy about which cap applies to
+// the current table geometry.
+[[nodiscard]] inline constexpr std::uint64_t
+qsa_host_tier_window_cap(ControllerMode mode, std::uint64_t n_blocks) noexcept {
+    const auto policy = qsa_host_tier_policy(mode);
+    return n_blocks <= 262144 ? policy.window_cap_blocks
+                              : policy.large_geometry_window_cap_blocks;
+}
+
+// task-18 runtime resize targets. The construction baseline is what the policy actually allocated
+// (it may be below the cap when the constructor's allocation fallback lowered it). WDDM pressure
+// keeps half of that baseline for both the pinned window and the device slot pool; the floor is
+// the live table-row count, the demand pager's minimum working set (one 4-token block per row).
+// These are fractions of observed capacity and geometry, not new window literals; the caller
+// additionally clamps the window to qsa_host_tier_window_cap(mode, n_blocks).
+[[nodiscard]] inline constexpr std::uint64_t
+qsa_host_tier_pressure_window_target(std::uint64_t baseline_window_blocks,
+                                     std::uint64_t table_rows) noexcept {
+    const std::uint64_t floor = table_rows > 0 ? table_rows : 1;
+    const std::uint64_t target = baseline_window_blocks / 2;
+    return target < floor ? (baseline_window_blocks < floor ? baseline_window_blocks : floor)
+                          : target;
+}
+
+[[nodiscard]] inline constexpr std::int32_t
+qsa_stream_pressure_slots_target(std::int32_t baseline_slots,
+                                 std::uint64_t table_rows) noexcept {
+    if (baseline_slots <= 0) return 0;
+    const std::uint64_t floor64 =
+        std::min<std::uint64_t>(table_rows > 0 ? table_rows : 1,
+                                static_cast<std::uint64_t>(baseline_slots));
+    const std::int32_t target = baseline_slots / 2;
+    return target < static_cast<std::int32_t>(floor64) ? static_cast<std::int32_t>(floor64)
+                                                       : target;
 }
 
 // Streamed-QSA storage is a deployment-scene decision, not an operator-only env switch.

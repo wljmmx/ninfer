@@ -649,6 +649,55 @@ int main() {
                 "stable must not grow the pool");
     }
 
+    // ---- q4native split path hook: tick + decode tps + 32-layer pool window + alias evidence ----
+    {
+        static std::chrono::steady_clock::time_point split_now{};
+        const auto split_clock = [] { return split_now; };
+        double pool_now = 8192.0;
+        param_bus().attach_applier("expert_pool_mb", pool_now, 1024.0, 10240.0,
+                                   [&pool_now](double value) {
+                                       pool_now = value;
+                                       return true;
+                                   });
+        PolicyController c;
+        c.mode = ninfer::ControllerMode::Auto;
+        c.clock_now = split_clock;
+        c.signals.decode_tps = 40.0;
+        c.signals.miss_per_layer = 0.5;
+        c.signals.upload_us_per_expert = 500.0;
+        // This is what the q4native split path calls once after note_layer() (ffn.cpp).
+        auto split_window = [&] {
+            for (int i = 0; i < 32; ++i) {
+                c.note_layer();
+                c.split_path_window();
+            }
+        };
+        const auto bus_before = param_bus().layers();
+        split_window();
+        require(c.layers == 32 && param_bus().layers() == bus_before + 32,
+                "split_path_window did not tick the bus exactly once per layer");
+        require(!c.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8192.0,
+                "split path stepped before the first observation window");
+        split_now += std::chrono::seconds{61};
+        split_window();
+        require(c.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8704.0,
+                "split_path_window did not run the 32-layer pool dial");
+        // task-19 signal entry: relative alias evidence, no baked percentage.
+        c.observe_host_alias(4, 20);
+        require(c.signals.host_alias_pct == 20.0 && c.signals.host_alias_routes == 4 &&
+                    c.signals.host_alias_values == 20,
+                "host-alias signal did not record routes/values");
+        c.observe_host_alias(2, 20);
+        require(c.signals.host_alias_pct == 10.0 && c.host_alias_excess_pct() < 0.0,
+                "host-alias excess did not fall below its EWMA");
+        c.observe_host_alias(5, 20);
+        require(c.host_alias_excess_pct() > 0.0,
+                "host-alias excess did not become positive after a spike");
+        c.observe_prefill(true);
+        require(c.signals.in_prefill, "prefill marker was not recorded");
+        c.observe_prefill(false);
+    }
+
     if (failures == 0) {
         std::cout << "param bus + policy controller: all checks passed\n";
         return 0;

@@ -7046,6 +7046,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }
     last_host_routes_    = host_routes_gate;
     split_host_routes_   = host_routes_gate;
+    split_route_values_  = static_cast<std::uint32_t>(values);
     set_initialised_     = true;
     gh1_report(stream);
     // S2-5: the tables this layer is about to read were just staged into the Device mirror, so this is
@@ -7600,6 +7601,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             ++gh1_capt_ready_calls_;
             if (freeze_watch) { ++freeze_window_clean_; }
             last_host_routes_ = 0;
+            split_route_values_ = 0;
             static_probe(bank_, tokens, true, probe_absent, probe_unready, 0, 0, 0, true);
             return true;
         }

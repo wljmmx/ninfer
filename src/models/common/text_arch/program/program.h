@@ -563,6 +563,24 @@ struct PhysicalUsageSnapshot {
     std::size_t host_kv_bytes            = 0;
 };
 
+// task-18: observed result of a runtime QSA streamed host-tier resize. The window bounds cover
+// the per-layer pinned windows (the constructor's allocation fallback can leave them different).
+struct QsaStreamResizeReport {
+    bool          enabled                    = false;
+    std::int32_t  slots_before               = 0;
+    std::int32_t  slots_after                = 0;
+    std::uint64_t window_blocks_before_min   = 0;
+    std::uint64_t window_blocks_before_max   = 0;
+    std::uint64_t window_blocks_after_min    = 0;
+    std::uint64_t window_blocks_after_max    = 0;
+    std::uint64_t table_rows                 = 0;
+    std::uint64_t n_blocks                   = 0;
+    std::uint64_t block_bytes                = 0;
+    std::uint32_t layers                     = 0;
+    std::uint64_t slot_bytes_before          = 0;
+    std::uint64_t slot_bytes_after           = 0;
+};
+
 class Program {
 public:
     ~Program() noexcept;
@@ -815,6 +833,14 @@ public:
     // host-leg tables for the new pool even when this variant has no whole-step graphs (precision
     // GGML host-leg). Safe no-op when static placement is off.
     void repivot_experts_for_pool_resize() noexcept;
+    // task-18: runtime streamed QSA host-tier capacity. `slots == 0` keeps the current device slot
+    // count, `window_blocks == 0` keeps the current pinned window. Idle contract: no request is
+    // live, the device is synchronized and captured whole-step graphs that baked the old window/
+    // slot pointers were released first (EngineCore's idle resize contract owns this). Returns
+    // the observed before/after capacity; a no-op on models without an enabled streamed runtime.
+    [[nodiscard]] QsaStreamResizeReport
+    resize_qsa_stream_capacity(std::int32_t slots, std::uint64_t window_blocks);
+    [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;
     std::unique_ptr<detail::ProgramImpl> impl_;

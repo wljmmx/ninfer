@@ -30,6 +30,25 @@
 namespace ninfer {
 namespace {
 
+Engine::QsaStreamResizeState public_qsa_stream_state(
+    const models::text_arch::QsaStreamResizeReport& report) {
+    Engine::QsaStreamResizeState out;
+    out.enabled = report.enabled;
+    out.slots_before = report.slots_before;
+    out.slots_after = report.slots_after;
+    out.window_blocks_before_min = report.window_blocks_before_min;
+    out.window_blocks_before_max = report.window_blocks_before_max;
+    out.window_blocks_after_min = report.window_blocks_after_min;
+    out.window_blocks_after_max = report.window_blocks_after_max;
+    out.table_rows = report.table_rows;
+    out.n_blocks = report.n_blocks;
+    out.block_bytes = report.block_bytes;
+    out.layers = report.layers;
+    out.slot_bytes_before = report.slot_bytes_before;
+    out.slot_bytes_after = report.slot_bytes_after;
+    return out;
+}
+
 // port (sm_89): a throw on a destructor path reports as 0xC0000409 (terminate -> abort) and leaves
 // nothing on stderr - the exception and the object that threw it are both lost, which is how the CLI's
 // exit crash and the perplexity startup failure have stayed unexplained. With NINFER_TERMINATE_REPORT
@@ -828,6 +847,67 @@ std::uint32_t Engine::resize_kv_pages(std::uint32_t target_pages) {    if (impl_
                     throw std::logic_error("KV pool resize lost its idle window");
                 }
                 return impl_->active->resize_kv_capacity(target_pages);
+            }
+        },
+        impl_->core);
+}
+
+Engine::QsaStreamResizeState Engine::qsa_stream_capacity() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> QsaStreamResizeState {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else {
+                QsaStreamResizeState out;
+                const auto& instance = core->instance();
+                if (!instance.program) return out;
+                return public_qsa_stream_state(instance.program->qsa_stream_capacity());
+            }
+        },
+        impl_->core);
+}
+
+Engine::QsaStreamResizeState Engine::resize_qsa_stream_capacity(
+    std::int32_t target_slots, std::uint64_t target_window_blocks) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    // Same idle contract as resize_expert_pool / resize_kv_pages: the generation core's checked
+    // entry owns the nine-gauge verdict, the try-locked execution round, the synchronize and the
+    // graph release/recapture that the old window/slot pointers require. The scoring core has no
+    // worker idle point (and no streamed QSA scene), so it is refused rather than given a weaker
+    // second acceptance path.
+    return std::visit(
+        [&](auto& core) -> QsaStreamResizeState {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (std::is_same_v<CoreState,
+                                               std::unique_ptr<Impl::GenerationCore>>) {
+                const auto report = core->resize_qsa_stream_capacity_checked(
+                    target_slots, target_window_blocks, /*drop_retained_context=*/false);
+                return public_qsa_stream_state(report);
+            } else {
+                throw std::logic_error(
+                    "QSA stream resize is only available on the generation core");
+            }
+        },
+        impl_->core);
+}
+
+bool Engine::park_qsa_stream_resize(std::int32_t target_slots,
+                                    std::uint64_t target_window_blocks) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> bool {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (std::is_same_v<CoreState,
+                                               std::unique_ptr<Impl::GenerationCore>>) {
+                return core->park_qsa_resize(target_slots, target_window_blocks);
+            } else {
+                return false;
             }
         },
         impl_->core);

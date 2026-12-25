@@ -460,6 +460,10 @@ public:
     // port (sm_89): how many of this layer's gate-run routes the pinned tier served. The gate run is
     // the router's own matrix, so it is the one the [experts] line reports.
     [[nodiscard]] std::uint32_t split_host_routes() const noexcept { return split_host_routes_; }
+    // task-19: the route-value denominator of that same gate run (top_k * tokens of the last
+    // ensure_split). Both numbers let the controller keep a relative prefill host-alias signal
+    // without baking in a measured percentage.
+    [[nodiscard]] std::uint32_t split_route_values() const noexcept { return split_route_values_; }
     // P3: of this layer's gate-run routes, how many the CPU half owns (the cost model's answer on
     // the last ensure_split). Zero whenever NINFER_CPU_PATH_POLICY is off.
     [[nodiscard]] std::uint32_t split_cpu_routes() const noexcept { return split_cpu_routes_; }
@@ -936,6 +940,7 @@ private:
     // and it is what device_admit_ring reads to decide which non-resident route it can copy in.
     std::array<std::vector<std::uint32_t>, 3> split_ring_candidates_;
     std::uint32_t split_host_routes_ = 0;
+    std::uint32_t split_route_values_ = 0;
 
     ExpertCache* cache_ = nullptr;
     HostExpertResidency* host_ = nullptr;

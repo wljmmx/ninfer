@@ -59,6 +59,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 
 namespace ninfer::models::text_arch::execution {
 
@@ -111,6 +112,14 @@ struct PolicySignals {
     // is asking for the opposite direction.
     bool device_pressure = false;
     double device_free_mib = -1.0; // last cudaMemGetInfo sample, -1 = not measured
+    // task-19 prefill host-alias evidence, fed by the split path once per layer: how many of the
+    // last layer's gate-run routes the pinned host tier served, out of that layer's route values.
+    // The controller keeps its own slow baseline (the EWMA), so no measured 26.6%/10% literal is
+    // baked in; a future memory trade asks for the excess relative to this history.
+    double host_alias_pct = -1.0;      // 100 * routes / values, -1 = not measured
+    double host_alias_ewma_pct = -1.0; // slow baseline over the split layers
+    std::uint64_t host_alias_routes = 0;
+    std::uint64_t host_alias_values = 0;
 };
 
 struct PolicyActuator {
@@ -197,6 +206,27 @@ public:
 
     // v8 9.3: the engine marks whether the layer about to run is prefill or decode.
     void observe_prefill(bool active) { signals.in_prefill = active; }
+
+    // task-19 entry point: the split path already computes host_routes_gate (the host-routed
+    // gate-run candidates) and its route-value denominator. Keep both as evidence; the future
+    // memory trade reads host_alias_excess_pct() instead of a frozen percentage.
+    void observe_host_alias(std::uint32_t host_routes, std::uint32_t values) {
+        if (values == 0) { return; }
+        signals.host_alias_routes = host_routes;
+        signals.host_alias_values = values;
+        signals.host_alias_pct =
+            100.0 * static_cast<double>(host_routes) / static_cast<double>(values);
+        signals.host_alias_ewma_pct =
+            signals.host_alias_ewma_pct < 0.0
+                ? signals.host_alias_pct
+                : signals.host_alias_ewma_pct +
+                      (signals.host_alias_pct - signals.host_alias_ewma_pct) / 64.0;
+    }
+    [[nodiscard]] double host_alias_excess_pct() const {
+        return signals.host_alias_pct < 0.0 || signals.host_alias_ewma_pct < 0.0
+                   ? -1.0
+                   : signals.host_alias_pct - signals.host_alias_ewma_pct;
+    }
 
     // The engine worker's WDDM governor publishes its hysteretic pressure state and the sample
     // that produced it. The pool dial may only grow when this is false (auto/performance); the
@@ -587,6 +617,26 @@ public:
 
     // Test seam: the dial's period is wall-clock, so the no-GPU tests drive it themselves.
     std::chrono::steady_clock::time_point (*clock_now)() = &std::chrono::steady_clock::now;
+    // task-18: the engine worker attaches its idle-parked QSA host-tier resize executor here
+    // (target slots, target window; 0 keeps that axis). It is a direct callable, not a ParamBus
+    // row. The controller's no-pressure memory trade (release QSA device slots, then spend the
+    // freed device bytes on an expert-pool step) and the pressure/restore policy call it; the
+    // target is derived from observed capacity, never a window literal. Null until attached.
+    std::function<bool(std::int32_t, std::uint64_t)> qsa_resize_executor;
+    // task-18: worker-side read of the live QSA host-tier capacity for the same trade
+    // (slots, window bounds, geometry and the device bytes the slot pool currently owns).
+    struct QsaCapacity {
+        bool enabled = false;
+        std::int32_t slots = 0;
+        std::uint64_t window_blocks_min = 0;
+        std::uint64_t window_blocks_max = 0;
+        std::uint64_t table_rows = 0;
+        std::uint64_t n_blocks = 0;
+        std::uint64_t block_bytes = 0;
+        std::uint32_t layers = 0;
+        std::uint64_t slot_bytes = 0;
+    };
+    std::function<QsaCapacity()> qsa_capacity_reader;
 
     // The pool's per-mode GROWTH policy. The down direction is the WDDM safety shrink and is
     // shared by all three modes (safety is not a throughput setting):
@@ -639,6 +689,21 @@ public:
         ++dial.blocked_pressure;
         std::fprintf(stderr, "[ctl] pool dial growth cancelled by WDDM pressure\n");
         std::fflush(stderr);
+    }
+
+    // q4native/precision split path: drive the slow pool window on the same beat the fused path's
+    // step() does. The split form calls this once per layer after note_layer() and after observing
+    // its decode tps/misses. It does not pretend the fused path's other actuators ran: the bus
+    // tick keeps the 32-layer cooldown moving, and slow_pool_step runs only at the window
+    // boundary. signals.in_prefill is already set by the engine dispatch (observe_prefill) for
+    // both path families, so no cost heuristic overwrites it here.
+    void split_path_window() {
+        auto& bus = param_bus();
+        bus.tick();
+        if (layers % 32 == 0) {
+            bus.settle_pending(signals.decode_tps);
+            slow_pool_step();
+        }
     }
 
     void slow_pool_step() {

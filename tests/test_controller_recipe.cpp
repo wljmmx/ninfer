@@ -104,6 +104,22 @@ int main() {
               perf_tier.large_geometry_window_cap_blocks == 131072 &&
               perf_tier.demand_paging && perf_tier.pager_batch_blocks == 16384,
           "performance QSA host-tier policy: 131072 cap for every geometry, batch 16384");
+    // task-18: the runtime resize executor shares this one mode/geometry ceiling with the
+    // constructor, and pressure targets are fractions of the construction baseline.
+    check(qsa_host_tier_window_cap(ControllerMode::Auto, 262144) == 131072 &&
+              qsa_host_tier_window_cap(ControllerMode::Auto, 1048576) == 32768 &&
+              qsa_host_tier_window_cap(ControllerMode::Stable, 1048576) == 32768 &&
+              qsa_host_tier_window_cap(ControllerMode::Performance, 1048576) == 131072,
+          "runtime window cap follows the mode/geometry policy of the constructor");
+    check(qsa_host_tier_pressure_window_target(131072, 4) == 65536 &&
+              qsa_host_tier_pressure_window_target(300000, 200000) == 200000 &&
+              qsa_host_tier_pressure_window_target(131072, 200000) == 131072 &&
+              qsa_host_tier_pressure_window_target(3, 4) == 3,
+          "pressure window target halves the baseline, floored at table rows");
+    check(qsa_stream_pressure_slots_target(49152, 4) == 24576 &&
+              qsa_stream_pressure_slots_target(4096, 8192) == 4096 &&
+              qsa_stream_pressure_slots_target(0, 4) == 0,
+          "pressure slot target halves the baseline, floored at table rows");
 
     // Every supported lane count has a profile; arbitrary lane counts are refused.
     for (const std::uint32_t c : {1U, 2U, 4U, 8U}) {

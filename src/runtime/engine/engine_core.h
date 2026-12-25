@@ -2342,6 +2342,199 @@ public:
         return verdict;
     }
 
+    // task-18: runtime QSA host-tier resize through the same idle contract as the expert pool.
+    // Releasing the whole-step graphs is not optional: they baked window_device_base(),
+    // device_slot_table() and the device state's slots()/n_slots, all of which move when the
+    // pinned window is rebuilt or the device slot pool is reallocated. The release happens
+    // before the rebuild and the recapture after it, still inside the idle window. Eager scenes
+    // (no whole-step graphs) simply keep decoding eagerly.
+    [[nodiscard]] models::text_arch::QsaStreamResizeReport resize_qsa_stream_capacity_checked(
+        std::int32_t target_slots, std::uint64_t target_window_blocks,
+        bool drop_retained_context) {
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock_for(std::chrono::milliseconds(80))) {
+            log_resize_verdict("qsa host tier", "refused", "an execution round holds the engine");
+            throw std::logic_error("qsa host tier resize requires an idle engine");
+        }
+        IdleVerdict verdict;
+        {
+            std::unique_lock queue(queue_mutex_);
+            verdict = idle_state_held();
+            if (!verdict.idle) {
+                log_resize_verdict("qsa host tier", "refused", verdict.why);
+                throw std::logic_error("qsa host tier resize requires an idle engine");
+            }
+            device_.synchronize();
+            verdict = idle_state_held();
+            if (!verdict.idle) {
+                log_resize_verdict("qsa host tier", "refused",
+                                   "lost its idle window to a submission: " + verdict.why);
+                throw std::logic_error("qsa host tier resize lost its idle window");
+            }
+            if (!instance_.program) {
+                throw std::logic_error("qsa host tier resize requires a program");
+            }
+            log_resize_verdict("qsa host tier", "accepted", verdict.why);
+            if (outstanding_.load(std::memory_order_acquire) != 0) {
+                resize_accepted_inflight_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (drop_retained_context) {
+                // A prefix captured under the old graph execution must not be resumed by the
+                // eager path after this transition; dropping it mirrors the expert-pool shrink.
+                resources_.release_all(*instance_.program);
+                std::fprintf(stderr,
+                             "[wddm-governor] retained context/prefix cache released at idle "
+                             "before QSA host-tier resize\n");
+                std::fflush(stderr);
+            }
+            if (!instance_.program->release_decode_graphs_for_memory()) {
+                throw std::runtime_error(
+                    "decode graph release failed; refusing QSA host-tier resize (graphs may "
+                    "still reference the old window/slots)");
+            }
+            models::text_arch::execution::discard_layer_graph_captures();
+            const auto report =
+                instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks);
+            if (report.enabled) {
+                // Rebuild whole-step graphs under the new window/slot layout. When the scene is
+                // eager this is a no-op returning false, which is not a failure.
+                (void)instance_.program->recapture_decode_graphs_for_memory();
+            }
+            return report;
+        }
+    }
+
+    // task-18: the pressure/mode owner parks one absolute QSA target; the worker's idle
+    // scheduling point applies it through resize_qsa_stream_capacity_checked(). The baseline is
+    // the capacity the construction policy actually allocated. Under WDDM pressure both the
+    // pinned window and the device slot pool step to half of that baseline (floored at the table
+    // row count); pressure release restores the baseline. The window target is additionally
+    // clamped to qsa_host_tier_window_cap(current mode, n_blocks) so a live mode change to a
+    // narrower policy takes effect without hardcoding a window literal here.
+    // task-18: the WDDM pressure slot target. The generic rule is half the construction
+    // baseline; when a controller recipe is applied its measured stable tier is the floor (the
+    // same mode-owned number the recipe would have started stable with), so the pressure step
+    // lands on 49152 -> 32768 in the tuned C4 scene instead of overshooting. No window/slot
+    // literal lives here: both inputs are the observed baseline/rows and the mode policy table.
+    [[nodiscard]] std::int32_t qsa_pressure_slots_target_for(std::int32_t baseline,
+                                                             std::uint64_t rows) const noexcept {
+        std::int32_t target = ninfer::qsa_stream_pressure_slots_target(baseline, rows);
+        if (ninfer::controller_recipe_startup().applied) {
+            const auto startup = ninfer::controller_recipe_startup();
+            const auto stable_profile = ninfer::controller_recipe_profile_for(
+                startup.variant, ninfer::ControllerMode::Stable, startup.concurrency);
+            if (stable_profile.supported && stable_profile.qsa_stream_slots > 0) {
+                target = std::max<std::int32_t>(
+                    target, static_cast<std::int32_t>(stable_profile.qsa_stream_slots));
+            }
+        }
+        return target > baseline ? baseline : target;
+    }
+
+    // task-18: callable interface for the controller's memory trade (QSA slot release <-> expert
+    // pool growth). Parks an absolute target and returns true when the worker will apply it at
+    // its next idle window. `target_slots == 0` keeps the current device slot count,
+    // `target_window_blocks == 0` keeps the current pinned window. The target is clamped to the
+    // live geometry; a model without an enabled streamed QSA runtime is a false no-op.
+    [[nodiscard]] bool park_qsa_resize(std::int32_t target_slots,
+                                       std::uint64_t target_window_blocks) noexcept {
+        if (instance_.program == nullptr) return false;
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        if (!capacity.enabled) return false;
+        if (target_slots == 0) target_slots = capacity.slots_after;
+        if (target_window_blocks == 0) target_window_blocks = capacity.window_blocks_after_min;
+        if (target_slots <= 0 || target_window_blocks == 0) return false;
+        if (static_cast<std::uint64_t>(target_slots) > capacity.n_blocks) return false;
+        if (target_window_blocks > capacity.n_blocks) target_window_blocks = capacity.n_blocks;
+        const std::uint64_t packed =
+            (target_window_blocks << 32) |
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(target_slots));
+        if (capacity.slots_after == target_slots &&
+            capacity.window_blocks_after_min == target_window_blocks &&
+            capacity.window_blocks_after_max == target_window_blocks) {
+            return true;
+        }
+        pending_qsa_resize_.store(packed, std::memory_order_release);
+        {
+            std::lock_guard lock(queue_mutex_);
+        }
+        queue_cv_.notify_all();
+        return true;
+    }
+
+    void request_qsa_pressure_resize(bool pressure) {
+        if (!qsa_resize_available_ || instance_.program == nullptr) return;
+        const std::uint64_t now = monotonic_ms();
+        if (now < qsa_resize_backoff_until_ms_) return;
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        if (!capacity.enabled) return;
+        const auto mode = models::text_arch::execution::policy_controller().mode;
+        const std::uint64_t mode_cap =
+            ninfer::qsa_host_tier_window_cap(mode, capacity.n_blocks);
+        std::uint64_t target_window = std::min<std::uint64_t>(qsa_baseline_window_blocks_, mode_cap);
+        std::int32_t target_slots = qsa_baseline_slots_;
+        if (pressure) {
+            target_window = std::min<std::uint64_t>(
+                target_window,
+                ninfer::qsa_host_tier_pressure_window_target(qsa_baseline_window_blocks_,
+                                                              capacity.table_rows));
+            target_slots = qsa_pressure_slots_target_for(qsa_baseline_slots_, capacity.table_rows);
+        }
+        if (target_window == 0 || target_slots <= 0) return;
+        if (capacity.slots_after == target_slots &&
+            capacity.window_blocks_after_min == target_window &&
+            capacity.window_blocks_after_max == target_window) {
+            return; // already there; leave any stale parked value alone
+        }
+        const std::uint64_t packed =
+            (target_window << 32) |
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(target_slots));
+        if (pending_qsa_resize_.load(std::memory_order_acquire) == packed) return;
+        pending_qsa_resize_.store(packed, std::memory_order_release);
+        {
+            std::lock_guard lock(queue_mutex_);
+        }
+        queue_cv_.notify_all();
+    }
+
+    void apply_pending_qsa_resize() {
+        const std::uint64_t parked = pending_qsa_resize_.exchange(0, std::memory_order_acq_rel);
+        if (parked == 0 || instance_.program == nullptr) return;
+        const auto target_window = static_cast<std::uint64_t>(parked >> 32);
+        const auto target_slots = static_cast<std::int32_t>(parked & 0xffffffffULL);
+        if (target_window == 0 || target_slots <= 0) return;
+        try {
+            const auto report = resize_qsa_stream_capacity_checked(
+                target_slots, target_window, /*drop_retained_context=*/wddm_governor_active_);
+            if (!report.enabled) return;
+            qsa_resize_backoff_until_ms_ = 0;
+            std::size_t qsa_free_bytes = 0, qsa_total_bytes = 0;
+            if (cudaMemGetInfo(&qsa_free_bytes, &qsa_total_bytes) == cudaSuccess) {
+                wddm_free_mib_ = static_cast<double>(qsa_free_bytes) / 1048576.0;
+            }
+            std::fprintf(stderr,
+                         "[ctl] qsa host tier slots %d -> %d, window %llu -> %llu, "
+                         "slot_bytes %llu -> %llu (controller pressure/mode dial, idle window; "
+                         "free=%.1f MiB)\n",
+                         report.slots_before, report.slots_after,
+                         static_cast<unsigned long long>(report.window_blocks_before_min),
+                         static_cast<unsigned long long>(report.window_blocks_after_min),
+                         static_cast<unsigned long long>(report.slot_bytes_before),
+                         static_cast<unsigned long long>(report.slot_bytes_after), wddm_free_mib_);
+            std::fflush(stderr);
+        } catch (const std::exception& error) {
+            qsa_resize_backoff_until_ms_ =
+                monotonic_ms() + std::max<std::uint64_t>(5000, wddm_sample_ms_ * 25);
+            std::fprintf(stderr,
+                         "[ctl] qsa host tier resize deferred/refused: %s (target slots=%d "
+                         "window=%llu; retry after backoff while pressure persists)\n",
+                         error.what(), target_slots,
+                         static_cast<unsigned long long>(target_window));
+            std::fflush(stderr);
+        }
+    }
+
     [[nodiscard]] std::uint64_t resize_expert_pool_checked(
         std::uint64_t target_bytes, bool allow_graph_release = false,
         bool drop_retained_context = false) {
@@ -2679,6 +2872,9 @@ public:
                              ninfer::prefill_decode_order_name(residency.prefill_decode_order));
             }
             std::fflush(stderr);
+            // task-18: a live mode change moves the QSA host-tier window cap too; park the
+            // derived target for the worker's idle executor (pressure state included).
+            request_qsa_pressure_resize(wddm_governor_active_);
         }
         if (request.freeze_valid) {
             freeze_after_    = request.freeze_keep_initial ? initial_freeze_after_
@@ -2749,6 +2945,7 @@ public:
         }
         apply_pending_expert_pool_resize();
         apply_pending_kv_resize();
+        apply_pending_qsa_resize();
         apply_adaptive_hot_set_at_idle();
         apply_pending_vision_recapture();
     }
@@ -4387,6 +4584,28 @@ private:
             std::max(64.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_STEP_MIB", 512.0));
         wddm_pool_floor_mib_ =
             std::max(1024.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_POOL_FLOOR_MIB", 1024.0));
+        if (instance_.program != nullptr) {
+            const auto qsa = instance_.program->qsa_stream_capacity();
+            if (qsa.enabled) {
+                qsa_resize_available_ = true;
+                qsa_baseline_window_blocks_ = qsa.window_blocks_after_min;
+                qsa_baseline_slots_ = qsa.slots_after;
+                std::fprintf(stderr,
+                             "[wddm-governor] QSA host-tier runtime resize available: slots=%d "
+                             "window=%llu-%llu rows=%llu; pressure target slots=%d window=%llu "
+                             "(mode cap %llu)\n",
+                             qsa.slots_after,
+                             static_cast<unsigned long long>(qsa.window_blocks_after_min),
+                             static_cast<unsigned long long>(qsa.window_blocks_after_max),
+                             static_cast<unsigned long long>(qsa.table_rows),
+                             qsa_pressure_slots_target_for(qsa_baseline_slots_, qsa.table_rows),
+                             static_cast<unsigned long long>(
+                                 ninfer::qsa_host_tier_pressure_window_target(
+                                     qsa_baseline_window_blocks_, qsa.table_rows)),
+                             static_cast<unsigned long long>(ninfer::qsa_host_tier_window_cap(
+                                 requested_mode_, qsa.n_blocks)));
+            }
+        }
         std::fprintf(stderr,
                      "[wddm-governor] init enabled=1 low=%.0fMiB high=%.0fMiB sample=%llums "
                      "trigger=%u release=%u step=%.0fMiB pool_floor=%.0fMiB (recipe gate; "
@@ -4502,6 +4721,7 @@ private:
         std::fflush(stderr);
         wddm_force_cache_drop_.store(true, std::memory_order_release);
         wddm_governor_request_shrink(free_mib, now);
+        request_qsa_pressure_resize(true);
     }
 
     void wddm_governor_release(double free_mib, std::uint64_t now) {
@@ -4525,6 +4745,7 @@ private:
             models::text_arch::execution::param_bus().note_value(
                 "concurrency", static_cast<double>(wddm_saved_concurrency_));
         }
+        request_qsa_pressure_resize(false);
         std::fprintf(stderr,
                      "[wddm-governor] release free=%.1fMiB >= high=%.0fMiB for %u sample(s): "
                      "effective mode restored->%s, concurrency restored->%u (pool stays %.0fMiB; "
@@ -4566,6 +4787,7 @@ private:
             } else if (free_mib < wddm_low_mib_) {
                 wddm_high_count_ = 0;
                 wddm_governor_request_shrink(free_mib, now);
+                request_qsa_pressure_resize(true);
             } else if (free_mib >= wddm_high_mib_) {
                 if (++wddm_high_count_ >= wddm_release_samples_) {
                     wddm_governor_release(free_mib, now);
@@ -4645,6 +4867,29 @@ private:
         // froze its offsets against.
         models::text_arch::execution::param_bus().note_value(
             "graph_on", instance_.expert_pool_pinned ? 1.0 : 0.0);
+        // task-18: the controller's callable for the no-pressure QSA slot-down <-> expert-pool
+        // growth trade. It only parks a target; the idle scheduling point above applies it via
+        // the same resize_qsa_stream_capacity_checked contract as the public entry. This is a
+        // direct worker-thread callable, not a ParamBus row (no fake parameter is registered).
+        models::text_arch::execution::policy_controller().qsa_resize_executor =
+            [this](std::int32_t slots, std::uint64_t window_blocks) {
+                return park_qsa_resize(slots, window_blocks);
+            };
+        models::text_arch::execution::policy_controller().qsa_capacity_reader = [this] {
+            models::text_arch::execution::PolicyController::QsaCapacity out;
+            if (instance_.program == nullptr) return out;
+            const auto report = instance_.program->qsa_stream_capacity();
+            out.enabled = report.enabled;
+            out.slots = report.slots_after;
+            out.window_blocks_min = report.window_blocks_after_min;
+            out.window_blocks_max = report.window_blocks_after_max;
+            out.table_rows = report.table_rows;
+            out.n_blocks = report.n_blocks;
+            out.block_bytes = report.block_bytes;
+            out.layers = report.layers;
+            out.slot_bytes = report.slot_bytes_after;
+            return out;
+        };
         init_wddm_governor();
         // T131: the control plane's starting view. initial_freeze_* is the policy this process
         // configured (the bus read the environment once, at construction); auto/stable's bundle
@@ -4688,14 +4933,17 @@ private:
                     pending_kv_pages_.load(std::memory_order_acquire) > 0.0;
                 const bool cache_drop_pending =
                     wddm_force_cache_drop_.load(std::memory_order_acquire);
+                const bool qsa_dial_pending =
+                    pending_qsa_resize_.load(std::memory_order_acquire) != 0;
                 if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction() && !pool_dial_pending &&
-                    !kv_dial_pending && !cache_drop_pending &&
+                    !kv_dial_pending && !cache_drop_pending && !qsa_dial_pending &&
                     !control_pending_.load(std::memory_order_acquire)) {
                     const auto wake = [&] {
                         return stopping_ || !pending_.empty() ||
                                pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                                pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
+                               pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                                vision_recapture_pending_.load(std::memory_order_acquire) ||
                                control_pending_.load(std::memory_order_acquire) ||
@@ -4703,6 +4951,7 @@ private:
                     };
                     if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
                         ninfer::expert_profile_runtime_pending() ||
+                        pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                         vision_recapture_pending_.load(std::memory_order_acquire)) {
                         // The idle engine still has to sample pressure and apply a parked shrink;
                         // a timed wait is the cheap wake-up. Without the governor the original
@@ -4731,7 +4980,8 @@ private:
                     outstanding_ == 0 && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction() &&
                     (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
-                            pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
+                             pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
+                             pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                              vision_recapture_pending_.load(std::memory_order_acquire) ||
                              ninfer::expert_route_adaptive_enabled() ||
@@ -5345,6 +5595,9 @@ private:
     // 13.4: the parked KV page target (0 = none). Same handshake as the pool one; kept in page
     // groups because that is the unit the pool's edge is measured in.
     std::atomic<double> pending_kv_pages_{0.0};
+    // task-18: parked QSA host-tier resize target, packed (window_blocks << 32) | slots (0 = none).
+    // Written by request_qsa_pressure_resize(), consumed at the worker's idle scheduling point.
+    std::atomic<std::uint64_t> pending_qsa_resize_{0};
     std::mutex resize_mutex_;
 
     // T131: the control plane's parked write (see park_control). control_pending_ is the wake
@@ -5388,6 +5641,12 @@ private:
     std::uint32_t wddm_saved_concurrency_ = 1;
     std::uint32_t wddm_pool_shrinks_ = 0;
     bool wddm_sample_error_logged_ = false;
+    // task-18: construction-time QSA host-tier capacity (the baseline runtime resize returns to
+    // after pressure) and the retry backoff for a refused resize.
+    bool qsa_resize_available_ = false;
+    std::uint64_t qsa_baseline_window_blocks_ = 0;
+    std::int32_t qsa_baseline_slots_ = 0;
+    std::uint64_t qsa_resize_backoff_until_ms_ = 0;
     // Set on governor enter; consumed at the next idle contract even when the expert pool has
     // reached its floor/no resize is pending. Dropping retained loop prefix checkpoints/StateImage/
     // sidecar mirrors and the whole-step graphs forces subsequent loop requests to recompute cold.

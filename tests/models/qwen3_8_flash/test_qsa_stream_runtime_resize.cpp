@@ -1,0 +1,185 @@
+// task-18: runtime resize of the streamed QSA host tier on a tiny geometry (no model weights).
+// Exercises the pinned-window rebuild + device slot pool reallocation through QsaStreamRuntime,
+// including the preservation of kernel-written window bytes, the cold rebuilt residency map and
+// the restore of the construction capacity.
+#include "core/controller_mode.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <vector>
+
+using ninfer::KvCacheStorage;
+using ninfer::models::text_arch::QsaStreamRuntime;
+using ninfer::ops::detail::qsa::KvStreamHostTier;
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* what) {
+    if (condition) return;
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    ++failures;
+}
+
+std::vector<std::uint8_t> pattern(std::uint64_t block, std::size_t bytes) {
+    std::vector<std::uint8_t> out(bytes);
+    for (std::size_t i = 0; i < bytes; ++i)
+        out[i] = static_cast<std::uint8_t>((block * 41 + i * 7 + 11) & 0xff);
+    return out;
+}
+
+} // namespace
+
+int main() {
+    int devices = 0;
+    const cudaError_t probe = cudaGetDeviceCount(&devices);
+    if (probe != cudaSuccess || devices == 0) {
+        std::printf("QSA stream runtime resize: no CUDA device\n");
+        return 77;
+    }
+#if defined(_WIN32)
+    _putenv_s("NINFER_QSA_STREAMED", "1");
+    _putenv_s("NINFER_QSA_HOST_TIER", "1");
+    _putenv_s("NINFER_QSA_STREAM_SLOTS", "");
+    _putenv_s("NINFER_QSA_HOST_TIER_WINDOW", "");
+#else
+    ::setenv("NINFER_QSA_STREAMED", "1", 1);
+    ::setenv("NINFER_QSA_HOST_TIER", "1", 1);
+    ::unsetenv("NINFER_QSA_STREAM_SLOTS");
+    ::unsetenv("NINFER_QSA_HOST_TIER_WINDOW");
+#endif
+    try {
+        constexpr std::uint32_t layers = 1;
+        constexpr std::uint32_t max_context = 1024;
+        constexpr std::int32_t kv_heads = 2;
+        constexpr std::int32_t table_rows = 2;
+        constexpr std::uint64_t pinned_probe = 8; // blocks explicitly pinned below
+        QsaStreamRuntime runtime(layers, max_context, kv_heads, KvCacheStorage::BFloat16,
+                                 table_rows);
+        check(runtime.enabled(), "streamed runtime enabled");
+        check(runtime.layers() == layers, "layer count");
+        const auto baseline = runtime.qsa_stream_capacity();
+        check(baseline.slots > 16, "baseline slot pool is usable");
+        check(baseline.window_blocks_min == baseline.window_blocks_max &&
+                  baseline.window_blocks_min >= pinned_probe,
+              "baseline window is uniform and large enough for the probe");
+        check(baseline.window_blocks_min <= baseline.n_blocks, "window within geometry");
+        check(baseline.table_rows == table_rows && baseline.n_blocks > 16, "geometry snapshot");
+        if (baseline.window_blocks_min < pinned_probe || baseline.slots <= 16) {
+            std::fprintf(stderr, "QSA stream runtime resize: degenerate baseline\n");
+            return 1;
+        }
+
+        auto& layer = runtime.layer(0);
+        auto* tier = layer.host_tier.get();
+        check(tier != nullptr && layer.state != nullptr, "tiered layer has a tier and device state");
+        if (tier == nullptr || layer.state == nullptr) return 1;
+        const std::uint64_t block_bytes = layer.state->block_bytes();
+        const std::uint64_t n_blocks = static_cast<std::uint64_t>(baseline.n_blocks);
+
+        // Host authority: distinct bytes for every block, then pin a small prefix.
+        for (std::uint64_t b = 0; b < n_blocks; ++b) {
+            const auto p = pattern(b, static_cast<std::size_t>(block_bytes));
+            tier->write_backing_block(b, p.data());
+        }
+        for (std::uint64_t b = 0; b < pinned_probe; ++b) {
+            if (tier->pin_block(b) != static_cast<std::int32_t>(b)) {
+                std::fprintf(stderr, "QSA stream runtime resize: initial pin failed\n");
+                return 1;
+            }
+        }
+        // Simulate a prepare kernel: write through the mapped device view of a window slot that
+        // the shrink will evict, without setting the host dirty flag.
+        auto edited = pattern(5, static_cast<std::size_t>(block_bytes));
+        edited[0] ^= 0x5a;
+        if (cudaMemcpy(const_cast<std::uint8_t*>(tier->window_device_base()) +
+                           5 * block_bytes,
+                       edited.data(), static_cast<std::size_t>(block_bytes),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "QSA stream runtime resize: mapped window write failed\n");
+            return 1;
+        }
+
+        const std::int32_t target_slots = baseline.slots / 4;
+        const std::uint64_t target_window = 4;
+        const void* slot_table_pointer = tier->device_slot_table();
+        const auto after = runtime.resize_capacity(target_slots, target_window);
+        check(after.slots == target_slots, "after slot count");
+        check(after.window_blocks_min == target_window && after.window_blocks_max == target_window,
+              "after window count");
+        check(runtime.n_slots() == target_slots, "runtime n_slots updated");
+        check(layer.state->n_slots() == target_slots, "device state n_slots updated");
+        check(layer.state->map().n_slots == target_slots, "device map n_slots updated");
+        check(tier->window_blocks() == target_window, "tier window blocks updated");
+        check(tier->device_slot_table() == slot_table_pointer,
+              "slot table pointer is stable across a window resize");
+        check(tier->slot_of(0) == 0 && tier->slot_of(3) == 3, "retained mappings keep slots");
+        check(tier->slot_of(5) == -1 && tier->slot_of(7) == -1, "evicted mappings cleared");
+        check(std::memcmp(tier->backing_block(5), edited.data(),
+                          static_cast<std::size_t>(block_bytes)) == 0,
+              "kernel-written evicted block flushed to backing");
+
+        // The rebuilt device state is cold: all page-table and slot-block entries are -1.
+        std::vector<std::int32_t> page_table(static_cast<std::size_t>(n_blocks));
+        std::vector<std::int32_t> slot_block(static_cast<std::size_t>(target_slots));
+        if (cudaMemcpy(page_table.data(), layer.state->map().page_table,
+                       page_table.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost) !=
+                cudaSuccess ||
+            cudaMemcpy(slot_block.data(), layer.state->map().slot_block,
+                       slot_block.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost) !=
+                cudaSuccess) {
+            std::fprintf(stderr, "QSA stream runtime resize: rebuilt state readback failed\n");
+            return 1;
+        }
+        for (std::int32_t entry : page_table) check(entry == -1, "rebuilt page table is cold");
+        for (std::int32_t entry : slot_block) check(entry == -1, "rebuilt slot block is cold");
+
+        // A zero target on one axis keeps that axis.
+        const auto keep = runtime.resize_capacity(target_slots, 0);
+        check(keep.slots == target_slots && keep.window_blocks_min == target_window,
+              "zero window keeps the current window");
+        const auto keep2 = runtime.resize_capacity(0, target_window * 2);
+        check(keep2.slots == target_slots && keep2.window_blocks_min == target_window * 2,
+              "zero slots keeps the current slots");
+
+        // Invalid slot targets are refused and leave the capacity unchanged.
+        for (const std::int32_t bad : {-1, static_cast<std::int32_t>(n_blocks) + 1}) {
+            bool threw = false;
+            try {
+                (void)runtime.resize_capacity(bad, 0);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "invalid slot target must throw");
+        }
+        const auto still = runtime.qsa_stream_capacity();
+        check(still.slots == target_slots && still.window_blocks_min == target_window * 2,
+              "invalid targets leave capacity unchanged");
+
+        // Restore the construction capacity (the pressure-release direction).
+        const auto restored = runtime.resize_capacity(baseline.slots, baseline.window_blocks_min);
+        check(restored.slots == baseline.slots, "restored slots");
+        check(restored.window_blocks_min == baseline.window_blocks_min &&
+                  restored.window_blocks_max == baseline.window_blocks_max,
+              "restored window");
+
+        if (failures == 0) {
+            std::printf("QSA stream runtime resize: PASS\n");
+            return 0;
+        }
+        std::fprintf(stderr, "QSA stream runtime resize: %d failure(s)\n", failures);
+        return 1;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "QSA stream runtime resize: exception: %s\n", error.what());
+        return 1;
+    }
+}

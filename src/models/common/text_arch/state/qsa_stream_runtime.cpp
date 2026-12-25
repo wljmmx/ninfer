@@ -63,10 +63,8 @@ std::uint64_t tier_window_blocks(std::uint64_t n_blocks, std::int32_t table_rows
     // keeps the proven c4/262k cap while bounding large 1m geometries, performance spends the
     // safe ~2.85GiB pinned budget (131072 blocks/layer) for every geometry. A full 262144-block
     // window touches ~5.7GiB and exhausts the measured ~4GiB physical pinned budget.
-    const auto policy = ninfer::qsa_host_tier_policy(ninfer::controller_mode());
-    const std::uint64_t cap = n_blocks <= 262144
-                                  ? policy.window_cap_blocks
-                                  : policy.large_geometry_window_cap_blocks;
+    const std::uint64_t cap =
+        ninfer::qsa_host_tier_window_cap(ninfer::controller_mode(), n_blocks);
     return std::min<std::uint64_t>(n_blocks, cap);
 }
 
@@ -364,6 +362,120 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
 }
 
 QsaStreamRuntime::~QsaStreamRuntime() = default;
+
+QsaStreamRuntime::CapacitySnapshot QsaStreamRuntime::qsa_stream_capacity() const noexcept {
+    CapacitySnapshot out;
+    if (layers_.empty()) return out;
+    out.slots = n_slots_;
+    out.table_rows = table_rows();
+    out.n_blocks = static_cast<std::uint64_t>(n_blocks_);
+    out.block_bytes = block_bytes_;
+    out.layers = static_cast<std::uint32_t>(layers_.size());
+    out.window_blocks_min = std::numeric_limits<std::uint64_t>::max();
+    out.window_blocks_max = 0;
+    for (const auto& layer : layers_) {
+        if (layer == nullptr || layer->host_tier == nullptr) continue;
+        const std::uint64_t window = layer->host_tier->window_blocks();
+        out.window_blocks_min = std::min(out.window_blocks_min, window);
+        out.window_blocks_max = std::max(out.window_blocks_max, window);
+    }
+    if (out.window_blocks_max == 0) out.window_blocks_min = 0;
+    return out;
+}
+
+QsaStreamRuntime::CapacitySnapshot
+QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_window_blocks) {
+    if (!enabled()) throw std::logic_error("QSA stream runtime: resize on a disabled runtime");
+    if (new_slots < 0 || new_slots > n_blocks_)
+        throw std::invalid_argument("QSA stream runtime: slot target out of range");
+    const std::size_t layer_count = layers_.size();
+    if (new_slots == 0 && new_window_blocks == 0) return qsa_stream_capacity();
+    if (new_window_blocks > static_cast<std::uint64_t>(n_blocks_))
+        new_window_blocks = static_cast<std::uint64_t>(n_blocks_);
+    const CapacitySnapshot before = qsa_stream_capacity();
+
+    // Idle contract: the device can still be executing kernels that read the old window or the
+    // old device slots. Drain it before anything is freed or replaced. (Each window resize also
+    // synchronizes; doing it here covers the slots-only path and the state destructors below.)
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("QSA stream runtime: resize device synchronize failed");
+    const bool resize_debug = [] {
+        const char* v = std::getenv("NINFER_QSA_RESIZE_DEBUG");
+        return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    const auto free_mib = [] {
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return -1.0;
+        return static_cast<double>(free_bytes) / 1048576.0;
+    };
+    if (resize_debug) {
+        std::fprintf(stderr, "[qsa-stream] resize debug free_before=%.1f MiB\n", free_mib());
+    }
+
+    // Allocate every replacement device state before touching the live one. A failure here leaves
+    // the runtime exactly as it was.
+    std::vector<std::unique_ptr<ops::detail::qsa::KvStreamDeviceState>> new_states;
+    if (new_slots != 0 && new_slots != n_slots_) {
+        new_states.reserve(layer_count);
+        for (std::size_t i = 0; i < layer_count; ++i) {
+            new_states.push_back(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
+                static_cast<std::int32_t>(n_blocks_), new_slots, block_bytes_));
+        }
+    }
+
+    // Window rebuilds are individually atomic but the runtime is not: if layer k fails, put the
+    // earlier layers back to their previous window so the layer set never holds two policies.
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> resized_windows;
+    if (new_window_blocks != 0) {
+        try {
+            for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(layer_count); ++i) {
+                auto& layer = *layers_[i];
+                if (layer.host_tier == nullptr) continue;
+                const std::uint64_t before = layer.host_tier->window_blocks();
+                if (before == new_window_blocks) continue;
+                (void)layer.host_tier->resize_window(new_window_blocks);
+                resized_windows.emplace_back(i, before);
+            }
+        } catch (...) {
+            for (auto it = resized_windows.rbegin(); it != resized_windows.rend(); ++it) {
+                try {
+                    (void)layers_[it->first]->host_tier->resize_window(it->second);
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[qsa-stream] resize rollback failed on layer=%u to window=%llu\n",
+                                 it->first, static_cast<unsigned long long>(it->second));
+                }
+            }
+            throw;
+        }
+    }
+    if (resize_debug) {
+        std::fprintf(stderr, "[qsa-stream] resize debug free_after_window=%.1f MiB\n", free_mib());
+    }
+
+    if (!new_states.empty()) {
+        for (std::size_t i = 0; i < layer_count; ++i) layers_[i]->state = std::move(new_states[i]);
+        n_slots_ = new_slots;
+    }
+    // KvStreamDeviceState's constructor resets its map on the default stream; make that visible
+    // before any streamed op can run against the rebuilt state (same reason as the ctor's fence).
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("QSA stream runtime: post-resize device synchronize failed");
+    if (resize_debug) {
+        std::fprintf(stderr, "[qsa-stream] resize debug free_after=%.1f MiB\n", free_mib());
+    }
+    const auto after = qsa_stream_capacity();
+    std::fprintf(stderr,
+                 "[qsa-stream] runtime resize: slots %d -> %d, window %llu-%llu -> %llu-%llu "
+                 "(layers=%zu)\n",
+                 before.slots, after.slots,
+                 static_cast<unsigned long long>(before.window_blocks_min),
+                 static_cast<unsigned long long>(before.window_blocks_max),
+                 static_cast<unsigned long long>(after.window_blocks_min),
+                 static_cast<unsigned long long>(after.window_blocks_max), layer_count);
+    std::fflush(stderr);
+    return after;
+}
 
 
 

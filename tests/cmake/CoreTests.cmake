@@ -38,6 +38,12 @@ ninfer_add_test(ninfer_shape_class_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../te
 ninfer_add_test(ninfer_controller_recipe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_controller_recipe.cpp")
 
+# task-20: q4native split path's SlowPoolDial hook (tick, 32-layer window, host-alias evidence)
+# and the task-19 signal entry. Host-only: no device, model or worker needed.
+ninfer_add_test(ninfer_controller_split_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_controller_split_pool.cpp"
+  LIBRARIES ninfer_core ninfer_artifact)
+
 # The GGML block decoders against gguf-py: the fixture carries real blocks from the packed Qwen4Exp
 # artifact plus an independent implementation's values (tools/qwen4exp/emit_ggml_dequant_fixture.py).
 ninfer_add_test(ninfer_ggml_dequant_test

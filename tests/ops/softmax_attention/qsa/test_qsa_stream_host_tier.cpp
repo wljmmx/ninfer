@@ -126,6 +126,91 @@ int main() {
             if (t2.slot_of(4) < 0 || t2.slot_of(5) < 0) return fail("batch pin missing new members");
         }
 
+        // task-18: runtime pinned-window rebuild. A kernel write through the mapped window is
+        // authoritative even when the host dirty flag was never set; shrink must flush blocks
+        // that no longer fit and retain the mapping/bytes of those that do. Grow keeps the
+        // existing mappings and leaves the new slots free for the pager.
+        {
+            constexpr std::uint64_t rn = 8, rbytes = 32, rw = 4;
+            KvStreamHostTier rt(rn, rbytes, rw);
+            for (std::uint64_t b = 0; b < rn; ++b) {
+                const auto p = pattern(b + 300, rbytes);
+                rt.write_backing_block(b, p.data());
+            }
+            for (std::uint64_t b = 0; b < rw; ++b) (void)rt.pin_block(b);
+            auto edited0 = pattern(330, rbytes);
+            auto edited2 = pattern(302, rbytes);
+            edited2[1] ^= 0x5a;
+            if (cudaMemcpy(const_cast<std::uint8_t*>(rt.window_device_base()), edited0.data(),
+                           rbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(const_cast<std::uint8_t*>(rt.window_device_base()) + 2 * rbytes,
+                           edited2.data(), rbytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("resize mapped window write");
+            const void* table_before = rt.device_slot_table();
+            const auto epoch_before = ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
+            const auto shrunk = rt.resize_window(2);
+            if (shrunk.before_blocks != 4 || shrunk.after_blocks != 2 ||
+                shrunk.retained_blocks != 2 || shrunk.flushed_blocks != 2)
+                return fail("resize shrink report");
+            if (rt.window_blocks() != 2 || rt.device_slot_table() != table_before)
+                return fail("resize geometry / stable slot table pointer");
+            if (ninfer::ops::detail::qsa::qsa_host_tier_window_epoch() == epoch_before)
+                return fail("resize bumps the window epoch for cached pin prefixes");
+            if (rt.slot_of(0) != 0 || rt.slot_of(1) != 1) return fail("resize retained mappings");
+            if (rt.slot_of(2) != -1 || rt.slot_of(3) != -1)
+                return fail("resize evicted mappings cleared");
+            if (std::memcmp(rt.window_block(0), edited0.data(), rbytes) != 0)
+                return fail("resize kept untracked kernel write in a retained slot");
+            if (std::memcmp(rt.backing_block(2), edited2.data(), rbytes) != 0)
+                return fail("resize flushed evicted edited block (untracked kernel write)");
+            const auto p0_old = pattern(300, rbytes);
+            if (std::memcmp(rt.backing_block(0), p0_old.data(), rbytes) != 0)
+                return fail("resize touched the backing of a retained slot");
+            const auto p1 = pattern(301, rbytes);
+            if (std::memcmp(rt.window_block(1), p1.data(), rbytes) != 0)
+                return fail("resize copied retained block bytes");
+            std::vector<std::uint8_t> device_view(rbytes);
+            if (cudaMemcpy(device_view.data(), rt.window_device_base() + rbytes, rbytes,
+                           cudaMemcpyDeviceToHost) != cudaSuccess)
+                return fail("resize device view copy");
+            if (device_view != p1) return fail("resize device view sees retained block");
+            if (rt.pager_batch_blocks() > rt.window_blocks())
+                return fail("resize pager batch clamped to the new window");
+
+            const auto grown = rt.resize_window(6);
+            if (grown.before_blocks != 2 || grown.after_blocks != 6 ||
+                grown.retained_blocks != 2 || grown.flushed_blocks != 0 ||
+                rt.window_blocks() != 6)
+                return fail("resize grow report");
+            if (rt.slot_of(0) != 0 || rt.slot_of(1) != 1)
+                return fail("resize grow preserved mappings");
+            if (rt.free_slots() != 4) return fail("resize grow leaves four free slots");
+            const auto repinned = rt.pin_block(7);
+            if (repinned != 2 || rt.slot_of(7) != 2)
+                return fail("resize grow free slot is used by the pager");
+            const auto p7 = pattern(307, rbytes);
+            if (std::memcmp(rt.window_block(2), p7.data(), rbytes) != 0)
+                return fail("resize grow pinned block contents");
+            bool threw = false;
+            try {
+                (void)rt.resize_window(0);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            if (!threw) return fail("resize zero target must be refused");
+            const auto clamped = rt.resize_window(100);
+            if (clamped.after_blocks != rn || rt.window_blocks() != rn)
+                return fail("resize target clamps to n_blocks");
+            const auto noop = rt.resize_window(rn);
+            if (noop.before_blocks != rn || noop.after_blocks != rn ||
+                noop.retained_blocks != 0 || noop.flushed_blocks != 0)
+                return fail("resize same-size is a no-op");
+            const auto epoch_noop = ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
+            (void)rt.resize_window(rn);
+            if (ninfer::ops::detail::qsa::qsa_host_tier_window_epoch() != epoch_noop)
+                return fail("resize same-size does not bump the window epoch");
+        }
+
         std::cout << "QSA stream host tier: PASS\n";
         return 0;
     } catch (const std::exception& e) {
