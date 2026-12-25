@@ -33,6 +33,39 @@ The current engine requires v3 artifacts. Existing official v2 downloads can be
 [upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
 the weights again.
 
+## RTX 4090 release — 2026-12-25 (final7)
+
+The Windows RTX 4090 line has been updated in place from source commit `a8624ce79`. These are
+**controller/engine-owned base capabilities**: there is no environment-variable feature recipe,
+and no model-specific opt-in list. Historical environment names remain only as explicit `=0`
+experiment opt-outs.
+
+- **Controller-owned memory.** The expert pool reports its real construction VMM ceiling to the
+  parameter bus and takes WDDM pressure as an input: Auto/Performance grow on measured miss cost,
+  Stable never grows, and pressure blocks or cancels growth. Static-host-seat shrink/grow/replan is
+  the default for every model with that geometry, with lease-safe idle windows and deferred retry.
+  A measured prefill host-alias excess can park a QSA stream-slot reduction, read the actually
+  freed slot bytes, and only then allow the existing +512 MiB pool step.
+- **Runtime QSA resize.** The QSA host-tier window and stream-slot count are no longer only
+  construction-time allocations: a mapped pinned window can be rebuilt and the device state set
+  swapped through the idle executor. A forced-pressure run moved 49,152→32,768 slots and
+  window 131,072→65,536, freeing about 348 MiB, with baseline token hashes and acceptance
+  unchanged. `qsa_host_tier_policy(mode)` owns the bounded window cap (Auto/Stable 131,072,
+  large geometry 32,768; Performance 131,072), not a console constant.
+- **Generic graph capabilities.** DFlash2 Finish (batch-1 capture), its six placement/doorbell/pool
+  services, pool-node fusion and the merged MTP Round graph are engine defaults for every supported
+  backend. The pool-admission kernel now evicts the lowest non-routed expert id to match eager
+  placement; host-route fallback returned to the eager range (9,329→8,832) and C1 prefill gained
+  2.9%. With **no graph environment variables** on q4native natural serving: C1 wall **1.938 vs
+  eager 2.111 s (−8.2%)**, C4 **7.081 vs 7.796 s (−9.2%)**, token hashes/acceptance identical.
+- **Validation and limits.** Clean-environment 24-id and PPL gates pass for q4native, precision and
+  e2 (all rc0); build and unit gates pass. Honest residuals: C4 warmed *bench* with universal
+  defaults is **+3–4%** against eager (natural C4 concurrent is a win); precision lacks the
+  host-leg/static-placement prerequisites for Finish capture; the first static-seat replan switches
+  decode to eager, and a QSA window rebuild briefly holds old+new pinned memory. Full evidence:
+  [task133 release report](docs/maintainer/task133-controller-base-capabilities-release.md) and
+  [release notes](docs/maintainer/qwen4-a3b-release-notes.md).
+
 ## Recent changes
 
 The Windows RTX 4090 line ships as a source build **and** a runnable release folder

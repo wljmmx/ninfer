@@ -27,6 +27,35 @@ CLI 或 OpenAI / Anthropic 兼容的 HTTP API 处理文本、图像与视频提�
 当前引擎要求 v3 工件。既有的官方 v2 下载可以在本地
 [升级](docs/weight-conversion.md#upgrade-an-existing-v2-artifact)，无需重新下载权重。
 
+## RTX 4090 发布说明 — 2026-12-25（final7）
+
+Windows RTX 4090 线已从源码提交 `a8624ce79` 原地更新。这些是**控制器与引擎拥有的基础能力**：
+没有环境变量功能配方，也没有按模型名单的 opt-in 列表；历史环境变量只保留为显式 `=0`
+实验关闭口。
+
+- **控制器拥有的动态内存。** 专家池把真实构造期 VMM ceiling 接入参数总线，并把 WDDM 压力作为
+  输入：Auto/Performance 按实测 miss 成本增长，Stable 不增长，压力阻止/取消增长。对所有带静态
+  host seat 几何的模型，static-seat shrink/grow/replan 默认开启，具备 lease 安全空闲窗口与
+  defer/retry。实测 prefill host-alias excess 可以 park QSA stream-slot 降档，读取实际释放的
+  slot 字节后才允许既有的 +512 MiB pool step。
+- **QSA 运行时 resize。** QSA host-tier window 与 stream slots 不再只是构造期分配：映射 pinned
+  window 可重建，device state 可在 idle executor 中整体换入。强制压力实测 49,152→32,768 slots、
+  window 131,072→65,536，释放约 348 MiB，基线 token hash 与 acceptance 不变。
+  `qsa_host_tier_policy(mode)` 掌握有界窗口 cap（Auto/Stable 131,072，大几何 32,768；
+  Performance 131,072），不再由 console 常量固定。
+- **通用图能力。** DFlash2 Finish（batch1 捕获）、六项 placement/doorbell/pool 服务、
+  pool-node 融合与合并的 MTP Round 图是所有受支持后端的引擎默认。pool admission kernel 改为
+  驱逐最低非 routed expert id，对齐 eager 放置；host-route 回落到 eager 区间
+  （9,329→8,832），C1 prefill +2.9%。q4native 自然服务在**没有任何 graph 环境变量**下：
+  C1 wall **1.938 对 eager 2.111 s（−8.2%）**，C4 **7.081 对 7.796 s（−9.2%）**，token
+  hash/acceptance 完全一致。
+- **验证与限制。** clean-env 三变体 24-id 与 PPL 门禁全部 rc0，构建与单元门禁通过。如实保留：
+  通用默认下 C4 warmed *bench* 比 eager 慢约 **3–4%**（自然 C4 并发为净胜）；precision 缺
+  host-leg/static-placement 先决条件，尚未自动捕获 Finish 图；首次 static-seat replan 后 decode
+  转 eager；QSA window 重建瞬时持有 old+new pinned 内存。完整证据见
+  [task133 发布报告](docs/maintainer/task133-controller-base-capabilities-release.md) 与
+  [release notes](docs/maintainer/qwen4-a3b-release-notes.md)。
+
 ## 近期更新
 
 Windows RTX 4090 线现在同时提供**源码构建**与**可直接运行的发布目录**
