@@ -385,6 +385,18 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                        state_slot_major_preview->layout().reserved_bytes()},
             state_slot_major_preview->layout(), plan.persistent.state_images.host,
             static_cast<std::uint32_t>(physical_state_images * loop_passes));
+        // replay_fold and DFlashPersistentState were bound to the legacy layer-major pool earlier
+        // in the constructor. Rebind them to the slot-major pool before any request uses them.
+        if (plan.persistent.replay_records) {
+            replay_fold.emplace(*replay_records, state_images->linear().all_layers_view());
+        }
+        if (plan.persistent.dflash) {
+            auto* local = state_images->dflash_local();
+            if (!local) {
+                throw std::logic_error("slot-major StateImage has no DFlash local state");
+            }
+            dflash.emplace(backing, *plan.persistent.dflash, *local);
+        }
     }
     // One immutable image can serve private replay, an explicit anchor, a public view and an
     // exact-hit endpoint. Alias descriptors are bounded separately from physical state slots.
