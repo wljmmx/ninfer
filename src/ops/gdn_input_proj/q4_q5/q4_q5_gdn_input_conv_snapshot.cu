@@ -41,7 +41,8 @@ template <class Publish>
 GdnConvEpilogue<Publish> make_epilogue(const Tensor& conv_weight, const Tensor& conv_states,
                                        const Tensor& valid_columns, const Tensor& initial_slot,
                                        Tensor& query, Tensor& key, Tensor& value,
-                                       int global_row_offset, Publish publish) {
+                                       int global_row_offset, Publish publish,
+                                       std::int64_t state_slot_stride) {
     return {
         static_cast<const __nv_bfloat16*>(conv_weight.data),
         static_cast<const __nv_bfloat16*>(conv_states.data),
@@ -59,6 +60,7 @@ GdnConvEpilogue<Publish> make_epilogue(const Tensor& conv_weight, const Tensor& 
         static_cast<std::int32_t>(query.ne[1]),
         0,
         publish,
+        state_slot_stride,
     };
 }
 
@@ -213,12 +215,13 @@ template <PdlOrder Order, class Publish>
 void launch_conv(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
                  const Tensor& conv_weight, const Tensor& conv_states, const Tensor& valid_columns,
                  const Tensor& initial_slot, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                 Publish publish, cudaStream_t stream) {
+                 Publish publish, cudaStream_t stream, std::int64_t state_slot_stride) {
     const GdnConvEpilogue<Publish> qk_epilogue = make_epilogue(
-        conv_weight, conv_states, valid_columns, initial_slot, query, key, value, 0, publish);
+        conv_weight, conv_states, valid_columns, initial_slot, query, key, value, 0, publish,
+        state_slot_stride);
     const GdnConvEpilogue<Publish> value_epilogue =
         make_epilogue(conv_weight, conv_states, valid_columns, initial_slot, query, key, value,
-                      kValueOffset, publish);
+                      kValueOffset, publish, state_slot_stride);
 
     switch (x.ne[1]) {
     case 1:
@@ -255,23 +258,24 @@ void q4_q5_gdn_input_conv_snapshot_launch(const Tensor& x, const Weight& qk_weig
                                           const Tensor& initial_slot,
                                           const Tensor& snapshot_base_slot, Tensor& query,
                                           Tensor& key, Tensor& value, Tensor& z,
-                                          cudaStream_t stream) {
+                                          cudaStream_t stream,
+                                          std::int64_t state_slot_stride) {
     if (x.ne[1] == 2) {
         launch_conv<PdlOrder::Q4ThenQ5>(
             x, qk_weight, value_z_weight, conv_weight, conv_states, valid_columns, initial_slot,
             query, key, value, z,
             SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                    static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                   kChannels},
-            stream);
+                                   kChannels, state_slot_stride},
+            stream, state_slot_stride);
     } else {
         launch_conv<PdlOrder::Q5ThenQ4>(
             x, qk_weight, value_z_weight, conv_weight, conv_states, valid_columns, initial_slot,
             query, key, value, z,
             SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                    static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                   kChannels},
-            stream);
+                                   kChannels, state_slot_stride},
+            stream, state_slot_stride);
     }
 }
 
@@ -280,17 +284,18 @@ void q4_q5_gdn_input_conv_record_launch(const Tensor& x, const Weight& qk_weight
                                         const Tensor& conv_states, const Tensor& valid_columns,
                                         const Tensor& initial_slot, Tensor& conv_record,
                                         Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                                        cudaStream_t stream) {
+                                        cudaStream_t stream,
+                                        std::int64_t state_slot_stride) {
     const RecordColumnPublish publish{static_cast<__nv_bfloat16*>(conv_record.data), kChannels,
                                       x.ne[1]};
     if (x.ne[1] == 2) {
         launch_conv<PdlOrder::Q4ThenQ5>(x, qk_weight, value_z_weight, conv_weight, conv_states,
                                         valid_columns, initial_slot, query, key, value, z, publish,
-                                        stream);
+                                        stream, state_slot_stride);
     } else {
         launch_conv<PdlOrder::Q5ThenQ4>(x, qk_weight, value_z_weight, conv_weight, conv_states,
                                         valid_columns, initial_slot, query, key, value, z, publish,
-                                        stream);
+                                        stream, state_slot_stride);
     }
 }
 

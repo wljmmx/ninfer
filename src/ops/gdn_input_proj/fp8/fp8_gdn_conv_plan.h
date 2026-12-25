@@ -26,23 +26,26 @@ void fp8_gdn_snapshot_fused_launch(const Tensor& x, const Weight& weight, const 
                                    Tensor& conv_states, const Tensor& valid_columns,
                                    const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                                    Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream, std::int64_t state_slot_stride = 0);
 
 void fp8_gdn_record_fused_launch(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                                  const Tensor& conv_states, const Tensor& valid_columns,
                                  const Tensor& initial_slot, Tensor& conv_record, Tensor& query,
-                                 Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream);
+                                 Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream,
+                                 std::int64_t state_slot_stride = 0);
 
 void fp8_gdn_snapshot_dispatch(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                                Tensor& conv_states, const Tensor& valid_columns,
                                const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                               LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream);
+                               LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream,
+                               std::int64_t state_slot_stride = 0);
 
 void fp8_gdn_record_dispatch(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                              const Tensor& conv_states, const Tensor& valid_columns,
                              const Tensor& initial_slot, Tensor& conv_record, Tensor& query,
                              Tensor& key, Tensor& value, Tensor& z, LinearPolicy policy,
-                             WorkspaceArena& workspace, cudaStream_t stream);
+                             WorkspaceArena& workspace, cudaStream_t stream,
+                             std::int64_t state_slot_stride = 0);
 
 } // namespace ninfer::ops::detail

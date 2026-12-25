@@ -19,16 +19,16 @@ namespace {
 
 using Launch       = void (*)(const Tensor&, const Weight&, const Tensor&, Tensor&, const Tensor&,
                         const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&, Tensor&,
-                        cudaStream_t);
+                        cudaStream_t, std::int64_t);
 using RecordLaunch = void (*)(const Tensor&, const Weight&, const Tensor&, const Tensor&,
                               const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&, Tensor&,
-                              Tensor&, cudaStream_t);
+                              Tensor&, cudaStream_t, std::int64_t);
 
 template <int ActiveTokens, class Publish>
 void launch_exact(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                   const Tensor& conv_states, const Tensor& valid_columns,
                   const Tensor& initial_slot, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                  Publish publish, cudaStream_t stream) {
+                  Publish publish, cudaStream_t stream, std::int64_t state_slot_stride) {
     using Geometry = Nvfp4N16384K5120;
     using Schedule =
         Nvfp4A16SimtSchedule<4, 1, 2, (ActiveTokens >= 17 && ActiveTokens <= 20) ? 8 : 16,
@@ -43,7 +43,7 @@ void launch_exact(const Tensor& x, const Weight& weight, const Tensor& conv_weig
         Nvfp4ScheduleInstance<Schedule, Geometry::kInputRows, ActiveTokens, true>>(
         nvfp4_a16_operands(x, weight),
         make_gdn_conv_output<ActiveTokens>(conv_weight, conv_states, valid_columns, initial_slot,
-                                           query, key, value, z, publish),
+                                           query, key, value, z, publish, state_slot_stride),
         Nvfp4GdnConvEpilogue<ActiveTokens>{}, stream);
 }
 
@@ -52,25 +52,26 @@ void launch_snapshot_exact(const Tensor& x, const Weight& weight, const Tensor& 
                            Tensor& conv_states, const Tensor& valid_columns,
                            const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                            Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, std::int64_t state_slot_stride) {
     launch_exact<ActiveTokens>(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
         SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                               kGdnChannels},
-        stream);
+                               kGdnChannels, state_slot_stride},
+        stream, state_slot_stride);
 }
 
 template <int ActiveTokens>
 void launch_record_exact(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                          const Tensor& conv_states, const Tensor& valid_columns,
                          const Tensor& initial_slot, Tensor& conv_record, Tensor& query,
-                         Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+                         Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream,
+                         std::int64_t state_slot_stride) {
     launch_exact<ActiveTokens>(x, weight, conv_weight, conv_states, valid_columns, initial_slot,
                                query, key, value, z,
                                RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data),
                                                    kGdnChannels, ActiveTokens},
-                               stream);
+                               stream, state_slot_stride);
 }
 
 template <std::size_t... Offsets>
@@ -94,20 +95,22 @@ void nvfp4_gdn_snapshot_small_t_launch(const Tensor& x, const Weight& weight,
                                        const Tensor& conv_weight, Tensor& conv_states,
                                        const Tensor& valid_columns, const Tensor& initial_slot,
                                        const Tensor& snapshot_base_slot, Tensor& query, Tensor& key,
-                                       Tensor& value, Tensor& z, cudaStream_t stream) {
+                                       Tensor& value, Tensor& z, cudaStream_t stream,
+                                       std::int64_t state_slot_stride) {
     const std::size_t index = static_cast<std::size_t>(x.ne[1] - 2);
     kLaunchers[index](x, weight, conv_weight, conv_states, valid_columns, initial_slot,
-                      snapshot_base_slot, query, key, value, z, stream);
+                      snapshot_base_slot, query, key, value, z, stream, state_slot_stride);
 }
 
 void nvfp4_gdn_record_small_t_launch(const Tensor& x, const Weight& weight,
                                      const Tensor& conv_weight, const Tensor& conv_states,
                                      const Tensor& valid_columns, const Tensor& initial_slot,
                                      Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                     Tensor& z, cudaStream_t stream) {
+                                     Tensor& z, cudaStream_t stream,
+                                     std::int64_t state_slot_stride) {
     const std::size_t index = static_cast<std::size_t>(x.ne[1] - 2);
     kRecordLaunchers[index](x, weight, conv_weight, conv_states, valid_columns, initial_slot,
-                            conv_record, query, key, value, z, stream);
+                            conv_record, query, key, value, z, stream, state_slot_stride);
 }
 
 } // namespace ninfer::ops::detail

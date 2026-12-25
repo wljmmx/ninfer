@@ -177,7 +177,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, std::int64_t state_slot_stride = 0);
 
 /**
  * Four-parent form of gdn_input_proj_conv_snapshot: q, k, v and z live in their own parents, so
@@ -195,7 +195,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_weight,
                                   const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, LinearPolicy policy, WorkspaceArena& ws,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, std::int64_t state_slot_stride = 0);
 
 /**
  * Transient capacity of the four-parent gdn_input_proj_conv_snapshot composition: the packed
@@ -221,7 +221,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, LinearPolicy policy, WorkspaceArena& ws,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, std::int64_t state_slot_stride = 0);
 
 /**
  * Applies the A16-only single-parent form. FP8 accepts every positive W for dense B=1; the batched
@@ -232,7 +232,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, std::int64_t state_slot_stride = 0);
 
 /**
  * Returns the transient capacity for the registered Q4/Q5 or Q8 record-producing profile.
@@ -278,7 +278,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 const Tensor& conv_states, const Tensor& valid_columns,
                                 const Tensor& initial_state_slots, Tensor& conv_record,
                                 Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                                WorkspaceArena& workspace, cudaStream_t stream);
+                                WorkspaceArena& workspace, cudaStream_t stream,
+                                std::int64_t state_slot_stride = 0);
 
 /**
  * Single-parent record-producing form. Registered parents are Q8_G32_FP16 [12288,2048], NVFP4
@@ -292,13 +293,14 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                                 Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
-                                cudaStream_t stream);
+                                cudaStream_t stream, std::int64_t state_slot_stride = 0);
 
 /** Applies the A16-only single-parent record-producing form. */
 void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z_weight,
                                 const Tensor& conv_weight, const Tensor& conv_states,
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream);
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                                std::int64_t state_slot_stride = 0);
 
 } // namespace ninfer::ops

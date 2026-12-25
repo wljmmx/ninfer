@@ -137,11 +137,12 @@ void launch_snapshot_plan(const Tensor& x, const Weight& weight, const Tensor& c
                           Tensor& conv_states, const Tensor& valid_columns,
                           const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                           Tensor& query, Tensor& key, Tensor& value, Tensor& z, Fp8GdnConvPlan plan,
-                          WorkspaceArena& workspace, cudaStream_t stream) {
+                          WorkspaceArena& workspace, cudaStream_t stream,
+                          std::int64_t state_slot_stride) {
     if (plan.schedule == Fp8GdnConvScheduleId::FusedA16) {
         fp8_gdn_snapshot_fused_launch(x, weight, conv_weight, conv_states, valid_columns,
                                       initial_slot, snapshot_base_slot, query, key, value, z,
-                                      stream);
+                                      stream, state_slot_stride);
         return;
     }
 
@@ -156,17 +157,19 @@ void launch_snapshot_plan(const Tensor& x, const Weight& weight, const Tensor& c
 
     Tensor projected(scratch.projected.data, DType::BF16, {kChannels, width, batch});
     gdn_projected_conv_snapshot_launch(projected, conv_weight, conv_states, valid_columns,
-                                       initial_slot, snapshot_base_slot, query, key, value, stream);
+                                       initial_slot, snapshot_base_slot, query, key, value, stream,
+                                       state_slot_stride);
 }
 
 void launch_record_plan(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                         const Tensor& conv_states, const Tensor& valid_columns,
                         const Tensor& initial_slot, Tensor& conv_record, Tensor& query, Tensor& key,
                         Tensor& value, Tensor& z, Fp8GdnConvPlan plan, WorkspaceArena& workspace,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, std::int64_t state_slot_stride) {
     if (plan.schedule == Fp8GdnConvScheduleId::FusedA16) {
         fp8_gdn_record_fused_launch(x, weight, conv_weight, conv_states, valid_columns,
-                                    initial_slot, conv_record, query, key, value, z, stream);
+                                    initial_slot, conv_record, query, key, value, z, stream,
+                                    state_slot_stride);
         return;
     }
 
@@ -179,7 +182,7 @@ void launch_record_plan(const Tensor& x, const Weight& weight, const Tensor& con
     Tensor z_flat(z.data, DType::BF16, {kZRows, aggregate_columns});
     launch_projection(x_flat, weight, record_flat, z_flat, plan.schedule, workspace, stream);
     gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
-                                     initial_slot, query, key, value, stream);
+                                     initial_slot, query, key, value, stream, state_slot_stride);
 }
 
 } // namespace
@@ -189,20 +192,23 @@ void fp8_gdn_snapshot_dispatch(const Tensor& x, const Weight& weight, const Tens
                                const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                LinearPolicy policy, WorkspaceArena& workspace,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, std::int64_t state_slot_stride) {
     launch_snapshot_plan(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, snapshot_base_slot, query,
-        key, value, z, fp8_gdn_snapshot_resolve_plan(policy, x.ne[1], x.ne[2]), workspace, stream);
+        key, value, z, fp8_gdn_snapshot_resolve_plan(policy, x.ne[1], x.ne[2]), workspace, stream,
+        state_slot_stride);
 }
 
 void fp8_gdn_record_dispatch(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                              const Tensor& conv_states, const Tensor& valid_columns,
                              const Tensor& initial_slot, Tensor& conv_record, Tensor& query,
                              Tensor& key, Tensor& value, Tensor& z, LinearPolicy policy,
-                             WorkspaceArena& workspace, cudaStream_t stream) {
+                             WorkspaceArena& workspace, cudaStream_t stream,
+                             std::int64_t state_slot_stride) {
     launch_record_plan(x, weight, conv_weight, conv_states, valid_columns, initial_slot,
                        conv_record, query, key, value, z,
-                       fp8_gdn_record_resolve_plan(policy, x.ne[1], x.ne[2]), workspace, stream);
+                       fp8_gdn_record_resolve_plan(policy, x.ne[1], x.ne[2]), workspace, stream,
+                       state_slot_stride);
 }
 
 } // namespace ninfer::ops::detail

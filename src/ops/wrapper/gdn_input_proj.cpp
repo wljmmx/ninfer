@@ -387,7 +387,8 @@ void compose_batched_snapshot(const Tensor& x, const Tensor& conv_weight, Tensor
                               const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                               Tensor& value, Tensor& z, std::int32_t query_rows,
                               std::int32_t key_rows, std::int32_t value_rows, ConvGeometry geometry,
-                              WorkspaceArena& workspace, cudaStream_t stream, Project&& project) {
+                              WorkspaceArena& workspace, cudaStream_t stream, Project&& project,
+                              std::int64_t state_slot_stride = 0) {
     const std::int32_t channels = query_rows + key_rows + value_rows;
     auto scope                  = workspace.scope();
     ProjectedWorkspace scratch =
@@ -401,7 +402,7 @@ void compose_batched_snapshot(const Tensor& x, const Tensor& conv_weight, Tensor
                      {channels, geometry.width, geometry.batch});
     detail::gdn_projected_conv_snapshot_launch(projected, conv_weight, conv_states, valid_columns,
                                                initial_state_slots, snapshot_base_slots, query, key,
-                                               value, stream);
+                                               value, stream, state_slot_stride);
 }
 
 template <class Project>
@@ -409,14 +410,15 @@ void compose_record(const Tensor& x, const Tensor& conv_weight, const Tensor& co
                     const Tensor& valid_columns, const Tensor& initial_state_slots,
                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                     ConvGeometry geometry, WorkspaceArena& workspace, cudaStream_t stream,
-                    Project&& project) {
+                    Project&& project, std::int64_t state_slot_stride = 0) {
     auto scope         = workspace.scope();
     Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
     Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
     project(x_flat, record_flat, z_flat);
     detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
-                                             initial_state_slots, query, key, value, stream);
+                                             initial_state_slots, query, key, value, stream,
+                                             state_slot_stride);
 }
 
 void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
@@ -424,7 +426,8 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                                      const Tensor& valid_columns, const Tensor& initial_state_slots,
                                      const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                      Tensor& value, Tensor& z, LinearPolicy policy,
-                                     WorkspaceArena& workspace, cudaStream_t stream) {
+                                     WorkspaceArena& workspace, cudaStream_t stream,
+                                     std::int64_t state_slot_stride) {
     validate_policy(policy);
 
     if (weight.qtype == QType::NVFP4) {
@@ -463,12 +466,12 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                                      [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
                                          gdn_input_proj(x_flat, weight, projected, z_flat, policy,
                                                         workspace, stream);
-                                     });
+                                     }, state_slot_stride);
             return;
         }
         detail::nvfp4_gdn_snapshot_dispatch(x, weight, conv_weight, conv_states, valid_columns,
                                             initial_state_slots, snapshot_base_slots, query, key,
-                                            value, z, policy, workspace, stream);
+                                            value, z, policy, workspace, stream, state_slot_stride);
         return;
     }
 
@@ -511,7 +514,7 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         require_parent_nonoverlap(weight, tensors, workspace, "fp8 gdn_input_proj_conv_snapshot");
         detail::fp8_gdn_snapshot_dispatch(x, weight, conv_weight, conv_states, valid_columns,
                                           initial_state_slots, snapshot_base_slots, query, key,
-                                          value, z, policy, workspace, stream);
+                                          value, z, policy, workspace, stream, state_slot_stride);
         return;
     }
 
@@ -539,7 +542,7 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                                  kValueRows, geometry, workspace, stream,
                                  [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
                                      gdn_input_proj(x_flat, weight, projected, z_flat, stream);
-                                 });
+                                 }, state_slot_stride);
         return;
     }
 
@@ -547,13 +550,13 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
     if (plan.schedule == detail::Q8GdnInputConvScheduleId::DecodeFused) {
         detail::q8_gdn_input_decode_conv_snapshot_launch(
             x, weight, conv_weight, conv_states, valid_columns, initial_state_slots,
-            snapshot_base_slots, query, key, value, z, stream);
+            snapshot_base_slots, query, key, value, z, stream, state_slot_stride);
         return;
     }
     if (plan.schedule == detail::Q8GdnInputConvScheduleId::SplitKMmaFused) {
         detail::q8_gdn_input_splitk_conv_snapshot_launch(
             x, weight, conv_weight, conv_states, valid_columns, initial_state_slots,
-            snapshot_base_slots, query, key, value, z, stream);
+            snapshot_base_slots, query, key, value, z, stream, state_slot_stride);
         return;
     }
 
@@ -562,7 +565,8 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
     gdn_input_proj(x, weight, scratch.projected, z, stream);
     detail::gdn_projected_conv_snapshot_launch(scratch.projected, conv_weight, conv_states,
                                                valid_columns, initial_state_slots,
-                                               snapshot_base_slots, query, key, value, stream);
+                                               snapshot_base_slots, query, key, value, stream,
+                                               state_slot_stride);
 }
 
 void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
@@ -570,7 +574,7 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                                    const Tensor& initial_state_slots, Tensor& conv_record,
                                    Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                    LinearPolicy policy, WorkspaceArena& workspace,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, std::int64_t state_slot_stride) {
     validate_policy(policy);
 
     if (weight.qtype == QType::NVFP4) {
@@ -611,20 +615,21 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                            [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
                                gdn_input_proj(x_flat, weight, record_flat, z_flat, policy,
                                               workspace, stream);
-                           });
+                           }, state_slot_stride);
             return;
         }
         if (plan.schedule == detail::Nvfp4GdnConvScheduleId::SmallTFusedA16) {
             detail::nvfp4_gdn_record_small_t_launch(x, weight, conv_weight, conv_states,
                                                     valid_columns, initial_state_slots, conv_record,
-                                                    query, key, value, z, stream);
+                                                    query, key, value, z, stream, state_slot_stride);
             return;
         }
 
         auto scope = workspace.scope();
         gdn_input_proj(x, weight, conv_record, z, policy, workspace, stream);
         detail::nvfp4_gdn_record_post_launch(conv_record, conv_weight, conv_states, valid_columns,
-                                             initial_state_slots, query, key, value, stream);
+                                             initial_state_slots, query, key, value, stream,
+                                             state_slot_stride);
         return;
 #else
         throw std::invalid_argument(
@@ -667,7 +672,7 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         require_parent_nonoverlap(weight, tensors, workspace, "fp8 gdn_input_proj_conv_record");
         detail::fp8_gdn_record_dispatch(x, weight, conv_weight, conv_states, valid_columns,
                                         initial_state_slots, conv_record, query, key, value, z,
-                                        policy, workspace, stream);
+                                        policy, workspace, stream, state_slot_stride);
         return;
     }
 
@@ -699,7 +704,7 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                        query, key, value, z, geometry, workspace, stream,
                        [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
                            gdn_input_proj(x_flat, weight, record_flat, z_flat, stream);
-                       });
+                       }, state_slot_stride);
         return;
     }
     const detail::Q8GdnInputConvPlan plan = resolve_q8_conv_plan(geometry.width, geometry.batch);
@@ -708,7 +713,7 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     }
     detail::q8_gdn_input_splitk_conv_record_launch(x, weight, conv_weight, conv_states,
                                                    valid_columns, initial_state_slots, conv_record,
-                                                   query, key, value, z, stream);
+                                                   query, key, value, z, stream, state_slot_stride);
 }
 
 } // namespace
@@ -720,7 +725,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_weight,
                                   const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, LinearPolicy policy, WorkspaceArena& ws,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, std::int64_t state_slot_stride) {
     validate_policy(policy);
     const ConvGeometry geometry = require_snapshot_input(x, x.ne[0]);
     const std::int32_t channels = query_weight.n + key_weight.n + value_weight.n;
@@ -748,7 +753,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_weight,
                           {channels, geometry.width, geometry.batch});
     detail::gdn_projected_conv_snapshot_launch(projected_rect, conv_weight, conv_states,
                                                valid_columns, initial_state_slots,
-                                               snapshot_base_slots, query, key, value, stream);
+                                               snapshot_base_slots, query, key, value, stream,
+                                               state_slot_stride);
 }
 
 void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
@@ -1045,7 +1051,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, std::int64_t state_slot_stride) {
     constexpr std::int32_t kHidden     = 5120;
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;
@@ -1074,7 +1080,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
             [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
                 gdn_input_proj(x_flat, qk_weight, value_z_weight, projected, z_flat,
                                LinearPolicy::AllowA8, ws, stream);
-            });
+            }, state_slot_stride);
         return;
     }
 
@@ -1083,7 +1089,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
     if (plan.schedule == detail::Q4Q5GdnInputConvScheduleId::ProjectionEpilogueFused) {
         detail::q4_q5_gdn_input_conv_snapshot_launch(
             x, qk_weight, value_z_weight, conv_weight, conv_states, valid_columns,
-            initial_state_slots, snapshot_base_slots, query, key, value, z, stream);
+            initial_state_slots, snapshot_base_slots, query, key, value, z, stream,
+            state_slot_stride);
         return;
     }
 
@@ -1093,7 +1100,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                    LinearPolicy::AllowA8, ws, stream);
     detail::gdn_projected_conv_snapshot_launch(scratch.projected, conv_weight, conv_states,
                                                valid_columns, initial_state_slots,
-                                               snapshot_base_slots, query, key, value, stream);
+                                               snapshot_base_slots, query, key, value, stream,
+                                               state_slot_stride);
 }
 
 void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
@@ -1101,7 +1109,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 const Tensor& conv_states, const Tensor& valid_columns,
                                 const Tensor& initial_state_slots, Tensor& conv_record,
                                 Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                                WorkspaceArena& workspace, cudaStream_t stream) {
+                                WorkspaceArena& workspace, cudaStream_t stream,
+                                std::int64_t state_slot_stride) {
     constexpr std::int32_t kHidden     = 5120;
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;
@@ -1132,7 +1141,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
     if (plan.schedule == detail::Q4Q5GdnInputConvScheduleId::ProjectionEpilogueFused) {
         detail::q4_q5_gdn_input_conv_record_launch(x, qk_weight, value_z_weight, conv_weight,
                                                    conv_states, valid_columns, initial_state_slots,
-                                                   conv_record, query, key, value, z, stream);
+                                                   conv_record, query, key, value, z, stream,
+                                                   state_slot_stride);
         return;
     }
     compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
@@ -1140,7 +1150,7 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                    [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
                        gdn_input_proj(x_flat, qk_weight, value_z_weight, record_flat, z_flat,
                                       LinearPolicy::AllowA8, workspace, stream);
-                   });
+                   }, state_slot_stride);
 }
 
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value_z_weight,
@@ -1148,10 +1158,10 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, LinearPolicy policy, WorkspaceArena& ws,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, std::int64_t state_slot_stride) {
     dispatch_single_parent_snapshot(x, query_key_value_z_weight, conv_weight, conv_states,
                                     valid_columns, initial_state_slots, snapshot_base_slots, query,
-                                    key, value, z, policy, ws, stream);
+                                    key, value, z, policy, ws, stream, state_slot_stride);
 }
 
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value_z_weight,
@@ -1159,10 +1169,11 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, std::int64_t state_slot_stride) {
     dispatch_single_parent_snapshot(x, query_key_value_z_weight, conv_weight, conv_states,
                                     valid_columns, initial_state_slots, snapshot_base_slots, query,
-                                    key, value, z, LinearPolicy::A16Only, ws, stream);
+                                    key, value, z, LinearPolicy::A16Only, ws, stream,
+                                    state_slot_stride);
 }
 
 void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z_weight,
@@ -1170,20 +1181,22 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                                 Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, std::int64_t state_slot_stride) {
     dispatch_single_parent_record(x, query_key_value_z_weight, conv_weight, conv_states,
                                   valid_columns, initial_state_slots, conv_record, query, key,
-                                  value, z, policy, workspace, stream);
+                                  value, z, policy, workspace, stream, state_slot_stride);
 }
 
 void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z_weight,
                                 const Tensor& conv_weight, const Tensor& conv_states,
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                                std::int64_t state_slot_stride) {
     dispatch_single_parent_record(x, query_key_value_z_weight, conv_weight, conv_states,
                                   valid_columns, initial_state_slots, conv_record, query, key,
-                                  value, z, LinearPolicy::A16Only, workspace, stream);
+                                  value, z, LinearPolicy::A16Only, workspace, stream,
+                                  state_slot_stride);
 }
 
 std::size_t gdn_input_proj_placement_workspace_bytes(std::int32_t widest_rows,

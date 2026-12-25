@@ -16,7 +16,8 @@ void nvfp4_gdn_snapshot_decode_launch(const Tensor& x, const Weight& weight,
                                       const Tensor& conv_weight, Tensor& conv_states,
                                       const Tensor& valid_columns, const Tensor& initial_slot,
                                       const Tensor& snapshot_base_slot, Tensor& query, Tensor& key,
-                                      Tensor& value, Tensor& z, cudaStream_t stream) {
+                                      Tensor& value, Tensor& z, cudaStream_t stream,
+                                      std::int64_t state_slot_stride) {
     using Geometry = Nvfp4N16384K5120;
     using Schedule =
         Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw, Nvfp4CodeCache::Default, 2>;
@@ -27,7 +28,7 @@ void nvfp4_gdn_snapshot_decode_launch(const Tensor& x, const Weight& weight,
             conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
             SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                    static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                   kGdnChannels}),
+                                   kGdnChannels, state_slot_stride}, state_slot_stride),
         Nvfp4GdnConvEpilogue<1>{}, stream);
 }
 

@@ -50,7 +50,8 @@ template <int Tokens, class Publish>
 GdnConvOutput<Tokens, Publish>
 make_gdn_conv_output(const Tensor& conv_weight, const Tensor& conv_states,
                      const Tensor& valid_columns, const Tensor& initial_slot, Tensor& query,
-                     Tensor& key, Tensor& value, Tensor& z, Publish publish) {
+                     Tensor& key, Tensor& value, Tensor& z, Publish publish,
+                     std::int64_t state_slot_stride = 0) {
     return {
         {
             static_cast<const __nv_bfloat16*>(conv_weight.data),
@@ -69,6 +70,7 @@ make_gdn_conv_output(const Tensor& conv_weight, const Tensor& conv_states,
             Tokens,
             0,
             publish,
+            state_slot_stride,
         },
         static_cast<__nv_bfloat16*>(z.data),
     };

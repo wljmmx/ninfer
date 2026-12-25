@@ -21,7 +21,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void nvfp4_gdn_conv_post_kernel(
     const __nv_bfloat16* __restrict__ conv_states, const std::int32_t* __restrict__ initial_slot,
     const std::int32_t* __restrict__ valid_columns, __nv_bfloat16* __restrict__ query,
     __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t tokens,
-    Publish publish) {
+    std::int64_t slot_stride, Publish publish) {
     static_assert((kGdnChannels % 32) == 0);
 
     struct Shared {
@@ -34,7 +34,8 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void nvfp4_gdn_conv_post_kernel(
     const int warp                     = static_cast<int>(threadIdx.x) >> 5;
     const int lane                     = static_cast<int>(threadIdx.x) & 31;
     const int row                      = static_cast<int>(blockIdx.x) * 32 + lane;
-    constexpr std::int64_t kSlotStride = static_cast<std::int64_t>(kGdnChannels) * 3;
+    const std::int64_t kSlotStride =
+        slot_stride != 0 ? slot_stride : static_cast<std::int64_t>(kGdnChannels) * 3;
     std::int32_t valid                 = valid_columns == nullptr ? tokens : *valid_columns;
     valid                              = valid < 0 ? 0 : (valid > tokens ? tokens : valid);
     if (warp == 0) {
@@ -116,7 +117,8 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void nvfp4_gdn_conv_post_kernel(
 template <class Publish>
 void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& conv_states,
             const Tensor& valid_columns, const Tensor& initial_slot, Tensor& query, Tensor& key,
-            Tensor& value, Publish publish, cudaStream_t stream) {
+            Tensor& value, Publish publish, cudaStream_t stream,
+            std::int64_t state_slot_stride) {
     constexpr int kWarpsPerCta = 32;
     constexpr int kBlockTokens = 8;
     constexpr int kBlocks      = kGdnChannels / 32;
@@ -129,7 +131,7 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& co
             valid_columns.data == nullptr ? nullptr
                                           : static_cast<const std::int32_t*>(valid_columns.data),
             static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), projected.ne[1], publish);
+            static_cast<__nv_bfloat16*>(value.data), projected.ne[1], state_slot_stride, publish);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -139,20 +141,21 @@ void nvfp4_gdn_snapshot_post_launch(const Tensor& projected, const Tensor& conv_
                                     Tensor& conv_states, const Tensor& valid_columns,
                                     const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                                     Tensor& query, Tensor& key, Tensor& value,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream, std::int64_t state_slot_stride) {
     launch(projected, conv_weight, conv_states, valid_columns, initial_slot, query, key, value,
            SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                   static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                  kGdnChannels},
-           stream);
+                                  kGdnChannels, state_slot_stride},
+           stream, state_slot_stride);
 }
 
 void nvfp4_gdn_record_post_launch(const Tensor& conv_record, const Tensor& conv_weight,
                                   const Tensor& conv_states, const Tensor& valid_columns,
                                   const Tensor& initial_slot, Tensor& query, Tensor& key,
-                                  Tensor& value, cudaStream_t stream) {
+                                  Tensor& value, cudaStream_t stream,
+                                  std::int64_t state_slot_stride) {
     launch(conv_record, conv_weight, conv_states, valid_columns, initial_slot, query, key, value,
-           NoHistoryPublish{}, stream);
+           NoHistoryPublish{}, stream, state_slot_stride);
 }
 
 } // namespace ninfer::ops::detail

@@ -31,16 +31,17 @@ using Geometry = Fp8N16384K5120;
 
 using SnapshotLaunch = void (*)(const Tensor&, const Weight&, const Tensor&, Tensor&, const Tensor&,
                                 const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&, Tensor&,
-                                cudaStream_t);
+                                cudaStream_t, std::int64_t);
 using RecordLaunch   = void (*)(const Tensor&, const Weight&, const Tensor&, const Tensor&,
                               const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&, Tensor&,
-                              Tensor&, cudaStream_t);
+                              Tensor&, cudaStream_t, std::int64_t);
 
 template <int ActiveTokens, class Publish>
 void launch_small_t(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                     const Tensor& conv_states, const Tensor& valid_columns,
                     const Tensor& initial_slot, Tensor& query, Tensor& key, Tensor& value,
-                    Tensor& z, Publish publish, cudaStream_t stream) {
+                    Tensor& z, Publish publish, cudaStream_t stream,
+                    std::int64_t state_slot_stride) {
     using Schedule =
         Fp8A16SimtSchedule<8, 2, 16, ActiveTokens, 1, Fp8SimtActivationAccess::SharedPhase,
                            Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 1>;
@@ -49,7 +50,7 @@ void launch_small_t(const Tensor& x, const Weight& weight, const Tensor& conv_we
     launch_fp8_a16_simt<Fp8ScheduleInstance<Schedule, Geometry::kInputRows, ActiveTokens, true>>(
         fp8_a16_operands(x, weight),
         make_gdn_conv_output<ActiveTokens>(conv_weight, conv_states, valid_columns, initial_slot,
-                                           query, key, value, z, publish),
+                                           query, key, value, z, publish, state_slot_stride),
         Fp8GdnConvEpilogue<ActiveTokens, Publish>{}, stream);
 }
 
@@ -58,32 +59,33 @@ void launch_snapshot_small_t(const Tensor& x, const Weight& weight, const Tensor
                              Tensor& conv_states, const Tensor& valid_columns,
                              const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                              Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, std::int64_t state_slot_stride) {
     launch_small_t<ActiveTokens>(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
         SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                               kGdnChannels},
-        stream);
+                               kGdnChannels, state_slot_stride},
+        stream, state_slot_stride);
 }
 
 template <int ActiveTokens>
 void launch_record_small_t(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                            const Tensor& conv_states, const Tensor& valid_columns,
                            const Tensor& initial_slot, Tensor& conv_record, Tensor& query,
-                           Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+                           Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream,
+                           std::int64_t state_slot_stride) {
     launch_small_t<ActiveTokens>(x, weight, conv_weight, conv_states, valid_columns, initial_slot,
                                  query, key, value, z,
                                  RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data),
                                                      kGdnChannels, ActiveTokens},
-                                 stream);
+                                 stream, state_slot_stride);
 }
 
 void launch_snapshot_decode(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                             Tensor& conv_states, const Tensor& valid_columns,
                             const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                             Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, std::int64_t state_slot_stride) {
     using Schedule = Fp8A16GemvSchedule<8, 2, 8, 4, Fp8CodeCache::Default, 2, 2>;
     launch_fp8_a16_gemv<Fp8ScheduleInstance<Schedule, Geometry::kInputRows>>(
         fp8_a16_operands(x, weight),
@@ -91,7 +93,7 @@ void launch_snapshot_decode(const Tensor& x, const Weight& weight, const Tensor&
             conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
             SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
                                    static_cast<const std::int32_t*>(snapshot_base_slot.data),
-                                   kGdnChannels}),
+                                   kGdnChannels, state_slot_stride}, state_slot_stride),
         Fp8GdnConvEpilogue<1, SnapshotHistoryPublish>{}, stream);
 }
 
@@ -116,30 +118,31 @@ void fp8_gdn_snapshot_fused_launch(const Tensor& x, const Weight& weight, const 
                                    Tensor& conv_states, const Tensor& valid_columns,
                                    const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                                    Tensor& query, Tensor& key, Tensor& value, Tensor& z,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, std::int64_t state_slot_stride) {
     if (x.ne[2] != 1 || x.ne[1] <= 0 || x.ne[1] > 3) {
         throw std::invalid_argument("fp8 GDN snapshot fused: unsupported B/W");
     }
     if (x.ne[1] == 1) {
         launch_snapshot_decode(x, weight, conv_weight, conv_states, valid_columns, initial_slot,
-                               snapshot_base_slot, query, key, value, z, stream);
+                               snapshot_base_slot, query, key, value, z, stream, state_slot_stride);
         return;
     }
     kSnapshotLaunchers[static_cast<std::size_t>(x.ne[1] - 2)](
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, snapshot_base_slot, query,
-        key, value, z, stream);
+        key, value, z, stream, state_slot_stride);
 }
 
 void fp8_gdn_record_fused_launch(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                                  const Tensor& conv_states, const Tensor& valid_columns,
                                  const Tensor& initial_slot, Tensor& conv_record, Tensor& query,
-                                 Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+                                 Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream,
+                                 std::int64_t state_slot_stride) {
     if (x.ne[2] != 1 || x.ne[1] < 2 || x.ne[1] > 3) {
         throw std::invalid_argument("fp8 GDN record fused: unsupported B/W");
     }
     kRecordLaunchers[static_cast<std::size_t>(x.ne[1] - 2)](
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, conv_record, query, key,
-        value, z, stream);
+        value, z, stream, state_slot_stride);
 }
 
 } // namespace ninfer::ops::detail

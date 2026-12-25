@@ -27,7 +27,7 @@ struct Q8GdnDecodeConvEpilogue {
 GdnConvEpilogue<SnapshotHistoryPublish>
 make_conv_epilogue(const Tensor& conv_weight, Tensor& conv_states, const Tensor& valid_columns,
                    const Tensor& initial_slot, const Tensor& snapshot_base_slot, Tensor& query,
-                   Tensor& key, Tensor& value) {
+                   Tensor& key, Tensor& value, std::int64_t state_slot_stride) {
     return {
         static_cast<const __nv_bfloat16*>(conv_weight.data),
         static_cast<const __nv_bfloat16*>(conv_states.data),
@@ -45,7 +45,9 @@ make_conv_epilogue(const Tensor& conv_weight, Tensor& conv_states, const Tensor&
         1,
         0,
         SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
-                               static_cast<const std::int32_t*>(snapshot_base_slot.data), 8192},
+                               static_cast<const std::int32_t*>(snapshot_base_slot.data), 8192,
+                               state_slot_stride},
+        state_slot_stride,
     };
 }
 
@@ -65,14 +67,15 @@ void q8_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q
 void q8_gdn_input_decode_conv_snapshot_launch(
     const Tensor& x, const Weight& weight, const Tensor& conv_weight, Tensor& conv_states,
     const Tensor& valid_columns, const Tensor& initial_slot, const Tensor& snapshot_base_slot,
-    Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+    Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream,
+    std::int64_t state_slot_stride) {
 
     constexpr int kRowsPerCta = 8;
     const Output ignored_output{static_cast<__nv_bfloat16*>(query.data),
                                 static_cast<__nv_bfloat16*>(z.data)};
     const Q8GdnDecodeConvEpilogue epilogue{
         make_conv_epilogue(conv_weight, conv_states, valid_columns, initial_slot,
-                           snapshot_base_slot, query, key, value),
+                           snapshot_base_slot, query, key, value, state_slot_stride),
         static_cast<__nv_bfloat16*>(z.data),
     };
     launch_q8_a16_gemv<Q8A16GemvSchedule<kRowsPerCta, 1, 2, 2048>>(

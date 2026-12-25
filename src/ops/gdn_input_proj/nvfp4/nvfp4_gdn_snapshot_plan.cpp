@@ -68,17 +68,17 @@ void nvfp4_gdn_snapshot_dispatch(const Tensor& x, const Weight& weight, const Te
                                   const Tensor& initial_slot, const Tensor& snapshot_base_slot,
                                   Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                   LinearPolicy policy, WorkspaceArena& workspace,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, std::int64_t state_slot_stride) {
     switch (nvfp4_gdn_conv_resolve_plan(policy, x.ne[1], 1).schedule) {
     case Nvfp4GdnConvScheduleId::DecodeFusedA16:
         nvfp4_gdn_snapshot_decode_launch(x, weight, conv_weight, conv_states, valid_columns,
                                          initial_slot, snapshot_base_slot, query, key, value, z,
-                                         stream);
+                                         stream, state_slot_stride);
         return;
     case Nvfp4GdnConvScheduleId::SmallTFusedA16:
         nvfp4_gdn_snapshot_small_t_launch(x, weight, conv_weight, conv_states, valid_columns,
                                           initial_slot, snapshot_base_slot, query, key, value, z,
-                                          stream);
+                                          stream, state_slot_stride);
         return;
     case Nvfp4GdnConvScheduleId::Materialized:
         break;
@@ -90,7 +90,8 @@ void nvfp4_gdn_snapshot_dispatch(const Tensor& x, const Weight& weight, const Te
     nvfp4_gdn_input_dispatch(x, weight, scratch.projected, z, LinearPolicy::AllowA4,
                              &projection_workspace, stream);
     nvfp4_gdn_snapshot_post_launch(scratch.projected, conv_weight, conv_states, valid_columns,
-                                   initial_slot, snapshot_base_slot, query, key, value, stream);
+                                   initial_slot, snapshot_base_slot, query, key, value, stream,
+                                   state_slot_stride);
 }
 #else
 namespace {
@@ -109,7 +110,8 @@ std::size_t nvfp4_gdn_snapshot_workspace_capacity_bytes(LinearPolicy, std::int32
 
 void nvfp4_gdn_snapshot_dispatch(const Tensor&, const Weight&, const Tensor&, Tensor&,
                                   const Tensor&, const Tensor&, const Tensor&, Tensor&, Tensor&,
-                                  Tensor&, Tensor&, LinearPolicy, WorkspaceArena&, cudaStream_t) {
+                                  Tensor&, Tensor&, LinearPolicy, WorkspaceArena&, cudaStream_t,
+                                  std::int64_t) {
     reject_nvfp4_gdn_snapshot();
 }
 #endif

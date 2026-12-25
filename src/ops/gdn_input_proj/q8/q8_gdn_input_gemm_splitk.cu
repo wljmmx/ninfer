@@ -70,7 +70,8 @@ template <int ActiveCols, class Publish>
 void launch_active_cols_conv(const Tensor& x, const Weight& weight, const Tensor& conv_weight,
                              const Tensor& conv_states, const Tensor& valid_columns,
                              const Tensor& initial_slot, Tensor& query, Tensor& key, Tensor& value,
-                             Tensor& z, Publish publish, cudaStream_t stream) {
+                             Tensor& z, Publish publish, cudaStream_t stream,
+                             std::int64_t state_slot_stride) {
     static_assert(ActiveCols >= 2 && ActiveCols <= 16);
     constexpr int TileCols = ActiveCols <= 8 ? 8 : 16;
     using Geometry         = Q8LinearGeometry<kRows, kHidden>;
@@ -95,6 +96,7 @@ void launch_active_cols_conv(const Tensor& x, const Weight& weight, const Tensor
             ActiveCols,
             0,
             publish,
+            state_slot_stride,
         },
         static_cast<__nv_bfloat16*>(z.data),
     };
@@ -108,12 +110,14 @@ void launch_active_cols_conv_snapshot(const Tensor& x, const Weight& weight,
                                       const Tensor& conv_weight, Tensor& conv_states,
                                       const Tensor& valid_columns, const Tensor& initial_slot,
                                       const Tensor& snapshot_base_slot, Tensor& query, Tensor& key,
-                                      Tensor& value, Tensor& z, cudaStream_t stream) {
+                                      Tensor& value, Tensor& z, cudaStream_t stream,
+                                      std::int64_t state_slot_stride) {
     launch_active_cols_conv<ActiveCols>(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
         SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
-                               static_cast<const std::int32_t*>(snapshot_base_slot.data), 8192},
-        stream);
+                               static_cast<const std::int32_t*>(snapshot_base_slot.data), 8192,
+                               state_slot_stride},
+        stream, state_slot_stride);
 }
 
 template <int ActiveCols>
@@ -121,11 +125,12 @@ void launch_active_cols_conv_record(const Tensor& x, const Weight& weight,
                                     const Tensor& conv_weight, const Tensor& conv_states,
                                     const Tensor& valid_columns, const Tensor& initial_slot,
                                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                    Tensor& z, cudaStream_t stream) {
+                                    Tensor& z, cudaStream_t stream,
+                                    std::int64_t state_slot_stride) {
     launch_active_cols_conv<ActiveCols>(
         x, weight, conv_weight, conv_states, valid_columns, initial_slot, query, key, value, z,
         RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data), 8192, ActiveCols},
-        stream);
+        stream, state_slot_stride);
 }
 
 template <int TileCols, int KSplits, int NGroups, int MinBlocks>
@@ -142,10 +147,10 @@ void launch_medium_cols(const Tensor& x, const Weight& weight, Tensor& qkv, Tens
 using ProjectionLauncher = void (*)(const Tensor&, const Weight&, Tensor&, Tensor&, cudaStream_t);
 using SnapshotLauncher   = void (*)(const Tensor&, const Weight&, const Tensor&, Tensor&,
                                   const Tensor&, const Tensor&, const Tensor&, Tensor&, Tensor&,
-                                  Tensor&, Tensor&, cudaStream_t);
+                                  Tensor&, Tensor&, cudaStream_t, std::int64_t);
 using RecordLauncher     = void (*)(const Tensor&, const Weight&, const Tensor&, const Tensor&,
                                 const Tensor&, const Tensor&, Tensor&, Tensor&, Tensor&, Tensor&,
-                                Tensor&, cudaStream_t);
+                                Tensor&, cudaStream_t, std::int64_t);
 
 template <std::size_t... Offsets>
 constexpr auto make_projection_launchers(std::index_sequence<Offsets...>) {
@@ -195,14 +200,15 @@ void q8_gdn_input_splitk_mma_launch(const Tensor& x, const Weight& weight, Tenso
 void q8_gdn_input_splitk_conv_snapshot_launch(
     const Tensor& x, const Weight& weight, const Tensor& conv_weight, Tensor& conv_states,
     const Tensor& valid_columns, const Tensor& initial_slot, const Tensor& snapshot_base_slot,
-    Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+    Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream,
+    std::int64_t state_slot_stride) {
     const std::int32_t cols = x.ne[1];
     if (cols < kFirstExactCols || cols > kLastSnapshotExactCols) {
         throw std::invalid_argument("Q8 fused GDN input snapshot requires T=2..16");
     }
     kSnapshotLaunchers[cols - kFirstExactCols](x, weight, conv_weight, conv_states, valid_columns,
                                                initial_slot, snapshot_base_slot, query, key, value,
-                                               z, stream);
+                                               z, stream, state_slot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -210,14 +216,15 @@ void q8_gdn_input_splitk_conv_record_launch(const Tensor& x, const Weight& weigh
                                             const Tensor& conv_weight, const Tensor& conv_states,
                                             const Tensor& valid_columns, const Tensor& initial_slot,
                                             Tensor& conv_record, Tensor& query, Tensor& key,
-                                            Tensor& value, Tensor& z, cudaStream_t stream) {
+                                            Tensor& value, Tensor& z, cudaStream_t stream,
+                                            std::int64_t state_slot_stride) {
     const std::int32_t cols = x.ne[1];
     if (cols < kFirstExactCols || cols > kLastSnapshotExactCols) {
         throw std::invalid_argument("Q8 fused GDN input record requires T=2..16");
     }
     kRecordLaunchers[cols - kFirstExactCols](x, weight, conv_weight, conv_states, valid_columns,
                                              initial_slot, conv_record, query, key, value, z,
-                                             stream);
+                                             stream, state_slot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 
