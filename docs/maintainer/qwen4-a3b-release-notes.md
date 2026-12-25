@@ -1,5 +1,19 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 correction (task137): restore LMCache/TTFT/prefix reuse; state images stay controller-owned
+
+The temporary task136 trade (disabling LMCache state restore and fixing state slots=2) was
+rejected because LMCache, TTFT optimization and prefix reuse are existing capabilities that must
+not be lost. The tuned preset is reverted to state slots=1 with `NINFER_LMCACHE_RESTORE` auto
+enabled. Live verification: `lmcache mode=attached/policy=auto`; a 309-token prompt took
+**TTFT 565 ms → 114 ms → 90.9 ms** on repeats with **302/309 cached tokens (97.7%)**; LOOP loaded
+bypass/T2 max2, k12, Finish graph +636.6 MiB/allowance640, WDDM not active, health ok. State-image
+elasticity remains task39: startup reserves max-C address space; controller commits more physical
+state images from expert/QSA pool bytes under queue pressure and returns them when idle, with
+LMCache concurrent-safe restore, prefix reuse and TTFT as acceptance gates (LMCache must stay on).
+The bounded prefill-hold scheduler fix from task136 remains in source. See
+`docs/task137-lmcache-restore-restored.md`.
+
 ## 2026-12-25 — final7 concurrency correction (task136): real prefill/decode lanes on 262k/C4
 
 - **Root cause:** the tuned preset / q4native default allocated only **one physical StateImage**
