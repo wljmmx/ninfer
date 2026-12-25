@@ -1820,7 +1820,8 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 std::fflush(stderr);
             }
             if (timing) CUDA_CHECK(cudaEventRecord(timer.accept_begin, state.execution.device.stream));
-            target_accept(state.execution, state.continuation_hidden_store, verify);
+        target_accept(state.execution, state.continuation_hidden_store, verify,
+                      state.continuation_hidden_slot_stride_bytes);
             if (timing) {
                 CUDA_CHECK(cudaEventRecord(timer.accept_end, state.execution.device.stream));
                 CUDA_CHECK(cudaEventSynchronize(timer.accept_end));

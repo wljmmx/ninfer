@@ -44,7 +44,8 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
 }
 
 void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
-                   TargetVerifyFrameView frame) {
+                   TargetVerifyFrameView frame,
+                   std::int64_t continuation_hidden_slot_stride_bytes) {
     accept_trace("enter");
     if (frame.proposal_q.data != nullptr) {
         ops::speculative_accept_sparse_drafts(
@@ -66,7 +67,7 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                                             frame.selected_hidden, execution.device.stream);
     accept_trace("selected-hidden");
     ops::scatter(frame.selected_hidden, frame.state_destination_slots, continuation_hidden_store,
-                 execution.device.stream);
+                 execution.device.stream, continuation_hidden_slot_stride_bytes);
     accept_trace("scatter");
     // PLE after a verify rectangle: the window was opened over every candidate column, and only the
     // columns the verifier licensed may advance the nine-column history. `licensed_counts` is the

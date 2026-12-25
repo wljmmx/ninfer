@@ -467,7 +467,8 @@ void ProgramImpl::prepare_graphs() {
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
-            *ordinary_host_egress, state_images->continuation_hidden_store()};
+            *ordinary_host_egress, state_images->continuation_hidden_store(),
+            state_images->continuation_hidden_slot_stride_bytes()};
         const GraphExecutionProfile code_warm = ordinary_profiles.front();
         if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
             std::fprintf(stderr, "[graphs] ordinary warm frontier=%u batch=1\n", code_warm.min);
@@ -638,7 +639,9 @@ void ProgramImpl::prepare_graphs() {
                                               *io.mtp_decode,
                                               *mtp_host_ingress,
                                               *mtp_host_egress,
-                                              state_images->continuation_hidden_store()};
+                                              state_images->continuation_hidden_store(),
+                                              nullptr,
+                                              state_images->continuation_hidden_slot_stride_bytes()};
         };
         const auto dflash_context = [&] {
             return execution::DFlashBatchContext{execution_core(),
@@ -649,7 +652,8 @@ void ProgramImpl::prepare_graphs() {
                                                  *dflash_host_egress,
                                                  state_images->continuation_hidden_store(),
                                                  dflash_draft_handoff->tokens(),
-                                                 dflash_draft_handoff->ready};
+                                                 dflash_draft_handoff->ready,
+                                                 state_images->continuation_hidden_slot_stride_bytes()};
         };
         const auto target_envelope = [&](std::uint32_t frontier) {
             return ops::CausalAttentionExecutionEnvelope{

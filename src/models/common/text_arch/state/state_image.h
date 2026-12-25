@@ -17,6 +17,8 @@
 
 namespace ninfer::models::text_arch {
 
+struct StateImageSlotLayout;
+
 struct DFlashLocalStateSpec {
     std::uint32_t layers   = 0;
     std::uint32_t capacity = 0;
@@ -135,13 +137,17 @@ struct StateImageDeviceSlotView {
 class StateImageDevicePool {
 public:
     StateImageDevicePool(DeviceSpan backing, const StateImageDeviceLayout& layout);
+    StateImageDevicePool(DeviceSpan backing, const StateImageSlotLayout& slot_layout,
+                         const StateImageHostLayout& host_layout, std::uint32_t active_slots);
 
     StateImageDevicePool(const StateImageDevicePool&)            = delete;
     StateImageDevicePool& operator=(const StateImageDevicePool&) = delete;
     StateImageDevicePool(StateImageDevicePool&&)                 = delete;
     StateImageDevicePool& operator=(StateImageDevicePool&&)      = delete;
 
-    [[nodiscard]] std::int32_t slot_count() const noexcept { return linear_.slot_count(); }
+    [[nodiscard]] std::int32_t slot_count() const noexcept {
+        return slot_major_ ? static_cast<std::int32_t>(active_slots_) : linear_.slot_count();
+    }
 
     [[nodiscard]] StateImageDeviceSlotView slot_view(std::int32_t slot) const;
     [[nodiscard]] Tensor continuation_hidden_slot(std::int32_t slot) const;
@@ -154,6 +160,13 @@ public:
 
     [[nodiscard]] const Tensor& continuation_hidden_store() const noexcept {
         return continuation_hidden_;
+    }
+    [[nodiscard]] std::int64_t continuation_hidden_slot_stride_bytes() const noexcept {
+        return hidden_slot_stride_bytes_;
+    }
+    [[nodiscard]] bool slot_major() const noexcept { return slot_major_; }
+    [[nodiscard]] std::uint32_t max_slot_count() const noexcept {
+        return slot_major_ ? max_slots_ : static_cast<std::uint32_t>(linear_.slot_count());
     }
 
     [[nodiscard]] CyclicKVCache* dflash_local() noexcept;
@@ -178,6 +191,10 @@ private:
     Tensor continuation_hidden_;
     std::optional<CyclicKVCache> dflash_local_;
     StateImageHostLayout host_layout_;
+    bool slot_major_                    = false;
+    std::uint32_t active_slots_         = 0;
+    std::uint32_t max_slots_            = 0;
+    std::int64_t hidden_slot_stride_bytes_ = 0;
 };
 
 } // namespace ninfer::models::text_arch

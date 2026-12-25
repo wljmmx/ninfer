@@ -925,7 +925,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             ops::speculative_select_accepted_hidden(hidden, selector_tensor, selected,
                                                     device.stream);
             ops::scatter(selected, destinations, state_images->continuation_hidden_store(),
-                         device.stream);
+                         device.stream,
+                         state_images->continuation_hidden_slot_stride_bytes());
         }
 
         if (is_masked_draft_backend(speculative_backend)) {

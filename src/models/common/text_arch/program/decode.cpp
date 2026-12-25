@@ -106,7 +106,8 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
             hidden, logits);
         const auto phase_c = std::chrono::steady_clock::now();
         ops::scatter(hidden, state_destinations, state.continuation_hidden_store,
-                     state.execution.device.stream);
+                     state.execution.device.stream,
+                     state.continuation_hidden_slot_stride_bytes);
         const auto phase_d = std::chrono::steady_clock::now();
         ops::sample(logits, sampled,
                     dimension(state.execution.parameters.model.resources().public_token_count),
@@ -694,7 +695,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             *io.ordinary,
             *ordinary_host_ingress,
             *ordinary_host_egress,
-            state_images->continuation_hidden_store()};
+            state_images->continuation_hidden_store(),
+            state_images->continuation_hidden_slot_stride_bytes()};
 
         mark_workspace_usage(workspace_plan.ordinary_round);
         execution::step_miss_reset();
@@ -1785,7 +1787,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                                   *mtp_host_ingress,
                                                   *mtp_host_egress,
                                                   state_images->continuation_hidden_store(),
-                                                  &mtp_qsa_tail_snapshots};
+                                                  &mtp_qsa_tail_snapshots,
+                                                  state_images->continuation_hidden_slot_stride_bytes()};
 
         mark_workspace_usage(workspace_plan.mtp_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());
@@ -2253,7 +2256,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             *dflash_host_egress,
             state_images->continuation_hidden_store(),
             dflash_draft_handoff->tokens(),
-            dflash_draft_handoff->ready};
+            dflash_draft_handoff->ready,
+            state_images->continuation_hidden_slot_stride_bytes()};
 
         mark_workspace_usage(workspace_plan.dflash_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());

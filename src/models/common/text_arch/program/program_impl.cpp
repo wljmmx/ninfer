@@ -369,14 +369,22 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             throw std::runtime_error("StateImage slot-major preview zeroing failed");
         }
         std::fprintf(stderr,
-                     "[state-slot-major] opt-in preview layout max_slots=%u active_slots=%u "
-                     "slot_bytes=%zu reserved=%.1f MiB (legacy layer-major still active)\n",
+                     "[state-slot-major] opt-in pool max_slots=%u active_slots=%u "
+                     "slot_bytes=%zu reserved=%.1f MiB (slot-major execution path active)\n",
                      state_slot_major_preview->max_slots(),
                      state_slot_major_preview->active_slots(),
                      state_slot_major_preview->layout().slot_bytes,
                      static_cast<double>(state_slot_major_preview->layout().reserved_bytes()) /
                          (1024.0 * 1024.0));
         std::fflush(stderr);
+        // The opt-in path now consumes the descriptor-backed slot-major pool. The legacy pool above
+        // is replaced; persistent backing bytes for the old layer-major state image stay unused
+        // until the default path is migrated.
+        state_images = std::make_unique<StateImageDevicePool>(
+            DeviceSpan{state_slot_major_preview->data(),
+                       state_slot_major_preview->layout().reserved_bytes()},
+            state_slot_major_preview->layout(), plan.persistent.state_images.host,
+            static_cast<std::uint32_t>(physical_state_images * loop_passes));
     }
     // One immutable image can serve private replay, an explicit anchor, a public view and an
     // exact-hit endpoint. Alias descriptors are bounded separately from physical state slots.

@@ -285,7 +285,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             state.execution.work.reset();
         }
         if (phase != SpeculativePhase::Draft) {
-            target_accept(state.execution, state.continuation_hidden_store, verify);
+        target_accept(state.execution, state.continuation_hidden_store, verify,
+                      state.continuation_hidden_slot_stride_bytes);
         }
         if (verify_accept) {
             // The Host must see the accepted counts before the eager Draft body can place its

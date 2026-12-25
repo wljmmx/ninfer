@@ -1,4 +1,5 @@
 #include "models/common/text_arch/state/state_image.h"
+#include "models/common/text_arch/state/state_image_slot_layout.h"
 
 #include "core/device.h"
 #include "core/transfer.h"
@@ -145,6 +146,54 @@ const std::byte* byte_offset(const std::byte* base, std::size_t offset) noexcept
 
 void validate_slot(std::int32_t slot, std::int32_t slot_count, const char* label) {
     if (slot < 0 || slot >= slot_count) { throw std::out_of_range(label); }
+}
+
+LinearAttentionStateSlotBinding make_slot_binding(const StateImageSlotLayout& layout) {
+    if (layout.linear.layers == 0 || layout.slot_bytes == 0 || layout.max_slots == 0) {
+        throw std::invalid_argument("StateImage slot-major layout is empty");
+    }
+    const auto* conv0 = layout.component(StateImageSlotKind::GdnConv, 0);
+    const auto* recurrent0 = layout.component(StateImageSlotKind::GdnRecurrent, 0);
+    if (conv0 == nullptr || recurrent0 == nullptr) {
+        throw std::invalid_argument("StateImage slot-major layout is missing GDN components");
+    }
+    const auto conv_pitch =
+        layout.linear.layers > 1
+            ? layout.component(StateImageSlotKind::GdnConv, 1)->offset - conv0->offset
+            : conv0->bytes;
+    const auto recurrent_pitch =
+        layout.linear.layers > 1
+            ? layout.component(StateImageSlotKind::GdnRecurrent, 1)->offset - recurrent0->offset
+            : recurrent0->bytes;
+    for (std::uint32_t layer = 1; layer < layout.linear.layers; ++layer) {
+        const auto* conv = layout.component(StateImageSlotKind::GdnConv, layer);
+        const auto* recurrent = layout.component(StateImageSlotKind::GdnRecurrent, layer);
+        if (conv == nullptr || recurrent == nullptr ||
+            conv->offset - conv0->offset != conv_pitch * layer ||
+            recurrent->offset - recurrent0->offset != recurrent_pitch * layer) {
+            throw std::invalid_argument("StateImage slot-major GDN layer pitch is not constant");
+        }
+    }
+    return {.spec = layout.linear,
+            .max_slots = layout.max_slots,
+            .conv_base_offset_bytes = static_cast<std::int64_t>(conv0->offset),
+            .recurrent_base_offset_bytes = static_cast<std::int64_t>(recurrent0->offset),
+            .conv_layer_stride_bytes = static_cast<std::int64_t>(conv_pitch),
+            .recurrent_layer_stride_bytes = static_cast<std::int64_t>(recurrent_pitch),
+            .conv_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes),
+            .recurrent_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes)};
+}
+
+Tensor make_slot_hidden(const StateImageSlotLayout& layout, DeviceSpan backing) {
+    const auto* hidden = layout.component(StateImageSlotKind::ContinuationHidden, 0);
+    if (hidden == nullptr || layout.hidden <= 0 ||
+        hidden->offset + static_cast<std::size_t>(layout.hidden) * sizeof(std::uint16_t) >
+            layout.slot_bytes ||
+        backing.data == nullptr || backing.bytes < layout.slot_bytes) {
+        throw std::invalid_argument("StateImage slot-major hidden component is invalid");
+    }
+    return Tensor(static_cast<std::byte*>(backing.data) + hidden->offset, DType::BF16,
+                  {layout.hidden, static_cast<std::int32_t>(layout.max_slots)});
 }
 
 } // namespace
@@ -352,6 +401,38 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing, const StateImageD
     }
 }
 
+StateImageDevicePool::StateImageDevicePool(DeviceSpan backing,
+                                           const StateImageSlotLayout& slot_layout,
+                                           const StateImageHostLayout& host_layout,
+                                           std::uint32_t active_slots)
+    : linear_(backing, make_slot_binding(slot_layout)),
+      continuation_hidden_(make_slot_hidden(slot_layout, backing)), host_layout_(host_layout),
+      slot_major_(true), active_slots_(active_slots), max_slots_(slot_layout.max_slots),
+      hidden_slot_stride_bytes_(static_cast<std::int64_t>(slot_layout.slot_bytes)) {
+    if (active_slots_ == 0 || active_slots_ > max_slots_) {
+        throw std::invalid_argument("StateImage slot-major active slot count is out of range");
+    }
+    if (slot_layout.dflash_local || host_layout_.spec.dflash_local) {
+        throw std::invalid_argument(
+            "StateImage slot-major DFlash local is not yet supported (opt-in path)");
+    }
+    if (continuation_hidden_.dtype != DType::BF16 || !continuation_hidden_.is_contiguous() ||
+        continuation_hidden_.ne[0] != slot_layout.hidden ||
+        continuation_hidden_.ne[1] != static_cast<std::int32_t>(max_slots_) ||
+        host_layout_.spec.hidden != slot_layout.hidden ||
+        host_layout_.spec.linear.layers != slot_layout.linear.layers ||
+        host_layout_.spec.linear.conv_channels != slot_layout.linear.conv_channels ||
+        host_layout_.spec.linear.conv_width != slot_layout.linear.conv_width ||
+        host_layout_.spec.linear.value_heads != slot_layout.linear.value_heads ||
+        host_layout_.spec.linear.value_head_dim != slot_layout.linear.value_head_dim ||
+        host_layout_.spec.linear.key_head_dim != slot_layout.linear.key_head_dim ||
+        host_layout_.spec.linear.conv_dtype != slot_layout.linear.conv_dtype ||
+        host_layout_.image_bytes != slot_layout.host_image_bytes) {
+        throw std::invalid_argument(
+            "StateImage slot-major host layout does not match its descriptor components");
+    }
+}
+
 StateImageDeviceSlotView StateImageDevicePool::slot_view(std::int32_t slot) const {
     StateImageDeviceSlotView view{
         .linear              = linear_.slot_view(slot),
@@ -363,6 +444,11 @@ StateImageDeviceSlotView StateImageDevicePool::slot_view(std::int32_t slot) cons
 
 Tensor StateImageDevicePool::continuation_hidden_slot(std::int32_t slot) const {
     validate_slot(slot, slot_count(), "StateImage slot is out of range");
+    if (slot_major_) {
+        return Tensor(static_cast<std::byte*>(continuation_hidden_.data) +
+                          static_cast<std::int64_t>(slot) * hidden_slot_stride_bytes_,
+                      DType::BF16, {host_layout_.spec.hidden});
+    }
     return continuation_hidden_.slice(1, slot, 1).view({host_layout_.spec.hidden});
 }
 
@@ -391,6 +477,10 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
 }
 
 void StateImageDevicePool::zero_all(cudaStream_t stream) {
+    if (slot_major_) {
+        for (std::int32_t slot = 0; slot < slot_count(); ++slot) { zero_slot(slot, stream); }
+        return;
+    }
     linear_.zero_all(stream);
     CUDA_CHECK(cudaMemsetAsync(continuation_hidden_.data, 0, continuation_hidden_.bytes(), stream));
     if (dflash_local_) {

@@ -88,6 +88,7 @@ struct OrdinaryBatchContext {
     const text_arch::OrdinaryDecodeIngress& host_ingress;
     text_arch::OrdinaryDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    std::int64_t continuation_hidden_slot_stride_bytes = 0;
 };
 
 struct MtpBatchContext {
@@ -101,6 +102,7 @@ struct MtpBatchContext {
     // Per-lane MTP own-QSA tail snapshots taken after the accepted-prefix alignment pass and
     // restored after the speculative AR chain. Empty unless the experimental QSA state exists.
     std::vector<std::vector<std::byte>>* qsa_tail_snapshots = nullptr;
+    std::int64_t continuation_hidden_slot_stride_bytes = 0;
 };
 
 struct DFlashBatchContext {
@@ -113,6 +115,7 @@ struct DFlashBatchContext {
     Tensor& continuation_hidden_store;
     std::span<TokenId> host_drafts;
     CudaCompletionEvent& drafts_ready;
+    std::int64_t continuation_hidden_slot_stride_bytes = 0;
 };
 
 struct DFlashAppendContext {
@@ -182,7 +185,8 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent);
 void target_verify_forward(ExecutionCore&, TextContext&, TargetVerifyFrameView,
                            ops::CausalAttentionExecutionEnvelope);
-void target_accept(ExecutionCore&, Tensor& continuation_hidden_store, TargetVerifyFrameView);
+void target_accept(ExecutionCore&, Tensor& continuation_hidden_store, TargetVerifyFrameView,
+                   std::int64_t continuation_hidden_slot_stride_bytes = 0);
 
 // Q67/S1: the host arrays one merged prefill pass needs. Rectangular by construction: `width` columns
 // by `batch` rows, with each row's own valid-column count, own KV address row and own state slots.

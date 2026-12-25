@@ -136,6 +136,42 @@ int main() {
                 "slot-major pool per-slot views use explicit block stride while layer0 stays fixed");
     }
 
+    // 1b) StateImageDevicePool slot-major constructor: descriptor + VMM backing, no GPU calls.
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(2, 16),
+                                      .max_base_slots = 2,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 4096};
+        const auto layout = plan_state_image_slot_layout(spec);
+        LayoutBuilder builder;
+        const auto device_layout = plan_state_image_device_pool(builder, spec.state);
+        std::vector<std::byte> slot_backing(layout.reserved_bytes());
+        StateImageDevicePool pool(DeviceSpan{slot_backing.data(), slot_backing.size()}, layout,
+                                  device_layout.host, 2);
+        require(pool.slot_major() && pool.slot_count() == 2 && pool.max_slot_count() == 2 &&
+                    pool.linear().slot_count() == 2 &&
+                    pool.linear().conv_slot_stride_bytes() ==
+                        static_cast<std::int64_t>(layout.slot_bytes),
+                "StateImageDevicePool slot-major reports active/max slots and LinearAttention stride");
+        const auto* hidden = layout.component(StateImageSlotKind::ContinuationHidden, 0);
+        const Tensor hidden1 = pool.continuation_hidden_slot(1);
+        require(hidden != nullptr && hidden1.bytes() == 16U * sizeof(std::uint16_t) &&
+                    static_cast<std::byte*>(hidden1.data) ==
+                        slot_backing.data() + hidden->offset + layout.slot_bytes &&
+                    pool.continuation_hidden_slot_stride_bytes() ==
+                        static_cast<std::int64_t>(layout.slot_bytes),
+                "slot-major StateImageDevicePool hidden slot pointer uses explicit slot stride");
+        const auto slot_view = pool.slot_view(1);
+        require(static_cast<std::byte*>(slot_view.linear.conv_layer0.data) ==
+                        slot_backing.data() +
+                            layout.component(StateImageSlotKind::GdnConv, 0)->offset +
+                            layout.slot_bytes &&
+                    static_cast<std::byte*>(slot_view.continuation_hidden.data) ==
+                        static_cast<std::byte*>(hidden1.data),
+                "slot-major StateImageDevicePool slot_view maps conv/hidden at slot 1");
+    }
+
     // 2) GDN + DFlash local (Qwen4-like family, arbitrary geometry): K/V components per layer.
     {
         StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 16),
