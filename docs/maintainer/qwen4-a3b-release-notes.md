@@ -1,5 +1,94 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 in-place update (task126/127/128): DFlash2 Finish graph teardown/capture/perf fixes, live restart, performance handover + Strata v0.2.42 evidence
+
+Runtime/source HEAD: **`e02f46a5f7e9aaaa5a6346e057c76c0971c30720`** (task126 on task122
+`583ae275d` / task119 `ea7f85bfc` / task117 `6d8d0f6bd` / task121 `3abdb657f` / task116 `3e98e1641`);
+prior final7 manifest `5c620791…bd234f`. Final7 updated in place; exes rebuilt at 2026-12-25
+08:36:28–46 +08 (only task126 graph teardown/capture/perf changes beyond task122; no live
+Finish graph). Docs commit follows.
+
+| program | bytes | mtime +08 | SHA-256 |
+|---|---:|---|---|
+| `ninfer.exe` | 467,441,152 | 08:36:28 | `6ad98b78fc23311f4cf0e3dd903b5498481fcc411fa4581488c59286f88565da` |
+| `ninfer-serve.exe` | 469,217,280 | 08:36:37 | `5b093ab2f4bf9cfcb5fdffc72aa67062cd2ae3241ac755d9d74e7246894b4e4f` |
+| `ninfer-perplexity.exe` | 465,543,168 | 08:36:42 | `5de1c0972a17dc112cb49c494c00a9384c3f63ba01d9d292694badc4b02ee1cb` |
+| `ninfer_bench.exe` | 466,798,592 | 08:36:46 | `86fd95de489028e7bf371bab70db4f73c509c56602613ec6abca08c89e272803` |
+
+### Task126 — DFlash2 target-only Finish graph: fixes and decision
+
+- **Teardown 0xC0000005 root cause/fix:** `CpuDoorbellRuntime` graph/seat-upload workers had no
+  stop/join and held raw ExpertStream/Program pointers; Program was destroyed while workers lived.
+  Added stop/join, pointer clearing/reset; ModelInstance destructor shuts workers down before
+  member destruction. All C1/C4 graph bench arms now rc0; graceful server CTRL_BREAK graph k3
+  rc0 (accepted142/339), versus all 11 task123 graph arms crashing after JSON.
+- **Capture allowance fix:** previously charged 392 MiB; actual Finish topology is one executable
+  per batch and measured up to 695 MiB C4 /742 C8. New DFlash2 budget `640+32*(B-1)` → C1 640,
+  C2 672, C4 736, C8 864 MiB. Final captured C1 472.6 / C2 316.4 / C4k1 588.3 / C8 764.0 MiB
+  (margins 167.4/355.6/147.7/100.0); C8 used test-only state slots8 and is not normal release.
+- **Why graph was slower:** Finish uses old device-only `spec_verify_place` admit/seat/upload
+  path, not task116's wide-step seat-window/route-union eager path. `spec_verify_device_prepare`
+  once/round did 40×3 H2D + 40 `cudaStreamSynchronize(nullptr)`, `ensure()` for all ~40 streams
+  O(streams²), graph-only handoff→PLE sync/pre_pin_qsa_verify, and per-layer upload side-stream
+  sync. Profile count is not per-k (C1 one topology/6 profiles; C4 four/24).
+- **Partial performance fix:** persistent pinned staging, batched H2D/one sync, single ensure +
+  cheap rebase; prepare ~2.95–3.04→~1.27–1.45 ms, ensure ~1.94→0.21 ms. C1 k3 graph 103.09→109.28
+  tok/s (eager 114.51), gap -9.1%→~-4.6%; still not enough. Task126 final: C1 bench k1/k2 win
+  (+3.3/+2.6%), k3–k7 lose 2.8–4.6%; natural C1 server wins 5/7 decode (all seven hashes exact;
+  k4 −5.3%); C4 bench loses every k (−7.7..−19.8%, k5–7 partial capture); C4 deterministic
+  harness missing. **Decision: keep DFlash2 Finish graph OFF for final7/live — six graph envs
+  unset, no --eager.**
+- **Residual:** e2 24-id first task126 invocation transient `0xC0000005` after output; two
+  clean reruns exact IDs. Task127 post-rebuild gate was clean rc0 on all three variants.
+  `decode_graph_test` link failure (`ninfer_layer_gpu_report`) remains; C4 concurrent harness
+  nondeterminism remains; C8 test-only state slots. Full root-cause/validation reports included:
+  [task126-REPORT.md](task126-REPORT.md), [task126-IMPLEMENTATION_AND_VALIDATION.md](task126-IMPLEMENTATION_AND_VALIDATION.md).
+
+### Task127 deployment / gates / live state
+
+- Gates on rebuilt exes: q4native/precision/e2 **24-id/PPL exact** (q4native 1441
+  0.161607/1.175399; precision 0.163670/1.177825; e2 0.161579/1.175366; guard min14802.6 MiB,
+  killed=false, 93.9 s); console loop/state/env, sidecar8, recipe, inline3 pass. Live sanity:
+  `/health` ok, chat `OK`, tuned preset applied 43 env (EC14900), `[pack-graph] captured seq=0
+  rows=8`, **0 `[pf-mirror]` lines**; no Finish graph envs/flag, no WDDM enter in this launch.
+- Release now **82 files**, docs22 (added task126 audit/implementation, task129 Strata report and
+  preflight, task128 handover); manifest SHA-256
+  **`5a712bd43000df13e52237fa639161a69ea57d87211feea36976f6f4411c7796`**. DSV41 artifacts
+  unchanged (`fa5bddd5…3c1470`, `5ce38777…ba22`). Previous final7 backup at
+  `.temp/release_final/final7_pre119_backup`; final5/final6 absent at task119 start.
+- **Live service left running:** console http://127.0.0.1:8099/ PID **18940** (unchanged);
+  engine http://127.0.0.1:11438/ PID **72504**, restarted 08:39:04 +08, ready 08:39:14. Same
+  abliterated model, 262144/C4/prefill4096/rk4v4, `--vision --spec dflash2 --draft-tokens 4`,
+  controller auto/tuned 43 env/no `--no-cuda-graph`, **DFlash2 Finish graph OFF**; health ok;
+  sanity chat OK; pack capture rows8; no pf-mirror lines. Log
+  `.temp/task119/final7-live-engine2.log` (new 08:39 segment).
+- **Task128 performance handover:** [handoff-performance-2026-12-25.md](handoff-performance-2026-12-25.md)
+  — current state/artifact/PIDs, measured baselines (DFlash2 k4 curves, no-spec, canonical185
+  context caveat), task126 root cause/fix/results, memory math/full-residency, prioritized
+  roadmap P0–P4 for simultaneous target+draft graph (Finish target-only, full-round only after
+  host syncs/PLE/mask/handoff fixed, MTP six-env tuned spec graph), success criteria/gates,
+  commands/evidence, risks/non-claims.
+- **Strata v0.2.42 same-model comparison (task129; external, not our release):** report
+  [strata-v0.2.42-qwen4-abliterated-REPORT.md](strata-v0.2.42-qwen4-abliterated-REPORT.md)
+  (preflight linked copy). C4+vision: 7690/10240 experts (75.1%) VRAM, NOT fully resident,
+  prefill7757.2 tok/s/lane, steady decode62.7/lane agg237.8, wall175.92 s; C1+vision:
+  9255/10240 (90.4%), prefill7704.3, decode129.9, wall34.548 s; C4 no-vision: 7760 slots,
+  prefill7537.7, decode61.9/agg231.0, wall182.452 s. Vision is CPU/RAM in Strata (enabled, no
+  image sent); all10240 experts need 32 GB; PLE lock error1314 used touching-pages fallback;
+  no service/default/release change by task129. No Strata/NInfer parity claim.
+
+### Limits / non-claims
+
+- Finish graph not shipped default/live; task126 fixes teardown/capture and reduces graph cost
+  but still loses C4 every k and C1 bench k3–k7. Full-round graph, MTP graph default, QSA
+  own-KV/offload, wider graph defaults, and canonical Strata parity are not claimed. Task126 e2
+  transient exit crash is recorded, not fixed; C4 exactness harness remains nondeterministic.
+- DFlash2 k4 single-rep choice, old IQ4_NL token embed/widened MTP Q5_K/old base DFlash2 pack,
+  live long-vision samples single-run, task119/122 artifact caveats and DSV41 task108/110
+  non-claims carry forward. No new canonical benchmark; task119 long-vision numbers were taken
+  on task119 exes, not re-labelled for task126. Finish/forward roadmap items are proposals until
+  gated; task128 handover states them as such.
+
 ## 2026-12-25 — final7 in-place update (task122): pf-mirror diagnostic log gate + graph-scope display, live restart
 
 Runtime code HEAD: **`583ae275de13ba02a305ba7299ed7910b45c0b39`** (task122 on task119
