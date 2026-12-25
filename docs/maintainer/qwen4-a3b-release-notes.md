@@ -1,5 +1,19 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 task140: default-on live started; graph-eager and old-v1-fallback caveats
+
+Default-on startup was verified with graphs ON after adding a safe fallback: after QSA idle
+resize/state-image grow the invalidated host-leg pivot partition no longer triggers a crashing
+graph recapture; the engine permanently stays eager (decode ~21–24 tok/s vs ~65 with graphs).
+Also a 309-token prompt present only in old v1 LMCache took ~4.8s TTFT: v2 primary miss fell
+back to the 299MB whole object before the local checkpoint was used. New fresh prompts use v2
+(task139 C4 warm 4/4 cache hits 0.21–1.05s, peak4, WDDM0; C2 peak2). 24id/PPL baseline match,
+tail shrink C→1→min(2,C) 200. Other default-path fixes: full-prompt v2 records no longer
+overwrite suffix captures, v1 fallback connections=C, C*C connection pool + per-request header
+lease, tuned C2..C4 (EC14500 for C4), state staging reserve margin, capture-decision guard.
+Live running default-on: console87508 engine54328, health ok, state base4/active8, WDDM0,
+LMCache attached/auto; caveats documented in `docs/task140-default-on-live-caveats.md`.
+
 ## 2026-12-25 — final7 task139: default-on state-image elasticity, LMCache v2, async prefetch
 
 The env-gated experiment is now the default: `NINFER_STATE_IMAGE_SLOT_MAJOR` is gone; QSA tail
