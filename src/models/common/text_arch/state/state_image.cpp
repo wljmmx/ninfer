@@ -463,7 +463,8 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing,
     : linear_(backing, make_slot_binding(slot_layout, active_slots)),
       continuation_hidden_(make_slot_hidden(slot_layout, backing)), host_layout_(host_layout),
       slot_major_(true), active_slots_(active_slots), max_slots_(slot_layout.max_slots),
-      hidden_slot_stride_bytes_(static_cast<std::int64_t>(slot_layout.slot_bytes)) {
+      hidden_slot_stride_bytes_(static_cast<std::int64_t>(slot_layout.slot_bytes)),
+      loop_passes_(slot_layout.loop_passes == 0 ? 1 : slot_layout.loop_passes) {
     if (active_slots_ == 0 || active_slots_ > max_slots_) {
         throw std::invalid_argument("StateImage slot-major active slot count is out of range");
     }
@@ -494,6 +495,15 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing,
         }
         dflash_local_.emplace(backing, make_dflash_slot_binding(slot_layout));
     }
+}
+
+void StateImageDevicePool::set_active_slots(std::uint32_t active_slots) {
+    if (!slot_major_ || active_slots == 0 || active_slots > max_slots_ ||
+        active_slots % loop_passes_ != 0) {
+        throw std::out_of_range("StateImageDevicePool active slots are out of range");
+    }
+    linear_.set_active_base_slots(static_cast<std::int32_t>(active_slots / loop_passes_));
+    active_slots_ = active_slots;
 }
 
 StateImageDeviceSlotView StateImageDevicePool::slot_view(std::int32_t slot) const {

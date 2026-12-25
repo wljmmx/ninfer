@@ -114,7 +114,6 @@ public:
         if (logical_capacity == 0 || free_device_slots_.empty() ||
             free_device_slots_.size() > static_cast<std::size_t>(device.slot_count()) ||
             max_device_capacity_ < free_device_slots_.size() ||
-            max_device_capacity_ > static_cast<std::uint32_t>(device.slot_count()) ||
             logical_capacity < static_cast<std::uint32_t>(free_device_slots_.size()) ||
             (host != nullptr &&
              logical_capacity < static_cast<std::uint32_t>(free_device_slots_.size()) +

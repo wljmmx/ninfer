@@ -168,6 +168,7 @@ public:
     [[nodiscard]] std::uint32_t max_slot_count() const noexcept {
         return slot_major_ ? max_slots_ : static_cast<std::uint32_t>(linear_.slot_count());
     }
+    void set_active_slots(std::uint32_t active_slots);
 
     [[nodiscard]] CyclicKVCache* dflash_local() noexcept;
     [[nodiscard]] const CyclicKVCache* dflash_local() const noexcept;
@@ -195,6 +196,7 @@ private:
     std::uint32_t active_slots_         = 0;
     std::uint32_t max_slots_            = 0;
     std::int64_t hidden_slot_stride_bytes_ = 0;
+    std::uint32_t loop_passes_ = 1;
 };
 
 } // namespace ninfer::models::text_arch

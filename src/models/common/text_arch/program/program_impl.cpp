@@ -527,7 +527,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     state_store =
         std::make_unique<StateImageStore>(*state_images, host_state_images.get(), logical_states,
-                                          static_cast<std::uint32_t>(physical_state_images));
+                                          static_cast<std::uint32_t>(physical_state_images),
+                                          static_cast<std::uint32_t>(
+                                              static_cast<std::uint64_t>(
+                                                  state_images->max_slot_count()) /
+                                              loop_passes));
     // appendix FD (P3c): the descriptor table must hold one entry per LOGICAL page - the number the
     // execution tables and the block table are sized by - not the (possibly much smaller) Device pool
     // capacity. Tying it to the pool is what made a capped arena die with

@@ -1,6 +1,7 @@
 // task-39 P1 step 1 host checks: model-family-neutral slot-major StateImage descriptor and its
 // pure VMM block geometry. No device, CUDA allocation, Program integration or runtime default.
 #include "models/common/text_arch/state/state_image_slot_layout.h"
+#include "models/common/text_arch/program/storage/state_store.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -172,6 +173,33 @@ int main() {
                 "slot-major StateImageDevicePool slot_view maps conv/hidden at slot 1");
     }
 
+    // 1c) Manual tail grow/shrink: StateImageStore free slots + StateImageDevicePool active slots.
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 16),
+                                      .max_base_slots = 2,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 4096};
+        const auto layout = plan_state_image_slot_layout(spec);
+        LayoutBuilder builder;
+        const auto device_layout = plan_state_image_device_pool(builder, spec.state);
+        std::vector<std::byte> elastic_backing(layout.reserved_bytes());
+        StateImageDevicePool elastic_pool(DeviceSpan{elastic_backing.data(), elastic_backing.size()},
+                                          layout, device_layout.host, 1);
+        detail::StateImageStore store(elastic_pool, nullptr, 3, 1, 2);
+        require(store.device_capacity() == 1 && store.max_device_capacity() == 2 &&
+                    elastic_pool.slot_count() == 1 && elastic_pool.max_slot_count() == 2,
+                "manual elastic state starts at active 1 / max 2 with stable store limits");
+        elastic_pool.set_active_slots(2);
+        require(store.grow_device_slots(2) && store.device_capacity() == 2,
+                "tail slot mapping publishes a new active slot and grows the free-slot budget");
+        require(store.can_shrink_device_slots(1) && store.shrink_device_slots(1) &&
+                    store.device_capacity() == 1,
+                "free tail slot can be returned without moving active slots");
+        elastic_pool.set_active_slots(1);
+        require(elastic_pool.slot_count() == 1, "pool active slots shrink back to the mapped tail");
+    }
+
     // 2) GDN + DFlash local (Qwen4-like family, arbitrary geometry): K/V components per layer.
     {
         StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 16),
@@ -330,6 +358,33 @@ int main() {
             (void)bad;
         } catch (const std::invalid_argument&) { threw = true; }
         require(threw, "slot pool rejects backing smaller than its active slots");
+    }
+
+    // 4b) Explicit QSA tail descriptor components (two indexed layers).
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 8),
+                                      .max_base_slots = 2,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 4096};
+        add_qsa_tail_components(spec, 2);
+        const auto layout = plan_state_image_slot_layout(spec);
+        const auto* keys0 = layout.component(StateImageSlotKind::QsaTailKeys, 0);
+        const auto* rope1 = layout.component(StateImageSlotKind::QsaTailFirstRope, 1);
+        require(keys0 != nullptr && keys0->bytes == 768 &&
+                    rope1 != nullptr && rope1->bytes == 12 &&
+                    layout.components.size() == 7,
+                "QSA tail keys/first-rope components are descriptor-reserved per indexed layer");
+        std::vector<std::byte> qsa_backing(layout.reserved_bytes());
+        const auto keys_view = make_state_image_extra_slot_view(
+            layout, qsa_backing.data(), StateImageSlotKind::QsaTailKeys, 2, 2);
+        require(keys_view.slot_stride_bytes ==
+                        static_cast<std::int64_t>(layout.slot_bytes) &&
+                    static_cast<std::byte*>(keys_view.component_at(1, 1)) ==
+                        qsa_backing.data() +
+                            layout.component(StateImageSlotKind::QsaTailKeys, 1)->offset +
+                            layout.slot_bytes,
+                "QSA tail extra-slot view maps layer/slot pointers with explicit stride");
     }
 
     // 5) Tiny, non-aligned family geometry is padded generically; never refused or silently fixed.

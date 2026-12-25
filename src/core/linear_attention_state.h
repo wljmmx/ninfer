@@ -108,6 +108,7 @@ public:
     [[nodiscard]] std::int32_t active_base_slots() const noexcept {
         return slot_major_ ? active_base_slots_ : 0;
     }
+    void set_active_base_slots(std::int32_t active_base_slots);
 
     void copy_slot(std::int32_t src, std::int32_t dst, cudaStream_t stream = nullptr);
     void zero_slot(std::int32_t slot, cudaStream_t stream = nullptr);

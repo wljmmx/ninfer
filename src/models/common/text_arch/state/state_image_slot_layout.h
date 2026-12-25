@@ -60,6 +60,30 @@ struct StateImageSlotLayoutSpec {
     std::vector<StateImageSlotExtra> extras;
 };
 
+// Explicit descriptor path for QSA tail state (raw index keys + first RoPE). QSA tail is still
+// owned by PagedKVCache in the current runtime; when it is moved under StateImage, callers add these
+// components so the descriptor reserves a per-slot block and the extra-slot view can map them.
+inline void add_qsa_tail_components(StateImageSlotLayoutSpec& spec, std::uint32_t layers) {
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        spec.extras.push_back(StateImageSlotExtra{
+            .kind = StateImageSlotKind::QsaTailKeys,
+            .label = "qsa.tail.keys." + std::to_string(layer),
+            .layer = layer,
+            .dtype = DType::BF16,
+            .bytes_per_slot = 128U * 3U * sizeof(std::uint16_t),
+            .alignment = 16,
+        });
+        spec.extras.push_back(StateImageSlotExtra{
+            .kind = StateImageSlotKind::QsaTailFirstRope,
+            .label = "qsa.tail.first_rope." + std::to_string(layer),
+            .layer = layer,
+            .dtype = DType::I32,
+            .bytes_per_slot = 3U * sizeof(std::int32_t),
+            .alignment = 16,
+        });
+    }
+}
+
 struct StateImageSlotComponent {
     StateImageSlotKind kind = StateImageSlotKind::Other;
     std::uint32_t layer = 0;

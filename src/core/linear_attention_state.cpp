@@ -224,6 +224,13 @@ std::uint32_t LinearAttentionStatePool::layer_count() const noexcept {
     return static_cast<std::uint32_t>(conv_.size());
 }
 
+void LinearAttentionStatePool::set_active_base_slots(std::int32_t active_base_slots) {
+    if (!slot_major_ || active_base_slots <= 0 || active_base_slots > spec_.slot_count) {
+        throw std::out_of_range("LinearAttentionStatePool active base slots are out of range");
+    }
+    active_base_slots_ = active_base_slots;
+}
+
 std::int32_t LinearAttentionStatePool::slot_count() const noexcept { return spec_.slot_count; }
 
 LinearAttentionStateLayerView LinearAttentionStatePool::layer_view(std::uint32_t layer) const {
