@@ -193,6 +193,7 @@ public:
                std::uint64_t publication_order = UINT64_MAX,
                std::optional<std::uint32_t> destination_slot = std::nullopt,
                bool* checkpoint_prefetch_pending = nullptr) {
+        if (checkpoint_prefetch_pending != nullptr) { *checkpoint_prefetch_pending = false; }
         prune(program);
         std::vector<SourceChoice> result;
         // Qwen4Exp keeps its PLE n-gram history outside the StateImage (Program::has_ple_history),
@@ -377,6 +378,14 @@ public:
         if (checkpoint_prefetch_ == nullptr || request_id == 0) { return; }
         std::lock_guard lock(prefetch_mutex_);
         prefetch_claims_.erase(request_id);
+    }
+
+    // Observability for the local-hit path: a request that selected a local checkpoint must have
+    // released its staged external claim (so it neither waits for nor consumes a ready result).
+    [[nodiscard]] std::size_t prefetch_claim_count() const noexcept {
+        if (checkpoint_prefetch_ == nullptr) { return 0; }
+        std::lock_guard lock(prefetch_mutex_);
+        return prefetch_claims_.size();
     }
 
     void set_prefetch_ready_callback(std::function<void()> callback) {

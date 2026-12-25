@@ -821,9 +821,11 @@ public:
     // True when a previous release left decode on the eager fallback path (including a failed
     // recapture). Used by deferred vision-pool recapture to avoid reporting a false success.
     [[nodiscard]] bool decode_graphs_released() const noexcept;
-    // Rebuild the whole-step graph families after an idle expert-pool resize under the new pool
-    // offset plan. Returns true when graphs are installed again. On failure decode stays eager
-    // (one-way fallback logged) until restart.
+    // Rebuild the whole-step graph families after an idle resize under the new pool/QSA/StateImage
+    // plan. The permanent host-leg expert partition is rebuilt from its seat plan before capture so
+    // the graph warm-up does not fall into the dynamic split path's in-capture stream synchronise.
+    // Returns true when graphs are installed again. On failure decode stays eager (one-way fallback
+    // logged) until restart.
     [[nodiscard]] bool recapture_decode_graphs_for_memory() noexcept;
     // A vision-triggered static-seat replan cannot safely recapture the whole-step families:
     // keep decode eager for the rest of this process. Idempotent and one-way.

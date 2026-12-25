@@ -135,6 +135,22 @@ void ProgramImpl::prepare_graphs() {
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
 
     std::array<StateImageHandle, kMaximumConcurrency> capture_states{};
+    // A runtime recapture records inside the live process and may fail; the caller turns that
+    // exception into the eager fallback. Release the reserved capture handles on that path too:
+    // a leaked handle consumes the device state budget and starves request admission.
+    struct CaptureStateGuard {
+        StateImageStore* store = nullptr;
+        std::array<StateImageHandle, kMaximumConcurrency>* states = nullptr;
+        std::uint32_t count = 0;
+        bool dismissed = false;
+        ~CaptureStateGuard() {
+            if (dismissed || store == nullptr || states == nullptr) { return; }
+            for (std::uint32_t row = 0; row < count; ++row) {
+                if ((*states)[row].valid()) { (void)store->release((*states)[row]); }
+            }
+        }
+    };
+    CaptureStateGuard capture_state_guard{state_store.get(), &capture_states, 0U};
     // P1a sizes the layout for the PHYSICAL Device images (kDefaultDeviceStateImages), not one per
     // lane, so reserving a distinct image per row is what made a 3-lane / 2-image engine die with a
     // bare bad_alloc 1.55 ms into "preparing CUDA graphs". Capture only needs every slot it names to
@@ -142,12 +158,20 @@ void ProgramImpl::prepare_graphs() {
     // the pool from that value at launch, so a batch graph is not bound to the image it was captured
     // over. Rows therefore share the physical images round-robin, and the family can still cover
     // every lane the scheduler may batch.
+    // Runtime recapture can run after requests with retained checkpoints occupying device state
+    // slots. Rows share the physical images round-robin (see above), so use whatever device slots
+    // are free instead of demanding max_concurrency free images and failing with bad_alloc.
+    const std::uint32_t device_capacity = state_store->device_capacity();
+    const std::uint32_t device_occupied = state_store->device_occupied();
+    const std::uint32_t available_images =
+        device_capacity > device_occupied ? device_capacity - device_occupied : 0U;
     const std::uint32_t capture_images =
-        std::min(max_concurrency, std::max(1U, state_store->device_capacity()));
+        std::min(max_concurrency, std::max(1U, available_images));
     for (std::uint32_t row = 0; row < capture_images; ++row) {
         std::optional<StateImageHandle> state = state_store->reserve_reset(device.stream);
         if (!state) { throw std::bad_alloc(); }
         capture_states[row] = *state;
+        capture_state_guard.count = row + 1U;
     }
     const auto capture_state_slot = [&](std::uint32_t row) {
         return state_store->physical_slot(capture_states.at(row % capture_images));
@@ -1026,6 +1050,7 @@ void ProgramImpl::prepare_graphs() {
             throw std::logic_error("CUDA Graph capture StateImage could not be released");
         }
     }
+    capture_state_guard.dismissed = true;
 
     const auto release_capture_rows = [](KVAddressSpaceStore& addresses,
                                          std::vector<KVAddressSpaceHandle>& allocations) {

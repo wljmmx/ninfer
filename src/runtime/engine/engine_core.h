@@ -2490,9 +2490,10 @@ public:
             const auto report =
                 instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks);
             if (report.enabled) {
-                // Runtime QSA/state window changes invalidate the permanent host-leg partition.
-                // Do not recapture into a graph that no longer matches; stay eager.
-                instance_.program->disable_decode_graph_recapture();
+                // Rebuild the whole-step families under the new QSA window/slot pointers. The
+                // recapture also rebuilds the permanent host-leg partition before recording; the
+                // captured bodies still name the released QSA state, so never reuse them.
+                (void)instance_.program->recapture_decode_graphs_for_memory();
             }
             return report;
         }
@@ -3106,10 +3107,10 @@ public:
         }
         const bool resized = instance_.program->resize_state_image_slots(plan.target_slots);
         if (resized) {
-            // Host-leg/permanent-partition graphs cannot be safely recaptured after a runtime
-            // state/QSA resize; keep the released graphs eager instead of recapturing into a
-            // stream-capture conflict.
-            instance_.program->disable_decode_graph_recapture();
+            // The QSA/StateImage resize released the families. Rebuild them under the final layout;
+            // the recapture rebuilds the permanent host-leg partition first so the capture warm-up
+            // does not enter the dynamic split path's in-capture stream synchronise.
+            (void)instance_.program->recapture_decode_graphs_for_memory();
         }
         std::fprintf(stderr,
                      "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu "
@@ -3846,6 +3847,7 @@ private:
         const bool admit_probe = prefill_batch_report_ && !restoring;
         if (admit_probe) { ++admit_probe_calls_; }
         admission_deferred_ = false;
+        checkpoint_prefetch_waiting_ = false;
         if (instance_.program->has_context_transaction()) {
             if (admit_probe) { ++admit_probe_tx_busy_; }
             return false;
@@ -3996,7 +3998,15 @@ private:
                                                     restoring ? std::nullopt : lane,
                                                     restoring ? nullptr
                                                               : &checkpoint_prefetch_pending);
-                    if (!restoring && checkpoint_prefetch_pending) {
+                    // Defence in depth: a pending external restore must never defer an admission
+                    // that already has a local checkpoint candidate in hand. candidates() already
+                    // short-circuits the external lookup on a local hit; checking the returned set
+                    // too keeps that ordering true if the candidate builder changes.
+                    const bool local_source_available =
+                        std::any_of(sources.begin(), sources.end(), [](const auto& choice) {
+                            return choice.source.checkpoint.has_value();
+                        });
+                    if (!restoring && checkpoint_prefetch_pending && !local_source_available) {
                         // The external checkpoint is being fetched off this worker. Leave the
                         // request queued instead of prefilling it cold; the prefetch completion
                         // callback raises admission_check_pending and this scan retries. A cold
@@ -4004,6 +4014,15 @@ private:
                         // the retrieve is about to supply. Continue with the next queued request
                         // so a pending retrieve never blocks someone whose source is ready.
                         admission_deferred_ = true;
+                        // A pending retrieve must not suppress the local-cache recheck: the local
+                        // checkpoint for this prefix can be published by an active capture, a
+                        // finishing owner or a concurrent restore while we wait. Admission must
+                        // take that usable local source immediately instead of waiting for the
+                        // 4 s LMCache trip. The worker re-arms a scan after a short interval;
+                        // its local_checkpoint check then drops the claim and admits directly.
+                        checkpoint_prefetch_waiting_ = true;
+                        checkpoint_prefetch_recheck_at_ms_ =
+                            monotonic_ms() + kCheckpointPrefetchRecheckMs;
                         continue;
                     }
                 }
@@ -4239,6 +4258,7 @@ private:
                     request->queue_wait_recorded = true;
                     publish_generation_start(request, begin);
                 }
+                checkpoint_prefetch_waiting_ = false;
                 return true;
             }
                 admission_decision_.reset();
@@ -5374,7 +5394,10 @@ private:
                     }
                     if (admission_decision_ || scheduler_.admission_scan_pending()) {
                         (void)try_admit_one(false);
-                    } else if (!admission_deferred_ && free_lane() &&
+                    } else if ((!admission_deferred_ ||
+                                (checkpoint_prefetch_waiting_ &&
+                                 monotonic_ms() >= checkpoint_prefetch_recheck_at_ms_)) &&
+                               free_lane() &&
                                !instance_.program->has_context_transaction() &&
                                (!prefill_pacing_ || queued_head_joins_prefill_window())) {
                         // Q67/S1 step 0: a queued request used to wait for the previous request's
@@ -6016,6 +6039,13 @@ private:
     std::uint64_t admit_probe_seen_         = 0;
     // Q67/S1: set by try_admit_one when a candidate was refused for capacity rather than ordering.
     bool admission_deferred_ = false;
+    // A request deferred because its external prefetch is still Pending. This is not a capacity
+    // deferral: a usable local checkpoint can appear at any moment (fresh capture, finished owner or
+    // another request's restore) and must win without waiting for the LMCache completion callback.
+    // The worker re-arms an admission scan every kCheckpointPrefetchRecheckMs while this is set.
+    static constexpr std::uint64_t kCheckpointPrefetchRecheckMs = 20;
+    bool checkpoint_prefetch_waiting_         = false;
+    std::uint64_t checkpoint_prefetch_recheck_at_ms_ = 0;
     std::array<bool, kMaximumConcurrency> runnable_units_{};
     std::atomic<bool> admission_check_pending_{false};
     std::uint64_t worker_accounted_elapsed_ns_ = 0;

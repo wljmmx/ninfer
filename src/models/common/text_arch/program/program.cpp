@@ -527,7 +527,11 @@ bool Program::decode_graph_recapture_disabled() const noexcept {
 bool Program::recapture_decode_graphs_for_memory() noexcept {
     if (!impl_ || !impl_->use_cuda_graph) return false;
     if (impl_->graph_recapture_disabled) return false;
-    if (!impl_->decode_graphs_released && !impl_->ordinary_graphs.profiles.empty()) {
+    const bool has_captured_family = !impl_->ordinary_graphs.profiles.empty() ||
+                                     !impl_->speculative_forward_graphs.profiles.empty() ||
+                                     !impl_->speculative_finish_graphs.profiles.empty() ||
+                                     !impl_->speculative_round_graphs.profiles.empty();
+    if (!impl_->decode_graphs_released && has_captured_family) {
         return true; // already captured for the current plan
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
@@ -548,29 +552,42 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
                  "[wddm-governor] recapturing whole-step decode graphs under the new reduced "
                  "pool/capacity plan (idle contract)...\n");
     std::fflush(stderr);
-    // The idle point can be inside an explicit T=1 request lease (bypass=true): graphs.cpp refuses
-    // to capture an ordinary family while bypass is on (the old captured schedule must not answer a
-    // stock request). Temporarily disable the bypass only for capture so the graph is built for the
-    // adapter's active T>=2; restore the user's bypass immediately afterwards. T=1 requests still
-    // skip graphs in decode, and the next T>=2 activation can use the recaptured family.
-    const bool restore_bypass =
-        ninfer::loop::loop_adapter().loaded() && ninfer::loop::loop_adapter_bypass() &&
-        ninfer::loop::loop_adapter().active_passes >= 2;
-    if (restore_bypass) ninfer::loop::loop_set_bypass(false);
+    // Capture exactly the families the live schedule had captured before the resize. Do NOT turn
+    // the loop bypass off here to "also build" the T>=2 ordinary family: the startup capture runs
+    // under the same bypass, and a batched recurrent pass has no loop-pass bindings outside a real
+    // request ("loop: a batched recurrent pass is missing active bindings" while recording the dry
+    // run). A later explicit T>=2 loop switch releases these families itself, by design.
     try {
+        // The permanent host-leg partition is installed once by the startup pivot and does not
+        // survive the seat churn of a graph dry run, nor every runtime QSA/StateImage resize that
+        // released these families. Rebuild it before recording: the captured bodies must take the
+        // resident host-leg form, not fall back to the dynamic split path whose route read-back
+        // synchronises the stream inside capture (cudaErrorStreamCaptureUnsupported). The families
+        // were cleared above, so no stale executable still names the old partition.
+        (void)execution::repivot_experts_for_decode(impl_->device.stream);
         impl_->prepare_graphs();
         if (cudaDeviceSynchronize() != cudaSuccess) {
             throw std::runtime_error("cudaDeviceSynchronize after graph recapture failed");
         }
-        if (restore_bypass) ninfer::loop::loop_set_bypass(true);
+        // The capture dry runs churn the device-seat list (verify admission), so the permanent
+        // partition installed before capture is no longer the seat-plan complement. Rebuild it now:
+        // a later small prefill tail (<= the host-leg graph batch width) takes the host-leg fast
+        // path without resetting the pivot, and its intactness check must see the real installed
+        // partition, not the capture-churned list.
+        (void)execution::repivot_experts_for_decode(impl_->device.stream);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            throw std::runtime_error("cudaDeviceSynchronize after recapture repivot failed");
+        }
         std::fprintf(stderr,
                      "[wddm-governor] decode graphs recaptured under the new pool/capacity plan "
-                     "(ordinary graph families=%zu)\n",
-                     impl_->ordinary_graphs.profiles.size());
+                     "(ordinary graph families=%zu, speculative families=%zu)\n",
+                     impl_->ordinary_graphs.profiles.size(),
+                     impl_->speculative_forward_graphs.profiles.size() +
+                         impl_->speculative_finish_graphs.profiles.size() +
+                         impl_->speculative_round_graphs.profiles.size());
         std::fflush(stderr);
         return true;
     } catch (const std::exception& error) {
-        if (restore_bypass) ninfer::loop::loop_set_bypass(true);
         clear_all();
         impl_->decode_graphs_released = true;
         std::fprintf(stderr,
@@ -579,7 +596,6 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         std::fflush(stderr);
         return false;
     } catch (...) {
-        if (restore_bypass) ninfer::loop::loop_set_bypass(true);
         clear_all();
         impl_->decode_graphs_released = true;
         std::fprintf(stderr,

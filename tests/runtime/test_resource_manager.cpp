@@ -2192,6 +2192,22 @@ struct PrefetchTestBackend final : ninfer::CheckpointCacheBackend {
     }
 };
 
+// Publish a local continuation checkpoint for `prefix` and leave its owner inactive, mirroring a
+// checkpoint that a previous request has just finished publishing (the live "owner just finished"
+// case the async admission path must prefer over an in-flight external retrieve).
+template <class Cache>
+Handle publish_local_checkpoint(Program& program, Cache& cache, const Key& prefix,
+                                std::uint64_t publication_order) {
+    const auto handle = program.add(prefix, {}, Role::Continuation);
+    Base base;
+    base.tokens = prefix;
+    typename Cache::SourceChoice cold;
+    const auto token = cache.adopt(program, cold, base, publication_order, kTestNowMs);
+    cache.publish(program, token, handle, kTestNowMs);
+    cache.finish(program, token, base, publication_order);
+    return handle;
+}
+
 void test_async_checkpoint_prefetch_moves_fetch_off_worker() {
     using Cache = ninfer::runtime::ResourceManager<Model>;
     auto backend = std::make_shared<PrefetchTestBackend>();
@@ -2339,6 +2355,102 @@ void test_async_checkpoint_prefetch_failure_falls_back_to_cold() {
     require(backend->call_count() == 1, "the failed key was fetched again");
 }
 
+void test_async_prefetch_yields_to_usable_local_checkpoint() {
+    using Cache = ninfer::runtime::ResourceManager<Model>;
+    auto backend = std::make_shared<PrefetchTestBackend>();
+    Program program{.host_capacity = 64};
+    Cache cache(true,
+                {.prefill = {.token_ns_q32 = ninfer::runtime::kContextCostQ32One}},
+                backend, /*max_concurrency=*/2);
+    Key prompt(309);
+    for (std::size_t index = 0; index < prompt.size(); ++index) {
+        prompt[index] = static_cast<ninfer::TokenId>(index + 1);
+    }
+    Key prefix(prompt.begin(), prompt.begin() + 302);
+    const auto local = publish_local_checkpoint(program, cache, prefix, /*publication_order=*/1);
+    Base base;
+    base.tokens = prompt;
+
+    // Submission starts the external retrieve even though a local checkpoint will win.
+    require(cache.start_prefetch(31, base.prompt_tokens(), base.loop_key()),
+            "submit-time prefetch was refused");
+    require(backend->wait_started(1), "the external fetch did not start");
+    require(cache.prefetch_claim_count() == 1, "the staged prefetch did not hold a claim");
+
+    // The backend is still blocked. Admission must pick the usable local checkpoint now, report no
+    // pending external restore, and release the external claim instead of waiting for or consuming
+    // the external result.
+    // Deliberately start true: candidates() owns the out-parameter and must clear it when a local
+    // candidate means the external restore is not consulted at all.
+    bool pending = true;
+    const auto choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 31,
+                                          UINT64_MAX, std::nullopt, &pending);
+    // Release the backend before any assertion: on failure the cache destructor below joins the
+    // fetch worker, which must not still be blocked on this test's latch.
+    backend->release();
+    require(!pending, "a usable local checkpoint still reported the external prefetch pending");
+    const auto chosen = std::find_if(choices.begin(), choices.end(), [](const auto& choice) {
+        return choice.source.checkpoint.has_value();
+    });
+    require(chosen != choices.end(), "the usable local checkpoint was not offered");
+    require(*chosen->source.checkpoint == local, "the local checkpoint was not selected");
+    require(chosen->source.reused_tokens == 302, "the local checkpoint lost its coverage");
+    require(cache.prefetch_claim_count() == 0,
+            "the local hit did not drop its external prefetch claim");
+}
+
+void test_async_prefetch_yields_to_checkpoint_published_while_pending() {
+    using Cache = ninfer::runtime::ResourceManager<Model>;
+    auto backend = std::make_shared<PrefetchTestBackend>();
+    Program program{.host_capacity = 64};
+    Cache cache(true,
+                {.prefill = {.token_ns_q32 = ninfer::runtime::kContextCostQ32One}},
+                backend, /*max_concurrency=*/2);
+    Key prompt(309);
+    for (std::size_t index = 0; index < prompt.size(); ++index) {
+        prompt[index] = static_cast<ninfer::TokenId>(index + 1);
+    }
+    Key prefix(prompt.begin(), prompt.begin() + 302);
+    Base base;
+    base.tokens = prompt;
+    require(cache.start_prefetch(41, base.prompt_tokens(), base.loop_key()),
+            "submit-time prefetch was refused");
+    require(backend->wait_started(1), "the external fetch did not start");
+
+    // No local checkpoint exists yet: this is the only case that may report pending and wait.
+    bool pending = false;
+    auto choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 41, UINT64_MAX,
+                                    std::nullopt, &pending);
+    const bool first_pending = pending;
+    const bool first_has_checkpoint =
+        std::any_of(choices.begin(), choices.end(), [](const auto& choice) {
+            return choice.source.checkpoint.has_value();
+        });
+
+    // A previous request publishes its checkpoint while the external fetch is still blocked. The
+    // live failure was this transition: the request had already been deferred on prefetch Pending
+    // and was not admitted from the local cache until the 4.2 s external fetch completed. The next
+    // admission is already scheduled by the worker's prefetch recheck, so show the same call order
+    // here and require the local checkpoint immediately.
+    const auto local = publish_local_checkpoint(program, cache, prefix, /*publication_order=*/2);
+    choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 41, UINT64_MAX,
+                               std::nullopt, &pending);
+    backend->release();
+    require(first_pending,
+            "a request with no local checkpoint did not wait for its staged restore");
+    require(!first_has_checkpoint,
+            "a pending external restore was returned as a ready candidate");
+    require(!pending, "a just-published local checkpoint still waited on the external prefetch");
+    const auto chosen = std::find_if(choices.begin(), choices.end(), [](const auto& choice) {
+        return choice.source.checkpoint.has_value();
+    });
+    require(chosen != choices.end(), "the just-published local checkpoint was not offered");
+    require(*chosen->source.checkpoint == local, "the just-published local checkpoint was not used");
+    require(chosen->source.reused_tokens == 302, "the just-published checkpoint lost its coverage");
+    require(cache.prefetch_claim_count() == 0,
+            "the local hit did not drop its external prefetch claim");
+}
+
 } // namespace
 
 int main() {
@@ -2406,6 +2518,8 @@ int main() {
         test_prefix_retention_off_does_not_check_the_budget();
         test_async_checkpoint_prefetch_moves_fetch_off_worker();
         test_async_checkpoint_prefetch_failure_falls_back_to_cold();
+        test_async_prefetch_yields_to_usable_local_checkpoint();
+        test_async_prefetch_yields_to_checkpoint_published_while_pending();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {
