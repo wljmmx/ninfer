@@ -3987,19 +3987,8 @@ extern "C" void ninfer_layer_gpu_report() {
 
 template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
-    // Loop adapter: a loaded adapter asks for T passes over the core, and this build does not
-    // drive build_loop_schedule yet. Refuse the pass instead of running a silent single pass -
-    // the output would be a different model than the one the checkpoint was folded for. The
-    // runtime bypass keeps the adapter loaded for the day the wiring lands while stock T=1
-    // output stays available today.
-    const bool loop_experiment = std::getenv("NINFER_LOOP_EXPERIMENT") != nullptr;
-    if (ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass() &&
-        !loop_experiment) {
-        throw std::logic_error(
-            "loop: the adapter is loaded; set NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) "
-            "for stock single-pass output, or NINFER_LOOP_EXPERIMENT=1 to run the looped schedule "
-            "(gated_workspace per-target LoRA hooks included; dual-coda kAttn/kMlp unchanged)");
-    }
+    // Loop adapter: a loaded, non-bypassed adapter drives the looped schedule. There is no
+    // experiment env gate; stock T=1 is the runtime bypass that /control/loop can leave.
     const bool prefill = ph == Phase::Prefill;
     const auto nan_probe = [&](const char* tag, const Tensor& value, std::size_t layer) {
         if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
@@ -4058,7 +4047,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     // pass-0 prelude and the pass-0 core have no LoRA, which is what makes T=1 bit-identical.
     const auto loop_lora_applies = [&](const ninfer::loop::LoopStep& step) {
         const auto& adapter = ninfer::loop::loop_adapter();
-        if (!loop_experiment || !adapter.loaded() || ninfer::loop::loop_adapter_bypass()) {
+        if (!adapter.loaded() || ninfer::loop::loop_adapter_bypass()) {
             return false;
         }
         if (step.pass >= 1) { return true; }
@@ -4077,12 +4066,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // exit state, written back into the HC residual for the layer to run on, and read back after
         // it. The core layers run on the pass's own GDN state image slot.
         const auto& loop_adapter_now = ninfer::loop::loop_adapter();
-        const bool loop_pass = loop_experiment && loop_adapter_now.loaded() &&
+        const bool loop_pass = loop_adapter_now.loaded() &&
                                !ninfer::loop::loop_adapter_bypass() && step.pass >= 1;
         // gated_workspace LoRA hooks: the per-target projections (GDN/QSA/MoE) read this (pass,
         // layer) from the context while this step runs. Only the v3 gated_workspace format has
         // those targets; the dual-coda format keeps its own kAttn/kMlp block-output path below.
-        loop_hook_active_ = loop_experiment && loop_adapter_now.loaded() &&
+        loop_hook_active_ = loop_adapter_now.loaded() &&
                             !loop_adapter_now.dual_coda && !ninfer::loop::loop_adapter_bypass();
         loop_hook_pass_   = step.pass;
         loop_hook_layer_  = step.layer;
@@ -4545,16 +4534,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
               }
               return identity;
           }();
-    for (const auto& step : layer_schedule) {
-        if (step.pass != 0 && loop_experiment) {
-            // mechanics-only path: the mixers and the per-pass GDN slot run, LoRA/coda hooks do not
-        } else if (step.pass != 0) {
-            throw std::logic_error(
-                "loop: a pass >= 1 schedule step reached run_layers before the per-pass state slots "
-                "exist; the loop adapter is loaded, so this build refuses rather than runs it");
-        }
-        run_one_layer(step);
-    }
+    for (const auto& step : layer_schedule) { run_one_layer(step); }
 }
 
 // Prefill layer-stack capture.

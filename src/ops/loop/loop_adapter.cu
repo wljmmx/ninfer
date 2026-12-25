@@ -1901,9 +1901,13 @@ bool loop_runtime_from_env(int64_t n_layers, int64_t n_embd, int64_t hc, std::st
     float cd = 0.0f;
     if (const char* v = std::getenv("NINFER_LOOP_CD_OMEGA"); v != nullptr && *v != '\0') { cd = static_cast<float>(std::atof(v)); }
     const bool thinking = std::getenv("NINFER_LOOP_CD_THINKING") != nullptr;
-    // NINFER_LOOP_BYPASS=1 loads the adapter but keeps every request on the stock single pass (the
-    // startup form of the runtime switch; the serve control plane can flip it later).
-    if (std::getenv("NINFER_LOOP_BYPASS") != nullptr) { loop_set_bypass(true); }
+    // NINFER_LOOP_BYPASS=1 (or any non-"0" value) keeps the adapter loaded but starts every
+    // request on the stock single pass; the serve control plane can switch it later. Auto-loaded
+    // adapters default this to 1 in normalize_engine_options; an explicit "0" starts looped.
+    if (const char* bypass = std::getenv("NINFER_LOOP_BYPASS");
+        bypass != nullptr && *bypass != '\0' && *bypass != '0') {
+        loop_set_bypass(true);
+    }
     return loop_adapter_load(path, passes, cd, n_layers, n_embd, hc, summary, err, thinking);
 }
 }  // namespace ninfer::loop

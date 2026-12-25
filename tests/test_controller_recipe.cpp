@@ -310,21 +310,15 @@ int main() {
               !c4_loop.loop_capture_override,
           "C4 already keeps the tail; loop flag does not alter its geometry");
 
-    // The startup env check is the same pair the loop forward path reads: adapter path plus
-    // experiment gate. A bare adapter cannot run T>=2 and must not change the stock T1 recipe.
+    // The loop runtime is requested by a loaded adapter alone; there is no experiment env gate.
     set_env_value("NINFER_LOOP_ADAPTER", nullptr);
-    set_env_value("NINFER_LOOP_EXPERIMENT", nullptr);
     check(!controller_recipe_loop_runtime_requested(), "no loop env means no loop override");
     set_env_value("NINFER_LOOP_ADAPTER", "dummy.safetensors");
-    check(!controller_recipe_loop_runtime_requested(),
-          "adapter without NINFER_LOOP_EXPERIMENT is not a requested loop runtime");
-    set_env_value("NINFER_LOOP_EXPERIMENT", "1");
     check(controller_recipe_loop_runtime_requested(),
-          "adapter + NINFER_LOOP_EXPERIMENT requests the loop runtime");
+          "adapter alone requests the loop runtime (no experiment gate)");
     set_env_value("NINFER_LOOP_ADAPTER", nullptr);
     check(!controller_recipe_loop_runtime_requested(),
-          "experiment without an adapter is not a loaded loop runtime");
-    set_env_value("NINFER_LOOP_EXPERIMENT", nullptr);
+          "no adapter is not a loaded loop runtime");
 
     // stable: memory headroom first, no big chunk, one StateImage, Q=1, no enlarged host window.
     const auto s4 = controller_recipe_profile(ControllerMode::Stable, 4);

@@ -311,13 +311,12 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     return profile;
 }
 
-// Loop T>=2 runtime is requested only with the same pair the forward path reads: a non-empty
-// NINFER_LOOP_ADAPTER and a present NINFER_LOOP_EXPERIMENT. A bare adapter without the experiment
-// gate cannot run the loop schedule, so its stock/T1 defaults stay unchanged.
+// Loop T>=2 runtime is requested by a loaded adapter (NINFER_LOOP_ADAPTER, including the
+// auto-discovered adapter set by normalize_engine_options). There is no experiment env gate;
+// stock T=1 is the startup default via NINFER_LOOP_BYPASS for auto-discovered adapters.
 [[nodiscard]] inline bool controller_recipe_loop_runtime_requested() noexcept {
     const char* adapter = std::getenv("NINFER_LOOP_ADAPTER");
-    const char* experiment = std::getenv("NINFER_LOOP_EXPERIMENT");
-    return adapter != nullptr && *adapter != '\0' && experiment != nullptr;
+    return adapter != nullptr && *adapter != '\0';
 }
 
 // C8 auto/performance normally use KEEP_TAIL_CAPTURE=0 (strict throughput recipe: keep the merge

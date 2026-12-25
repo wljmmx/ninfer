@@ -11,6 +11,9 @@ assert.doesNotMatch(html, /id="ctlLoopBtn"/);
 // The page documents the API-only per-request override; it must not pretend to send prompts.
 assert.match(html, /请求级 <code>loop_passes<\/code>/);
 assert.match(html, /\/v1\/chat\/completions/);
+// The engine discovers/adopts a loop adapter itself; there is no startup-env instruction in the UI.
+assert.doesNotMatch(html, /NINFER_LOOP_ADAPTER/);
+assert.doesNotMatch(html, /启动加 NINFER_LOOP/);
 const start = html.indexOf('function engLoop()');
 const end = html.indexOf('function freezeText(', start);
 assert.ok(start > 0 && end > start, 'loop control JS block must exist');
@@ -50,7 +53,7 @@ const { syncLoopSelect, setLoopDepth } =
 syncLoopSelect();
 assert.equal(select.disabled, true);
 assert.equal(select.value, 'off');
-assert.match(label.textContent, /未加载/);
+assert.equal(label.textContent, '未加载');
 
 // Loaded auto with dynamic available list: auto -> default T=2, and all advertised levels.
 ENGINE.loop = {
@@ -71,6 +74,7 @@ nextLoop = { loaded: true, mode: 't4', active_passes: 4, passes: 2, max_passes: 
 await setLoopDepth('t4');
 assert.deepEqual(calls.at(-1).body, { passes: 4 });
 assert.equal(select.value, 't4');
+assert.equal(select.disabled, false, 'a successful write must leave the loaded switch usable');
 assert.equal(label.textContent, 'T=4');
 
 // Auto: POST mode=auto, server resolves to default T=2; dropdown keeps "auto" (not t2).
@@ -97,5 +101,41 @@ syncLoopSelect();
 assert.equal(select.value, 't3');
 assert.match(select.innerHTML, /value="t3"/);
 assert.doesNotMatch(select.innerHTML, /value="t4"/);
+
+// Restart transition: loaded -> unloaded (during engine restart) -> loaded again with the SAME
+// available_passes list. The cached option list must be rebuilt, otherwise the enabled dropdown
+// has no auto/tN options to pick and the switch is effectively unusable.
+ENGINE.loop = {
+  loaded: true, mode: 'auto', active_passes: 2, passes: 2, max_passes: 8,
+  available_passes: [2, 3, 4, 8],
+};
+ENGINE.info.loop = ENGINE.loop;
+syncLoopSelect();
+assert.equal(select.disabled, false);
+ENGINE.loop = null;
+ENGINE.info.loop = null;
+syncLoopSelect();
+assert.equal(select.disabled, true);
+assert.equal(label.textContent, '未加载');
+assert.doesNotMatch(label.textContent, /NINFER_LOOP_ADAPTER/);
+ENGINE.loop = {
+  loaded: true, mode: 't4', active_passes: 4, passes: 2, max_passes: 8,
+  available_passes: [2, 3, 4, 8],
+};
+ENGINE.info.loop = ENGINE.loop;
+syncLoopSelect();
+assert.equal(select.disabled, false, 'loop switch must be usable after the adapter reloads');
+assert.match(select.innerHTML, /value="auto"/);
+assert.match(select.innerHTML, /value="t4"/);
+assert.equal(select.value, 't4');
+
+// Unloaded write: the failure hint must not ask the operator for a startup env var.
+feeds.length = 0;
+ENGINE.loop = null;
+ENGINE.info.loop = null;
+await setLoopDepth('auto');
+assert.equal(feeds.length, 1);
+assert.match(feeds[0][0], /未加载/);
+assert.doesNotMatch(feeds[0][0], /NINFER_LOOP_ADAPTER/);
 
 console.log('console loop dropdown: ok');

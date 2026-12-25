@@ -47,9 +47,9 @@ namespace {
 // loop_kv_row_for_pass: pass p -> row p, single active row), so the host-leg graph pre-pin and the
 // host-tier window guard below have to count those rows as well; they used to look at the pass-0
 // ingress rows only, which left the extra pass reading unpinned blocks on replay. Unloaded adapter,
-// runtime bypass (T=1 control-plane switch) or no NINFER_LOOP_EXPERIMENT -> 0, stock path unchanged.
+// runtime bypass (T=1 control-plane switch) -> 0, stock path unchanged. A loaded adapter is a
+// base capability; there is no experiment env gate.
 std::uint32_t loop_extra_pass_rows() {
-    if (std::getenv("NINFER_LOOP_EXPERIMENT") == nullptr) { return 0; }
     const auto& adapter = ninfer::loop::loop_adapter();
     if (!adapter.loaded() || ninfer::loop::loop_adapter_bypass()) { return 0; }
     return adapter.active_passes > 1 ? static_cast<std::uint32_t>(adapter.active_passes - 1) : 0U;

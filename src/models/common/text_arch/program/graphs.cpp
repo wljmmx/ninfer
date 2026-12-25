@@ -430,7 +430,6 @@ void ProgramImpl::prepare_graphs() {
                 // schedule it asked for (eager). Stock, adapter-unloaded runs are untouched.
                 if (ninfer::loop::loop_adapter().loaded()) {
                     if (ninfer::loop::loop_adapter_bypass()) { return 0U; }
-                    if (std::getenv("NINFER_LOOP_EXPERIMENT") == nullptr) { return 0U; }
                     return o1_graph_capture
                                ? 1U
                                : (host_leg_graph_capture
@@ -459,6 +458,11 @@ void ProgramImpl::prepare_graphs() {
                          ordinary_profiles.size() * ordinary_batch_limit, ordinary_batch_limit);
             std::fflush(stderr);
         }
+        // T=1 bypass (or any scene with no ordinary family) must not run the graph warm-up at
+        // all: ordinary_decode_batch advances the state image/QSA state, and the rollback path
+        // does not cover the loop-capacity extra state slots. Without capture there is nothing
+        // to warm; leaving this run in was the T1 token divergence (auto graph vs --no-cuda-graph).
+        if (ordinary_batch_limit != 0) {
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
@@ -569,6 +573,7 @@ void ProgramImpl::prepare_graphs() {
             }
         }
         if (o1_graph_capture) { execution::o1_arm_skip(false); }
+        }
     }
 
     if (!ordinary_graphs.profiles.empty()) {

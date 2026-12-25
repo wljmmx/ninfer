@@ -2680,7 +2680,103 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     std::fflush(stderr);
 }
 
+namespace {
+
+std::string loop_artifact_key(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const unsigned char ch : text) {
+        if (ch >= 'A' && ch <= 'Z') {
+            out.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
+std::filesystem::path find_loop_safetensors(const std::filesystem::path& dir,
+                                            std::string_view expected_name) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) { return {}; }
+    std::vector<std::filesystem::path> files;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) { continue; }
+        std::string ext = it->path().extension().string();
+        for (char& ch : ext) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (ext == ".safetensors") { files.push_back(it->path()); }
+    }
+    if (files.empty()) { return {}; }
+    std::sort(files.begin(), files.end());
+    const auto key = loop_artifact_key(expected_name);
+    if (!key.empty()) {
+        for (const auto& file : files) {
+            if (loop_artifact_key(file.stem().string()).rfind(key, 0) == 0) { return file; }
+        }
+    }
+    if (files.size() == 1) { return files.front(); }
+    // A pair of unrelated adapters in one looped/ directory (e.g. a per-family Qwen4 loop file
+    // beside a generic ckpt_final) — only the 'loop' named one is unambiguous.
+    std::filesystem::path loop_named;
+    std::size_t loop_count = 0;
+    for (const auto& file : files) {
+        std::string name = file.filename().string();
+        for (char& ch : name) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (name.find("loop") != std::string::npos) {
+            loop_named = file;
+            ++loop_count;
+        }
+    }
+    if (loop_count == 1) { return loop_named; }
+    return {};
+}
+
+// task-33: LOOP is a base capability, not an env-gated experiment. At startup, before
+// controller-recipe defaults and model plumbing read the adapter env, discover a looped adapter
+// from the artifact layout. An explicit NINFER_LOOP_ADAPTER (even empty) suppresses discovery;
+// the explicit path still wins. Auto-loaded adapters start in stock T=1 bypass so default output
+// is unchanged; /control/loop can switch to t2..tN without restarting.
+void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_path) {
+    if (std::getenv("NINFER_LOOP_ADAPTER") != nullptr || artifact_path.empty()) { return; }
+    const auto dir = artifact_path.parent_path();
+    const auto dir_name = dir.filename().string();
+    if (dir_name.empty()) { return; }
+    std::filesystem::path found = find_loop_safetensors(dir / "looped", dir_name);
+    if (found.empty()) {
+        // <artifact_dir.parent>/loop/<artifact_dir-name-prefix>/ : longest existing prefix that
+        // drops trailing variant/quant tokens (e.g. qwen4_35b_a3b_q4native -> qwen4_35b_a3b).
+        for (std::size_t pos = dir_name.size();; ) {
+            const auto prefix = dir_name.substr(0, pos);
+            if (const auto candidate = dir.parent_path() / "loop" / prefix;
+                !prefix.empty() && std::filesystem::is_directory(candidate)) {
+                found = find_loop_safetensors(candidate, prefix);
+                if (!found.empty()) { break; }
+            }
+            if (pos == 0) { break; }
+            const auto underscore = dir_name.rfind('_', pos - 1);
+            if (underscore == std::string::npos) { break; }
+            pos = underscore;
+        }
+    }
+    if (found.empty()) { return; }
+    set_env_default("NINFER_LOOP_ADAPTER", found.string().c_str());
+    set_env_default("NINFER_LOOP_BYPASS", "1");
+    std::fprintf(stderr,
+                 "[loop] auto-discovered adapter %s (stock T=1 bypass by default; "
+                 "/control/loop can switch modes; explicit NINFER_LOOP_ADAPTER wins)\n",
+                 found.string().c_str());
+    std::fflush(stderr);
+}
+
+} // namespace
+
 EngineOptions normalize_engine_options(EngineOptions options) {
+    discover_loop_adapter_for_artifact(options.artifact_path);
     apply_controller_recipe_defaults(options);
     // port (sm_89): a streamed expert bank uploads and synchronizes inside each layer, which a
     // captured graph cannot contain. The environment names the pool for command-line tools.
@@ -4453,8 +4549,15 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
     // scene on below the usual context thresholds, so a small-context loop run works without a
     // second env switch. Only NINFER_LOOP_ADAPTER arms this; stock scenes are untouched, and an
     // explicit NINFER_QSA_STREAMED=0/1 still wins.
+    // The streamed-QSA fork only has bf16 and rk4v4 storage; for other KV dtypes (e.g. the
+    // 24-id/PPL fp8 gate) auto-loading the loop adapter must not force this default or the stock
+    // T=1 path fails at startup ("streamed fork supports only bf16 and rk4v4"). Such a scene
+    // can still run T1; a later tN switch needs a supported KV dtype.
+    const bool loop_streamed_kv =
+        options.kv_cache == KvCacheStorage::BFloat16 ||
+        options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
     if (const char* loop_adapter_env = std::getenv("NINFER_LOOP_ADAPTER");
-        loop_adapter_env != nullptr && *loop_adapter_env != '\0' &&
+        loop_adapter_env != nullptr && *loop_adapter_env != '\0' && loop_streamed_kv &&
         qsa_streamed_env_override() < 0) {
         set_env_default("NINFER_QSA_STREAMED", "1");
     }
@@ -4569,8 +4672,7 @@ void apply_family_decode_defaults(EngineOptions& options,
     if (options.max_concurrency > 1 && !ggml_expert_banks &&
         std::getenv("NINFER_STATE_IMAGE_DEVICE_SLOTS") == nullptr) {
         const char* loop_path = std::getenv("NINFER_LOOP_ADAPTER");
-        if (loop_path != nullptr && *loop_path != '\0' &&
-            std::getenv("NINFER_LOOP_EXPERIMENT") != nullptr) {
+        if (loop_path != nullptr && *loop_path != '\0') {
             set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
         }
     }

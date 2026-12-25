@@ -37,7 +37,7 @@ assert.match(html, /decode 30s wall avg/);
 assert.match(html, /prefill 30s wall avg/);
 assert.match(html, /decode 5s wall avg/);
 assert.match(html, /prefill 5s wall avg/);
-assert.match(html, /id="f-last-req"/);
+assert.doesNotMatch(html, /id="f-last-req"/, 'last-completed moved to the model page');
 assert.match(html, /id="i-last-req"/);
 assert.match(html, /5 s band 1s min–max/);
 // Task-63 console audit: remove stale "no runtime hot-set API" / old plan strip / old footer text;
@@ -52,6 +52,44 @@ assert.doesNotMatch(html, /image-span checkpoint 复用当前/);
 assert.match(html, /media-span checkpoint 复用默认开启/);
 assert.match(html, /NINFER_VISION_PREFIX_REUSE=0/);
 assert.match(html, /DFlash2 自动补 k12/);
+
+// Information architecture: model-owned telemetry/controls live in the model pane; the fleet
+// pane keeps global overview / instance matrix / GPU / alerts / global operations only.
+const fleetStart = html.indexOf('<section id="pane-fleet">');
+const instStart = html.indexOf('<section id="pane-inst" class="hidden">');
+const footerStart = html.indexOf('<footer class="pagefoot">');
+assert.ok(fleetStart > 0 && instStart > fleetStart && footerStart > instStart, 'two console panes');
+const fleetHtml = html.slice(fleetStart, instStart);
+const instHtml = html.slice(instStart, footerStart);
+for (const id of ['ctrlStateCard', 's-recipe-state', 's-loop-active', 'hsProfileSelect',
+  's-hs-phase', 'p-mode', 'p-graph', 'i-static', 'i-fail', 'i-last-req'])
+  assert.match(instHtml, new RegExp(`id="${id}"`), `model-owned element ${id} missing from model pane`);
+for (const id of ['ctrlStateCard', 's-recipe-state', 'c-mode', 'c-feed', 'f-static', 'f-fail',
+  'f-spill', 'f-miss', 'f-last-req'])
+  assert.doesNotMatch(fleetHtml, new RegExp(`id="${id}"`), `model-owned element ${id} still on fleet pane`);
+for (const id of ['fleetChart', 'fleetRows', 'alerts', 'gpu-power', 'f-dec', 'f-pre', 'lcStamp', 'launchCard'])
+  assert.match(fleetHtml, new RegExp(`id="${id}"`), `global element ${id} missing from fleet pane`);
+// The fleet chart is the global throughput view only; model/cache metrics belong to the model chart.
+const fleetMetric = fleetHtml.slice(fleetHtml.indexOf('<select id="fleetMetric"'),
+  fleetHtml.indexOf('</select>', fleetHtml.indexOf('<select id="fleetMetric"')));
+assert.match(fleetMetric, /value="decode"/);
+assert.match(fleetMetric, /value="prefill5"/);
+assert.doesNotMatch(fleetMetric, /value="cover"|value="capt"|value="prefetch"|value="miss"/);
+// Decode and prefill each get their own chart and their own scale; the shared chart only
+// carries the remaining metrics (OTHER_SERIES).
+for (const id of ['instDecChart', 'instPreChart', 'instChart', 'instDecRange', 'instPreRange',
+  'instDecLegend', 'instPreLegend', 'seriesPicker'])
+  assert.match(instHtml, new RegExp(`id="${id}"`), `model chart element ${id} missing`);
+assert.match(html, /const OTHER_SERIES = \['ttft','upload','cover','prefetch','publish','spill','capt','miss'\];/);
+const drawStart = html.indexOf('function instSeriesFor(');
+const drawEnd = html.indexOf('function toggleSeries(', drawStart);
+assert.ok(drawStart > 0 && drawEnd > drawStart, 'independent chart block must exist');
+const drawBlock = html.slice(drawStart, drawEnd);
+assert.match(drawBlock, /instSeriesMax\(dec, norm\)/, 'decode scale only from decode series');
+assert.match(drawBlock, /instSeriesMax\(pre, norm\)/, 'prefill scale only from prefill series');
+assert.match(drawBlock, /drawChart\(\$\('instDecChart'\),\s*\{[\s\S]*?left:\{min:0, max:decMax/);
+assert.match(drawBlock, /drawChart\(\$\('instPreChart'\),\s*\{[\s\S]*?left:\{min:0, max:preMax/);
+assert.match(drawBlock, /OTHER_SERIES\.map\(k => instSeriesFor\(inst, k, win, norm\)\)/);
 const readme = fs.readFileSync(path.join(here, 'README.md'), 'utf8');
 assert.match(readme, /Vision-span checkpoint reuse is re-enabled by default \(task65\)/);
 assert.doesNotMatch(readme, /Vision-span checkpoint reuse is intentionally disabled \(task64\)/);
@@ -121,9 +159,9 @@ const hsButtons = [{ disabled: false }, { disabled: false }, { disabled: false }
 globalThis.document.querySelectorAll = sel => (sel === '[data-hs-btn]' ? hsButtons : []);
 
 const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile,
-  rateBasisText, lastCompletedText, engineCudaGraphFromInfo, engineSpecBackendFromInfo,
+  rateBasisText, rateCompactText, lastCompletedText, engineCudaGraphFromInfo, engineSpecBackendFromInfo,
   engineGraphDisplayFromInfo } =
-  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile, rateBasisText, lastCompletedText, engineCudaGraphFromInfo, engineSpecBackendFromInfo, engineGraphDisplayFromInfo };')();
+  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postHotSet, applyHotSetProfile, rateBasisText, rateCompactText, lastCompletedText, engineCudaGraphFromInfo, engineSpecBackendFromInfo, engineGraphDisplayFromInfo };')();
 
 await refreshLoopState();
 assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
@@ -167,6 +205,16 @@ assert.equal(rateBasisText('decode', 1),
   '15 s wall 120.0 · 5 s wall avg incl. idle 111.2 · 5 s band 1s min–max 90.0–150.0 · 累计均值 100.0 tok/s（3.0 min wall）');
 assert.equal(rateBasisText('prefill', 0),
   '15 s wall 900 · 5 s wall avg incl. idle 819 · 5 s band 1s min–max 800–900 · 累计均值 700 tok/s（3.0 min wall）');
+// The visible decode/prefill card sub-line is compact; the full basis remains available via
+// rateBasisText (element title) and the chart note.
+assert.equal(rateCompactText('decode', 1), '15s 120.0 · 5s 111.2 · 累计 100.0 tok/s（3.0 min）');
+assert.equal(rateCompactText('prefill', 0), '15s 900 · 5s 819 · 累计 700 tok/s（3.0 min）');
+assert.equal(rateCompactText('decode', 1, {unit:false, span:false}), '15s 120.0 · 5s 111.2 · 累计 100.0');
+assert.ok(rateCompactText('decode', 1).length * 2 < rateBasisText('decode', 1).length, 'visible sub-line is much shorter');
+assert.match(html, /\$\('f-dec-sub'\)\.textContent = rateCompactText\('decode', 1, \{unit:false, span:false\}\)/);
+assert.match(html, /\$\('f-pre-sub'\)\.textContent = rateCompactText\('prefill', 0, \{unit:false, span:false\}\)/);
+assert.match(html, /\$\('i-dec-sub'\)\.textContent = rateCompactText\('decode', 1\)/);
+assert.match(html, /\$\('i-pre-sub'\)\.textContent = rateCompactText\('prefill', 0\)/);
 assert.equal(lastCompletedText([]), '最近完成请求：—（尚无 request_completed 事件）');
 const lm = lastCompletedText([
   { kind: 'first_token', request_id: 7, timestamp_unix_ms: 100, details: { ttft_seconds: 2.1 } },
