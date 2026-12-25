@@ -2830,7 +2830,7 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     // strict refusal below when the caller did not allow releasing the decode graphs.
     static const bool dynamic_static_replan = [] {
         const char* value = std::getenv("NINFER_WDDM_STATIC_REPLAN");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
     }();
     if (dynamic_static_replan && expert_host_residency && expert_host_residency->static_seats() &&
         (allow_graph_release || !expert_pool_pinned)) {
@@ -2956,6 +2956,11 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t
     // return without clearing the old table, and a resized device pool would then leave the
     // seat plan naming the wrong held counts. Refuse before any mutation; the WDDM caller
     // retries at its next idle window (resize_expert_pool turns this 0 into an exception).
+    // task-29: an idle resize does not pass through a layer boundary where wait_for_progress()
+    // normally queries the upload completion events and releases the per-slab host arena leases.
+    // The device is already synchronized by the idle contract; this query-only pass lets landed
+    // events drop their own lease tokens (it never clears a live lease wholesale).
+    expert_cache->wait_for_progress(nullptr);
     // First give the uploader a brief chance to settle: the idle contract is real but the host
     // tier's own fill leases can trail the request count by a few milliseconds.
     for (int wait = 0; wait < 20 && host->slot_budget().in_flight != 0; ++wait) {
@@ -4262,7 +4267,7 @@ double ModelInstance::adaptive_pool_floor_mib() const noexcept {
         // 1024 MiB). No static seats on the tier is the plain elastic resize case anyway.
         static const bool dynamic_static_replan = [] {
             const char* value = std::getenv("NINFER_WDDM_STATIC_REPLAN");
-            return value != nullptr && value[0] != '\0' && value[0] != '0';
+            return value == nullptr || value[0] == '\0' || value[0] != '0';
         }();
         if (!dynamic_static_replan) { return current_mb; }
         return 0.0;

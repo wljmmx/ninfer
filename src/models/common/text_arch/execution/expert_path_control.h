@@ -245,11 +245,11 @@ public:
         if (mode == ninfer::ControllerMode::Stable) return false;
         if (signals.device_pressure) return false;
         // QSA slot reduction is paired with a later expert-pool step. For a static-host-seat tier
-        // that step needs the static replan path; while that path is opt-in, do not spend QSA
-        // slots on a trade whose pool step would take the unreplanned resize route.
+        // that step needs the static replan path, which is the default for every static-seat
+        // model; only an explicit operator opt-out (NINFER_WDDM_STATIC_REPLAN=0) disables both.
         static const bool static_replan = [] {
             const char* value = std::getenv("NINFER_WDDM_STATIC_REPLAN");
-            return value != nullptr && value[0] != '\0' && value[0] != '0';
+            return value == nullptr || value[0] == '\0' || value[0] != '0';
         }();
         if (!static_replan) return false;
         if (signals.device_high_mib <= 0.0 ||
