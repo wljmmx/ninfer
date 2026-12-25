@@ -2975,6 +2975,7 @@ public:
     // state image slots before admitting, then let the normal scheduler probe admission.
     [[nodiscard]] bool try_resize_state_images_before_admission() {
         if (!instance_.program || !instance_.program->state_image_elastic_enabled()) { return false; }
+        std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
         if (!execution.try_lock()) { return false; }
         std::unique_lock queue(queue_mutex_);
@@ -2990,10 +2991,19 @@ public:
         const auto demand = models::text_arch::execution::admission_pre_state_image_demand(
             max_slots, active, static_cast<std::uint32_t>(pending_.size()),
             wddm_governor_active_);
+        const auto qsa_before = instance_.program->qsa_stream_capacity();
+        const std::size_t qsa_releasable =
+            qsa_before.enabled ? static_cast<std::size_t>(qsa_before.slot_bytes_after) : 0U;
+        constexpr std::uint64_t kExpertFloor = 1024ULL << 20;
+        const auto expert_capacity = instance_.expert_pool_capacity();
+        const std::size_t expert_releasable =
+            expert_capacity > kExpertFloor ? static_cast<std::size_t>(expert_capacity - kExpertFloor)
+                                           : 0U;
         const auto plan = models::text_arch::execution::plan_state_image_elastic(
             demand, static_cast<ninfer::ControllerMode>(
                         models::text_arch::execution::policy_controller().mode),
-            instance_.program->state_image_bytes_per_base_slot(), free_bytes, 0, 0);
+            instance_.program->state_image_bytes_per_base_slot(), free_bytes,
+            qsa_releasable, expert_releasable);
         if (!plan.grow) { return false; }
         if (!plan.feasible) {
             std::fprintf(stderr,
@@ -3007,12 +3017,37 @@ public:
         device_.synchronize();
         if (!instance_.program->release_decode_graphs_for_memory()) { return false; }
         models::text_arch::execution::discard_layer_graph_captures();
+        if (plan.qsa_release_bytes > 0 && qsa_before.enabled && qsa_before.slots_after > 0 &&
+            qsa_before.slot_bytes_after > 0) {
+            const auto per_slot = static_cast<std::uint64_t>(
+                qsa_before.slot_bytes_after / qsa_before.slots_after);
+            if (per_slot > 0) {
+                const auto reduce =
+                    (plan.qsa_release_bytes + per_slot - 1) / per_slot;
+                const auto target_slots = std::max<std::int32_t>(
+                    1, qsa_before.slots_after - static_cast<std::int32_t>(
+                                                   std::min<std::uint64_t>(
+                                                       reduce, qsa_before.slots_after - 1)));
+                (void)instance_.program->resize_qsa_stream_capacity(
+                    target_slots, qsa_before.window_blocks_after_min);
+            }
+        }
+        if (plan.expert_release_bytes > 0) {
+            const auto capacity = instance_.expert_pool_capacity();
+            const auto target = std::max<std::uint64_t>(
+                kExpertFloor, capacity > plan.expert_release_bytes
+                                  ? capacity - plan.expert_release_bytes
+                                  : kExpertFloor);
+            (void)instance_.resize_expert_pool(target, /*allow_graph_release=*/true);
+        }
         const bool resized = instance_.program->resize_state_image_slots(plan.target_slots);
         if (resized) { (void)instance_.program->recapture_decode_graphs_for_memory(); }
         std::fprintf(stderr,
-                     "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu\n",
+                     "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu "
+                     "qsa_release=%zu expert_release=%zu\n",
                      active, resized ? plan.target_slots : active,
-                     static_cast<unsigned>(pending_.size()), free_bytes);
+                     static_cast<unsigned>(pending_.size()), free_bytes,
+                     plan.qsa_release_bytes, plan.expert_release_bytes);
         std::fflush(stderr);
         return resized;
     }
