@@ -158,9 +158,9 @@ state_image_slot_target(const StateImageDemand& in, ninfer::ControllerMode mode)
     // Memory pressure alone never grows state. An explicit admission shortfall (a request waiting
     // for a Device state image) is actionable: the executor must first free expert/QSA bytes via
     // the existing trade, then commit this target.
-    if (in.memory_pressure && in.admission_shortfall == 0 && in.waiting_lanes == 0) {
-        return std::min(active, demand);
-    }
+    // Explicit policy: under memory pressure state images never grow, even for an admission
+    // shortfall; the admission-pre controller waits for pressure to clear (or shrinks).
+    if (in.memory_pressure) { return std::min(active, demand); }
     return demand;
 }
 
@@ -178,6 +178,23 @@ struct StateImageElasticPlan {
     std::size_t   qsa_release_bytes    = 0;
     std::size_t   expert_release_bytes = 0;
 };
+
+// task-39 quiescent admission-pre demand: no unit is executing at this point, so busy lanes are 0
+// while queued lanes are the real pending queue (never reported as 0). Active slots are the
+// currently mapped base slots; admission shortfall is how many queued lanes exceed them.
+[[nodiscard]] inline StateImageDemand admission_pre_state_image_demand(
+    std::uint32_t max_slots, std::uint32_t active_slots, std::uint32_t queued_lanes,
+    bool memory_pressure) noexcept {
+    StateImageDemand demand;
+    demand.max_slots = std::max(1U, max_slots);
+    demand.active_slots = std::min(demand.max_slots, std::max(1U, active_slots));
+    demand.busy_lanes = 0;
+    demand.waiting_lanes = queued_lanes;
+    demand.admission_shortfall =
+        queued_lanes > demand.active_slots ? queued_lanes - demand.active_slots : 0U;
+    demand.memory_pressure = memory_pressure;
+    return demand;
+}
 
 [[nodiscard]] inline StateImageElasticPlan plan_state_image_elastic(
     const StateImageDemand& demand, ninfer::ControllerMode mode, std::size_t bytes_per_base_slot,

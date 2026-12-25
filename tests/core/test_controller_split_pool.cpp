@@ -194,11 +194,11 @@ int main() {
         require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 2,
                 "memory pressure alone does not grow state images");
         d.busy_lanes = 0; d.waiting_lanes = 0; d.admission_shortfall = 1;
-        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 3,
-                "an explicit admission shortfall asks for growth after the memory trade");
+        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 2,
+                "memory pressure never grows state images even on admission shortfall");
         d.waiting_lanes = 3; d.admission_shortfall = 0;
-        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 3,
-                "queued waiters under pressure still request growth via the memory trade");
+        require(state_image_slot_target(d, ninfer::ControllerMode::Auto) == 2,
+                "queued waiters under pressure do not grow state images");
         d.max_slots = 1; d.active_slots = 4; d.busy_lanes = 4; d.admission_shortfall = 4;
         require(state_image_slot_target(d, ninfer::ControllerMode::Performance) == 1,
                 "state target is always clamped to the configured max");
@@ -235,6 +235,14 @@ int main() {
                                                    0, 200, 200);
         require(!hold.grow && !hold.shrink && hold.target_slots == 2,
                 "stable controller keeps its current state slots against burst demand");
+        const auto adm = admission_pre_state_image_demand(4, 1, 4, false);
+        require(adm.busy_lanes == 0 && adm.waiting_lanes == 4 &&
+                    adm.admission_shortfall == 3 &&
+                    state_image_slot_target(adm, ninfer::ControllerMode::Auto) == 4,
+                "admission-pre demand keeps queued lanes and grows active 1 to C=4");
+        const auto adm_pressure = admission_pre_state_image_demand(4, 1, 4, true);
+        require(state_image_slot_target(adm_pressure, ninfer::ControllerMode::Auto) == 1,
+                "admission-pre demand under pressure does not grow");
     }
 
     if (failures != 0) {
