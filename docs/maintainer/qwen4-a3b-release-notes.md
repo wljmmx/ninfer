@@ -1,5 +1,23 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 task138: generic StateImage elasticity + LMCache v2 opt-in shards
+
+Generic (all model families, no Qwen4 constants) StateImage slot-major runtime elasticity and
+an opt-in LMCache v2 state-shard path are included; **both are opt-in** via
+`NINFER_STATE_IMAGE_SLOT_MAJOR=1`; default remains the old layer-major state1 path. Implemented:
+descriptor/VMM arena, slot-major StateImageDevicePool/LinearAttention/DFlash local, explicit
+slot strides through GDN conv/recurrent/replay-fold/hidden scatter/all fused quantization paths,
+dynamic StateImageStore tail free slots, idle resize executor, admission-pre controller grow
+with QSA→expert trade and WDDM staging reserve, operator resize route, plus LMCache v2 per-pass
+shards, KV-only fill (no duplicate state fetch), correct prefetch-hit parsing and retries.
+Measured opt-in 4×2k burst: state 299.6MB → 142.0MB/shard; TTFT burst0 6.63/3.32/6.63/6.63s,
+burst1 5.33/8.46/8.46/8.46s; peak running4; no WDDM/retry/publish-skip; auto grow to base4/
+active8 with QSA trade; tail shrink 4→1→2 passed. Limits: opt-in not default; v1 LMCache entries
+not read in v2; v2 shards are per state pass not per lane; burst1 TTFT is queue_wait dominated
+(6.72s) by worker admission/prefill serialization; final old-bounded/24id/PPL/tail reruns
+after the last fixes remain follow-ups. LMCache restore/prefix reuse/TTFT stay enabled.
+See `docs/task138-state-image-elasticity-and-lmcache-v2.md`.
+
 ## 2026-12-25 — final7 correction (task137): restore LMCache/TTFT/prefix reuse; state images stay controller-owned
 
 The temporary task136 trade (disabling LMCache state restore and fixing state slots=2) was
