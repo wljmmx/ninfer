@@ -333,6 +333,74 @@ public:
         return restore_header(key_for_state_slot(key, slot_index), state);
     }
 
+    // Parallel header transfer: split the one state shard into byte ranges and fetch them on
+    // independent connections / request ids. The state group is still one LMCache object, so if
+    // the server refuses multiple simultaneous readers the caller falls back to the single fetch.
+    // This is what keeps a 142 MB T=1 shard from occupying one socket for the whole restore.
+    bool restore_header_v2_parallel(const BridgeKey& key, std::uint32_t slot_index,
+                                    std::uint32_t parts, std::vector<std::byte>* state) {
+        if (!state_v2_enabled()) {
+            error_ = "state v2 is not enabled on this bridge";
+            return false;
+        }
+        if (slot_index >= config_.state_v2_slots) {
+            error_ = "state v2 slot index is out of range";
+            return false;
+        }
+        const auto state_bytes = static_cast<std::int64_t>(config_.state.object_bytes());
+        if (state_bytes <= 1 || parts <= 1 || state == nullptr) {
+            return restore_header_v2(key, slot_index, state);
+        }
+        const std::uint32_t width = std::min<std::uint32_t>(parts, 8);
+        std::vector<std::vector<std::byte>> slices(width);
+        std::vector<std::future<bool>> tasks;
+        tasks.reserve(width);
+        for (std::uint32_t i = 0; i < width; ++i) {
+            BridgeKey piece = key_for_state_slot(key, slot_index);
+            piece.request_id += "-h" + std::to_string(i);
+            const std::int64_t begin = state_bytes * i / width;
+            const std::int64_t end   = state_bytes * (i + 1) / width;
+            tasks.push_back(std::async(
+                std::launch::async, [this, piece, begin, end, &slices, i]() {
+                    try {
+                        RestorePayload got;
+                        if (!fetch_with_retry(piece, &got, 0, 1, begin, end)) { return false; }
+                        if (static_cast<std::int64_t>(got.state.size()) != end - begin) {
+                            return false;
+                        }
+                        slices[i].assign(reinterpret_cast<const std::byte*>(got.state.data()),
+                                         reinterpret_cast<const std::byte*>(got.state.data()) +
+                                             got.state.size());
+                        return true;
+                    } catch (...) {
+                        return false;
+                    }
+                }));
+        }
+        bool all_ok = true;
+        for (auto& task : tasks) {
+            try {
+                all_ok = task.get() && all_ok;
+            } catch (...) {
+                all_ok = false;
+            }
+        }
+        if (!all_ok) {
+            error_ = "parallel state header fetch failed";
+            return false;
+        }
+        state->clear();
+        state->reserve(static_cast<std::size_t>(state_bytes));
+        for (const auto& slice : slices) {
+            state->insert(state->end(), slice.begin(), slice.end());
+        }
+        if (static_cast<std::int64_t>(state->size()) != state_bytes) {
+            error_ = "parallel state header reassembled the wrong size";
+            return false;
+        }
+        return true;
+    }
+
     // Whole-payload restore of the KV-owning shard (used when NINFER_LMCACHE_STREAM=0).
     bool restore_v2(const BridgeKey& key, std::uint32_t slot_index, std::vector<std::byte>* kv,
                     std::vector<std::byte>* state) {
@@ -485,11 +553,24 @@ public:
     // Writes the payload into `dest`, which the caller sized from the page count. Same part sizing,
     // same lookup rules and the same range arithmetic as restore(); only the destination differs.
     bool restore_into(const BridgeKey& key, std::span<std::byte> dest) {
+        const std::int64_t chunk_tok = config_.chunk_tokens();
+        const std::size_t chunks =
+            chunk_tok > 0 ? key.tokens.size() / static_cast<std::size_t>(chunk_tok) : 0;
         const CacheKey cache_key = make_key(key);
         int parts                = split_parts(key);
         if (parts > 1) { return restore_split_into(key, cache_key, parts, dest, nullptr); }
+        if (chunks == 0) {
+            error_ = "restore destination has no complete chunk";
+            return false;
+        }
         RestorePayload got;
-        if (!fetch_with_retry(key, &got, -1, -1, -1, -1)) { return false; }
+        // Header restore already brought the state image. The fill writes KV only, so ask for the
+        // whole KV run with a zero-length state slice: the old full fetch re-sent the whole state
+        // (142 MB in v2, 299 MB in v1) on every streamed restore. The state group is still
+        // prefetched by has(); only its client-side transfer is skipped.
+        if (!fetch_with_retry(key, &got, 0, static_cast<std::int64_t>(chunks), 0, 0)) {
+            return false;
+        }
         std::size_t written = 0;
         for (const std::string& chunk : got.kv_chunks) {
             if (written + chunk.size() > dest.size()) { break; }
@@ -727,6 +808,7 @@ private:
         // "bad allocation". Pre-sizing means a part writes into its own disjoint slice as it lands.
         const std::size_t want_kv    = static_cast<std::size_t>(chunks) * chunk_bytes();
         const std::size_t want_state = static_cast<std::size_t>(state_bytes);
+        const bool want_state_rows    = state != nullptr;
         if (!dest.empty() && dest.size() != want_kv) {
             error_ = "restore destination is " + std::to_string(dest.size()) + " B, expected " +
                      std::to_string(want_kv) + " B";
@@ -801,6 +883,7 @@ private:
                 results[i].chunk_end   = ce;
                 tasks.push_back(std::async(std::launch::async, [this, wave_key, &results, dest, state,
                                                                 i, cb, ce, sb, se, share_lookup,
+                                                                want_state_rows,
                                                                 part_chunk_bytes]() {
                     BridgeKey slice_key = wave_key;
                     if (!share_lookup) { slice_key.request_id += "-p" + std::to_string(i); }
@@ -828,7 +911,9 @@ private:
                         // std::bad_alloc during the split fetch bricked the server until restart.
                         // A restore that cannot be staged is a miss: the request prefills cold.
                         try {
-                            out.ok = lease->fetch(slice, &payload, cb, ce, sb, se);
+                            out.ok = lease->fetch(slice, &payload, cb, ce,
+                                                  want_state_rows ? sb : 0,
+                                                  want_state_rows ? se : 0);
                             if (!out.ok) { out.error = lease->error(); }
                         } catch (const std::bad_alloc&) {
                             out.ok    = false;

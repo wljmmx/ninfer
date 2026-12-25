@@ -179,6 +179,7 @@ public:
         v2_slots_ = 1;
         v2_tail_bytes_ = chunk_bytes;
         v2_sidecar_bytes_ = 0;
+        v2_header_parts_ = 2;
         if (state_v2_) {
             if (geometry.state_image_bytes > std::numeric_limits<std::uint32_t>::max() ||
                 chunk_bytes > std::numeric_limits<std::uint32_t>::max()) {
@@ -210,6 +211,13 @@ public:
                 v2_sidecar_bytes_ = std::min(cap, sidecar_capacity_);
             }
             config.state_v2_slots = v2_slots_;
+            if (const char* parts = std::getenv("NINFER_LMCACHE_V2_HEADER_PARTS");
+                parts != nullptr && *parts != '\0') {
+                const long parsed = std::strtol(parts, nullptr, 10);
+                if (parsed >= 1 && parsed <= 8) {
+                    v2_header_parts_ = static_cast<std::uint32_t>(parsed);
+                }
+            }
         }
         if (state_v2_) {
             const ninfer::core::lmcache::StateShardV2GroupLayout shard_layout{
@@ -335,6 +343,9 @@ public:
     [[nodiscard]] std::size_t state_v2_sidecar_bytes() const noexcept {
         return v2_sidecar_bytes_;
     }
+    [[nodiscard]] std::uint32_t state_v2_header_parts() const noexcept {
+        return v2_header_parts_;
+    }
 
     // LMCache's CacheKey carries cache_salt; the loop execution mode is part of the KV identity
     // (Strata loop_cache_key). loop_key 0 keeps the historical salt byte-for-byte.
@@ -443,7 +454,13 @@ public:
         std::vector<std::byte> v2_tail;
         try {
             if (state_v2_) {
-                header_ok = want_stream && bridge_->restore_header_v2(key, 0, &state);
+                // A 142 MB T=1 state shard is one LMCache object; split its transfer into byte
+                // ranges on independent leases/request ids (see restore_header_v2_parallel). The
+                // single-fetch path remains the fallback if the server refuses parallel readers.
+                header_ok =
+                    want_stream &&
+                    (bridge_->restore_header_v2_parallel(key, 0, v2_header_parts_, &state) ||
+                     bridge_->restore_header_v2(key, 0, &state));
                 if (!header_ok) { payload_ok = bridge_->restore_v2(key, 0, &kv, &state); }
             } else {
                 header_ok = want_stream && bridge_->restore_header(key, &state);
@@ -1399,6 +1416,7 @@ private:
     std::uint32_t v2_slots_ = 1;
     std::size_t v2_tail_bytes_ = 0;
     std::size_t v2_sidecar_bytes_ = 0;
+    std::uint32_t v2_header_parts_ = 2;
     std::int64_t instance_tag_ =
         static_cast<std::int64_t>(std::chrono::system_clock::now().time_since_epoch().count());
     std::string cache_salt_;
@@ -1600,12 +1618,13 @@ bool GenerationService::attach_checkpoint_cache() {
   if (checkpoint_cache_->backend->state_v2_active()) {
     std::fprintf(stderr,
                  "[lmcache] state v2: %u pass slot(s), shard %zu B = %zu B image + %zu B tail + "
-                 "%zu B sidecar, per-slot salt; no whole-state padding\n",
+                 "%zu B sidecar, per-slot salt, header fetch %u part(s); no whole-state padding\n",
                  checkpoint_cache_->backend->state_v2_slots(),
                  ninfer::core::lmcache::kStateShardHeaderBytes + geometry.state_image_bytes +
                      chunk_bytes + checkpoint_cache_->backend->state_v2_sidecar_bytes(),
                  geometry.state_image_bytes, chunk_bytes,
-                 checkpoint_cache_->backend->state_v2_sidecar_bytes());
+                 checkpoint_cache_->backend->state_v2_sidecar_bytes(),
+                 checkpoint_cache_->backend->state_v2_header_parts());
     std::fflush(stderr);
   }
   {

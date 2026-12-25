@@ -37,6 +37,7 @@ using ninfer::core::lmcache::kLmcacheFetchRetryBaseMs;
 using ninfer::core::lmcache::lmcache_fetch_miss_retryable;
 using ninfer::core::lmcache::lmcache_fetch_retry_allowed;
 using ninfer::core::lmcache::lmcache_fetch_retry_delay_ms;
+using ninfer::core::lmcache::lmcache_prefetch_hit_covers;
 using ninfer::core::lmcache::state_object_bytes;
 using ninfer::core::lmcache::state_shard_v2_salt;
 using ninfer::core::lmcache::state_v2_padded_sidecar_bytes;
@@ -299,6 +300,11 @@ int main() {
                                                 "prepare_retrieve missed") &&
                    !lmcache_fetch_retry_allowed(0, "not cached"),
                "retry stops at the attempt budget and only for the prefetch race");
+        expect(lmcache_prefetch_hit_covers(2432, 2432) &&
+                   lmcache_prefetch_hit_covers(2503, 2432) &&
+                   !lmcache_prefetch_hit_covers(2432, 4480) &&
+                   !lmcache_prefetch_hit_covers(0, 2432),
+               "a prefetch hit must cover the requested range; a shorter prefix is a miss");
     }
 
     {

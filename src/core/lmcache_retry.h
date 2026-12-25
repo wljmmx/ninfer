@@ -7,6 +7,7 @@
 // miss is not. Kept in a small transport-free header so the policy is host-testable.
 
 #include <algorithm>
+#include <cstdint>
 #include <string_view>
 
 namespace ninfer::core::lmcache {
@@ -28,6 +29,14 @@ inline constexpr int kLmcacheFetchRetryBaseMs  = 40;
                                                       std::string_view error) noexcept {
     return failed_attempt + 1 < kLmcacheFetchRetryAttempts &&
            lmcache_fetch_miss_retryable(error);
+}
+
+// wait_prefetch_status returns the hit token count, which may be a SHORTER prefix than the range
+// that was looked up. A retrieve of the full requested range can never succeed for such a hit, so
+// it must read as a miss instead of feeding prepare_retrieve a range the record does not cover.
+[[nodiscard]] inline bool lmcache_prefetch_hit_covers(std::int64_t hit_tokens,
+                                                      std::int64_t requested_end) noexcept {
+    return hit_tokens > 0 && (requested_end <= 0 || hit_tokens >= requested_end);
 }
 
 } // namespace ninfer::core::lmcache

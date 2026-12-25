@@ -15,12 +15,14 @@
 // the server rejected, not from a transport limit.
 #pragma once
 
+#include "core/lmcache_retry.h"
 #include "core/lmcache_wire.h"
 #include "core/msgpack_wire.h"
 
 #include <zmq.h>
 
 #include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -213,16 +215,50 @@ public:
         msgpack::Writer tp_size;
         tp_size.integer(1);
         if (!call(kLookup, {encode_cache_key(key), tp_size.take()}, nullptr)) { return false; }
-        std::string body;
-        msgpack::Writer request;
-        request.string(key.request_id);
-        // Short on purpose. This waits for a prefetch to finish, and on a miss there is no prefetch
-        // to finish -- the request then sits here until the timeout expires, which on a best-effort
-        // path is indistinguishable from a hang. A healthy prefetch of one chunk completes in
-        // milliseconds; the retrieve below is what actually carries the payload.
-        msgpack::Writer timeout;
-        timeout.real(0.5);
-        return call(kWaitPrefetch, {request.take(), timeout.take()}, &body);
+        // Wait for the prefetch to finish, but check WHAT it returned. wait_prefetch_status answers
+        // nil while the job is still running, 0 for a miss, and the hit token count otherwise. The
+        // previous code returned the boolean of the RPC itself, so a 0.5 s timeout or a shorter
+        // prefix hit both looked like a full hit; prepare_retrieve then answered "missed" and the
+        // whole restore retried a record that could never satisfy the requested range. Poll in
+        // 0.5 s slices against a bounded budget (NINFER_LMCACHE_PREFETCH_WAIT_MS, default 2500 ms).
+        int budget_ms = 2500;
+        if (const char* text = std::getenv("NINFER_LMCACHE_PREFETCH_WAIT_MS");
+            text != nullptr && *text != '\0') {
+            const int parsed = std::atoi(text);
+            if (parsed > 0) { budget_ms = parsed; }
+        }
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(budget_ms);
+        for (;;) {
+            std::string body;
+            msgpack::Writer request;
+            request.string(key.request_id);
+            msgpack::Writer timeout;
+            timeout.real(0.5);
+            if (!call(kWaitPrefetch, {request.take(), timeout.take()}, &body)) { return false; }
+            std::size_t offset = 0;
+            msgpack::Value value;
+            if (!msgpack::decode(body, offset, value)) {
+                error_ = "wait_prefetch reply is malformed";
+                return false;
+            }
+            if (value.kind == msgpack::Value::Kind::Nil) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    error_ = "prefetch wait timed out";
+                    return false;
+                }
+                continue;
+            }
+            if (value.kind != msgpack::Value::Kind::Int) {
+                error_ = "wait_prefetch reply is not an integer";
+                return false;
+            }
+            if (!lmcache_prefetch_hit_covers(value.integer, key.end)) {
+                error_ = value.integer <= 0 ? "not cached" : "prefetch covers a shorter prefix";
+                return false;
+            }
+            return true;
+        }
     }
 
     // Only call this after has() returned true: it moves the payload across.
