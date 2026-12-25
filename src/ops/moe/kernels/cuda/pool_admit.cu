@@ -60,14 +60,28 @@ __global__ void moe_pool_admit_kernel(std::uint32_t* set, std::uint32_t* set_siz
                 s_chosen[expert] = 1;
                 continue;
             }
+            // task25: kResidencyHot's set_resident evicts the lowest non-kept expert id, while
+            // this kernel previously took the first non-routed member from the tail of `set`.
+            // resync_split_set_from_seats() re-sorts `set` ascending before each graph round, so
+            // the old rule evicted the highest ids (the opposite of eager) and skewed the pool
+            // seats seen by following prefill. Pick the lowest non-chosen, non-routed expert by
+            // id, then replace its slot in the set array (the set is no longer order-stable here;
+            // victim choice is by id, exactly as ExpertCache::set_resident's hot scan).
             int victim = -1;
-            for (int k = static_cast<int>(size) - 1; k >= 0; --k) {
-                const std::uint32_t candidate = s_set[k];
-                if (s_routed[candidate] == 0) { victim = k; break; }
+            for (int candidate = 0; candidate < count; ++candidate) {
+                if (s_chosen[candidate] != 0 && s_routed[candidate] == 0) {
+                    victim = candidate;
+                    break;
+                }
             }
             if (victim < 0) { continue; } // every member is routed this step
-            s_chosen[s_set[victim]] = 0;
-            s_set[victim] = expert;
+            int victim_index = -1;
+            for (int k = 0; k < static_cast<int>(size); ++k) {
+                if (s_set[k] == static_cast<std::uint32_t>(victim)) { victim_index = k; break; }
+            }
+            if (victim_index < 0) { continue; }
+            s_chosen[victim] = 0;
+            s_set[victim_index] = expert;
             s_chosen[expert] = 1;
         }
         *s_size = size;
