@@ -2490,9 +2490,9 @@ public:
             const auto report =
                 instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks);
             if (report.enabled) {
-                // Rebuild whole-step graphs under the new window/slot layout. When the scene is
-                // eager this is a no-op returning false, which is not a failure.
-                (void)instance_.program->recapture_decode_graphs_for_memory();
+                // Runtime QSA/state window changes invalidate the permanent host-leg partition.
+                // Do not recapture into a graph that no longer matches; stay eager.
+                instance_.program->disable_decode_graph_recapture();
             }
             return report;
         }
@@ -3105,7 +3105,12 @@ public:
             (void)instance_.resize_expert_pool(target, /*allow_graph_release=*/true);
         }
         const bool resized = instance_.program->resize_state_image_slots(plan.target_slots);
-        if (resized) { (void)instance_.program->recapture_decode_graphs_for_memory(); }
+        if (resized) {
+            // Host-leg/permanent-partition graphs cannot be safely recaptured after a runtime
+            // state/QSA resize; keep the released graphs eager instead of recapturing into a
+            // stream-capture conflict.
+            instance_.program->disable_decode_graph_recapture();
+        }
         std::fprintf(stderr,
                      "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu "
                      "qsa_release=%zu expert_release=%zu\n",
