@@ -64,7 +64,10 @@ VmmPool::VmmPool(Device device, std::size_t capacity_bytes, std::size_t segment_
     capacity_bytes = (capacity_bytes + segment_bytes - 1) / segment_bytes * segment_bytes;
     capacity_      = capacity_bytes;
 
-    check(cuMemAddressReserve(reinterpret_cast<CUdeviceptr*>(&base_), capacity_, segment_, 0, 0),
+    // The reservation alignment is 0 (driver's natural allocation granularity). Segment size is a
+    // multiple of that granularity but need not be a power of two when a slot-major StateImage
+    // descriptor pads a heterogeneous slot block to the VMM granularity.
+    check(cuMemAddressReserve(reinterpret_cast<CUdeviceptr*>(&base_), capacity_, 0, 0, 0),
           "cuMemAddressReserve");
 
     handles_.assign(capacity_ / segment_, nullptr);

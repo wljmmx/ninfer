@@ -158,7 +158,8 @@ Tensor dflash_local_layer_slot(const CyclicKVCache& cache, std::int32_t slot,
                   base.dtype, {base.ne[0], base.ne[1], base.ne[2]});
 }
 
-LinearAttentionStateSlotBinding make_slot_binding(const StateImageSlotLayout& layout) {
+LinearAttentionStateSlotBinding make_slot_binding(const StateImageSlotLayout& layout,
+                                                  std::uint32_t active_slots) {
     if (layout.linear.layers == 0 || layout.slot_bytes == 0 || layout.max_slots == 0) {
         throw std::invalid_argument("StateImage slot-major layout is empty");
     }
@@ -191,7 +192,9 @@ LinearAttentionStateSlotBinding make_slot_binding(const StateImageSlotLayout& la
             .conv_layer_stride_bytes = static_cast<std::int64_t>(conv_pitch),
             .recurrent_layer_stride_bytes = static_cast<std::int64_t>(recurrent_pitch),
             .conv_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes),
-            .recurrent_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes)};
+            .recurrent_slot_stride_bytes = static_cast<std::int64_t>(layout.slot_bytes),
+            .active_base_slots =
+                static_cast<std::int32_t>(active_slots / (layout.loop_passes ? layout.loop_passes : 1))};
 }
 
 Tensor make_slot_hidden(const StateImageSlotLayout& layout, DeviceSpan backing) {
@@ -457,7 +460,7 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing,
                                            const StateImageSlotLayout& slot_layout,
                                            const StateImageHostLayout& host_layout,
                                            std::uint32_t active_slots)
-    : linear_(backing, make_slot_binding(slot_layout)),
+    : linear_(backing, make_slot_binding(slot_layout, active_slots)),
       continuation_hidden_(make_slot_hidden(slot_layout, backing)), host_layout_(host_layout),
       slot_major_(true), active_slots_(active_slots), max_slots_(slot_layout.max_slots),
       hidden_slot_stride_bytes_(static_cast<std::int64_t>(slot_layout.slot_bytes)) {

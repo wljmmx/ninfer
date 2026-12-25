@@ -154,11 +154,15 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
       conv_layer_stride_bytes_(binding.conv_layer_stride_bytes),
       recurrent_layer_stride_bytes_(binding.recurrent_layer_stride_bytes),
       conv_slot_stride_bytes_(binding.conv_slot_stride_bytes),
-      recurrent_slot_stride_bytes_(binding.recurrent_slot_stride_bytes) {
+      recurrent_slot_stride_bytes_(binding.recurrent_slot_stride_bytes),
+      active_base_slots_(binding.active_base_slots) {
     if (backing.data == nullptr || binding.max_slots == 0 || spec_.layers == 0) {
         throw std::invalid_argument("LinearAttentionStatePool slot-major binding is empty");
     }
     spec_.slot_count = static_cast<std::int32_t>(binding.max_slots);
+    if (active_base_slots_ < 0) {
+        throw std::invalid_argument("LinearAttentionStatePool slot-major active base slots are negative");
+    }
     const Tensor conv_shape(nullptr, spec_.conv_dtype,
                             {spec_.conv_channels, spec_.conv_width, spec_.slot_count});
     const Tensor recurrent_shape(

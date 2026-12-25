@@ -67,6 +67,7 @@ struct LinearAttentionStateSlotBinding {
     std::int64_t recurrent_layer_stride_bytes   = 0;
     std::int64_t conv_slot_stride_bytes         = 0;
     std::int64_t recurrent_slot_stride_bytes    = 0;
+    std::int32_t active_base_slots              = 0;
 };
 
 [[nodiscard]] LinearAttentionStatePoolLayout
@@ -104,6 +105,9 @@ public:
     [[nodiscard]] std::int64_t recurrent_slot_stride_bytes() const noexcept {
         return slot_major_ ? recurrent_slot_stride_bytes_ : 0;
     }
+    [[nodiscard]] std::int32_t active_base_slots() const noexcept {
+        return slot_major_ ? active_base_slots_ : 0;
+    }
 
     void copy_slot(std::int32_t src, std::int32_t dst, cudaStream_t stream = nullptr);
     void zero_slot(std::int32_t slot, cudaStream_t stream = nullptr);
@@ -120,6 +124,7 @@ private:
     std::int64_t recurrent_layer_stride_bytes_ = 0;
     std::int64_t conv_slot_stride_bytes_     = 0;
     std::int64_t recurrent_slot_stride_bytes_ = 0;
+    std::int32_t active_base_slots_           = 0;
 };
 
 } // namespace ninfer

@@ -863,7 +863,8 @@ bool TextContext::loop_prepare_pass_bindings(int pass) {
     if (state_slots <= 0 || state_slots % passes != 0) {
         throw std::logic_error("loop: state image slots are not divisible by the pass count");
     }
-    const std::int32_t base_state_slots = state_slots / passes;
+    const std::int32_t base_state_slots =
+        state_.active_base_slots() > 0 ? state_.active_base_slots() : state_slots / passes;
     // KV table row = lane row + pass * max_concurrency. The planned table has T x max_concurrency
     // rows, so the QSA runtime's table row count is max_concurrency * T.
     std::uint64_t table_rows = 0;
