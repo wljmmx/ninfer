@@ -587,6 +587,10 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // The ceiling is aligned like the live capacity so slots_max is always a whole slot count.
     const auto capacity_limit = std::max<std::uint64_t>(
         capacity, static_cast<std::uint64_t>(pool_limit) / entry * entry);
+    // The controller's hi bound: attach_expert_cache is the one place that computes the VMM
+    // ceiling, and exposing the aligned value keeps the bus from advertising a range this
+    // reservation cannot back (19456 MiB is the v8 12.3 ladder, not a property of this machine).
+    instance.expert_pool_limit_bytes_ = capacity_limit;
     expert_debug("capacity", capacity, entry);
     auto requirements =
         describe_expert_cache(specs, {.capacity_bytes = capacity,
@@ -4183,6 +4187,10 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
 
 std::uint64_t ModelInstance::expert_pool_capacity() const noexcept {
     return expert_cache ? expert_cache->capacity_bytes() : 0;
+}
+
+std::uint64_t ModelInstance::expert_pool_limit() const noexcept {
+    return expert_pool_limit_bytes_;
 }
 
 double ModelInstance::adaptive_pool_floor_mib() const noexcept {

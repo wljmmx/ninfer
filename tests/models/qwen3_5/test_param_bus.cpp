@@ -586,6 +586,69 @@ int main() {
                 "the dial moved with zero miss cost");
     }
 
+    // ---- the pool dial's dynamic range, the WDDM pressure gate and the per-mode growth rule ----
+    {
+        static std::chrono::steady_clock::time_point fake_now{};
+        const auto fake_clock = [] { return fake_now; };
+        double pool_now = 8192.0;
+        // hi is the construction reservation (10240 here), not the old 19456 ladder: the dial
+        // reads the bound the engine attached.
+        param_bus().attach_applier("expert_pool_mb", pool_now, 1024.0, 10240.0,
+                                   [&pool_now](double value) {
+                                       pool_now = value;
+                                       return true;
+                                   });
+        PolicyController c;
+        c.mode = ninfer::ControllerMode::Auto;
+        c.clock_now = fake_clock;
+        c.signals.decode_tps = 40.0;
+        c.signals.miss_per_layer = 0.5;
+        c.signals.upload_us_per_expert = 500.0;
+        auto window = [&] {
+            for (int i = 0; i < 32; ++i) {
+                param_bus().tick();
+                c.step(false, false, false, false, false);
+            }
+        };
+        window(); // start epoch
+        fake_now += std::chrono::seconds{61};
+        window(); // 8192 -> 8704
+        require(c.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8704.0,
+                "dynamic-range setup: the dial did not grow");
+        // Pressure arrives before the verdict. The dial must neither judge nor park another
+        // grow; the governor owns the down direction.
+        c.observe_device_pressure(true, 512.0);
+        fake_now += std::chrono::seconds{61};
+        window();
+        require(!c.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8704.0,
+                "the pool dial grew while WDDM pressure was active");
+        // The governor applies a shrink at idle and tells the dial; the bus mirrors the capacity.
+        c.note_pool_pressure_shrink(8704.0, 7680.0);
+        param_bus().note_value("expert_pool_mb", 7680.0);
+        require(c.pool_dial.pressure_shrinks == 1, "the pressure shrink was not accounted");
+        // Pressure clears: the first window restarts the observation epoch (no instant regrow).
+        c.observe_device_pressure(false, 1100.0);
+        fake_now += std::chrono::seconds{61};
+        window();
+        require(!c.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 7680.0,
+                "the dial regrew before a post-pressure observation window");
+        fake_now += std::chrono::seconds{61};
+        window();
+        require(c.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8192.0,
+                "the dial did not grow after the post-pressure observation window");
+        // The three modes differ only in the growth direction; the WDDM safety shrink is shared.
+        require(c.pool_growth_rule().allow_growth, "auto lost its growth rule");
+        PolicyController perf;
+        perf.mode = ninfer::ControllerMode::Performance;
+        require(perf.pool_growth_rule().allow_growth &&
+                    perf.pool_growth_rule().period == std::chrono::seconds{30},
+                "performance does not keep the faster growth period");
+        PolicyController stable;
+        stable.mode = ninfer::ControllerMode::Stable;
+        require(!stable.pool_growth_rule().allow_growth,
+                "stable must not grow the pool");
+    }
+
     if (failures == 0) {
         std::cout << "param bus + policy controller: all checks passed\n";
         return 0;

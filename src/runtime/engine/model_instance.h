@@ -58,6 +58,9 @@ struct ModelInstance {
     std::unique_ptr<ExpertCache> expert_cache;
     // Set by attach_expert_cache from the same geometry the pool was sized from (see the accessor).
     std::uint64_t expert_step_bytes_ = 0;
+    // The aligned VMM address-space ceiling this instance reserved at construction (>= the live
+    // capacity); see expert_pool_limit().
+    std::uint64_t expert_pool_limit_bytes_ = 0;
     // port (sm_89): true when the whole resident set fits at once, so a captured decode graph may
     // already point into it and the pool must not change size underneath that graph.
     bool expert_pool_pinned = false;
@@ -102,6 +105,10 @@ struct ModelInstance {
     // the engine worker at a safe binding point (the engine execution lock is already held).
     std::uint64_t reclaim_expert_pool_for_vision(std::uint64_t target_bytes);
     [[nodiscard]] std::uint64_t expert_pool_capacity() const noexcept;
+    // The VMM address-space ceiling reserved for the pool at construction (>= the live capacity).
+    // The param_bus row's hi bound is this, not the v8 12.3 19456 MiB constant: the dial may only
+    // ask for what the construction reservation can back. 0 = dense (no expert pool).
+    [[nodiscard]] std::uint64_t expert_pool_limit() const noexcept;
     // Minimum pool size that still leaves the precision host-leg dynamic window enough class
     // capacity for the complement after a WDDM governor shrink (0 when no adaptive cap applies).
     [[nodiscard]] double adaptive_pool_floor_mib() const noexcept;

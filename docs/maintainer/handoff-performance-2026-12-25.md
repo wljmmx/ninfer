@@ -264,3 +264,20 @@ exact hash `96475b5d9c09b7ef` (142/451); `NINFER_MTP_GRAPH_ROUND=1` restores the
 graph (94.4→98.1 tok/s bench; natural C1 91.5 vs eager 89.5, hash `64c3ffa335f705ec`, 148/319).
 Controlled C4 warmed bench still favors eager for DFlash2, and MTP Round C2/C4 was not rerun; keep
 the six graph envs off in live and treat these as opt-in wins, not a new default.
+
+## 10. task132 correction — EC is controller-driven, not a default tier
+
+Read `task132-controller-dynamic-pool-and-graph-followup.md`. The task131 EC15700/17000 A/B
+is evidence about the pool's effect, not a proposal to hard-code a tier. The controller already
+owns growth: `SlowPoolDial` steps +512 MiB on miss cost (Auto 60 s, Performance 30 s, Stable never
+grows) through the idle resize contract; the tuned EC14900 start has a real VMM ceiling of
+**15999 MiB** (startup now logs `attached at 14800 MiB (ceiling 15999 MiB)`). task132 wires the
+actual ceiling into param_bus (replacing the stale 19456), feeds WDDM pressure into the dial so a
+grow cannot land against pressure, and resets the dial epoch after a shrink. Downward q4native
+shrink is still blocked by the static host seat floor and needs a seat replan; QSA slots/window
+are still construction-time allocations.
+
+Also: the shared-expert early-fill graph experiment regressed controlled C1/C4 arms and was
+reverted; prefill host-tier union prewarm is only a documented hypothesis pending the
+`NINFER_PREFILL_GPU/STAGE/SPLIT` diagnostic. Live remains restored final7 PID 79864; source
+`build-win` contains the controller wiring, not a release/default change.

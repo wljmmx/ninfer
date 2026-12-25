@@ -2513,6 +2513,13 @@ public:
     // capacity back from the bus, so whatever happens - applied, clamped, refused - is what
     // the next verdict sees.
     bool park_expert_pool_resize(double value) {
+        // WDDM pressure owns the down direction: a grow parked by the dial (the loop runtime
+        // keeps its requested mode, so the dial still runs there) may not land after the governor
+        // has asked for memory back. The governor's own shrink (value < capacity) passes this.
+        if (wddm_governor_active_ &&
+            value > static_cast<double>(instance_.expert_pool_capacity() >> 20) + 0.5) {
+            return false;
+        }
         pending_pool_resize_mb_.store(value, std::memory_order_release);
         {
             // Take the lock so a worker sitting in the wait predicate cannot miss the store
@@ -2910,6 +2917,15 @@ public:
                          "[ctl] expert pool %.0f -> %.0f MiB (controller slow dial, idle window)\n",
                          from_mb, after_mb);
             if (wddm_governor_active_) {
+                if (after_mb < from_mb - 0.5) {
+                    // Pressure is safety, not a falsified growth experiment: the dial drops its
+                    // in-flight verdict and restarts its observation epoch at the new capacity.
+                    // Record the shrink in the same ledger the dial's own steps use.
+                    models::text_arch::execution::policy_controller().note_pool_pressure_shrink(
+                        from_mb, after_mb);
+                    models::text_arch::execution::param_bus().record(
+                        "expert_pool_mb", from_mb, after_mb, 0.0, -1.0);
+                }
                 wddm_force_cache_drop_.store(false, std::memory_order_release);
                 ++wddm_pool_shrinks_;
                 models::text_arch::execution::param_bus().note_value("graph_on", 0.0);
@@ -4438,6 +4454,17 @@ private:
         wddm_governor_active_ = true;
         wddm_low_count_ = 0;
         wddm_high_count_ = 0;
+        // A growth the dial parked before this sample must not land after the safety decision.
+        // The governor owns the pool direction while pressure is active; the dial drops its
+        // in-flight verdict and restarts its observation epoch.
+        const double capacity_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
+        if (pending_pool_resize_mb_.load(std::memory_order_acquire) > capacity_mb + 0.5) {
+            pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+            models::text_arch::execution::policy_controller().note_pool_growth_cancelled();
+            std::fprintf(stderr,
+                         "[wddm-governor] pending expert_pool growth cancelled at pressure entry\n");
+            std::fflush(stderr);
+        }
         wddm_saved_concurrency_ = active_concurrency_.load(std::memory_order_acquire);
         auto& controller = models::text_arch::execution::policy_controller();
         const auto previous_effective = controller.mode;
@@ -4546,6 +4573,10 @@ private:
             } else {
                 wddm_high_count_ = 0;
             }
+            // The pool dial reads this before it may grow: the governor is the sampler, the
+            // controller owns the growth direction (auto/performance), stable never grows.
+            models::text_arch::execution::policy_controller().observe_device_pressure(
+                wddm_governor_active_, free_mib);
             // Refresh the public live view (free_mib / active / effective vs requested mode).
             publish_control_state(nullptr, 0);
         } catch (const std::exception& error) {
@@ -4576,14 +4607,20 @@ private:
         }
         // v8 12.5 step 4: the L1 slow dial's executor. Registered on the same thread-local bus,
         // pinned to the pool's real capacity (a model with no expert pool - dense - attaches
-        // nothing, and the dial stays honestly no-executor there). The range is v8 12.3's
-        // 1024..19456 MiB; the executor only parks a target, the worker applies it when idle.
+        // nothing, and the dial stays honestly no-executor there). The hi bound is the VMM
+        // reservation this instance actually made at construction (>= the live capacity), not
+        // the v8 12.3 19456 MiB ladder: a grow beyond the reservation would just be clamped by
+        // ExpertCache::resize, and a card whose auto split is smaller would keep stepping into
+        // that clamp. The executor only parks a target; the worker applies it when idle.
         const double pool_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         if (pool_mb > 0.0) {
+            const double pool_limit_mb = std::max(
+                pool_mb, static_cast<double>(instance_.expert_pool_limit() >> 20));
             models::text_arch::execution::param_bus().attach_applier(
-                "expert_pool_mb", pool_mb, 1024.0, 19456.0,
+                "expert_pool_mb", pool_mb, 1024.0, pool_limit_mb,
                 [this](double value) { return park_expert_pool_resize(value); });
-            std::fprintf(stderr, "[ctl] expert pool dial attached at %.0f MiB\n", pool_mb);
+            std::fprintf(stderr, "[ctl] expert pool dial attached at %.0f MiB (ceiling %.0f MiB)\n",
+                         pool_mb, pool_limit_mb);
             std::fflush(stderr);
         }
         // 13.4 + v8 12.3: the KV half of the L1 slow dial. Same shape as the pool row - pinned to

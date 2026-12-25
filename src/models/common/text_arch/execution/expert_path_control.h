@@ -104,6 +104,13 @@ struct PolicySignals {
     // (prefill is one lane at a time by construction). The engine worker feeds this once per
     // dispatch; the controller neither flips nor verifies serial on a prefill layer.
     bool in_prefill = false;
+    // WDDM memory pressure, fed by the engine worker's governor once per sample. The governor owns
+    // the sampler, its hysteresis and the safety shrink; this signal is what lets the pool dial
+    // below refuse to grow against it. The loop runtime keeps its requested mode while pressure is
+    // active, so without the signal an auto/performance dial can park a grow while the governor
+    // is asking for the opposite direction.
+    bool device_pressure = false;
+    double device_free_mib = -1.0; // last cudaMemGetInfo sample, -1 = not measured
 };
 
 struct PolicyActuator {
@@ -190,6 +197,15 @@ public:
 
     // v8 9.3: the engine marks whether the layer about to run is prefill or decode.
     void observe_prefill(bool active) { signals.in_prefill = active; }
+
+    // The engine worker's WDDM governor publishes its hysteretic pressure state and the sample
+    // that produced it. The pool dial may only grow when this is false (auto/performance); the
+    // shrink itself stays with the governor, whose idle-contract and graph-release path is the
+    // existing safety mechanism. One producer (the worker thread) and one consumer (the dial).
+    void observe_device_pressure(bool active, double free_mib) {
+        signals.device_pressure = active;
+        signals.device_free_mib = free_mib;
+    }
 
     // 13.5: what a merged prefill pass would cost against running the same rows one lane at a time.
     // The engine feeds this from prefill_batch_fit every scheduling pass, so the controller never
@@ -534,6 +550,8 @@ public:
         std::uint64_t blocked_tps = 0;
         std::uint64_t blocked_miss = 0;
         std::uint64_t blocked_period = 0;
+        std::uint64_t blocked_pressure = 0; // windows the WDDM signal forbade growth in
+        std::uint64_t pressure_shrinks  = 0; // governor shrinks the dial observed and reset for
     } pool_dial;
 
     // 13.4 - the KV half of the L1 slow dial. Same lifecycle as the pool dial (one step per
@@ -570,12 +588,74 @@ public:
     // Test seam: the dial's period is wall-clock, so the no-GPU tests drive it themselves.
     std::chrono::steady_clock::time_point (*clock_now)() = &std::chrono::steady_clock::now;
 
+    // The pool's per-mode GROWTH policy. The down direction is the WDDM safety shrink and is
+    // shared by all three modes (safety is not a throughput setting):
+    //   stable       never grows; the startup pool is the ceiling and a pressure shrink is final.
+    //   auto         grows on a measured miss cost at most one 512 MiB step per 60 s window.
+    //   performance  the same evidence, one step per 30 s window (the faster exploration cadence).
+    struct PoolGrowthRule {
+        bool allow_growth = false;
+        std::chrono::seconds period{60};
+    };
+    [[nodiscard]] PoolGrowthRule pool_growth_rule() const noexcept {
+        switch (mode) {
+        case ninfer::ControllerMode::Stable: return {false, std::chrono::seconds{60}};
+        case ninfer::ControllerMode::Performance: return {true, std::chrono::seconds{30}};
+        case ninfer::ControllerMode::Auto: break;
+        }
+        return {true, std::chrono::seconds{60}};
+    }
+
+    // Called on the engine worker after the governor's WDDM-pressure shrink has been applied
+    // through the idle contract. The shrink is safety, not a falsified growth experiment: the
+    // in-flight verdict names a capacity that no longer exists, so drop it and start a fresh
+    // observation epoch. The next growth is judged on the post-pressure window and cannot
+    // immediately hand back the memory the governor just returned.
+    void note_pool_pressure_shrink(double from_mb, double to_mb) {
+        auto& dial = pool_dial;
+        dial.in_flight   = false;
+        dial.up_paid     = false;
+        dial.falsified   = 0;
+        dial.refused_streak = 0;
+        dial.park_windows = 0;
+        dial.started     = false; // the next slow_pool_step starts a fresh observation epoch
+        dial.last_step   = clock_now();
+        ++dial.pressure_shrinks;
+        std::fprintf(stderr,
+                     "[ctl] pool dial epoch reset after WDDM pressure shrink %.0f -> %.0f MiB "
+                     "(mode=%s)\n",
+                     from_mb, to_mb, ninfer::controller_mode_name(mode));
+        std::fflush(stderr);
+    }
+
+    // Called when a grow the dial already parked is withdrawn because pressure arrived before
+    // the idle contract opened. That is neither an engine refusal nor a measured falsification.
+    void note_pool_growth_cancelled() {
+        auto& dial = pool_dial;
+        dial.in_flight = false;
+        dial.up_paid   = false;
+        dial.started   = false;
+        dial.last_step = clock_now();
+        ++dial.blocked_pressure;
+        std::fprintf(stderr, "[ctl] pool dial growth cancelled by WDDM pressure\n");
+        std::fflush(stderr);
+    }
+
     void slow_pool_step() {
         auto& bus  = param_bus();
         auto& dial = pool_dial;
         if (!bus.has_applier("expert_pool_mb")) { return; } // no engine worker on this thread
-        if (mode == ninfer::ControllerMode::Stable) {
-            return; // stable: the dial is disabled, the pool keeps its initial value
+        const PoolGrowthRule rule = pool_growth_rule();
+        if (!rule.allow_growth) {
+            return; // stable: the dial never grows; the WDDM safety shrink is the only movement
+        }
+        if (signals.device_pressure) {
+            // The governor owns the down direction while pressure is active. A grow must never
+            // compete with it: in loop runtime the effective mode stays auto/performance here,
+            // so this gate is the only thing that stops the dial from parking a grow.
+            if (dial.in_flight) { dial.in_flight = false; dial.up_paid = false; }
+            ++dial.blocked_pressure;
+            return;
         }
         if (signals.decode_tps <= 0.0) {
             ++dial.blocked_tps;
@@ -597,8 +677,7 @@ public:
         const double now_mb = bus.get("expert_pool_mb");
         if (!(now_mb > 0.0)) { return; }
         const auto now    = clock_now();
-        const auto period = mode == ninfer::ControllerMode::Performance ? std::chrono::seconds{30}
-                                                                      : std::chrono::seconds{60};
+        const auto period = rule.period;
         // The observation clock starts at the dial's first window; the first step waits out one
         // full period on it (the cold-start rule above).
         if (!dial.started) {
