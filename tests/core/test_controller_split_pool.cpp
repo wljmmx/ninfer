@@ -27,6 +27,9 @@ void require(bool condition, const char* message) {
 } // namespace
 
 int main() {
+    // task-23 alias trade is paired with the static-replan pool step; unit tests exercise that
+    // opt-in mode explicitly (the production default stays OFF).
+    _putenv_s("NINFER_WDDM_STATIC_REPLAN", "1");
     static std::chrono::steady_clock::time_point fake_now{};
     const auto fake_clock = [] { return fake_now; };
     double pool_now = 8192.0;

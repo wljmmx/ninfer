@@ -244,6 +244,14 @@ public:
     [[nodiscard]] bool want_prefill_alias_trade() const {
         if (mode == ninfer::ControllerMode::Stable) return false;
         if (signals.device_pressure) return false;
+        // QSA slot reduction is paired with a later expert-pool step. For a static-host-seat tier
+        // that step needs the static replan path; while that path is opt-in, do not spend QSA
+        // slots on a trade whose pool step would take the unreplanned resize route.
+        static const bool static_replan = [] {
+            const char* value = std::getenv("NINFER_WDDM_STATIC_REPLAN");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        if (!static_replan) return false;
         if (signals.device_high_mib <= 0.0 ||
             signals.device_free_mib < signals.device_high_mib) {
             return false;
@@ -724,6 +732,13 @@ public:
         ++dial.blocked_pressure;
         std::fprintf(stderr, "[ctl] pool dial growth cancelled by WDDM pressure\n");
         std::fflush(stderr);
+    }
+
+    // task-27: a pool step is parked but its idle window kept being deferred by host upload
+    // leases. Do not let the dial's verdict clock expire on a capacity the engine has not
+    // applied yet: extend the observation epoch and keep the in-flight verdict pending.
+    void note_pool_resize_deferred() {
+        if (pool_dial.in_flight) { pool_dial.last_step = clock_now(); }
     }
 
     // q4native/precision split path: drive the slow pool window on the same beat the fused path's

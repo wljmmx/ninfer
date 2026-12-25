@@ -3148,6 +3148,7 @@ public:
                 // the next idle scheduling point; the target is re-parked unchanged.
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 pending_pool_resize_mb_.store(mb, std::memory_order_release);
+                models::text_arch::execution::policy_controller().note_pool_resize_deferred();
                 std::fprintf(stderr,
                              "[ctl] expert pool resize deferred: %s; retry %u/%u at the next idle "
                              "window (capacity stays %.0f MiB)\n",
