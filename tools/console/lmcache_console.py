@@ -1050,23 +1050,13 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
         if free_mib >= 22000.0:
             env["NINFER_EXPERT_CACHE_MB"] = "14900"
             env["NINFER_QSA_STREAM_SLOTS"] = "49152"
-            # Two physical state images: one slot serialised every request despite
-            # --max-concurrency 4 (prefill and decode never overlapped in the live console).
-            env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "2"
+            env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
             env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
         else:
             env["NINFER_EXPERT_CACHE_MB"] = "14000"
             env["NINFER_QSA_STREAM_SLOTS"] = "32768"
             env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
             env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
-    # Multi-image scenes need concurrent restore to be safe. The LMCache state restore path
-    # fetches a whole per-slot state image (~150-300 MB) and serialises behind the engine queue;
-    # repeated hits turned a four-request burst into ~50 s boundary waits while only one lane ran.
-    # Disable LMCache state restore whenever this preset has more than one physical state image;
-    # local prefix/checkpoint reuse and the controller still run. Single-image (low-memory)
-    # scenes keep the old auto behaviour.
-    if env.get("NINFER_STATE_IMAGE_DEVICE_SLOTS") not in (None, "1"):
-        env["NINFER_LMCACHE_RESTORE"] = "0"
     return env
 
 
