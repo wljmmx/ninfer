@@ -308,6 +308,52 @@ std::uint32_t ProgramImpl::prefill_remaining(std::uint32_t lane) const {
     return staged.cursor >= staged.prompt_tokens ? 0U : staged.prompt_tokens - staged.cursor;
 }
 
+std::uint32_t ProgramImpl::prefill_merged_row_cap() const {
+    const auto& draft_config = parameters.model.config().draft;
+    const bool dflash_merged =
+        is_masked_draft_backend(speculative_backend) && draft_config && draft_config->pack_native;
+    if (is_masked_draft_backend(speculative_backend) && !dflash_merged) { return 0U; }
+    return dflash_merged ? 1024U : std::numeric_limits<std::uint32_t>::max();
+}
+
+std::size_t ProgramImpl::prefill_merge_candidate_counts(std::span<std::uint32_t> out) const {
+    if (out.size() < max_concurrency) {
+        throw std::invalid_argument("merged prefill candidate span is too small");
+    }
+    const std::uint32_t row_cap = prefill_merged_row_cap();
+    if (row_cap == 0U) { return 0; }
+    std::size_t count = 0;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        const std::uint32_t remaining = prefill_remaining(lane);
+        if (remaining == 0) { continue; }
+        const RequestControl& request = requests[lane];
+        // The executor refuses the whole rectangle for any of these; mirror that here so the fit
+        // never advertises a merge the executor will reject (the old report did the opposite).
+        if (request.capture_pending || !request.prefill) { return 0; }
+        const RequestControl::Prefill& staged = *request.prefill;
+        if (staged.prepare_mtp || staged.vision || staged.mtp_bridge != MtpBridgeMode::None) {
+            return 0;
+        }
+        if (!sequences[lane].kv) { return 0; }
+        std::uint32_t tokens = std::min<std::uint32_t>(prefill_chunk, remaining);
+        tokens = std::min(tokens, row_cap);
+        if (request.next_capture < request.capture_groups.size()) {
+            const std::uint32_t frontier = request.capture_groups[request.next_capture].frontier;
+            if (frontier < staged.prompt_tokens) {
+                if (frontier <= staged.cursor) { return 0; }
+                const std::uint32_t before_frontier = frontier - staged.cursor - 1U;
+                if (before_frontier == 0) { return 0; }
+                tokens = std::min(tokens, before_frontier);
+            } else if (frontier != staged.prompt_tokens) {
+                return 0;
+            }
+        }
+        if (tokens == 0) { return 0; }
+        out[count++] = tokens;
+    }
+    return count;
+}
+
 namespace {
 
 // Diagnosis (NINFER_MERGE_PROBE): a row's tail hidden is the one tensor both arms fill with the same
@@ -447,11 +493,27 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         }
         // A capture that sits at the prompt frontier is expressible in a merged pass: the row ends the
         // pass exactly there, the commit marks the carrier and the capture runs afterwards row by row.
-        // A capture in the middle of the prompt is not: the single-lane path has to stop and capture
-        // at that frontier, and a merged pass has nowhere to put that stop yet. Refuse only that.
+        // A capture inside the prompt is a boundary the single-lane path stops at to checkpoint and
+        // resume. The merged pass cannot run the capture bookkeeping, but it still covers every chunk
+        // that ends strictly before that boundary: keep one token in front of the frontier so the
+        // next single-lane turn reaches it and captures exactly as it did before. Previously any
+        // mid-prompt capture refused the whole rectangle, so the tuned KEEP_TAIL_CAPTURE=1 (frontier
+        // = prompt-7 for chat templates) blocked every bulk merge. This clamp preserves that capture
+        // and the repeat-prefix TTFT while letting the merged rectangle carry the bulk of the prompt.
         if (candidate.next_capture < candidate.capture_groups.size()) {
             const std::uint32_t frontier = candidate.capture_groups[candidate.next_capture].frontier;
-            if (frontier != candidate.prefill->prompt_tokens) {
+            if (frontier < candidate.prefill->prompt_tokens) {
+                if (frontier <= rows[i].base) {
+                    reject("mid_capture", frontier, candidate.prefill->prompt_tokens);
+                    return std::nullopt;
+                }
+                const std::uint32_t before_frontier = frontier - rows[i].base - 1U;
+                if (before_frontier == 0) {
+                    reject("mid_capture", frontier, candidate.prefill->prompt_tokens);
+                    return std::nullopt;
+                }
+                rows[i].count = std::min(rows[i].count, before_frontier);
+            } else if (frontier != candidate.prefill->prompt_tokens) {
                 reject("mid_capture", frontier, candidate.prefill->prompt_tokens);
                 return std::nullopt;
             }
@@ -472,22 +534,25 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     // Rows may end their prompt here: a finishing row's token comes straight out of the pass, so
     // interior and final chunks can share one rectangle. Short lanes are padded with zero-weight
     // columns, and `valid_columns` says how many each row really owns.
-    std::array<std::size_t, kMaximumConcurrency> selected{};
-    std::size_t batch    = 0;
-    std::uint32_t widest = 0;
-    const std::uint32_t column_budget = prefill_chunk;
-    for (std::size_t i = 0; i < built; ++i) {
-        const std::uint32_t candidate = std::max(widest, rows[i].count);
-        const std::int32_t width =
-            models::text_arch::execution::prefill_class_for(static_cast<std::int32_t>(candidate));
-        if (static_cast<std::uint64_t>(width) * (batch + 1) > column_budget) { break; }
-        widest            = candidate;
-        selected[batch++] = i;
-    }
-    if (batch < 2) {
-        reject("batch", batch, built);
+    // Price the rectangle on the counts after the row cap and the capture-boundary clamp. The
+    // executor used to take the longest prefix that fits the column budget without consulting the
+    // cost model: that merged counts like [7, 1024] into a padded 1024-wide rectangle and stayed
+    // enabled (want_prefill_merge() held its state when no fit existed). Use the same fit here so
+    // the engine's gate, the controller and this dispatch make one decision from one arithmetic.
+    std::array<std::uint32_t, kMaximumConcurrency> priced{};
+    for (std::size_t i = 0; i < built; ++i) { priced[i] = rows[i].count; }
+    const auto decision = models::text_arch::execution::prefill_batch_fit(
+        std::span<const std::uint32_t>(priced.data(), built),
+        models::text_arch::execution::PrefillCostModel{},
+        static_cast<std::int32_t>(prefill_chunk));
+    if (decision.lanes < 2 || decision.width <= 0) {
+        reject("fit", decision.lanes, decision.width);
         return std::nullopt;
     }
+    std::array<std::size_t, kMaximumConcurrency> selected{};
+    const std::size_t batch = decision.lanes;
+    std::uint32_t widest    = static_cast<std::uint32_t>(decision.width);
+    for (std::size_t i = 0; i < batch; ++i) { selected[i] = i; }
 
     // The three GDN bounds that used to refuse here are gone because the kernels now serve the
     // rectangle: the wide-batch conv snapshot domain (op-level, its own criterion), the delta
@@ -683,7 +748,10 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         sequence.tail_hidden_valid = true;
         request.timings.prefill_seconds =
             std::max(0.0, staged.elapsed_seconds - staged.retired_vision_seconds);
-        request.prefill.reset();
+        const bool prompt_frontier_capture =
+            request.next_capture < request.capture_groups.size() &&
+            request.capture_groups[request.next_capture].frontier == prompt_tokens;
+        if (!prompt_frontier_capture) { request.prefill.reset(); }
         request.pending = PendingCandidate{.kind          = PendingKind::Begin,
                                            .base_E        = 0,
                                            .base_S        = 0,

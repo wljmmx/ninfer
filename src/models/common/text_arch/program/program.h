@@ -685,6 +685,14 @@ public:
     // cursor lives in the Program, not in the engine's request record, so the batch container asks
     // here for what a merged pass would be padded to.
     [[nodiscard]] std::uint32_t prefill_remaining(std::uint32_t lane) const;
+    // Per-row token cap the merged prefill executor applies (DFlash2's feature/tap rectangle is
+    // capped at 1024 columns per row). 0 means a merged pass is not available for this backend.
+    // The engine's fit/report candidate set has to price the same rows the executor can select.
+    [[nodiscard]] std::uint32_t prefill_merged_row_cap() const;
+    // Counts of the rows the merged executor would actually price on this scheduling pass: lane
+    // order, DFlash row cap, narrow-path eligibility and the capture-boundary clamp applied. The
+    // engine calls prefill_batch_fit() on exactly these counts, so its gate and the executor agree.
+    [[nodiscard]] std::size_t prefill_merge_candidate_counts(std::span<std::uint32_t> out) const;
     // port (sm_89): the live edge of the KV residency contract, and how far one lane's KV has grown.
     // Under residency the Device pool deliberately holds only a subset of the logical pages (the
     // Host tier carries the rest), and the full-attention layers read the whole history every step,

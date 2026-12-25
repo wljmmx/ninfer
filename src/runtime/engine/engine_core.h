@@ -5539,14 +5539,19 @@ private:
                 ++scheduling_pass_;
                 if (max_concurrency_ > 1) {
                     std::array<std::uint32_t, kMaximumConcurrency> remaining{};
+                    // The fit/debug candidate set is the executor's own priced set: every lane with
+                    // prefill work (not the runnable-filtered `prefill_slots`, which caps at one lane
+                    // per pass), after the DFlash row cap, narrow-path eligibility and the
+                    // capture-boundary clamp. The Program owns that derivation so the report, the
+                    // controller's cost decision and advance_prefill_batch() share one arithmetic.
+                    queued = instance_.program->prefill_merge_candidate_counts(
+                        std::span<std::uint32_t>(remaining.data(), remaining.size()));
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                        if (!prefill_slots[lane]) { continue; }
-                        if (prefill_slots[lane]->is_prefilling()) { ++engine_state; }
-                        if (prefill_slots[lane]->capture_pending) { ++capture_held; }
-                        const std::uint32_t left = instance_.program->prefill_remaining(lane);
-                        if (left == 0) { continue; }
+                        if (instance_.program->prefill_remaining(lane) == 0) { continue; }
+                        const auto& resident = slots_[lane];
+                        if (resident != nullptr && resident->is_prefilling()) { ++engine_state; }
+                        if (resident != nullptr && resident->capture_pending) { ++capture_held; }
                         ++bound_ready;
-                        remaining[queued++] = left;
                     }
                     fit = models::text_arch::execution::prefill_batch_fit(
                         std::span<const std::uint32_t>(remaining.data(), queued));
@@ -5760,7 +5765,12 @@ private:
                 // the attempt on "not holding" meant the merge was only ever tried in the passes
                 // where the hold had already released the lanes to the single-lane turn - measured:
                 // zero [prefill-reject] lines in a whole burst, i.e. the pass was never attempted.
-                auto merged = prefill_turn_allowed && prefill_merge_active() &&
+                // Only spend a merged pass when the fit, over exactly the counts the executor
+                // prices, found a rectangle of at least two lanes. Without this gate the controller
+                // stayed latched on (want_prefill_merge held its state when merged_ms<=0) and the
+                // executor merged wasteful shapes such as [7, 1024] at width 1024.
+                const bool merge_fit_ok = fit.lanes >= 2 && fit.width > 0;
+                auto merged = prefill_turn_allowed && prefill_merge_active() && merge_fit_ok &&
                                       !scheduler_.progress_owner()
                                   ? instance_.program->advance_prefill_batch()
                                   : std::nullopt;

@@ -207,6 +207,14 @@ std::uint32_t Program::prefill_remaining(std::uint32_t lane) const {
     return impl_->prefill_remaining(lane);
 }
 
+std::uint32_t Program::prefill_merged_row_cap() const {
+    return impl_->prefill_merged_row_cap();
+}
+
+std::size_t Program::prefill_merge_candidate_counts(std::span<std::uint32_t> out) const {
+    return impl_->prefill_merge_candidate_counts(out);
+}
+
 std::uint32_t Program::kv_residency_token_limit() const noexcept {
     return impl_->kv_residency_token_limit();
 }

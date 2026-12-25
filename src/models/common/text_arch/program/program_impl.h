@@ -1091,6 +1091,14 @@ public:
     // The batch container needs it to decide what a merged pass would be padded to; the cursor lives
     // here, not in the engine's request record.
     [[nodiscard]] std::uint32_t prefill_remaining(std::uint32_t lane) const;
+    // Per-row token cap of the merged prefill executor (0 = merged prefill unavailable for the
+    // active backend). The engine uses this for the fit/report candidate set, so the cost model
+    // prices the rows advance_prefill_batch() can actually select.
+    [[nodiscard]] std::uint32_t prefill_merged_row_cap() const;
+    // Row counts advance_prefill_batch() would price this pass: lane order, DFlash row cap,
+    // narrow-path checks and the capture-boundary clamp. Returns 0 when any built row is not
+    // mergeable (the executor refuses the whole rectangle in that case).
+    [[nodiscard]] std::size_t prefill_merge_candidate_counts(std::span<std::uint32_t> out) const;
     // port (sm_89): the live KV residency bound (0 = every logical page is resident) and how far a
     // lane's KV has actually grown. ensure_sequence_kv_mapped() refuses against the first of these;
     // the Runtime asks the pair before it grants a unit, so a request that can never fit under the

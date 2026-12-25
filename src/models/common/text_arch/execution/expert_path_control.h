@@ -579,9 +579,13 @@ public:
         // is the ONLY state in which holding admission can pay - a single request gains nothing from
         // waiting for a batch that will never form.
         if (prefill_queued + prefill_waiting >= 2 && prefill_queued < 2) { return true; }
-        if (prefill_queued < 2 || prefill_merged_ms <= 0.0 || prefill_separate_ms <= 0.0) {
-            return prefill_merge.enabled;
+        // With >=2 lanes and no rectangle that prices cheaper, the honest answer is "do not merge".
+        // Holding the previous state here was how a bootstrapped-on controller stayed on forever
+        // and kept the executor merging shapes the cost model had just refused.
+        if (prefill_queued >= 2 && (prefill_merged_ms <= 0.0 || prefill_separate_ms <= 0.0)) {
+            return false;
         }
+        if (prefill_queued < 2) { return prefill_merge.enabled; }
         return prefill_merged_ms < prefill_separate_ms * 0.95;
     }
 
