@@ -14,6 +14,7 @@
 #if NINFER_HAVE_LMCACHE
 #include "core/controller_mode.h"
 #include "core/lmcache_bridge.h"
+#include "core/lmcache_fetch_cost.h"
 #include "core/lmcache_lane_hint.h"
 #include "core/lmcache_layout.h"
 #include "core/lmcache_prefix_registry.h"
@@ -403,12 +404,19 @@ public:
 
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
     fetch(std::span<const TokenId> prompt_tokens, uint64_t loop_key) override {
-        return fetch(prompt_tokens, loop_key, std::nullopt);
+        return fetch(prompt_tokens, loop_key, std::nullopt, nullptr);
     }
 
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
     fetch(std::span<const TokenId> prompt_tokens, uint64_t loop_key,
           std::optional<std::uint32_t> destination_slot) override {
+        return fetch(prompt_tokens, loop_key, destination_slot, nullptr);
+    }
+
+    [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
+    fetch(std::span<const TokenId> prompt_tokens, uint64_t loop_key,
+          std::optional<std::uint32_t> destination_slot,
+          ninfer::CheckpointFetchObserver* observer) override {
         if (!ready_.load() || bridge_ == nullptr || prompt_tokens.empty()) { return std::nullopt; }
         // Fewer tokens than one chunk means no complete chunk to look up. The server replies to such
         // a lookup with nothing at all, so asking costs a full receive timeout.
@@ -454,7 +462,8 @@ public:
                              prompt_tokens.size());
                 std::fflush(stderr);
             }
-            if (auto restored = restore_prefix(attempt, loop_key, lane_hint, prompt_tokens)) {
+            if (auto restored =
+                    restore_prefix(attempt, loop_key, lane_hint, prompt_tokens, observer)) {
                 // The run that came from the cache is not captured: record its coverage so the next
                 // request in this process can find it without another round trip.
                 const std::vector<std::int64_t> prefix(attempt.begin(), attempt.end());
@@ -468,12 +477,24 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] ninfer::CheckpointFetchCost
+    fetch_cost_hint(std::span<const TokenId> prompt_tokens, uint64_t loop_key) const override {
+        // Geometry only; no lookup. loop_key < 2 is the T=1 path, otherwise the registered maximum
+        // pass count overestimates rather than underestimates the v2 primary bytes.
+        const std::uint32_t passes =
+            loop_key >= 2 ? std::max<std::uint32_t>(1, v2_slots_) : 1U;
+        return ninfer::core::lmcache::lmcache_fetch_cost(
+            image_bytes_, chunk_bytes_, sidecar_capacity_, v2_sidecar_bytes_, v2_tail_bytes_,
+            passes, prompt_tokens.size(), state_v2_, state_v2_ && bridge_v1_ != nullptr);
+    }
+
     // One lookup at one frontier. Split out of fetch() because Q54 makes a hit consist of several
     // candidate lengths; everything below is the single-prompt behaviour that was measured.
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
     restore_prefix(std::span<const TokenId> prompt_tokens, uint64_t loop_key,
                    std::uint32_t destination_slot = 0,
-                   std::span<const TokenId> full_prompt_tokens = {}) {
+                   std::span<const TokenId> full_prompt_tokens = {},
+                   ninfer::CheckpointFetchObserver* observer = nullptr) {
         (void)destination_slot;
         ninfer::core::lmcache::BridgeKey key;
         key.tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
@@ -532,6 +553,16 @@ public:
             // shard) falls through to the v1 bridge, whose state group has the old whole-object
             // shape and the original base salt, so pre-v2 entries stay readable.
             if (state_v2_ && !header_ok && !payload_ok && bridge_v1_ != nullptr) {
+                if (observer != nullptr) {
+                    // Publish this before the first v1 network read. The admission waiter can then
+                    // stop waiting for a short prompt and cold-prefill while this prefetch worker
+                    // keeps the v1 read (and its later v1->v2 migration) alive.
+                    observer->v1_fallback_bytes.store(
+                        static_cast<std::uint64_t>(ninfer::core::lmcache::state_object_bytes(
+                            image_bytes_, chunk_bytes_, sidecar_capacity_)),
+                        std::memory_order_release);
+                    observer->v1_fallback_started.store(true, std::memory_order_release);
+                }
                 header_ok = want_stream && bridge_v1_->restore_header(key, &state);
                 if (!header_ok) { payload_ok = bridge_v1_->restore(key, &kv, &state); }
                 if (header_ok || payload_ok) { v1_fallback = true; }

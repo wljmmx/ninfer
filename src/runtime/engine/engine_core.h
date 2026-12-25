@@ -1611,6 +1611,26 @@ private:
         return rate;
     }
 
+    // Old-v1 fallback throughput used only by the admission wait policy. Measured on the release
+    // box: 299,570,184 B in about 5 s (~60 MB/s). NINFER_LMCACHE_V1_MBPS can override it for a
+    // different cache link; zero/empty keeps the default.
+    static double lmcache_v1_fallback_bytes_per_second() {
+        static const double rate = [] {
+            const char* value = std::getenv("NINFER_LMCACHE_V1_MBPS");
+            if (value == nullptr || *value == '\0') return 60.0 * 1024.0 * 1024.0;
+            const double parsed = std::strtod(value, nullptr);
+            return parsed > 0.0 ? parsed * 1024.0 * 1024.0 : 60.0 * 1024.0 * 1024.0;
+        }();
+        return rate;
+    }
+
+    [[nodiscard]] static bool lmcache_v1_wait_worthwhile(std::uint64_t prompt_tokens,
+                                                         std::uint64_t fallback_bytes) {
+        return v1_fallback_wait_worthwhile(prompt_tokens, fallback_bytes,
+                                           prefill_tokens_per_second(),
+                                           lmcache_v1_fallback_bytes_per_second());
+    }
+
     // How recently a request must have finished for the queue to count as "moving". Five seconds is
     // several service windows on this box (a 400-token request at 4 lanes finishes in ~2 s), so a
     // stalled engine ages past it quickly and the ordinary expiry fires again.
@@ -3977,23 +3997,45 @@ private:
                             return choice.source.checkpoint.has_value();
                         });
                     if (!restoring && checkpoint_prefetch_pending && !local_source_available) {
-                        // The external checkpoint is being fetched off this worker. Leave the
-                        // request queued instead of prefilling it cold; the prefetch completion
-                        // callback raises admission_check_pending and this scan retries. A cold
-                        // prefill here would make the staging useless and spend the very tokens
-                        // the retrieve is about to supply. Continue with the next queued request
-                        // so a pending retrieve never blocks someone whose source is ready.
-                        admission_deferred_ = true;
-                        // A pending retrieve must not suppress the local-cache recheck: the local
-                        // checkpoint for this prefix can be published by an active capture, a
-                        // finishing owner or a concurrent restore while we wait. Admission must
-                        // take that usable local source immediately instead of waiting for the
-                        // 4 s LMCache trip. The worker re-arms a scan after a short interval;
-                        // its local_checkpoint check then drops the claim and admits directly.
-                        checkpoint_prefetch_waiting_ = true;
-                        checkpoint_prefetch_recheck_at_ms_ =
-                            monotonic_ms() + kCheckpointPrefetchRecheckMs;
-                        continue;
+                        // Once the backend has left the v2 primary phase and committed to the old
+                        // v1 whole-object fallback, waiting is only right when the cold prefill it
+                        // would replace is estimated to be at least as slow. For a short prompt
+                        // (309 tokens -> ~0.26 s cold against ~5 s for 299 MB of v1 state) admit
+                        // cold now and let the prefetch worker keep the read alive for background
+                        // v1->v2 migration. Long prompts keep waiting for the fallback.
+                        const auto wait = resources_.prefetch_wait_info(request->id);
+                        const std::uint32_t prompt_tokens =
+                            request->base_plan->summary().prompt_tokens;
+                        if (wait.v1_fallback_started &&
+                            !lmcache_v1_wait_worthwhile(prompt_tokens, wait.v1_fallback_bytes)) {
+                            resources_.abandon_prefetch(request->id);
+                            std::fprintf(stderr,
+                                         "[lmcache] v1 fallback wait skipped: prompt=%u "
+                                         "fallback=%llu B; cold prefill preferred\n",
+                                         prompt_tokens,
+                                         static_cast<unsigned long long>(wait.v1_fallback_bytes));
+                            std::fflush(stderr);
+                            // Fall through to the existing cold-source admission path below.
+                        } else {
+                            // The external checkpoint is being fetched off this worker. Leave the
+                            // request queued instead of prefilling it cold; the prefetch completion
+                            // callback raises admission_check_pending and this scan retries. A cold
+                            // prefill here would make the staging useless and spend the very tokens
+                            // the retrieve is about to supply. Continue with the next queued request
+                            // so a pending retrieve never blocks someone whose source is ready.
+                            admission_deferred_ = true;
+                            // A pending retrieve must not suppress the local-cache recheck: the
+                            // local checkpoint for this prefix can be published by an active
+                            // capture, a finishing owner or a concurrent restore while we wait.
+                            // Admission must take that usable local source immediately instead of
+                            // waiting for the 4 s LMCache trip. The worker re-arms a scan after a
+                            // short interval; its local_checkpoint check then drops the claim and
+                            // admits directly.
+                            checkpoint_prefetch_waiting_ = true;
+                            checkpoint_prefetch_recheck_at_ms_ =
+                                monotonic_ms() + kCheckpointPrefetchRecheckMs;
+                            continue;
+                        }
                     }
                 }
                 if (!restoring && !sources.empty()) {

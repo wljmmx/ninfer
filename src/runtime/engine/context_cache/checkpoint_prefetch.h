@@ -23,6 +23,7 @@
 #include "ninfer/types.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,31 @@
 #include <vector>
 
 namespace ninfer::runtime {
+
+// Admission policy for an old v1 whole-object fallback that has already started its network
+// transfer. Waiting for it is only worthwhile when the cold prefill it would replace is estimated
+// to take at least as long. The prefill rate is the engine's queue estimate; the fallback rate is
+// the measured old-v1 throughput (299,570,184 B in about 5 s on the release box -> ~60 MB/s).
+// This is deliberately called only after the backend reports v1 fallback, never during the v2
+// primary phase: fresh v2 hits keep their existing wait behaviour.
+[[nodiscard]] inline bool v1_fallback_wait_worthwhile(
+    std::uint64_t prompt_tokens, std::uint64_t fallback_bytes,
+    double prefill_tokens_per_second, double fallback_bytes_per_second) noexcept {
+    if (prompt_tokens == 0 || fallback_bytes == 0 || prefill_tokens_per_second <= 0.0 ||
+        fallback_bytes_per_second <= 0.0) {
+        return true;
+    }
+    const double cold_seconds =
+        static_cast<double>(prompt_tokens) / prefill_tokens_per_second;
+    const double fallback_seconds =
+        static_cast<double>(fallback_bytes) / fallback_bytes_per_second;
+    return fallback_seconds <= cold_seconds;
+}
+
+// Background finalisation is only for abandoned short-prompt v1 fallbacks, whose KV run is small.
+// Keep the same 64 MiB cap as the v1->v2 migration path; larger records are never pre-fetched
+// into a second host copy here (the prefetch worker leaves the streamed fill for a real import).
+inline constexpr std::size_t kMaxBackgroundCheckpointFillBytes = 64ULL * 1024 * 1024;
 
 class CheckpointPrefetchCache {
 public:
@@ -87,12 +113,24 @@ public:
         State state = State::Pending;
         std::optional<CachedCheckpoint> result;
         std::uint64_t lru = 0;
+        // Reported by the backend when it leaves the v2 primary phase and commits to the v1
+        // whole-object fallback. Admission polls these atomics under its 20 ms pending recheck.
+        CheckpointFetchObserver observer;
+        // Set when an admission gave up waiting for this entry. The fetch worker keeps the read
+        // alive; when the result is ready it materializes a streamed fill into a bounded host
+        // buffer so the backend's v1->v2 migration still runs (and a later import can reuse it).
+        bool finalize_on_ready = false;
     };
 
     using EntryPtr = std::shared_ptr<Entry>;
     using Fetch = std::function<std::optional<CachedCheckpoint>(
         std::span<const TokenId> tokens, std::uint64_t loop_key,
-        std::optional<std::uint32_t> destination_slot)>;
+        std::optional<std::uint32_t> destination_slot, CheckpointFetchObserver* observer)>;
+
+    struct FetchProgress {
+        bool v1_fallback_started    = false;
+        std::uint64_t v1_fallback_bytes = 0;
+    };
 
     struct Stats {
         std::uint64_t started       = 0;
@@ -103,6 +141,7 @@ public:
         std::uint64_t consumed      = 0;
         std::uint64_t evicted       = 0;
         std::uint64_t callbacks     = 0;
+        std::uint64_t finalized     = 0;
     };
 
     CheckpointPrefetchCache(std::size_t capacity, Fetch fetch)
@@ -160,7 +199,7 @@ public:
         entry->key       = key;
         entry->state     = State::Pending;
         entries_.emplace(entry->key, entry);
-        jobs_.push_back(entry);
+        jobs_.push_back(Job{entry, false});
         ++stats_.started;
         wake_.notify_one();
         return entry;
@@ -170,6 +209,33 @@ public:
         if (!lease) { return State::Failed; }
         std::lock_guard lock(mutex_);
         return lease->state;
+    }
+
+    [[nodiscard]] FetchProgress progress_of(const EntryPtr& lease) const {
+        if (!lease) { return {}; }
+        return {lease->observer.v1_fallback_started.load(std::memory_order_acquire),
+                lease->observer.v1_fallback_bytes.load(std::memory_order_acquire)};
+    }
+
+    // The waiter gave up on this entry (short-prompt v1 fallback cost more than a cold prefill).
+    // Do not cancel the read: the backend has no cancellation primitive and another request may
+    // share it. Mark it for background finalisation instead. A Ready entry that still carries a
+    // streamed fill becomes Pending and gets a finalize-only worker job; otherwise the next
+    // worker result is finalized before it is published as Ready.
+    void request_background_fill(const EntryPtr& lease) {
+        if (!lease) { return; }
+        std::lock_guard lock(mutex_);
+        if (stopping_) { return; }
+        if (lease->state == State::Pending) {
+            lease->finalize_on_ready = true;
+            return;
+        }
+        if (lease->state == State::Ready && lease->result && lease->result->fill) {
+            lease->state              = State::Pending;
+            lease->finalize_on_ready = true;
+            jobs_.push_back(Job{lease, true});
+            wake_.notify_one();
+        }
     }
 
     // Takes a ready result. The first consumer that is the only lease left moves the payload out
@@ -208,7 +274,7 @@ public:
         {
             std::lock_guard lock(mutex_);
             stopping_ = true;
-            for (auto& job : jobs_) { job->state = State::Failed; }
+            for (auto& job : jobs_) { job.entry->state = State::Failed; }
             jobs_.clear();
             entries_.clear();
         }
@@ -226,20 +292,82 @@ public:
     }
 
 private:
+    struct Job {
+        EntryPtr entry;
+        bool finalize = false;
+    };
+
+    // Materialize a streamed checkpoint without the engine's destination extent. Only invoked for
+    // entries whose admission already gave up waiting (short v1 fallback); the host-copy bound is
+    // the same 64 MiB cap the backend uses for v1->v2 migration, so long-prefix fills stay
+    // streaming-only. A failure leaves the original fill in place for a normal import attempt.
+    void finalize_background(Entry& entry) {
+        if (!entry.result || !entry.result->fill) { return; }
+        const auto& result = *entry.result;
+        if (result.page_bytes == 0 || result.page_count == 0 ||
+            result.page_bytes > kMaxBackgroundCheckpointFillBytes ||
+            static_cast<std::size_t>(result.page_count) >
+                kMaxBackgroundCheckpointFillBytes / result.page_bytes) {
+            return;
+        }
+        const std::size_t bytes =
+            result.page_bytes * static_cast<std::size_t>(result.page_count);
+        try {
+            std::vector<std::byte> buffer(bytes);
+            std::string error;
+            if (!entry.result->fill(std::span<std::byte>(buffer.data(), buffer.size()), &error)) {
+                std::fprintf(stderr, "[prefetch] background fill failed: %s\n",
+                             error.empty() ? "unknown" : error.c_str());
+                std::fflush(stderr);
+                return;
+            }
+            entry.result->kv_bytes = std::move(buffer);
+            entry.result->fill = nullptr;
+            std::lock_guard lock(mutex_);
+            ++stats_.finalized;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[prefetch] background fill abandoned: %s\n", error.what());
+            std::fflush(stderr);
+        } catch (...) {
+            std::fprintf(stderr, "[prefetch] background fill abandoned: non-standard exception\n");
+            std::fflush(stderr);
+        }
+    }
+
     void worker_loop() {
         for (;;) {
-            EntryPtr entry;
+            Job job;
             {
                 std::unique_lock lock(mutex_);
                 wake_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
                 if (stopping_) { return; }
-                entry = std::move(jobs_.front());
+                job = std::move(jobs_.front());
                 jobs_.pop_front();
+            }
+            EntryPtr entry = std::move(job.entry);
+            if (job.finalize) {
+                finalize_background(*entry);
+                std::function<void()> notify;
+                {
+                    std::lock_guard lock(mutex_);
+                    if (stopping_) { return; }
+                    entry->state = entry->result ? State::Ready : State::Failed;
+                    entry->lru   = ++clock_;
+                    notify       = on_complete_;
+                    if (notify) { ++stats_.callbacks; }
+                }
+                if (notify) {
+                    try {
+                        notify();
+                    } catch (...) {
+                    }
+                }
+                continue;
             }
             std::optional<CachedCheckpoint> result;
             try {
                 result = fetch_(entry->key.tokens, entry->key.loop_key,
-                                entry->key.destination_slot);
+                                entry->key.destination_slot, &entry->observer);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[prefetch] checkpoint fetch failed: %s\n", error.what());
                 std::fflush(stderr);
@@ -247,20 +375,40 @@ private:
                 std::fprintf(stderr, "[prefetch] checkpoint fetch failed: non-standard exception\n");
                 std::fflush(stderr);
             }
+            bool finalize = false;
             std::function<void()> notify;
             {
                 std::lock_guard lock(mutex_);
                 if (stopping_) { return; }
-                entry->state = result ? State::Ready : State::Failed;
-                if (result) {
-                    entry->result = std::move(result);
-                    ++stats_.completed;
-                } else {
-                    ++stats_.failed;
+                if (result) { entry->result = std::move(result); }
+                finalize = entry->result && entry->finalize_on_ready;
+                if (!finalize) {
+                    entry->state = entry->result ? State::Ready : State::Failed;
+                    if (entry->result) {
+                        ++stats_.completed;
+                    } else {
+                        ++stats_.failed;
+                    }
+                    entry->lru = ++clock_;
+                    notify     = on_complete_;
+                    if (notify) { ++stats_.callbacks; }
                 }
-                entry->lru = ++clock_;
-                notify     = on_complete_;
-                if (notify) { ++stats_.callbacks; }
+            }
+            if (finalize) {
+                finalize_background(*entry);
+                {
+                    std::lock_guard lock(mutex_);
+                    if (stopping_) { return; }
+                    entry->state = entry->result ? State::Ready : State::Failed;
+                    if (entry->result) {
+                        ++stats_.completed;
+                    } else {
+                        ++stats_.failed;
+                    }
+                    entry->lru = ++clock_;
+                    notify     = on_complete_;
+                    if (notify) { ++stats_.callbacks; }
+                }
             }
             if (notify) {
                 try {
@@ -297,7 +445,7 @@ private:
     mutable std::mutex mutex_;
     std::mutex join_mutex_;
     std::condition_variable wake_;
-    std::deque<EntryPtr> jobs_;
+    std::deque<Job> jobs_;
     std::unordered_map<Key, EntryPtr, KeyHash> entries_;
     std::function<void()> on_complete_;
     std::vector<std::thread> workers_;

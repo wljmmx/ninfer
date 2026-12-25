@@ -2133,6 +2133,10 @@ struct PrefetchTestBackend final : ninfer::CheckpointCacheBackend {
     bool blocking = true;
     bool failed   = false;
     std::uint32_t frontier = 2;
+    bool v1_fallback = false;
+    std::uint64_t v1_fallback_bytes = 0;
+    bool with_fill = false;
+    std::atomic<int> fill_calls{0};
 
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
     fetch(std::span<const ninfer::TokenId> tokens, std::uint64_t loop_key) override {
@@ -2158,9 +2162,32 @@ struct PrefetchTestBackend final : ninfer::CheckpointCacheBackend {
         result.page_bytes = 4;
         result.page_count = 2;
         result.frontier   = frontier;
-        result.kv_bytes.assign(8, std::byte{7});
+        if (with_fill) {
+            result.fill = [this](std::span<std::byte> destination, std::string* error) {
+                if (destination.size() != 8) {
+                    if (error != nullptr) { *error = "fixture fill expects 8 bytes"; }
+                    return false;
+                }
+                for (auto& byte : destination) { byte = std::byte{0x5a}; }
+                fill_calls.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            };
+        } else {
+            result.kv_bytes.assign(8, std::byte{7});
+        }
         result.state_shards.emplace_back("state");
         return result;
+    }
+
+    [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
+    fetch(std::span<const ninfer::TokenId> tokens, std::uint64_t loop_key,
+          std::optional<std::uint32_t> destination_slot,
+          ninfer::CheckpointFetchObserver* observer) override {
+        if (observer != nullptr && v1_fallback) {
+            observer->v1_fallback_bytes.store(v1_fallback_bytes, std::memory_order_release);
+            observer->v1_fallback_started.store(true, std::memory_order_release);
+        }
+        return fetch(tokens, loop_key, destination_slot);
     }
 
     [[nodiscard]] bool wait_started(int count) {
@@ -2522,6 +2549,92 @@ void test_restored_prefix_survives_finish_publish_for_local_reuse() {
             "the next identical prompt fetched LMCache again instead of reusing the local prefix");
 }
 
+void test_v1_fallback_wait_policy_compares_to_cold_prefill() {
+    constexpr double kFallbackBytesPerSecond = 60.0 * 1024.0 * 1024.0;
+    require(!ninfer::runtime::v1_fallback_wait_worthwhile(
+                309, 299570184, 1200.0, kFallbackBytesPerSecond),
+            "a 309-token prompt waited for a 299 MB v1 fallback instead of cold prefilling");
+    require(!ninfer::runtime::v1_fallback_wait_worthwhile(
+                2048, 299570184, 1200.0, kFallbackBytesPerSecond),
+            "a 2k prompt waited for the old v1 whole-object fallback");
+    require(ninfer::runtime::v1_fallback_wait_worthwhile(
+                16384, 299570184, 1200.0, kFallbackBytesPerSecond),
+            "a long prompt skipped a useful v1 fallback");
+    require(ninfer::runtime::v1_fallback_wait_worthwhile(
+                309, 0, 1200.0, kFallbackBytesPerSecond),
+            "a missing fallback-byte estimate must fall back to waiting");
+    require(ninfer::runtime::v1_fallback_wait_worthwhile(
+                0, 299570184, 1200.0, kFallbackBytesPerSecond),
+            "a missing prompt-token estimate must fall back to waiting");
+}
+
+void test_abandoned_v1_fallback_finishes_in_background() {
+    using Cache = ninfer::runtime::ResourceManager<Model>;
+    auto backend = std::make_shared<PrefetchTestBackend>();
+    backend->blocking = true;
+    backend->v1_fallback = true;
+    backend->v1_fallback_bytes = 299570184;
+    backend->with_fill = true;
+    backend->frontier = 302;
+    Program program{.host_capacity = 64};
+    Cache cache(true,
+                {.prefill = {.token_ns_q32 = ninfer::runtime::kContextCostQ32One}},
+                backend, /*max_concurrency=*/2);
+    Key prompt(309);
+    for (std::size_t index = 0; index < prompt.size(); ++index) {
+        prompt[index] = static_cast<ninfer::TokenId>(index + 1);
+    }
+    Base base;
+    base.tokens = prompt;
+    require(cache.start_prefetch(61, base.prompt_tokens(), base.loop_key()),
+            "prefetch start was refused");
+    require(backend->wait_started(1), "the v1 fetch did not start");
+
+    bool pending = false;
+    (void)cache.candidates(program, base, UINT32_MAX, std::nullopt, 61, UINT64_MAX,
+                           std::nullopt, &pending);
+    require(pending, "the v1 fallback was not reported pending");
+    const auto wait = cache.prefetch_wait_info(61);
+    require(wait.pending && wait.v1_fallback_started, "the v1 fallback phase was not reported");
+    require(wait.v1_fallback_bytes == 299570184, "the v1 fallback byte estimate was lost");
+    require(!ninfer::runtime::v1_fallback_wait_worthwhile(
+                309, wait.v1_fallback_bytes, 1200.0, 60.0 * 1024.0 * 1024.0),
+            "the policy would have waited for the expensive short-prompt fallback");
+
+    // Admission gives up waiting but does not cancel the read: the claim is released and the
+    // backend's streamed fill runs in the prefetch worker so its v1->v2 migration still happens.
+    cache.abandon_prefetch(61);
+    require(cache.prefetch_claim_count() == 0, "abandoning the wait kept the request claim");
+    const auto fetches_before = backend->call_count();
+    backend->release();
+    for (int attempt = 0; attempt < 1000 && backend->fill_calls.load() == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    require(backend->fill_calls.load() == 1,
+            "the abandoned v1 fallback did not run its background fill (migration lost)");
+
+    // The finalized background entry remains usable: a later request consumes it without another
+    // LMCache fetch and without running fill a second time.
+    bool next_pending = true;
+    std::vector<Cache::SourceChoice> choices;
+    for (int attempt = 0; attempt < 1000 && next_pending; ++attempt) {
+        next_pending = false;
+        choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 62, UINT64_MAX,
+                                   std::nullopt, &next_pending);
+        if (next_pending) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+    }
+    require(!next_pending, "the background-finalized entry never became ready");
+    const auto restored = std::find_if(choices.begin(), choices.end(), [](const auto& choice) {
+        return choice.source.checkpoint.has_value();
+    });
+    require(restored != choices.end(), "the background-finalized restore was not consumed");
+    require(restored->source.reused_tokens == 302, "the background restore lost its coverage");
+    require(backend->fill_calls.load() == 1,
+            "the engine import re-ran the fill that background finalization already completed");
+    require(backend->call_count() == fetches_before,
+            "the abandoned entry started a second LMCache fetch");
+}
+
 } // namespace
 
 int main() {
@@ -2592,6 +2705,8 @@ int main() {
         test_async_prefetch_yields_to_usable_local_checkpoint();
         test_async_prefetch_yields_to_checkpoint_published_while_pending();
         test_restored_prefix_survives_finish_publish_for_local_reuse();
+        test_v1_fallback_wait_policy_compares_to_cold_prefill();
+        test_abandoned_v1_fallback_finishes_in_background();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

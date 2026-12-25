@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -227,6 +228,23 @@ struct CachedCheckpoint {
     std::vector<std::byte> sidecar;
 };
 
+// Geometry-only hint for the engine's prefetch deadline policy. No network I/O: a backend reports
+// what its primary (v2) and fallback (v1 whole-object) reads would cost so admission can decide
+// whether waiting for the fallback is worth it for a short prompt.
+struct CheckpointFetchCost {
+    std::uint64_t primary_bytes  = 0; // expected v2 primary payload (shards/whole)
+    std::uint64_t fallback_bytes = 0; // expected v1 whole-object payload
+    std::uint32_t prompt_tokens  = 0;
+};
+
+// Per-request observation shared between the prefetch worker and the admission waiter. The
+// backend sets v1_fallback_started immediately before it commits to the first v1 whole-object
+// read, i.e. after the v2 primary phase has missed.
+struct CheckpointFetchObserver {
+    std::atomic<bool> v1_fallback_started{false};
+    std::atomic<std::uint64_t> v1_fallback_bytes{0};
+};
+
 // A checkpoint cache the engine does not own. Deliberately narrow: a lookup either yields an
 // importable checkpoint or nothing, and a miss is not an error -- the request prefills as before.
 class CheckpointCacheBackend {
@@ -250,6 +268,25 @@ public:
           std::optional<std::uint32_t> destination_slot) {
         (void)destination_slot;
         return fetch(prompt_tokens, loop_key);
+    }
+
+    // Optional observer-bearing overload. Backends that stage a v1 fallback report it here so a
+    // waiting admission can stop waiting for a short prompt and cold-prefill while the prefetch
+    // worker keeps the read (and v1->v2 migration) alive.
+    [[nodiscard]] virtual std::optional<CachedCheckpoint>
+    fetch(std::span<const TokenId> prompt_tokens, std::uint64_t loop_key,
+          std::optional<std::uint32_t> destination_slot, CheckpointFetchObserver* observer) {
+        (void)observer;
+        return fetch(prompt_tokens, loop_key, destination_slot);
+    }
+
+    // Optional geometry-only cost hint; an empty/default hint means "no opinion". Must not block
+    // or perform network I/O.
+    [[nodiscard]] virtual CheckpointFetchCost
+    fetch_cost_hint(std::span<const TokenId> prompt_tokens, std::uint64_t loop_key) const {
+        (void)prompt_tokens;
+        (void)loop_key;
+        return {};
     }
 
     // Optional. Called when a checkpoint is worth keeping; the default keeps nothing, so a

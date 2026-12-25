@@ -8,6 +8,7 @@
 #include "core/lmcache_retry.h"
 #include "core/lmcache_lane_hint.h"
 #include "core/lmcache_publish_policy.h"
+#include "core/lmcache_fetch_cost.h"
 #include "core/lmcache_sidecar.h"
 #include "core/lmcache_state_v2.h"
 #include "models/common/text_arch/program/storage/checkpoint_stream_export.h"
@@ -44,6 +45,7 @@ using ninfer::core::lmcache::lmcache_fetch_retry_allowed;
 using ninfer::core::lmcache::lmcache_fetch_retry_delay_ms;
 using ninfer::core::lmcache::lmcache_prefetch_hit_covers;
 using ninfer::core::lmcache::lmcache_publishable_prefix;
+using ninfer::core::lmcache::lmcache_fetch_cost;
 using ninfer::core::lmcache::state_object_bytes;
 using ninfer::core::lmcache::state_shard_v2_salt;
 using ninfer::core::lmcache::state_v2_padded_sidecar_bytes;
@@ -377,6 +379,27 @@ int main() {
                    !lmcache_publishable_prefix(2534, 2503) &&
                    !lmcache_publishable_prefix(0, 2503),
                "only a byte record with a real suffix is publishable");
+    }
+
+    {
+        // Geometry-only fetch cost hint: v2 primary is one pass shard per expected pass; the v1
+        // fallback is the registered whole-state object. The default/no-v1 backend reports zero
+        // fallback and v1-primary reports the whole object as primary.
+        const auto v2 = lmcache_fetch_cost(64, 16, 256, 64, 16, 1, 309, true, true);
+        expect(v2.primary_bytes == kStateShardHeaderBytes + 64 + 16 + 64 &&
+                   v2.fallback_bytes == state_object_bytes(64, 16, 256) &&
+                   v2.prompt_tokens == 309,
+               "the v1 fallback and v2 primary byte costs are geometry-derived");
+        const auto two = lmcache_fetch_cost(64, 16, 256, 64, 16, 2, 309, true, true);
+        expect(two.primary_bytes == 2 * v2.primary_bytes,
+               "a looped request's primary cost scales with its passes");
+        const auto v1 = lmcache_fetch_cost(64, 16, 256, 0, 0, 1, 309, false, false);
+        expect(v1.primary_bytes == state_object_bytes(64, 16, 256) &&
+                   v1.fallback_bytes == 0,
+               "a v1-primary backend reports no v1 fallback cost");
+        const auto no_fallback = lmcache_fetch_cost(64, 16, 256, 64, 16, 1, 309, true, false);
+        expect(no_fallback.fallback_bytes == 0,
+               "a backend without a v1 bridge reports zero fallback bytes");
     }
 
     {

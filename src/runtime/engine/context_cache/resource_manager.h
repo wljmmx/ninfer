@@ -104,6 +104,12 @@ public:
         CheckpointPrefetchCache::EntryPtr lease;
     };
 
+    struct CheckpointPrefetchWait {
+        bool pending             = false;
+        bool v1_fallback_started = false;
+        std::uint64_t v1_fallback_bytes = 0;
+    };
+
     // The backend is optional and only consulted when the local pool yields no candidate; an
     // empty one keeps every existing path byte-identical.
     // How many publishes may be in flight, and how many bytes they may hold between them.
@@ -159,8 +165,9 @@ public:
                 prefetch_capacity(max_concurrency),
                 [cache = checkpoint_cache_](std::span<const TokenId> tokens,
                                             std::uint64_t loop_key,
-                                            std::optional<std::uint32_t> destination_slot) {
-                    return cache->fetch(tokens, loop_key, destination_slot);
+                                            std::optional<std::uint32_t> destination_slot,
+                                            CheckpointFetchObserver* observer) {
+                    return cache->fetch(tokens, loop_key, destination_slot, observer);
                 });
             std::fprintf(stderr,
                          "[prefetch] external checkpoint staging: depth=%zu (max_concurrency %u)\n",
@@ -366,6 +373,48 @@ public:
         if (checkpoint_prefetch_ == nullptr) { return 0; }
         std::lock_guard lock(prefetch_mutex_);
         return prefetch_claims_.size();
+    }
+
+    // Admission policy input: while this request's staged retrieve is still Pending, report
+    // whether the backend has left the cheap v2-primary phase and committed to the expensive v1
+    // whole-object fallback (plus the geometry-only bytes it announced). An entry that is already
+    // Ready/Failed reports pending=false; the normal ready/fallback path handles it.
+    [[nodiscard]] CheckpointPrefetchWait
+    prefetch_wait_info(std::uint64_t request_id) const {
+        CheckpointPrefetchWait out;
+        if (checkpoint_prefetch_ == nullptr || request_id == 0) { return out; }
+        std::lock_guard lock(prefetch_mutex_);
+        const auto claimed = prefetch_claims_.find(request_id);
+        if (claimed == prefetch_claims_.end()) { return out; }
+        if (checkpoint_prefetch_->state_of(claimed->second.lease) !=
+            CheckpointPrefetchCache::State::Pending) {
+            return out;
+        }
+        const auto progress = checkpoint_prefetch_->progress_of(claimed->second.lease);
+        out.pending             = true;
+        out.v1_fallback_started = progress.v1_fallback_started;
+        out.v1_fallback_bytes   = progress.v1_fallback_bytes;
+        return out;
+    }
+
+    // Stop waiting for this request's staged retrieve without cancelling the backend read: drop
+    // the claim and ask the bounded cache to materialise the streamed fill in the background when
+    // the worker finishes (so v1->v2 migration still runs and a later import can reuse the bytes).
+    // Other requests sharing the entry keep their own leases.
+    void abandon_prefetch(std::uint64_t request_id) noexcept {
+        if (checkpoint_prefetch_ == nullptr || request_id == 0) { return; }
+        CheckpointPrefetchCache::EntryPtr lease;
+        {
+            std::lock_guard lock(prefetch_mutex_);
+            const auto claimed = prefetch_claims_.find(request_id);
+            if (claimed == prefetch_claims_.end()) { return; }
+            lease = std::move(claimed->second.lease);
+            prefetch_claims_.erase(claimed);
+        }
+        try {
+            checkpoint_prefetch_->request_background_fill(lease);
+        } catch (...) {
+        }
     }
 
     void set_prefetch_ready_callback(std::function<void()> callback) {
