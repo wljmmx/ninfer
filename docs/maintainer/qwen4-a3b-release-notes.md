@@ -1,5 +1,31 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 update (task134): LOOP auto-load/runtime switch + console dashboard rework
+
+Source code HEAD: **`ce9230177`** (docs commit follows). This update is applied in place to
+final7; the release binaries and `console/console.html` were refreshed.
+
+- **LOOP no longer needs a startup env recipe.** The engine auto-discovers a looped adapter beside
+  the artifact (`looped/` or `../loop/<family-prefix>`; explicit `NINFER_LOOP_ADAPTER` still wins),
+  loads it with `bypass=true` (stock T=1) and defaults planned capacity to **T=2** (`PASSES=2`,
+  `MAX_PASSES=2`). The `NINFER_LOOP_EXPERIMENT` gate is removed. `/control/loop` switches
+  off/auto/t2 from the top bar after startup. T3 requires an explicit MAX_PASSES=3 and is not the
+  memory-safe default on 262k/C4 (x3 KV/state would push WDDM).
+- **DFlash2 × LOOP correctness.** T2 under DFlash2 now releases the T1 captured graph on bypass
+  change and routes decode to the ordinary loop-capable body (draft disabled) because verify lacks
+  per-pass bindings. Live tuned 262k/C4, no loop env: loaded=true/bypass=true/max2, capture +605.1
+  MiB, no WDDM enter/shrink, free ≈1.15 GiB; T1/off hash equal and T2 hash different (HTTP 200);
+  T2 ~30 tok/s vs T1 ~200 tok/s, and decode stays eager after switching off until restart. T1
+  baseline 24-id/PPL unchanged.
+- **Console UI:** LOOP select enabled from live state with no env text; decode/prefill cards show
+  compact numbers (full definitions on hover); model page has **one performance chart with separate
+  left decode (tok/s) and right prefill (tok/s) axes** (synthetic check 0–100 vs 0–2000 both lines
+  visible) and a shorter auxiliary chart. Global page now keeps only cluster/GPU/matrix/alerts/
+  LMCache/launch/DSV41; Recipe/Hot-set/WDDM, latest request, curves, cache, policy and logs live
+  on the 模型页. Tests and headless screenshots pass; full details:
+  `docs/task134-console-loop-and-dashboard.md`.
+- Final exe hashes/live PIDs are in `manifest.json` task134 block; build/tests rc0.
+
 ## 2026-12-25 — final7 in-place update (task132/133): controller-owned dynamic memory + generic graph capability defaults
 
 Runtime/source HEAD: **`a8624ce79`** (docs commit follows). Final7 updated in place; exes rebuilt
