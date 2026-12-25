@@ -2343,6 +2343,44 @@ public:
         return verdict;
     }
 
+    // task-39 manual-target state image seam: resize the opt-in slot-major state image tail through
+    // the same idle contract (no request live, device synchronized, graphs released/recaptured).
+    [[nodiscard]] bool resize_state_image_slots_checked(std::uint32_t target_base_slots) {
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock_for(std::chrono::milliseconds(80))) {
+            throw std::logic_error("state image slot resize requires an idle engine");
+        }
+        IdleVerdict verdict;
+        {
+            std::unique_lock queue(queue_mutex_);
+            verdict = idle_state_held();
+            if (!verdict.idle) {
+                log_resize_verdict("state image slots", "refused", verdict.why);
+                throw std::logic_error("state image slot resize requires an idle engine");
+            }
+            device_.synchronize();
+            verdict = idle_state_held();
+            if (!verdict.idle) {
+                log_resize_verdict("state image slots", "refused",
+                                   "lost its idle window to a submission: " + verdict.why);
+                throw std::logic_error("state image slot resize lost its idle window");
+            }
+            if (!instance_.program) {
+                throw std::logic_error("state image slot resize requires a program");
+            }
+            log_resize_verdict("state image slots", "accepted", verdict.why);
+            if (!instance_.program->release_decode_graphs_for_memory()) {
+                throw std::runtime_error(
+                    "decode graph release failed; refusing state image slot resize");
+            }
+            models::text_arch::execution::discard_layer_graph_captures();
+            const bool resized = instance_.program->resize_state_image_slots(target_base_slots);
+            if (resized) { (void)instance_.program->recapture_decode_graphs_for_memory(); }
+            return resized;
+        }
+    }
+
     // task-18: runtime QSA host-tier resize through the same idle contract as the expert pool.
     // Releasing the whole-step graphs is not optional: they baked window_device_base(),
     // device_slot_table() and the device state's slots()/n_slots, all of which move when the

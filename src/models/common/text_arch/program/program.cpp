@@ -640,6 +640,11 @@ QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
     return out;
 }
 
+bool Program::resize_state_image_slots(std::uint32_t target_base_slots) {
+    if (!impl_) { return false; }
+    return impl_->resize_state_image_slots(target_base_slots);
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {
     return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));

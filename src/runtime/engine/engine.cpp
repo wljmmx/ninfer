@@ -852,6 +852,24 @@ std::uint32_t Engine::resize_kv_pages(std::uint32_t target_pages) {    if (impl_
         impl_->core);
 }
 
+bool Engine::resize_state_image_slots(std::uint32_t target_base_slots) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> bool {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (std::is_same_v<CoreState,
+                                               std::unique_ptr<Impl::GenerationCore>>) {
+                return core->resize_state_image_slots_checked(target_base_slots);
+            } else {
+                throw std::logic_error(
+                    "state image slot resize is only available on the generation core");
+            }
+        },
+        impl_->core);
+}
+
 Engine::QsaStreamResizeState Engine::qsa_stream_capacity() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(

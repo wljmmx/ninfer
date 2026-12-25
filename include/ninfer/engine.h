@@ -192,6 +192,10 @@ public:
     // Returns the capacity in pages (64 tokens each) actually in effect.
     std::uint32_t resize_kv_pages(std::uint32_t target_pages);
 
+    // task-39 manual-target state image slot resize: only the opt-in slot-major path is elastic;
+    // requires an idle engine and returns true when the requested base slot count is in effect.
+    [[nodiscard]] bool resize_state_image_slots(std::uint32_t target_base_slots);
+
     // task-18: runtime QSA streamed host-tier capacity. The pinned window can now be rebuilt
     // (background blocks flushed to the pageable backing authority, retained slots copied into
     // the new pinned allocation) and the device slot pool reallocated, both at the SAME idle

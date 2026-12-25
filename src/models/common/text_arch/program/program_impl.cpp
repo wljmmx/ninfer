@@ -1589,4 +1589,65 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
     return std::nullopt;
 }
 
+bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
+    if (!state_slot_major_preview || !state_images || !state_store) {
+        throw std::logic_error("state image slot resize requires the opt-in slot-major path");
+    }
+    const auto& layout = state_slot_major_preview->layout();
+    const std::uint32_t passes = layout.loop_passes == 0 ? 1U : layout.loop_passes;
+    if (target_base_slots == 0 || target_base_slots > layout.max_base_slots ||
+        target_base_slots > state_store->max_device_capacity()) {
+        throw std::out_of_range("state image target base slots are out of range");
+    }
+    const std::uint32_t current_total = static_cast<std::uint32_t>(state_images->slot_count());
+    if (current_total % passes != 0) {
+        throw std::logic_error("state image active slots are not divisible by loop passes");
+    }
+    const std::uint32_t current_base = current_total / passes;
+    const std::uint32_t target_total = target_base_slots * passes;
+    if (target_total == current_total) { return true; }
+    if (target_total > current_total) {
+        const std::size_t want =
+            static_cast<std::size_t>(target_total - current_total) * layout.slot_bytes;
+        const std::size_t mapped = state_slot_major_preview->grow_to(target_total);
+        if (mapped != want) {
+            throw std::runtime_error("state image VMM grow did not map the requested tail");
+        }
+        state_images->set_active_slots(target_total);
+        for (std::uint32_t slot = current_total; slot < target_total; ++slot) {
+            state_images->zero_slot(static_cast<std::int32_t>(slot), nullptr);
+        }
+        if (!state_store->grow_device_slots(target_base_slots)) {
+            throw std::runtime_error("state image store could not grow its free slot budget");
+        }
+        cudaDeviceSynchronize();
+        std::fprintf(stderr,
+                     "[state-slot-major] manual grow base=%u->%u active=%u->%u mapped=%.1f MiB\n",
+                     current_base, target_base_slots, current_total, target_total,
+                     static_cast<double>(mapped) / (1024.0 * 1024.0));
+        std::fflush(stderr);
+        return true;
+    }
+    if (!state_store->can_shrink_device_slots(target_base_slots)) {
+        throw std::logic_error("state image store tail slots are not all free/pin-free");
+    }
+    if (!state_store->shrink_device_slots(target_base_slots)) {
+        throw std::runtime_error("state image store shrink failed unexpectedly");
+    }
+    state_images->set_active_slots(target_total);
+    const std::size_t released = state_slot_major_preview->shrink_to(target_total);
+    const std::size_t want =
+        static_cast<std::size_t>(current_total - target_total) * layout.slot_bytes;
+    if (released != want) {
+        throw std::runtime_error("state image VMM shrink did not release the requested tail");
+    }
+    cudaDeviceSynchronize();
+    std::fprintf(stderr,
+                 "[state-slot-major] manual shrink base=%u->%u active=%u->%u released=%.1f MiB\n",
+                 current_base, target_base_slots, current_total, target_total,
+                 static_cast<double>(released) / (1024.0 * 1024.0));
+    std::fflush(stderr);
+    return true;
+}
+
 } // namespace ninfer::models::text_arch::detail
