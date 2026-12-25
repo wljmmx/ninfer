@@ -38,6 +38,10 @@ ninfer_add_test(ninfer_shape_class_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../te
 ninfer_add_test(ninfer_controller_recipe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_controller_recipe.cpp")
 
+# task-30: graph/pool/doorbell capabilities default on; env vars are opt-out experiments only.
+ninfer_add_test(ninfer_layer_capture_defaults_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_layer_capture_defaults.cpp")
+
 # task-20: q4native split path's SlowPoolDial hook (tick, 32-layer window, host-alias evidence)
 # and the task-19 signal entry. Host-only: no device, model or worker needed.
 ninfer_add_test(ninfer_controller_split_pool_test

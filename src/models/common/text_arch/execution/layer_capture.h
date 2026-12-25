@@ -3,6 +3,17 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+
+// Engine/controller-owned graph capabilities are the default for every model that supports the
+// backend. Environment variables that used to opt in are now only explicit experiment opt-outs:
+// exactly "0" turns one off; absence (or any other value) reads as enabled. Callers still decide
+// capability from the backend, graph availability and batch/shape; this helper is not an
+// architecture or backend gate by itself.
+inline bool graph_feature_enabled(const char* name) noexcept {
+    const char* const value = std::getenv(name);
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
 
 namespace ninfer::models::text_arch::execution {
 
@@ -23,10 +34,11 @@ inline std::atomic<bool>& layer_stack_capturable_flag() noexcept {
 inline void set_layer_stack_capturable(bool on) noexcept { layer_stack_capturable_flag().store(on); }
 inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_flag().load(); }
 
-// task131: opt-in merged MTP Round graph (NINFER_MTP_GRAPH_ROUND=1). Off by default: the
-// VerifyAccept capture + eager Draft split stays the default. With the switch on, graphs.cpp
-// captures SpeculativePhase::Round (verify + accept + alignment/AR draft) and decode.cpp launches
-// it once, so the mid-round device synchronize and the second eager body disappear.
+// task131/task30: merged MTP Round graph (verify + accept + alignment/AR draft) is the default
+// capability for every MTP backend. NINFER_MTP_GRAPH_ROUND=0 is only the explicit experiment
+// fallback to the VerifyAccept capture + eager Draft split. graphs.cpp captures
+// SpeculativePhase::Round and decode.cpp launches it once, so the mid-round device synchronize
+// and the second eager body disappear.
 //
 // The captured Draft body must not contain a host synchronize or a host allocation. The
 // experimental MTP own-QSA tail snapshot (a D2H copy followed by cudaStreamSynchronize) and the
@@ -35,8 +47,7 @@ inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_fl
 // capture AND the split launch, never to a mismatched pair.
 inline bool mtp_round_graph_enabled() noexcept {
     static const bool enabled = [] {
-        const char* const value = std::getenv("NINFER_MTP_GRAPH_ROUND");
-        if (value == nullptr || value[0] == '\0' || value[0] == '0') { return false; }
+        if (!graph_feature_enabled("NINFER_MTP_GRAPH_ROUND")) { return false; }
         // The MTP own-QSA switch is numeric; its tail snapshot is the host synchronize Round skips.
         const char* const qsa = std::getenv("NINFER_MTP_QSA");
         const char* blocked = (qsa != nullptr && qsa[0] != '\0' && qsa[0] != '0')
@@ -155,17 +166,16 @@ struct SpecVerifyGraphScope {
 };
 
 // The device-only verify placement needs the whole service set: the captured doorbell handshake
-// (NINFER_CPU_DOORBELL + NINFER_CPU_DOORBELL_GRAPH) and the three pool kernels (admit/seat/upload).
-// NINFER_SPEC_GRAPH is the master opt-in. A run that asks for speculative graphs without this
-// service stays on the pre-P2 eager path (nothing is captured).
+// (CPU doorbell + captured doorbell) and the three pool kernels (admit/seat/upload). All are
+// engine defaults now for every speculative backend; explicit "0" on any of the six is an
+// experiment opt-out that keeps the eager path (nothing is captured).
 inline bool spec_verify_device_env_ready() noexcept {
     static const bool ready = [] {
         const char* const names[] = {"NINFER_SPEC_GRAPH", "NINFER_CPU_DOORBELL",
                                      "NINFER_CPU_DOORBELL_GRAPH", "NINFER_POOL_ADMIT",
                                      "NINFER_POOL_SEAT", "NINFER_POOL_UPLOAD"};
         for (const char* name : names) {
-            const char* value = std::getenv(name);
-            if (value == nullptr || value[0] == '\0' || value[0] == '0') { return false; }
+            if (!graph_feature_enabled(name)) { return false; }
         }
         return true;
     }();

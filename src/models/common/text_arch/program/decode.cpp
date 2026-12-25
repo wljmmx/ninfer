@@ -489,10 +489,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // Captured-doorbell mode: the graph body itself serves route misses through the mapped
         // doorbell (see split_moe_ffn), so the whole-token replay machinery of O1 is not used.
         const bool graph_doorbell_on = [] {
-            const char* const a = std::getenv("NINFER_CPU_DOORBELL");
-            const char* const b = std::getenv("NINFER_CPU_DOORBELL_GRAPH");
-            return a != nullptr && a[0] != '\0' && a[0] != '0' && b != nullptr && b[0] != '\0' &&
-                   b[0] != '0';
+            return graph_feature_enabled("NINFER_CPU_DOORBELL") &&
+                   graph_feature_enabled("NINFER_CPU_DOORBELL_GRAPH");
         }();
         // The exact frontier for this step. A captured graph replays under the profile's whole
         // frontier range (envelope below), but a dirty replay is an ordinary eager round and must
@@ -1197,7 +1195,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         latch_check("after sync");
         // Graph-native pool admission prototype validation: after a graph step, replay the host
         // admission rule over the shadow set from the device state + the ids the kernel saved.
-        if (executable != nullptr && std::getenv("NINFER_POOL_ADMIT") != nullptr) {
+        if (executable != nullptr && std::getenv("NINFER_POOL_ADMIT_CHECK") != nullptr) {
             execution::graph_pool_admit_check(device.stream);
         }
         if (executable != nullptr && std::getenv("NINFER_POOL_MASK_READBACK") != nullptr) {
@@ -1679,8 +1677,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // drift was an upload source race - HostExpertResidency::arena_image handed upload_one
             // a raw arena slot pointer while fill_parallel's middle phase could overwrite the slot.
             // upload_one now takes a validated snapshot under both tier locks. The captured MTP
-            // round remains an explicit research path (NINFER_SPEC_GRAPH + doorbell/pool service);
-            // the default is eager.
+            // task-30: the merged Round graph and its placement service are engine defaults for
+            // every MTP backend; NINFER_MTP_GRAPH_ROUND=0 is only the split-path opt-out.
             if (speculative_round_graphs.covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
@@ -1689,10 +1687,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 if (!mtp_graph_warned) {
                     mtp_graph_warned = true;
                     std::fprintf(stderr,
-                                 "[spec-graph] MTP verify+accept graph is EXPERIMENTAL: C1/seq2 and "
-                                 "C2/C4 graph rounds are validated with the arena snapshot source; "
-                                 "keep it opt-in (NINFER_SPEC_GRAPH + doorbell/pool service). Do not "
-                                 "use as a fallback.\n");
+                                 "[spec-graph] MTP merged Round graph enabled by default "
+                                 "(NINFER_MTP_GRAPH_ROUND=0 opts back to VerifyAccept + eager Draft)\n");
                     std::fflush(stderr);
                 }
                 envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
@@ -1927,8 +1923,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                              mtp_host_ingress->mtp_kv_table_rows[0]);
                 std::fflush(stderr);
             }
-            // task131: NINFER_MTP_GRAPH_ROUND=1 (default off) restores the merged Round capture:
-            // verify + accept + alignment/AR draft in one graph. The captured body reads no host
+            // task131/task30: the merged Round capture is the default: verify + accept +
+            // alignment/AR draft in one graph. The captured body reads no host
             // state back between accept and draft (the draft consumes device tensors only), so the
             // mid-round synchronize and the second eager Draft body are not taken on this path.
             // The switch is refused for MTP QSA / draft-probe combinations, with the same answer in

@@ -852,10 +852,9 @@ void ProgramImpl::prepare_graphs() {
                                      batch, planned.min, planned.max);
                         std::fflush(stderr);
                     }
-                    // task131: NINFER_MTP_GRAPH_ROUND=1 captures the merged Round body (verify +
-                    // accept + alignment/AR draft) so decode.cpp launches it once and drops the
-                    // mid-round synchronize. Off (default, and also when the switch was refused for
-                    // MTP QSA / probe combinations) keeps the VerifyAccept split.
+                    // task131/task30: captures the merged Round body (verify + accept + alignment/
+                    // AR draft) by default; NINFER_MTP_GRAPH_ROUND=0 (or a safety refusal for MTP
+                    // QSA/probe combinations) keeps the VerifyAccept split.
                     capture(execution::mtp_round_graph_enabled()
                                 ? SpeculativePhase::Round
                                 : SpeculativePhase::VerifyAccept,

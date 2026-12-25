@@ -1984,11 +1984,10 @@ public:
                                 static_cast<int>(entry->runs[r].capacity),
                                 static_cast<int>(entry->max_ids), stream);
         }
-        if (seat_this_layer && std::getenv("NINFER_POOL_SEAT") != nullptr &&
+        if (seat_this_layer && graph_feature_enabled("NINFER_POOL_SEAT") &&
             entry->seat_valid) {
             static const bool node_fuse = [] {
-                const char* value = std::getenv("NINFER_POOL_NODE_FUSE");
-                return value != nullptr && value[0] != '\0' && value[0] != '0';
+                return graph_feature_enabled("NINFER_POOL_NODE_FUSE");
             }();
             // Slot/free-list half: turn the new wanted set into pool slots, then regenerate the
             // run's offsets/mask tables on the device (same expansion kernel publish_split_run
@@ -2012,7 +2011,7 @@ public:
                 expert_stream.expand_split_from_device_batch(placements, stream);
             }
             if (seat_this_layer && seat_upload_active_ &&
-                std::getenv("NINFER_POOL_UPLOAD") != nullptr) {
+                graph_feature_enabled("NINFER_POOL_UPLOAD")) {
                 const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
                 if (layer_slot < kAdmitLayerSlots) {
                     auto* const mirrors = static_cast<std::uint32_t*>(seat_mirror_.dev);
@@ -2039,8 +2038,7 @@ public:
                     // layer_done word, so the first wait is the only one that can spin.
                     // Fused: one wait on the gate run; off: the original three.
                     static const bool wait_fuse = [] {
-                        const char* value = std::getenv("NINFER_POOL_NODE_FUSE");
-                        return value != nullptr && value[0] != '\0' && value[0] != '0';
+                        return graph_feature_enabled("NINFER_POOL_NODE_FUSE");
                     }();
                     for (int r = 0; r < (wait_fuse ? 1 : 3); ++r) {
                         auto* const m =
@@ -2141,7 +2139,7 @@ public:
                 }
                 shadow.set[r] = std::move(sim_set);
                 shadow.chosen[r] = std::move(sim_chosen);
-                if (entry->seat_valid && std::getenv("NINFER_POOL_SEAT") != nullptr) {
+                if (entry->seat_valid && graph_feature_enabled("NINFER_POOL_SEAT")) {
                     std::vector<std::int32_t> host_slots(count, -1);
                     std::vector<std::uint32_t> host_placement(count, 0);
                     std::vector<std::uint32_t> host_free(entry->runs[r].free_capacity, 0);
@@ -2585,8 +2583,7 @@ private:
             std::fflush(stderr);
         }
         service_ = std::thread([this] { service_loop(); });
-        const char* const graph_value = std::getenv("NINFER_CPU_DOORBELL_GRAPH");
-        graph_enabled_ = graph_value != nullptr && *graph_value != '\0' && graph_value[0] != '0';
+        graph_enabled_ = graph_feature_enabled("NINFER_CPU_DOORBELL_GRAPH");
         if (graph_enabled_) {
             graph_ring_ = alloc_mapped(
                 64 + ops::kMoeDoorbellGraphRingEntries * 4U * sizeof(std::uint32_t), "graph ring");
@@ -2598,9 +2595,7 @@ private:
                 std::fflush(stderr);
             }
         }
-        const char* const upload_env = std::getenv("NINFER_POOL_UPLOAD");
-        seat_upload_active_ = graph_enabled_ && upload_env != nullptr && upload_env[0] != '\0' &&
-                              upload_env[0] != '0';
+        seat_upload_active_ = graph_enabled_ && graph_feature_enabled("NINFER_POOL_UPLOAD");
         if (seat_upload_active_) {
             seat_mirror_ = alloc_mapped(kSeatMirrorWords * kSeatMirrorCount * sizeof(std::uint32_t),
                                         "seat mirrors");
@@ -3331,16 +3326,14 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // stays the baseline's. In the single-shot form the read-back has already run by the time the
     // doorbell starts; the service thread still takes the CPU half off the layer thread.
     static const bool cpu_doorbell_on = [] {
-        const char* const value = std::getenv("NINFER_CPU_DOORBELL");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
+        return graph_feature_enabled("NINFER_CPU_DOORBELL");
     }();
     // NINFER_CPU_DOORBELL_GRAPH: the captured split body uses the capture-safe doorbell handshake
     // (signal + mapped work ring + mapped-flag wait kernel) so misses go to the CPU service thread
     // inside the graph instead of triggering a whole-token replay.
     static const bool graph_doorbell_on = [] {
         if (!cpu_doorbell_on) { return false; }
-        const char* const value = std::getenv("NINFER_CPU_DOORBELL_GRAPH");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
+        return graph_feature_enabled("NINFER_CPU_DOORBELL_GRAPH");
     }();
     const bool host_leg_graph_on = [] {
         const char* value = std::getenv("NINFER_HOST_LEG_GRAPH");
@@ -3546,7 +3539,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Up),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Down)};
-                if (std::getenv("NINFER_POOL_SEAT") != nullptr ||
+                if (graph_feature_enabled("NINFER_POOL_SEAT") ||
                     std::getenv("NINFER_POOL_SEAT_ALLGPU") != nullptr) {
                     // The captured CPU-service mask cannot see the device seat state (job.mask is
                     // the capture-time addressable vector). With the device seat kernel every
@@ -3555,7 +3548,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     // second time (double count) or let them go missing. Leave the CPU half empty.
                     std::fill(addressable.begin(), addressable.end(), 1);
                 }
-                if (std::getenv("NINFER_POOL_ADMIT") != nullptr) {
+                if (graph_feature_enabled("NINFER_POOL_ADMIT")) {
                     CpuDoorbellRuntime::instance().admit_launch(
                         banks[0], *moe.stream,
                         static_cast<const std::int32_t*>(routes.ids.data), top_k * columns, stream);
@@ -4138,7 +4131,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          "(gate/up/down form)");
             }
             ffn_t_ensure = std::chrono::steady_clock::now();
-            if (graph_doorbell_on && columns == 1 && std::getenv("NINFER_POOL_ADMIT") != nullptr) {
+            if (graph_doorbell_on && columns == 1 &&
+                graph_feature_enabled("NINFER_POOL_ADMIT")) {
                 // Eager ensure_split() has just rebuilt the host admission set: seed the device
                 // admission state from it (also the only seed after prefill/rearm eager steps).
                 if (std::getenv("NINFER_SPEC_TRACE") != nullptr && ::mtp_draft_block()) {
@@ -5864,7 +5858,7 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
 void discard_layer_graph_captures() noexcept { LayerGraphs::instance().discard_all(); }
 
 void graph_pool_admit_check(cudaStream_t stream) {
-    if (std::getenv("NINFER_POOL_ADMIT") == nullptr ||
+    if (!graph_feature_enabled("NINFER_POOL_ADMIT") ||
         std::getenv("NINFER_POOL_ADMIT_CHECK") == nullptr) {
         return;
     }

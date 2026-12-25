@@ -5107,12 +5107,10 @@ void apply_family_decode_defaults(EngineOptions& options,
 }
 
 ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& device) {
-    // task-57 P2: speculative CUDA graph capture is opt-in while it is validated.
-    // NINFER_SPEC_GRAPH=1 keeps the user's graph intent alive for an MTP/DFlash2 run; without it
-    // the blanket eager gate below stays (the pre-P2 behaviour). It is only honoured with the full
-    // device-only verify placement service: CPU doorbell graph + pool admit/seat/upload. Asking for
-    // speculative graphs without that service keeps the eager path instead of capturing a body
-    // whose ensure() would synchronise inside the capture.
+    // task-57 P2/task-30: the device-only verify placement service (CPU doorbell graph + pool
+    // admit/seat/upload) and speculative graph capture are the engine default for every supported
+    // backend, not an env opt-in. `spec_verify_device_env_ready` only answers whether an explicit
+    // "0" experiment opt-out removed one of those services; absence does not disable the capture.
     const auto speculative_graph_enabled = [] {
         return ::spec_verify_device_env_ready();
     };
@@ -5130,9 +5128,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // plans the pool already skips the graph; a fully resident plan (q4native) would still capture
     // and fail at the first draft step (cudaErrorStreamCaptureUnsupported). Disable it here, before
     // any plan is built, so the planner never promises a graph the draft path cannot run in.
-    // NINFER_SPEC_GRAPH=1 opts the speculative families back in (the blanket eager gate below is
-    // the a52153946 workaround). The capture paths are made capture-safe by their own changes;
-    // this only keeps the user's graph intent alive through planning.
+    // The a52153946 eager gate remains only for an explicit service opt-out; with the default
+    // capabilities enabled the capture paths are made capture-safe by their own changes and the
+    // caller's graph intent stays alive through planning.
     if (options.speculative.backend != SpeculativeBackend::None && options.use_cuda_graph &&
         !speculative_graph_enabled()) {
         std::fprintf(stderr,
