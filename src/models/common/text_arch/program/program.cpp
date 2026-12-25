@@ -287,13 +287,14 @@ bool Program::has_ple_history() const {
 std::optional<CheckpointHandle> Program::import_checkpoint_current_layout(
     const CheckpointExport& kv, const std::vector<std::string>& state_shards,
     std::shared_ptr<const detail::PreparedCaptureBacking> identity, const PrefixShortlistKey* key,
-    std::string* error, bool pin_pages, const CheckpointStateExport* sidecar) {
+    std::string* error, bool pin_pages, const CheckpointStateExport* sidecar,
+    runtime::CheckpointRole role) {
     // One type now, so it passes straight through. This used to rebuild a detail::CheckpointExport
     // field by field because the two were separate types -- and that hand-written list is exactly
     // what dropped `fill`: a streamed record arrived at the importer with its payload source empty,
     // so the engine rejected a record the cache had already downloaded.
     return impl_->import_checkpoint_current_layout(kv, state_shards, std::move(identity), key,
-                                                   error, pin_pages, sidecar);
+                                                   error, pin_pages, sidecar, role);
 }
 
 bool Program::has_checkpoint_sidecars() const {

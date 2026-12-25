@@ -393,24 +393,11 @@ public:
                                "inference request expired before submission");
         }
 
-        // Start the external retrieve here, on the submitting thread, before the request becomes
-        // visible to the engine worker. This is the whole point of the async path: the worker's
-        // admission scan only ever polls the staged entry and must not pay the LMCache round trip.
-        // The key is the exact token sequence + loop identity the plan will use, so submission and
-        // admission agree without building the RequestBasePlan off the worker.
-        std::vector<TokenId> prefetch_tokens;
-        std::uint64_t prefetch_loop_key = 0;
-        if (resources_.checkpoint_prefetch_available() && options.execution.allow_prefix_reuse &&
-            instance_.program != nullptr) {
-            const auto& prepared =
-                models::text_arch::PreparedPromptAccess::view(prompt);
-            if (prepared.identity.reusable && !prepared.token_ids.empty()) {
-                prefetch_loop_key = request_loop_key(options.execution);
-                if (resources_.prefetch_eligible(*instance_.program, prefetch_loop_key)) {
-                    prefetch_tokens.assign(prepared.token_ids.begin(), prepared.token_ids.end());
-                }
-            }
-        }
+        // External checkpoint prefetch is started lazily by the first admission scan (candidates())
+        // after the local candidate set is known to be empty. Starting it here unconditionally made
+        // every local-hit repeat pay a background LMCache header fetch that it never consumed (and
+        // buried the local-hit log line under a 299 MB v1 fallback). The fetch still runs on the
+        // prefetch worker and admission still only polls it, so the worker never blocks on it.
 
         std::uint64_t request_id        = 0;
         std::uint64_t publication_order = 0;
@@ -481,14 +468,10 @@ public:
             throw;
         }
 
-        if (!prefetch_tokens.empty()) {
-            (void)resources_.start_prefetch(request_id, prefetch_tokens, prefetch_loop_key);
-        }
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_ || failed_) {
                 --outstanding_;
-                resources_.drop_prefetch(request_id);
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
@@ -497,19 +480,6 @@ public:
         request_admission_check();
         queue_cv_.notify_one();
         return Submission(*this, std::move(request));
-    }
-
-    // The Loop identity RequestBasePlan::plan_request will derive for this execution. Kept in one
-    // place next to submit so a submission-time prefetch key cannot disagree with base.loop_key().
-    [[nodiscard]] static std::uint64_t
-    request_loop_key(const ResolvedExecutionOptions& execution) {
-        if (execution.loop_key) { return *execution.loop_key; }
-        const auto& adapter = ninfer::loop::loop_adapter();
-        const int active_passes =
-            adapter.loaded() && !ninfer::loop::loop_adapter_bypass() ? adapter.active_passes : 1;
-        return ninfer::loop::loop_cache_key_for(
-            adapter.loaded(), active_passes, adapter.cd_omega, adapter.cd_thinking,
-            adapter.think_start_id, adapter.think_end_id);
     }
 
     // The gauges a monitor reads, from the copy the worker published with the stats.

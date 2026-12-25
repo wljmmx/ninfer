@@ -275,13 +275,14 @@ struct Program {
         const CheckpointExport& kv, const std::vector<std::string>& state_shards,
         std::shared_ptr<const CaptureBacking> /*identity*/, const Key* key = nullptr,
         std::string* error = nullptr, bool /*pin_pages*/ = false,
-        const CheckpointStateExport* /*sidecar*/ = nullptr) {
+        const CheckpointStateExport* /*sidecar*/ = nullptr,
+        Role role = Role::Continuation) {
         if (key == nullptr || state_shards.empty() || kv.page_count == 0) {
             if (error) { *error = "fixture import needs a keyed, whole-prefix payload"; }
             return std::nullopt;
         }
         Content content{*key};
-        content.role       = Role::Continuation;
+        content.role       = role;
         content.main_pages = kv.page_count;
         const Handle handle{static_cast<std::uint32_t>(contents.size())};
         contents.push_back(std::move(content));
@@ -2131,6 +2132,7 @@ struct PrefetchTestBackend final : ninfer::CheckpointCacheBackend {
     int started  = 0;
     bool blocking = true;
     bool failed   = false;
+    std::uint32_t frontier = 2;
 
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
     fetch(std::span<const ninfer::TokenId> tokens, std::uint64_t loop_key) override {
@@ -2155,7 +2157,7 @@ struct PrefetchTestBackend final : ninfer::CheckpointCacheBackend {
         ninfer::CachedCheckpoint result;
         result.page_bytes = 4;
         result.page_count = 2;
-        result.frontier   = 2;
+        result.frontier   = frontier;
         result.kv_bytes.assign(8, std::byte{7});
         result.state_shards.emplace_back("state");
         return result;
@@ -2451,6 +2453,75 @@ void test_async_prefetch_yields_to_checkpoint_published_while_pending() {
             "the local hit did not drop its external prefetch claim");
 }
 
+void test_restored_prefix_survives_finish_publish_for_local_reuse() {
+    using Cache = ninfer::runtime::ResourceManager<Model>;
+    auto backend = std::make_shared<PrefetchTestBackend>();
+    backend->blocking = false;
+    backend->frontier = 302;
+    Program program{.host_capacity = 64};
+    Cache cache(true,
+                {.prefill = {.token_ns_q32 = ninfer::runtime::kContextCostQ32One}},
+                backend, /*max_concurrency=*/2);
+    Key prompt(309);
+    for (std::size_t index = 0; index < prompt.size(); ++index) {
+        prompt[index] = static_cast<ninfer::TokenId>(index + 1);
+    }
+    Base base;
+    base.tokens = prompt;
+
+    bool pending = true;
+    std::vector<Cache::SourceChoice> choices;
+    for (int attempt = 0; attempt < 1000 && pending; ++attempt) {
+        pending = false;
+        choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 51, UINT64_MAX,
+                                   std::nullopt, &pending);
+        if (pending) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+    }
+    require(!pending, "the external restore never became ready");
+    const auto restored = std::find_if(choices.begin(), choices.end(), [](const auto& choice) {
+        return choice.source.checkpoint.has_value();
+    });
+    require(restored != choices.end(), "the restored prefix was not offered");
+    require(restored->source.reused_tokens == 302, "the restored prefix lost its frontier");
+    const auto imported = *restored->source.checkpoint;
+    require(program.checkpoint_metadata(imported).role == Role::LongAnchor,
+            "the restored prefix was not imported as a reusable local anchor");
+    require(std::find(restored->source.private_points.begin(),
+                      restored->source.private_points.end(),
+                      imported) != restored->source.private_points.end(),
+            "the restored prefix's private point was dropped before adoption");
+
+    // Bind/adopt it like the engine does (the engine passes progress.private_points, which is the
+    // carried-point set just inspected), then let the request finish and publish a LONGER
+    // continuation checkpoint. The finish point is 310 tokens and must not erase the usable
+    // 302-token prefix that is already owned locally.
+    const auto calls_before = backend->call_count();
+    const auto owner = cache.adopt(program, *restored, base, /*publication_order=*/1, kTestNowMs,
+                                   restored->source.private_points);
+    require(owner != 0, "the restored prefix could not be adopted");
+    Key finished_tokens = prompt;
+    finished_tokens.push_back(410);
+    const auto finished = program.add(finished_tokens, {}, Role::Continuation);
+    cache.publish(program, owner, finished, kTestNowMs);
+    cache.finish(program, owner, base, /*publication_order=*/1);
+
+    bool next_pending = false;
+    const auto next_choices = cache.candidates(program, base, UINT32_MAX, std::nullopt, 52,
+                                               /*publication_order=*/2, std::nullopt,
+                                               &next_pending);
+    require(!next_pending, "a local reuse waited for an external prefetch");
+    const auto local = std::find_if(next_choices.begin(), next_choices.end(), [](const auto& c) {
+        return c.source.checkpoint.has_value();
+    });
+    require(local != next_choices.end(),
+            "the restored 302-token prefix was not retained as a local candidate");
+    require(*local->source.checkpoint == imported,
+            "the finish checkpoint replaced the shorter usable local prefix");
+    require(local->source.reused_tokens == 302, "the retained local prefix lost its coverage");
+    require(backend->call_count() == calls_before,
+            "the next identical prompt fetched LMCache again instead of reusing the local prefix");
+}
+
 } // namespace
 
 int main() {
@@ -2520,6 +2591,7 @@ int main() {
         test_async_checkpoint_prefetch_failure_falls_back_to_cold();
         test_async_prefetch_yields_to_usable_local_checkpoint();
         test_async_prefetch_yields_to_checkpoint_published_while_pending();
+        test_restored_prefix_survives_finish_publish_for_local_reuse();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

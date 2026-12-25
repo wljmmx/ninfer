@@ -329,26 +329,6 @@ public:
         return tier_ple != nullptr && *tier_ple != '\0' && std::strcmp(tier_ple, "0") != 0;
     }
 
-    [[nodiscard]] static bool external_sidecars_enabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("NINFER_TIER_PLE");
-            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-        }();
-        return enabled;
-    }
-
-    [[nodiscard]] bool checkpoint_prefetch_available() const noexcept {
-        return checkpoint_prefetch_ != nullptr;
-    }
-
-    [[nodiscard]] bool prefetch_eligible(const Program& program,
-                                         std::uint64_t loop_key) const {
-        if (checkpoint_prefetch_ == nullptr || !loop_restore_enabled(loop_key)) { return false; }
-        if (!program.accepts_byte_records()) { return false; }
-        if (program.has_ple_history() && !external_sidecars_enabled()) { return false; }
-        return true;
-    }
-
     // Called on the submitting thread (outside the engine worker) for request_id. If another
     // request already asked for the same key + destination slot this joins its entry instead of
     // starting a second retrieve; the returned shared_ptr is an independent lease. Capacity is
@@ -726,9 +706,17 @@ public:
         // full. The record does not need that pin here: the import runs on this thread and
         // `choice.source.private_points` registers the owner immediately below, which is what keeps
         // prune() from reclaiming it. The authoritative bytes are on the cache server anyway.
+        //
+        // Role: this is a reusable prefix record, not the single-use continuation that
+        // detach_checkpoint() publishes for a finished lane. A Continuation point is not carried by
+        // inspect_source() across adoption, so after the request that restored it finished the
+        // shorter prefix would disappear and the next identical prompt would go back to LMCache.
+        // LongAnchor is the local role that survives adoption in the owner's carried points.
+        // prepare_source() now also keeps the explicit private_points supplied here.
         const auto handle = program.import_checkpoint_current_layout(
             kv, cached->state_shards, base.capture_backing(),
-            shortlist ? &*shortlist : nullptr, &error, /*pin_pages=*/false, &state_side);
+            shortlist ? &*shortlist : nullptr, &error, /*pin_pages=*/false, &state_side,
+            CheckpointRole::LongAnchor);
         if (!handle) {
             std::fprintf(stderr, "[lmcache] restore failed: %s\n", error.c_str());
             return std::nullopt;
@@ -775,6 +763,16 @@ public:
             }
         }
         auto carried = points(choice.resume_owner.value_or(choice.owner));
+        // An external restore has no owner yet; its reusable point travels in
+        // source.private_points. The old code consulted only the owner's points, so the restored
+        // record was never carried through inspect_source()/adopt() and vanished from the local
+        // index as soon as the request finished. Preserve the explicit points for that owner-less
+        // case (local owner/shared candidates already carry their points above).
+        if (choice.owner == 0) {
+            for (const auto point : choice.source.private_points) {
+                if (!contains(carried, point)) { carried.push_back(point); }
+            }
+        }
         if (const auto* waiting = find_waiting(request);
             waiting && waiting->choice.source.checkpoint == selected) {
             carried = waiting->choice.source.private_points;

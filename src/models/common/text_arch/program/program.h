@@ -628,7 +628,8 @@ public:
         const CheckpointExport& kv, const std::vector<std::string>& state_shards,
         std::shared_ptr<const detail::PreparedCaptureBacking> identity = nullptr,
         const PrefixShortlistKey* key = nullptr, std::string* error = nullptr,
-        bool pin_pages = true, const CheckpointStateExport* sidecar = nullptr);
+        bool pin_pages = true, const CheckpointStateExport* sidecar = nullptr,
+        runtime::CheckpointRole role = runtime::CheckpointRole::Continuation);
     // True when a checkpoint of this model has state outside the StateImage/KV page payload: the
     // PLE n-gram history or the QSA per-slot tail / index. An external cache record for such a
     // model must carry a sidecar; one without it is a miss, never a half-restored prefix.

@@ -67,6 +67,7 @@ std::vector<std::byte> concat(const std::vector<std::byte>& a, const std::vector
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int failures = 0;
     const auto expect = [&](bool condition, const char* what) {
         std::printf("%s %s\n", condition ? "ok  " : "FAIL", what);
@@ -252,6 +253,42 @@ int main() {
                    "all-zero sidecar padding is treated as no sidecar");
         } else {
             expect(false, "empty sidecar should fit a non-zero shard capacity");
+        }
+    }
+
+    {
+        // v1 -> v2 migration schema: a usable old whole-state object (valid 302 of a 309-token
+        // prompt) decodes through the v1 reader and re-encodes as the v2 pass shard with the same
+        // image/tail/sidecar and valid_tokens. The publish policy accepts only the suffix record.
+        constexpr std::size_t kV1SidecarCap = 512; // source sidecar includes loop state, v2 strips it
+        const auto v1_object = encode_state_object(image0, 302, tail, kTail, blob, kV1SidecarCap);
+        const auto v1_view   = decode_state_object(v1_object, kImage, kTail, kV1SidecarCap);
+        expect(v1_view.has_value(), "the old v1 object used for migration decodes");
+        if (v1_view) {
+            std::vector<std::byte> tail_region(kTail, std::byte{0});
+            std::copy(v1_view->tail.begin(), v1_view->tail.end(), tail_region.begin());
+            std::string error;
+            const auto migrated = encode_state_v2_shards(v1_view->image, v1_view->sidecar,
+                                                         tail_region, 302, kImage, kSidecarCap,
+                                                         &error);
+            expect(migrated.has_value() && migrated->size() == 3,
+                   "a v1 record re-encodes as one v2 shard per pass");
+            if (migrated) {
+                const auto restored = decode_state_v2_shards(*migrated, kImage, kTail, &error);
+                expect(restored && restored->image == image0 && restored->valid_tokens == 302 &&
+                           restored->tail == tail_region,
+                       "the migrated v2 shard keeps the valid suffix and state image");
+                if (restored) {
+                    const auto out_sidecar = decode_sidecar(restored->sidecar);
+                    expect(out_sidecar.has_value() &&
+                               out_sidecar->ple_history == source.ple_history &&
+                               out_sidecar->qsa_tail == source.qsa_tail &&
+                               out_sidecar->qsa_stream_kv == source.qsa_stream_kv,
+                           "the migrated v2 shard keeps the v1 sidecar fields");
+                }
+            }
+            expect(lmcache_publishable_prefix(302, 309) && !lmcache_publishable_prefix(302, 302),
+                   "migration publishes only a v1 record with a suffix");
         }
     }
 

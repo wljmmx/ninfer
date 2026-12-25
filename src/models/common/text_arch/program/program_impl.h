@@ -381,7 +381,8 @@ public:
     // the slot pool can fail here, and it fails after both halves exist, so the unwind is one call.
     [[nodiscard]] std::optional<CheckpointHandle> adopt_checkpoint_source(
         TierSource&& source, std::shared_ptr<const PreparedCaptureBacking> identity,
-        const PrefixShortlistKey* key, std::string& error);
+        const PrefixShortlistKey* key, std::string& error,
+        runtime::CheckpointRole role = runtime::CheckpointRole::Continuation);
     // Gives an import back: the same release an aborted binding does, for the caller that never got
     // as far as a transaction. Safe to call twice and safe on a source that was already handed on --
     // each field is cleared as it is released.
@@ -400,7 +401,8 @@ public:
         const CheckpointExport& kv, const std::vector<std::string>& state_shards,
         std::shared_ptr<const PreparedCaptureBacking> identity = nullptr,
         const PrefixShortlistKey* key = nullptr, std::string* error = nullptr,
-        bool pin_pages = true, const CheckpointStateExport* sidecar = nullptr);
+        bool pin_pages = true, const CheckpointStateExport* sidecar = nullptr,
+        runtime::CheckpointRole role = runtime::CheckpointRole::Continuation);
     // The same fingerprinting and shard-splitting, stopping at the source. The third tier has bytes
     // and no identity, which is exactly the case this stops for.
     [[nodiscard]] std::optional<TierSource> import_checkpoint_source_current_layout(

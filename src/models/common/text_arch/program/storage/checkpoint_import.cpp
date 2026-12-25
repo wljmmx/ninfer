@@ -69,7 +69,8 @@ std::optional<TierSource> ProgramImpl::import_checkpoint_source_current_layout(
 std::optional<CheckpointHandle> ProgramImpl::import_checkpoint_current_layout(
     const CheckpointExport& kv, const std::vector<std::string>& state_shards,
     std::shared_ptr<const PreparedCaptureBacking> identity, const PrefixShortlistKey* key,
-    std::string* error, bool pin_pages, const CheckpointStateExport* sidecar) {
+    std::string* error, bool pin_pages, const CheckpointStateExport* sidecar,
+    runtime::CheckpointRole role) {
     // Same rule the disk tier states for itself in `tier_open`: a record that arrived as bytes
     // carries the main KV run and the state image, never the draft/backend KV. Restoring it under a
     // speculative backend is allowed by default because that backend only proposes -- the target
@@ -246,7 +247,8 @@ std::optional<CheckpointHandle> ProgramImpl::import_checkpoint_current_layout(
         source->qsa_stream_rows = kv.qsa_stream_rows;
         source->loop_state      = kv.loop_state;
     }
-    auto adopted = adopt_checkpoint_source(std::move(*source), std::move(identity), key, why);
+    auto adopted =
+        adopt_checkpoint_source(std::move(*source), std::move(identity), key, why, role);
     if (!adopted && error != nullptr) { *error = std::move(why); }
     return adopted;
 }
@@ -712,7 +714,7 @@ std::optional<TierSource> ProgramImpl::import_checkpoint_source(
 
 std::optional<CheckpointHandle> ProgramImpl::adopt_checkpoint_source(
     TierSource&& source, std::shared_ptr<const PreparedCaptureBacking> identity,
-    const PrefixShortlistKey* key, std::string& error) {
+    const PrefixShortlistKey* key, std::string& error, runtime::CheckpointRole role) {
     // 5. The record. Everything below has both halves in hand, so the only failure left is a full
     //    slot pool -- and one call gives them back rather than each branch repeating the unwind.
     const auto handle = reserve_checkpoint();
@@ -737,6 +739,7 @@ std::optional<CheckpointHandle> ProgramImpl::adopt_checkpoint_source(
     // content, not on bytes, so nothing about the payload can substitute for them.
     checkpoints[handle->index].value =
         CheckpointState{.kv       = std::move(history),
+                        .role     = role,
                         .state    = *source.state,
                         .identity = std::move(identity),
                         .key      = key != nullptr ? *key : PrefixShortlistKey{},

@@ -454,7 +454,7 @@ public:
                              prompt_tokens.size());
                 std::fflush(stderr);
             }
-            if (auto restored = restore_prefix(attempt, loop_key, lane_hint)) {
+            if (auto restored = restore_prefix(attempt, loop_key, lane_hint, prompt_tokens)) {
                 // The run that came from the cache is not captured: record its coverage so the next
                 // request in this process can find it without another round trip.
                 const std::vector<std::int64_t> prefix(attempt.begin(), attempt.end());
@@ -472,7 +472,8 @@ public:
     // candidate lengths; everything below is the single-prompt behaviour that was measured.
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
     restore_prefix(std::span<const TokenId> prompt_tokens, uint64_t loop_key,
-                   std::uint32_t destination_slot = 0) {
+                   std::uint32_t destination_slot = 0,
+                   std::span<const TokenId> full_prompt_tokens = {}) {
         (void)destination_slot;
         ninfer::core::lmcache::BridgeKey key;
         key.tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
@@ -698,14 +699,80 @@ public:
         }
         if (plan.chunks == 0) { return std::nullopt; }
         out.frontier = static_cast<std::uint32_t>(plan.frontier);
+        // v1 fallback migration: after a usable old whole-state record has been restored, publish
+        // the same restored checkpoint under the v2 per-pass shard shape/alias so the next equal
+        // prompt takes the 142 MB v2 primary instead of the 299 MB v1 fallback. Only a record with
+        // a suffix is eligible (the publish policy rejects full-prompt records); the seed owns
+        // copies because fill runs after restore_prefix returns. Best-effort only.
+        const auto migrate_prompt =
+            full_prompt_tokens.empty() ? prompt_tokens : full_prompt_tokens;
+        struct MigrationSeed {
+            std::vector<TokenId> prompt_tokens;
+            std::vector<std::byte> image;
+            std::vector<std::byte> sidecar;
+            std::uint32_t valid_tokens = 0;
+            std::uint32_t frontier     = 0;
+            std::uint64_t loop_key     = 0;
+            std::size_t page_bytes     = 0;
+        };
+        std::shared_ptr<MigrationSeed> migration_seed;
+        if (v1_fallback && valid_tokens != 0 && valid_tokens < migrate_prompt.size()) {
+            try {
+                auto seed = std::make_shared<MigrationSeed>();
+                seed->prompt_tokens.assign(migrate_prompt.begin(), migrate_prompt.end());
+                seed->image.assign(state_image.begin(), state_image.end());
+                seed->sidecar.assign(state_sidecar.begin(), state_sidecar.end());
+                seed->valid_tokens = valid_tokens;
+                seed->frontier     = out.frontier;
+                seed->loop_key     = loop_key;
+                seed->page_bytes   = page_bytes_;
+                migration_seed     = std::move(seed);
+            } catch (...) {
+                migration_seed.reset();
+            }
+        }
+        const auto schedule_migration = [this, migration_seed](std::vector<std::byte> kv_bytes,
+                                                              std::uint32_t page_count) {
+            if (!migration_seed || kv_bytes.empty()) { return; }
+            constexpr std::size_t kMaxMigrationKvBytes = 64ULL * 1024 * 1024;
+            if (kv_bytes.size() > kMaxMigrationKvBytes) { return; }
+            // The write goes through the existing async writer queue. With explicit
+            // NINFER_LMCACHE_ASYNC_WRITE=0 there is no writer thread, so keep migration off rather
+            // than block the fill/import path with a second publish.
+            if (const char* flag = std::getenv("NINFER_LMCACHE_ASYNC_WRITE");
+                flag != nullptr && std::atoi(flag) == 0) {
+                return;
+            }
+            try {
+                ninfer::CachedCheckpoint migrated;
+                migrated.frontier     = migration_seed->frontier;
+                migrated.valid_tokens = migration_seed->valid_tokens;
+                migrated.page_bytes   = migration_seed->page_bytes;
+                migrated.page_count   = page_count;
+                migrated.kv_bytes     = std::move(kv_bytes);
+                migrated.state_shards.emplace_back(
+                    reinterpret_cast<const char*>(migration_seed->image.data()),
+                    migration_seed->image.size());
+                migrated.sidecar = migration_seed->sidecar;
+                std::fprintf(stderr,
+                             "[lmcache] migrate v1->v2: %zu prompt token(s), valid %u -> async "
+                             "publish\n",
+                             migration_seed->prompt_tokens.size(), migration_seed->valid_tokens);
+                std::fflush(stderr);
+                store(migration_seed->prompt_tokens, migrated, migration_seed->loop_key);
+            } catch (...) {
+            }
+        };
         if (streamed) {
             const std::size_t tail_bytes = plan.tail_pages * page_bytes_;
             std::vector<std::byte> tail(state_tail.begin(),
                                         state_tail.begin() +
                                             static_cast<std::ptrdiff_t>(tail_bytes));
             out.page_count = static_cast<std::uint32_t>((kv_total + tail.size()) / page_bytes_);
-            out.fill       = [this, key, kv_total, tail, v1_fallback](std::span<std::byte> dest,
-                                                   std::string* error) {
+            const std::uint32_t migration_page_count = out.page_count;
+            out.fill       = [this, key, kv_total, tail, v1_fallback, schedule_migration,
+                              migration_seed, migration_page_count](std::span<std::byte> dest,
+                                                                    std::string* error) {
                 if (std::getenv("NINFER_LMCACHE_PROBE") != nullptr) {
                     std::fprintf(stderr, "[lmcache] fill enter: dest %zu B, kv %zu B, tail %zu B\n",
                                  dest.size(), kv_total, tail.size());
@@ -729,6 +796,12 @@ public:
                     }
                 }
                 if (!tail.empty()) { std::memcpy(dest.data() + kv_total, tail.data(), tail.size()); }
+                if (migration_seed) {
+                    const std::size_t copied = kv_total + tail.size();
+                    std::vector<std::byte> migrated(
+                        dest.begin(), dest.begin() + static_cast<std::ptrdiff_t>(copied));
+                    schedule_migration(std::move(migrated), migration_page_count);
+                }
                 log_process_memory("fill-done");
                 return true;
             };
@@ -743,6 +816,9 @@ public:
                 out.kv_bytes.insert(out.kv_bytes.end(), tail.begin(), tail.end());
             }
             out.page_count = static_cast<std::uint32_t>(out.kv_bytes.size() / page_bytes_);
+            if (migration_seed) {
+                schedule_migration(out.kv_bytes, out.page_count);
+            }
         }
         out.valid_tokens = valid_tokens;
         // One element: the image travels whole (v6 1n). The sharded layout exists for transport
