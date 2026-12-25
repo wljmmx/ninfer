@@ -27,6 +27,89 @@
 
 namespace ninfer::core::lmcache {
 
+// LMCache state v2: one addressable shard per base state slot (and loop-pass slot). New entries use
+// a new salt/version; v1 l7b1/q54s whole objects remain readable through decode_state_object.
+inline constexpr std::uint32_t kStateShardMagic   = 0x3253464Eu; // "NFS2"
+inline constexpr std::uint32_t kStateShardVersion = 2U;
+inline constexpr std::size_t kStateShardHeaderBytes = 48;
+
+struct StateShardV2View {
+    std::uint32_t slot_index       = 0;
+    std::uint32_t slot_bytes       = 0;
+    std::uint32_t format_version   = 0;
+    std::uint32_t valid_tokens     = 0;
+    std::uint32_t qsa_tail_offset  = 0;
+    std::uint32_t qsa_tail_bytes   = 0;
+    std::span<const std::byte> image;
+    std::span<const std::byte> tail;
+    std::span<const std::byte> sidecar;
+};
+
+inline std::vector<std::byte> encode_state_shard_v2(
+    std::uint32_t slot_index, std::uint32_t slot_bytes, std::span<const std::byte> image,
+    std::span<const std::byte> tail, std::span<const std::byte> sidecar,
+    std::uint32_t qsa_tail_offset, std::uint32_t qsa_tail_bytes, std::uint32_t valid_tokens) {
+    if (image.size() != slot_bytes || qsa_tail_bytes > sidecar.size() ||
+        static_cast<std::size_t>(qsa_tail_offset) + qsa_tail_bytes > sidecar.size()) {
+        throw std::invalid_argument("state shard v2 geometry is invalid");
+    }
+    std::vector<std::byte> out(kStateShardHeaderBytes + image.size() + tail.size() + sidecar.size(),
+                               std::byte{0});
+    auto put = [&](std::size_t offset, std::uint32_t value) {
+        for (int i = 0; i < 4; ++i)
+            out[offset + i] = static_cast<std::byte>((value >> (8 * i)) & 0xFFu);
+    };
+    put(0, kStateShardMagic); put(4, kStateShardVersion); put(8, slot_index);
+    put(12, slot_bytes); put(16, static_cast<std::uint32_t>(image.size()));
+    put(20, static_cast<std::uint32_t>(tail.size()));
+    put(24, static_cast<std::uint32_t>(sidecar.size()));
+    put(28, qsa_tail_offset); put(32, qsa_tail_bytes); put(36, valid_tokens);
+    std::copy(image.begin(), image.end(), out.begin() + kStateShardHeaderBytes);
+    std::copy(tail.begin(), tail.end(), out.begin() + kStateShardHeaderBytes + image.size());
+    std::copy(sidecar.begin(), sidecar.end(),
+              out.begin() + kStateShardHeaderBytes + image.size() + tail.size());
+    return out;
+}
+
+inline std::optional<StateShardV2View> decode_state_shard_v2(std::span<const std::byte> object) {
+    if (object.size() < kStateShardHeaderBytes) { return std::nullopt; }
+    auto get = [&](std::size_t offset) {
+        std::uint32_t value = 0;
+        for (int i = 0; i < 4; ++i)
+            value |= static_cast<std::uint32_t>(std::to_integer<unsigned>(object[offset + i])) << (8 * i);
+        return value;
+    };
+    if (get(0) != kStateShardMagic || get(4) != kStateShardVersion) { return std::nullopt; }
+    StateShardV2View view;
+    view.slot_index = get(8); view.slot_bytes = get(12);
+    const auto image_bytes = get(16); const auto tail_bytes = get(20);
+    const auto sidecar_bytes = get(24); view.qsa_tail_offset = get(28);
+    view.qsa_tail_bytes = get(32); view.valid_tokens = get(36);
+    const auto total = static_cast<std::uint64_t>(kStateShardHeaderBytes) + image_bytes +
+                       tail_bytes + sidecar_bytes;
+    if (image_bytes != view.slot_bytes || total != object.size() ||
+        static_cast<std::uint64_t>(view.qsa_tail_offset) + view.qsa_tail_bytes > sidecar_bytes) {
+        return std::nullopt;
+    }
+    std::size_t at = kStateShardHeaderBytes;
+    view.image = object.subspan(at, image_bytes); at += image_bytes;
+    view.tail = object.subspan(at, tail_bytes); at += tail_bytes;
+    view.sidecar = object.subspan(at, sidecar_bytes);
+    view.format_version = kStateShardVersion;
+    return view;
+}
+
+// Select only the shard requested by the destination base/loop slot; -1 means no v2 shard (the
+// caller falls back to the legacy whole object path).
+inline std::int32_t select_state_shard_v2(std::span<const std::vector<std::byte>> shards,
+                                          std::uint32_t slot_index) {
+    for (std::size_t i = 0; i < shards.size(); ++i) {
+        const auto view = decode_state_shard_v2(shards[i]);
+        if (view && view->slot_index == slot_index) { return static_cast<std::int32_t>(i); }
+    }
+    return -1;
+}
+
 // The prefix every state object starts with.
 inline constexpr std::size_t kStateLengthBytes = 4;
 // Q54: when a sidecar capacity is registered the state object carries its length right after

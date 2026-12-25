@@ -289,6 +289,35 @@ int main() {
         expect(!decode_sidecar(longer).has_value(), "a sidecar with trailing bytes is refused");
     }
 
+    {
+        // task-39: v2 per-slot shards select only the requested base slot; v1 decode remains.
+        constexpr std::size_t kSlotBytes = 64, kSidecarBytes = 32, kTailBytes = 8;
+        std::vector<std::byte> image(4 * kSlotBytes), sidecar(4 * kSidecarBytes),
+            tail(kTailBytes, std::byte{9});
+        for (std::size_t i = 0; i < image.size(); ++i) image[i] = std::byte(i & 0xff);
+        for (std::size_t i = 0; i < sidecar.size(); ++i) sidecar[i] = std::byte(0x80 + (i & 0x3f));
+        std::vector<std::vector<std::byte>> shards;
+        for (std::uint32_t slot = 0; slot < 4; ++slot) {
+            shards.push_back(ninfer::core::lmcache::encode_state_shard_v2(
+                slot, kSlotBytes,
+                std::span<const std::byte>(image).subspan(slot * kSlotBytes, kSlotBytes),
+                tail,
+                std::span<const std::byte>(sidecar).subspan(slot * kSidecarBytes, kSidecarBytes),
+                slot * 8, 8, 2503));
+        }
+        const auto idx = ninfer::core::lmcache::select_state_shard_v2(shards, 2);
+        const auto view = ninfer::core::lmcache::decode_state_shard_v2(shards[idx]);
+        expect(idx == 2 && view.has_value() && view->slot_index == 2 &&
+                   view->slot_bytes == kSlotBytes && view->valid_tokens == 2503 &&
+                   view->image[0] == image[128] && view->sidecar[0] == sidecar[64] &&
+                   view->sidecar[view->qsa_tail_offset] == sidecar[64 + 16],
+               "v2 state shard selection fetches only target slot image+sidecar+QSA slice");
+        auto bad = shards[0];
+        bad[4] = std::byte{3};
+        expect(!ninfer::core::lmcache::decode_state_shard_v2(bad).has_value(),
+               "wrong state shard version is refused");
+    }
+
     std::printf("%s\n", failures == 0 ? "ALL OK" : "FAILURES");
     return failures == 0 ? 0 : 1;
 }
