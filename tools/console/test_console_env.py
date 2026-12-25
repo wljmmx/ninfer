@@ -184,7 +184,8 @@ if optin_profile.is_file():
         live = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True, extra_args=heavy)
         assert live["NINFER_EXPERT_CACHE_MB"] == "14900"
         assert live["NINFER_QSA_STREAM_SLOTS"] == "49152"
-        assert live["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "1"
+        assert live["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "2"
+        assert live.get("NINFER_LMCACHE_RESTORE") == "0"
         assert live["NINFER_KV_AUTO_LANE_TOKENS"] == "262144"
         assert live["NINFER_CONSOLE_AUTO_SAFE"] == "1"
         mod.gpu_free_mib = lambda: 23000.0

@@ -5493,8 +5493,16 @@ private:
                     // passes; holding only when it is free let a head slip in between two binds, and
                     // then no two lanes ever had a chunk at the same time.
                     std::lock_guard lock(queue_mutex_);
-                    hold_prefill = (!pending_.empty() || materializing_.has_value()) &&
-                                   !admission_deferred_;
+                    const bool pending_prefill =
+                        (!pending_.empty() || materializing_.has_value()) && !admission_deferred_;
+                    // The hold is a finite merge window, not an open-ended lock. While a context
+                    // transaction (or a full state-slot set) keeps the next lane from binding, a
+                    // pending request must not block the one already-bound prefill lane: that
+                    // turned a concurrent burst into a solver spin (observed as a 50 s "boundary"
+                    // wait with rem7 unchanged and every admission call tx-busy). After the window
+                    // the single-lane prefill turn is allowed again; a later pass can still merge.
+                    hold_prefill = pending_prefill &&
+                                   (scheduling_pass_ - prefill_admission_pass_ < kMergeWindowPasses);
                 }
                 // 13.5: a batching window after the most recent admission. A merged pass can only
                 // form if the lanes start their chunk together, and in the serve path each request is
