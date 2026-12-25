@@ -1009,7 +1009,10 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
     # Qwen4-35B geometry/recipe and must get the same opt-in 262k/C4 tuned preset.
     if not Path(model).name.lower().endswith("_q4native.ninfer"):
         return {}
-    if max_context < 131072 or max_concurrency != 4:
+    # The tuned memory geometry is per-scene safe, not tied to one concurrency number.
+    # C=2 uses the same conservative EC/QSA/state tiers as C=4 (it has fewer lanes and
+    # therefore more headroom); C>4 is not a measured scene and is left to the controller.
+    if max_context < 131072 or max_concurrency < 2 or max_concurrency > 4:
         return {}
     here = Path(__file__).resolve()
     # Source checkout: <repo>/.temp/qsa_stream/q4_expert_profile.bin.
@@ -1023,7 +1026,7 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
         return {}
     env = {"NINFER_EXPERT_PROFILE": str(profile)}
     env.update(dict(_Q4NATIVE_C4_TUNED_ENV))
-    env["NINFER_TUNED_CONSOLE_PRESET"] = "q4native-262k-c4"
+    env["NINFER_TUNED_CONSOLE_PRESET"] = f"q4native-262k-c{max_concurrency}"
     # Auto-safe memory tiers measured on this scene (task51, guard6000, request-level):
     #  * full EC16000/slots49152/state4 + vision+DFlash2 at free≈22.2-22.8 GiB left
     #    free_after≈110-182 MiB -> WDDM governor entered stable/throttled; not safe;
