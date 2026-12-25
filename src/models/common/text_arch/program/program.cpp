@@ -661,6 +661,10 @@ std::uint64_t Program::state_image_bytes_per_base_slot() const noexcept {
     return impl_ ? impl_->state_image_bytes_per_base_slot() : 0U;
 }
 
+std::uint64_t Program::state_image_shard_staging_bytes() const noexcept {
+    return impl_ ? impl_->state_image_shard_staging_bytes() : 0U;
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {
     return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));

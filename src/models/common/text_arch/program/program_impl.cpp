@@ -1671,4 +1671,10 @@ std::uint64_t ProgramImpl::state_image_bytes_per_base_slot() const noexcept {
     return static_cast<std::uint64_t>(layout.slot_bytes) * passes;
 }
 
+std::uint64_t ProgramImpl::state_image_shard_staging_bytes() const noexcept {
+    return state_slot_major_preview ? static_cast<std::uint64_t>(
+                                          state_slot_major_preview->layout().slot_bytes)
+                                    : 0U;
+}
+
 } // namespace ninfer::models::text_arch::detail

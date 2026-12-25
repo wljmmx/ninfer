@@ -320,6 +320,7 @@ public:
     [[nodiscard]] std::uint32_t state_image_active_base_slots() const noexcept;
     [[nodiscard]] std::uint32_t state_image_max_base_slots() const noexcept;
     [[nodiscard]] std::uint64_t state_image_bytes_per_base_slot() const noexcept;
+    [[nodiscard]] std::uint64_t state_image_shard_staging_bytes() const noexcept;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPromptData&&,
                                                const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] std::vector<float> causal_score(PreparedPromptData&&, std::uint32_t first_target);
