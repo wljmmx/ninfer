@@ -2822,6 +2822,27 @@ ModelInstance::~ModelInstance() {
 std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
                                                 bool allow_graph_release) {
     if (!expert_cache) { return 0; }
+    // A static host-seat plan is sized from the pool geometry: any resize in either direction
+    // changes resident_capacity and needs the seat list replanned (this is the geometry the old
+    // adaptive_pool_floor_mib refusal protected). The WDDM/vision path (allow_graph_release) and
+    // an unpinned dial step use the shared reclaim/repivot helper; a pinned pool still gets the
+    // strict refusal below when the caller did not allow releasing the decode graphs.
+    static const bool dynamic_static_replan = [] {
+        const char* value = std::getenv("NINFER_WDDM_STATIC_REPLAN");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (dynamic_static_replan && expert_host_residency && expert_host_residency->static_seats() &&
+        (allow_graph_release || !expert_pool_pinned)) {
+        const auto resized = resize_expert_pool_with_static_replan(target_bytes);
+        if (resized == 0) {
+            // The helper uses 0 ("no resize happened") for the vision caller. The pool resize
+            // contract, and the WDDM apply path that notes the returned MiB back into the bus,
+            // need a refusal instead: after_mb == 0 would poison expert_pool_mb.
+            throw std::runtime_error(
+                "expert pool static-seat replan refused (seat rows or graph release unavailable)");
+        }
+        return resized;
+    }
     if (expert_pool_pinned) {
         // A captured graph froze the window offsets; unmapping a window it reads would be a
         // use-after-free. The WDDM governor may release the captured whole-step graphs first (the
@@ -2869,18 +2890,20 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     return after;
 }
 
-std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target_bytes) {
+std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t target_bytes) {
     if (!expert_cache) { return 0; }
     const auto before = expert_cache->capacity_bytes();
-    if (target_bytes >= before) { return before; }
     auto* host = expert_host_residency.get();
     if (host == nullptr || !host->static_seats()) {
+        if (target_bytes >= before) { return before; }
         return resize_expert_pool(target_bytes, /*allow_graph_release=*/true);
     }
-    // q4native/Qwen4Exp have a static host complement sized from the startup pool seats. A plain
-    // pool shrink invalidates that seat plan (adaptive_pool_floor_mib deliberately refused it).
-    // For the one-time vision upload we first free the captured graphs, resize the device pool,
-    // then rebuild the static seat lists from the same profile rows and let the engine repivot.
+    if (target_bytes == before) { return before; }
+    // q4native/Qwen4Exp can own a static host complement sized from the startup pool seats. Any
+    // pool resize changes resident_capacity and invalidates that seat plan (the geometry the old
+    // adaptive_pool_floor_mib refusal protected). Free the captured graphs, resize the device
+    // pool, rebuild the static seat lists from the same profile rows for the new per-bank
+    // capacities and let the engine repivot. Used by the vision reclaim and WDDM pressure shrink.
     const std::uint32_t banks = host->static_profile_bank_count();
     const std::uint32_t experts = host->static_profile_expert_count(0);
     if (banks == 0 || experts == 0) { return 0; }
@@ -2918,6 +2941,19 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
         std::fprintf(stderr,
                      "[vision-reclaim] refused: static seat rows unavailable (%zu vs %u*%u)\n",
                      rows.size(), banks, experts);
+        std::fflush(stderr);
+        return 0;
+    }
+    // Never re-seat under a live host lease: disable_static_seats_runtime() would silently
+    // return without clearing the old table, and a resized device pool would then leave the
+    // seat plan naming the wrong held counts. Refuse before any mutation; the WDDM caller
+    // retries at its next idle window (resize_expert_pool turns this 0 into an exception).
+    const auto host_budget = host->slot_budget();
+    if (host_budget.in_flight != 0) {
+        std::fprintf(stderr,
+                     "[vision-reclaim] refused: host static seats have %llu in-flight slot(s); "
+                     "retry at the next idle window\n",
+                     static_cast<unsigned long long>(host_budget.in_flight));
         std::fflush(stderr);
         return 0;
     }
@@ -2982,6 +3018,10 @@ std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target
                  static_cast<double>(target_bytes) / 1048576.0);
     std::fflush(stderr);
     return after;
+}
+
+std::uint64_t ModelInstance::reclaim_expert_pool_for_vision(std::uint64_t target_bytes) {
+    return resize_expert_pool_with_static_replan(target_bytes);
 }
 
 bool ModelInstance::apply_adaptive_hot_set_from_counts(const std::string& bucket,
@@ -4199,13 +4239,20 @@ double ModelInstance::adaptive_pool_floor_mib() const noexcept {
     const auto& host = *expert_host_residency;
     const double current_mb = static_cast<double>(expert_pool_capacity() >> 20);
     if (selection.variant != "precision") {
-        // All other generation variants (q4native, q4 e2, Qwen4Exp IQ3/e2/native) have a host
-        // tier whose preheated/static complement is sized from the startup pool seats. A WDDM
-        // shrink would change per-bank resident_capacity and invalidate the pivot complement
-        // (IQ3 262k: tier holds202 vs pool182 -> every slot in flight). Keep the pool at its
-        // current geometry; the governor still remains enabled for monitoring, cache relief,
-        // concurrency/mode control and reports this safe floor instead of shrinking.
-        return current_mb;
+        // All other generation variants (q4native, q4 e2, Qwen4Exp IQ3/e2/native) may have a
+        // host tier whose preheated/static complement is sized from the pool seats. The old rule
+        // returned `current_mb` here, which made the WDDM governor unable to shrink at all (live:
+        // "capacity=14800 floor=14800 (adaptive seat geometry floor)"). The WDDM resize path now
+        // goes through resize_expert_pool_with_static_replan: it rebuilds the seat list for the
+        // new held_by_bank (or falls back to dynamic placement if the complement no longer fits).
+        // Hand the floor back to the governor's own safety bound (wddm_pool_floor_mib, default
+        // 1024 MiB). No static seats on the tier is the plain elastic resize case anyway.
+        static const bool dynamic_static_replan = [] {
+            const char* value = std::getenv("NINFER_WDDM_STATIC_REPLAN");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        if (!dynamic_static_replan) { return current_mb; }
+        return 0.0;
     }
     if (!selection.adaptive) return 0.0;
     const std::uint32_t banks = host.static_profile_bank_count();

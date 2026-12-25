@@ -1391,15 +1391,22 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             //   C4 k1..7 +582.5..+695.0 MiB (k1 +695.0, k4 +655.4); C8 k3 +742.3 MiB.
             // DFlash2 captures only the Finish family. graphs.cpp collapses every frontier profile
             // to topology_class 0 before the per-batch multiplier, so one executable topology is
-            // built per batch (up to 6 frontier profiles each), not the six forward topology
-            // classes that dflash_graph_profiles() describes. The old 6-class × 64 MiB + 8 MiB
-            // allowance was therefore both structurally stale and ~0.2 GiB too small.
-            // Measured-fit reserve with margin: 640 MiB + 32 MiB * (B - 1)
-            // = 640/672/736/864 for B=1/2/4/8. Worst measured C4 (695) margin 41 MiB;
-            // C8 (742.3) margin 121.7 MiB; C1 (554.5) margin 85.5 MiB.
+            // built per captured batch (up to 6 frontier profiles each), not the six forward
+            // topology classes that dflash_graph_profiles() describes. The old 6-class × 64 MiB +
+            // 8 MiB allowance was therefore both structurally stale and ~0.2 GiB too small.
+            // task132: graphs.cpp captures only batches 1..dflash2_finish_batch_limit(max_concurrency)
+            // (default 1; env 0 restores all batches). Price the reserve from that same capture
+            // limit instead of max_concurrency so a C4/C8 engine that only captures batch 1 does
+            // not reserve 96/224 MiB of executable headroom it never uses: 640 MiB + 32 MiB *
+            // (captured_batches - 1). Worst measured multi-exec C4 (695) fits its 736 reserve when
+            // all batches are captured; C1 (554.5) has 85.5 MiB margin at the 640 baseline. The
+            // batch-1-only C4 capture still has to be measured against 640 (`[graph] capture
+            // measured`); if it exceeds, increase the 640 base rather than silently recapturing.
+            const std::uint32_t finish_batch_limit =
+                dflash2_finish_batch_limit(impl->max_concurrency);
             const std::size_t batch_topologies =
-                impl->max_concurrency > 1 ? static_cast<std::size_t>(impl->max_concurrency - 1U)
-                                          : std::size_t{0};
+                finish_batch_limit > 1 ? static_cast<std::size_t>(finish_batch_limit - 1U)
+                                       : std::size_t{0};
             impl->graph_allowance_bytes = checked_add(
                 640ULL * kMiB,
                 checked_mul(batch_topologies, 32ULL * kMiB,

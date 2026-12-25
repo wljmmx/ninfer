@@ -2,6 +2,8 @@
 #include "models/common/text_arch/program/execution_context.h"
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::models::text_arch::detail {
@@ -70,6 +72,28 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
         profile.topology_class = profile.max > 96U ? 1U : 0U;
     }
     return profiles;
+}
+
+std::uint32_t dflash2_finish_batch_limit(std::uint32_t max_concurrency) {
+    if (max_concurrency == 0) { return 0; }
+    const char* const text = std::getenv("NINFER_DFLASH2_FINISH_BATCH_MAX");
+    if (text == nullptr || *text == '\0') { return 1U; }
+    char* end = nullptr;
+    const long parsed = std::strtol(text, &end, 10);
+    if (end == text || *end != '\0' || parsed < 0) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "[graph] NINFER_DFLASH2_FINISH_BATCH_MAX=%s is invalid; using batch 1\n",
+                         text);
+            std::fflush(stderr);
+        }
+        return 1U;
+    }
+    if (parsed == 0) { return max_concurrency; }
+    return static_cast<std::uint32_t>(
+        std::min<long>(parsed, static_cast<long>(max_concurrency)));
 }
 
 execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,

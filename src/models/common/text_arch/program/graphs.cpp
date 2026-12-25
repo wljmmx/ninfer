@@ -602,6 +602,12 @@ void ProgramImpl::prepare_graphs() {
     if (speculative_backend != SpeculativeBackend::None) {
         using execution::SpeculativePhase;
         const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
+        // Task132: a natural single-active-request DFlash2 run uses the batch-1 Finish graph; wider
+        // batches avoid the multi-exec capture and stay eager. MTP's merged Round family is not
+        // affected. The eager warm loop below still covers every configured lane so a wider eager
+        // fallback has its shape scratch allocated before serving.
+        const std::uint32_t finish_batch_limit =
+            mtp ? max_concurrency : dflash2_finish_batch_limit(max_concurrency);
         const auto forward_profiles =
             mtp ? mtp_graph_profiles(capacity, draft_window)
                 : dflash_graph_profiles(speculative_backend, capacity, draft_window);
@@ -817,6 +823,7 @@ void ProgramImpl::prepare_graphs() {
                 std::fflush(stderr);
             }
         };
+        std::uint32_t dflash_captured_batches = 0;
         if (mtp) {
             // The runtime MTP path launches one merged Round graph per decode round. Only that
             // family is captured; its split Forward/Finish siblings are not used by decode.cpp.
@@ -864,8 +871,8 @@ void ProgramImpl::prepare_graphs() {
             // host state and the per-round append length); Finish (target verify + accept) is the
             // captured graph, per batch, one profile.
             auto& family = speculative_finish_graphs;
-            family.profiles.reserve(finish_profiles.size() * max_concurrency);
-            for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            family.profiles.reserve(finish_profiles.size() * finish_batch_limit);
+            for (std::uint32_t batch = 1; batch <= finish_batch_limit; ++batch) {
                 if (!spec_capture_covered(batch)) {
                     tell_skip("speculative finish", batch);
                     continue;
@@ -894,6 +901,20 @@ void ProgramImpl::prepare_graphs() {
             if (!family.profiles.empty()) {
                 instantiate_graph_family(family, "speculative finish", device);
             }
+            for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+                const bool captured = std::any_of(
+                    family.profiles.begin(), family.profiles.end(),
+                    [batch](const DecodeGraphProfile& profile) {
+                        return profile.batch_size == batch;
+                    });
+                if (captured) { ++dflash_captured_batches; }
+            }
+            std::fprintf(stderr,
+                         "[spec-finish] batch_limit=%u requested_batches=%u captured_batches=%u "
+                         "profiles=%zu topologies=%zu (batches above limit stay eager)\n",
+                         finish_batch_limit, max_concurrency, dflash_captured_batches,
+                         family.profiles.size(), family.topologies.size());
+            std::fflush(stderr);
         }
 
         // Warm replay of the installed graphs (a dry run with representative inputs; PLE slots are
@@ -967,7 +988,7 @@ void ProgramImpl::prepare_graphs() {
                              "[graph] speculative family captured: backend=%s mode=%s "
                              "batch_profiles=%u profiles=%zu families=%s\n",
                              mtp ? "mtp" : "dflash2", mtp ? "round" : "finish(verify+accept)",
-                             max_concurrency, family.profiles.size(),
+                             mtp ? max_concurrency : dflash_captured_batches, family.profiles.size(),
                              mtp ? "round" : "finish");
                 std::fflush(stderr);
             } else {

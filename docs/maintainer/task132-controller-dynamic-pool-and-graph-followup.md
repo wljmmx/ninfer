@@ -91,3 +91,42 @@ rather than become another static default.
   failed shared-early experiment. `ninfer-serve`/release/live remain the confirmed final7 binaries.
 - Live restored: PID 79864, `/health` ok, tuned EC14900 / six Finish envs absent / pack-block graph
   captured; resource gate log contains all builds and GPU runs serialized.
+
+## 6. Stage-2 follow-up (still same day, after the user asked to continue all tracks)
+
+### Controller shrink, gated
+
+The q4native downward-shrink patch (`03-q4native-wddm-shrink.patch`) was applied: a WDDM shrink
+now walks the same static-seat replan/repivot path as the vision reclaim instead of refusing at
+`floor=current_mb`; static host-in-flight leases refuse before mutation. It has a real cost/risk:
+the first static replan leaves decode eager, and changing the pool geometry can change greedy
+results. It is therefore gated behind **`NINFER_WDDM_STATIC_REPLAN=1`** (default off) until a
+WDDM-pressure + exactness gate is run. The compiled build has the gate; the ungated experiment
+was never left live. QSA window/slots remain construction-time allocations; the reviewed
+`04-qsa-window-controller.patch` (remove the 524288 env bypass so policy cap applies) and the
+console initial-EC change were not applied without their own GPU gates.
+
+### DFlash2 batch-1 Finish policy
+
+`proposed-finish-batch1.patch` is in source: default `NINFER_DFLASH2_FINISH_BATCH_MAX=1`, `0=all`.
+It captures only batch-1 profiles (C4: 6 profiles / 1 topology / 640 MiB allowance instead of 24 /
+4 / 736), logs `[spec-finish] batch_limit=1 ... captured_batches=1`; wider batches log one fallback
+and take eager Finish with no graph reload. C1 graph behavior is unchanged. The controlled C4
+bench with graph env + fuse was still slower than eager (prefill 613.8 vs 706.3 tok/s, decode
+79.0 vs 86.2, total 10.05 vs 8.94 s), because the captured graph's memory/shape changes prefill even
+though batch4 is eager. So this policy is a building block for a C1/single-active-request recipe,
+not a default for the C4 live engine.
+
+### Shared-expert early and skip-host-fill A/B were negative
+
+- `NINFER_SPEC_SHARED_EARLY=1` did not reduce graph time (C1 decode 118.22 vs 122.1; C4 mixed);
+  the patch was reverted and is not in source.
+- `NINFER_PREFILL_SKIP_HOST_FILL=1` on q4native was slower: C1 4K 1946 vs ~2028 tok/s baseline,
+  C4 667 vs 706. The Qwen4Exp-only +25% result does not transfer; not adopted.
+- `NINFER_PREFILL_UNION_PREWARM` remains only a proposed patch (host-tier per-layer union from
+  the previous prompt, controller/adaptive gate); it has not been built or run. The first required
+  measurement is still `NINFER_PREFILL_GPU=1 NINFER_STAGE_TIMING=1 NINFER_PREFILL_TIMING=1
+  NINFER_SPLIT_TIMING=1` to determine whether first-chunk cost is host-tier fill or device alias.
+
+Live after the stage-2 window is the unchanged final7 release on PID 14480 (`/health` ok);
+`build-win` has the gated controller/batch1 changes for the next validation window.

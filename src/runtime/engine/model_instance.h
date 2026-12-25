@@ -101,9 +101,17 @@ struct ModelInstance {
     // resize. Ordinary callers keep the strict refusal. Caller must hold the engine idle contract.
     std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false);
     // Task-60: reclaim device VRAM for the first vision-weight upload. Shrinks the expert pool,
-    // replans static host seats when needed, repivots and recaptures decode graphs. Must run on
-    // the engine worker at a safe binding point (the engine execution lock is already held).
+    // replans static host seats when needed, repivots; a static replan leaves decode eager (the
+    // recapture has faulted on this path). Must run on the engine worker at a safe binding point
+    // (the engine execution lock is already held).
     std::uint64_t reclaim_expert_pool_for_vision(std::uint64_t target_bytes);
+    // The shared static-host-seat resize path. When the host tier owns a static seat complement,
+    // any change to the device pool changes resident_capacity and invalidates that complement:
+    // this resizes the cache, rebuilds the seat list from the profile rows for the new per-bank
+    // capacities, preloads the complement, refreshes the streams and repivots. It supports both
+    // directions (a dial grow after a pressure shrink needs the new seats too). A pool without
+    // static seats falls through to resize_expert_pool. Caller holds the engine idle contract.
+    std::uint64_t resize_expert_pool_with_static_replan(std::uint64_t target_bytes);
     [[nodiscard]] std::uint64_t expert_pool_capacity() const noexcept;
     // The VMM address-space ceiling reserved for the pool at construction (>= the live capacity).
     // The param_bus row's hi bound is this, not the v8 12.3 19456 MiB constant: the dial may only
