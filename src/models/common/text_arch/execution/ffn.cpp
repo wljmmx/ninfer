@@ -1497,11 +1497,28 @@ public:
         double issue_us = 0.0;
     };
 
+    static CpuDoorbellRuntime*& created_runtime_slot() noexcept {
+        static CpuDoorbellRuntime* runtime = nullptr;
+        return runtime;
+    }
+
     static CpuDoorbellRuntime& instance() {
-        // Process-lifetime daemons: leaking the runtime keeps its service thread and the CpuExecutor
-        // teams out of static-destruction order against the CUDA context at exit.
-        static CpuDoorbellRuntime* runtime = new CpuDoorbellRuntime();
+        // Process-lifetime object: leaking the runtime keeps its service thread and the CpuExecutor
+        // teams out of static-destruction order against the CUDA context at exit. The graph
+        // workers are stopped explicitly before Program/ExpertStream teardown and restarted on the
+        // next use (a later Engine in the same process).
+        static CpuDoorbellRuntime* runtime = [] {
+            auto* created = new CpuDoorbellRuntime();
+            created_runtime_slot() = created;
+            return created;
+        }();
+        runtime->ensure_graph_workers();
         return *runtime;
+    }
+
+    static void shutdown_graph_workers_if_created() noexcept {
+        auto* runtime = created_runtime_slot();
+        if (runtime != nullptr) { runtime->stop_graph_workers(); }
     }
 
     [[nodiscard]] Ticket begin(const Tensor& hidden, const Tensor& residual,
@@ -1756,6 +1773,10 @@ public:
         std::uint32_t count = 0;
         std::uint32_t max_ids = static_cast<std::uint32_t>(kAdmitMaxIds);
         std::uint32_t last_values = 0;
+        // Persistent pinned staging for admit_seed's H2D copies. A deferred seed (or one batched
+        // by spec_verify_device_prepare) must keep these bytes alive until the caller's single
+        // stream synchronization; a local vector would be freed while the copy is in flight.
+        std::array<std::unique_ptr<PinnedHostBuffer>, 3> staging;
         bool valid = false;
         bool seat_valid = false;
     };
@@ -1769,7 +1790,9 @@ public:
 
     // Host, outside capture. Called from the eager split branch after ensure_split has installed
     // the host static_set_; copies the per-run set + chosen membership into the device state.
-    [[nodiscard]] bool admit_seed(std::uint32_t layer, ExpertStream& stream) {
+    [[nodiscard]] bool admit_seed(std::uint32_t layer, ExpertStream& stream,
+                                  cudaStream_t copy_stream = nullptr,
+                                  bool synchronize = true) {
         if (!graph_enabled_) { return false; }
         throw_if_failed();
         static const ExpertMatrixRole kRoles[3] = {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
@@ -1818,8 +1841,11 @@ public:
         }
         bool valid = true;
         bool seat_valid = true;
-        std::vector<std::uint8_t> staging(run_bytes, 0);
         for (int r = 0; r < 3; ++r) {
+            if (!entry->staging[r] || entry->staging[r]->size() < run_bytes) {
+                entry->staging[r] = std::make_unique<PinnedHostBuffer>(run_bytes);
+            }
+            auto* const staging = static_cast<std::uint8_t*>(entry->staging[r]->data());
             const auto host_set = stream.split_set_host(kRoles[r]);
             const std::uint32_t capacity = stream.split_resident_capacity(kRoles[r]);
             static const bool seat_debug = std::getenv("NINFER_SEAT_DEBUG") != nullptr;
@@ -1832,11 +1858,11 @@ public:
             }
             entry->runs[r].capacity = capacity;
             if (host_set.empty() || capacity == 0) { valid = false; }
-            std::fill(staging.begin(), staging.end(), std::uint8_t{0});
+            std::memset(staging, 0, run_bytes);
             const std::size_t size = std::min<std::size_t>(host_set.size(), std::size_t(count));
-            std::memcpy(staging.data(), host_set.data(), size * sizeof(std::uint32_t));
+            std::memcpy(staging, host_set.data(), size * sizeof(std::uint32_t));
             const auto size32 = static_cast<std::uint32_t>(size);
-            std::memcpy(staging.data() + size_off, &size32, sizeof(size32));
+            std::memcpy(staging + size_off, &size32, sizeof(size32));
             auto& shadow = admit_shadow_[layer];
             shadow.set[r].assign(host_set.begin(), host_set.begin() + static_cast<std::ptrdiff_t>(size));
             shadow.chosen[r].assign(static_cast<std::size_t>(count), std::uint8_t{0});
@@ -1854,18 +1880,18 @@ public:
                 host_free.size() > kFreeCap) {
                 seat_valid = false;
             } else {
-                std::memcpy(staging.data() + slots_off, host_slots.data(),
+                std::memcpy(staging + slots_off, host_slots.data(),
                             std::size_t(count) * sizeof(std::int32_t));
                 for (std::uint32_t e = 0; e < static_cast<std::uint32_t>(count); ++e) {
                     const std::uint32_t value =
                         host_slots[e] >= 0 ? static_cast<std::uint32_t>(host_slots[e])
                                            : ops::kPoolAdmitAbsentSlot;
-                    std::memcpy(staging.data() + placement_off + e * 4, &value, 4);
+                    std::memcpy(staging + placement_off + e * 4, &value, 4);
                 }
                 const auto free_count32 = static_cast<std::uint32_t>(host_free.size());
-                std::memcpy(staging.data() + free_count_off, &free_count32, 4);
+                std::memcpy(staging + free_count_off, &free_count32, 4);
                 if (!host_free.empty()) {
-                    std::memcpy(staging.data() + free_slots_off, host_free.data(),
+                    std::memcpy(staging + free_slots_off, host_free.data(),
                                 host_free.size() * 4);
                 }
                 shadow.slots[r] = host_slots;
@@ -1876,12 +1902,12 @@ public:
                     seat_upload_previous_[layer_slot * 3 + static_cast<std::size_t>(r)] = host_slots;
                 }
             }
-            core::copy_bytes(entry->runs[r].set, staging.data(), run_bytes,
-                             core::TransferDirection::HostToDevice, nullptr);
+            core::copy_bytes(entry->runs[r].set, staging, run_bytes,
+                             core::TransferDirection::HostToDevice, copy_stream);
         }
         entry->valid = valid;
         entry->seat_valid = seat_valid && valid;
-        (void)cudaStreamSynchronize(nullptr);
+        if (synchronize) { (void)cudaStreamSynchronize(copy_stream); }
         if (std::getenv("NINFER_POOL_SEAT_PROBE") != nullptr) {
             // Evaluation: is the static_placement seat assignment a fixed mapping expert->slot?
             // (identity / base+expert), or does it inherit released seats from the free list?
@@ -2266,7 +2292,7 @@ private:
         auto* const entries = reinterpret_cast<const std::uint32_t*>(base + 64);
         std::uint32_t head = 0;
         std::uint64_t spins = 0;
-        for (;;) {
+        while (!graph_workers_stop_.load(std::memory_order_relaxed)) {
             const std::uint32_t tail = *tail_word;
             if (tail == head) {
                 _mm_pause();
@@ -2320,9 +2346,10 @@ private:
         // the three runs of a layer are serviced in one prepare/wait/sync turn.
         std::vector<std::uint32_t> last_gen(kAdmitLayerSlots, 0);
         std::uint64_t spins = 0;
-        for (;;) {
+        while (!graph_workers_stop_.load(std::memory_order_relaxed)) {
             bool worked = false;
             for (std::size_t layer_slot = 0; layer_slot < kAdmitLayerSlots; ++layer_slot) {
+                if (graph_workers_stop_.load(std::memory_order_relaxed)) { return; }
                 std::uint32_t* const ms[3] = {
                     mirrors + (layer_slot * 3 + 0) * kSeatMirrorWords,
                     mirrors + (layer_slot * 3 + 1) * kSeatMirrorWords,
@@ -2440,6 +2467,37 @@ private:
         }
     }
 
+    void ensure_graph_workers() {
+        std::lock_guard<std::mutex> guard(graph_workers_mutex_);
+        if (!graph_enabled_ && !seat_upload_active_) { return; }
+        if (graph_service_.joinable() || seat_upload_thread_.joinable()) { return; }
+        graph_workers_stop_.store(false, std::memory_order_release);
+        if (graph_enabled_) {
+            graph_service_ = std::thread([this] { graph_service_loop(); });
+        }
+        if (seat_upload_active_) {
+            seat_upload_thread_ = std::thread([this] { seat_upload_loop(); });
+        }
+    }
+
+    void stop_graph_workers() noexcept {
+        std::lock_guard<std::mutex> guard(graph_workers_mutex_);
+        if (!graph_service_.joinable() && !seat_upload_thread_.joinable()) { return; }
+        graph_workers_stop_.store(true, std::memory_order_release);
+        if (graph_service_.joinable()) { graph_service_.join(); }
+        if (seat_upload_thread_.joinable()) { seat_upload_thread_.join(); }
+        // The graph jobs and raw ExpertStream* registrations belong to the program that is about
+        // to be destroyed. Drop them while the worker threads are known to be stopped. Reset the
+        // mapped producer/consumer state so a later Engine can start these workers again from a
+        // clean generation zero.
+        std::fill(seat_upload_streams_.begin(), seat_upload_streams_.end(), nullptr);
+        for (auto& previous : seat_upload_previous_) { previous.clear(); }
+        graph_jobs_.clear();
+        graph_last_wanted_ = 0;
+        if (graph_ring_.host != nullptr) { std::memset(graph_ring_.host, 0, graph_ring_.bytes); }
+        if (seat_mirror_.host != nullptr) { std::memset(seat_mirror_.host, 0, seat_mirror_.bytes); }
+    }
+
     CpuDoorbellRuntime() {
         const auto selectable = cpu_worker_order(topology_.info(), false).size();
         const char* team_value = std::getenv("NINFER_CPU_TEAM_SIZE");
@@ -2497,7 +2555,6 @@ private:
                              ops::kMoeDoorbellGraphRingEntries, kSlots);
                 std::fflush(stderr);
             }
-            graph_service_ = std::thread([this] { graph_service_loop(); });
         }
         const char* const upload_env = std::getenv("NINFER_POOL_UPLOAD");
         seat_upload_active_ = graph_enabled_ && upload_env != nullptr && upload_env[0] != '\0' &&
@@ -2505,11 +2562,11 @@ private:
         if (seat_upload_active_) {
             seat_mirror_ = alloc_mapped(kSeatMirrorWords * kSeatMirrorCount * sizeof(std::uint32_t),
                                         "seat mirrors");
-        seat_upload_streams_.assign(kAdmitLayerSlots, nullptr);
+            seat_upload_streams_.assign(kAdmitLayerSlots, nullptr);
             seat_upload_previous_.resize(kSeatMirrorCount);
             (void)cudaStreamCreateWithFlags(&seat_upload_side_stream_, cudaStreamNonBlocking);
-            seat_upload_thread_ = std::thread([this] { seat_upload_loop(); });
         }
+        ensure_graph_workers();
     }
 
     void record_failure(const char* message) {
@@ -2705,6 +2762,11 @@ private:
     std::vector<std::vector<std::int32_t>> seat_upload_previous_;    // per layer_slot*3 + run
     cudaStream_t seat_upload_side_stream_ = nullptr;
     bool seat_upload_active_ = false;
+    // Graph workers hold raw ExpertStream pointers, so their lifetime is tied to the model rather
+    // than to the leaked process-lifetime runtime. stop_graph_workers() joins them before
+    // ModelInstance tears those objects down; a later Engine restarts them through instance().
+    std::mutex graph_workers_mutex_;
+    std::atomic<bool> graph_workers_stop_{false};
 };
 
 // port (sm_89): the CPU half of a gate/up/down layer.
@@ -5809,27 +5871,41 @@ bool spec_verify_device_prepare(const Parameters& parameters, cudaStream_t strea
         }
     }
     if (streams.empty()) { return true; }
+    static const bool prepare_timing = std::getenv("NINFER_POOL_UPLOAD_TIMING") != nullptr;
+    const auto prepare_t0 = std::chrono::steady_clock::now();
     // The device seat kernels move the pool's slots without ensure_split; bring the cached static
     // sets back in line with what the seats really hold before an ensure() may reuse them.
     for (const auto& entry : streams) { entry.stream->resync_split_set_from_seats(); }
+    const auto prepare_t_resync1 = std::chrono::steady_clock::now();
     // 1. Arm the permanent pool partition (text layers: host_leg_decode(1) takes the pivot) and the
     //    fused MTP draft block's planned static set (planned_tier, from the installed seat plan).
     static const std::int32_t zero_routes[32] = {};
+    bool host_leg_armed = false;
     for (const auto& entry : streams) {
         auto* s = entry.stream;
-        bool armed = false;
         if (s->host_leg_decode(1)) {
-            armed = s->ensure(nullptr, entry.top_k, 1, stream);
+            // The first ensure() validates the permanent partition for every registered stream;
+            // repeating it for all 40 streams is O(streams^2) per round (measured ~2 ms/round).
+            // The remaining streams only need the cheap view rebase.
+            if (!host_leg_armed) {
+                if (!s->ensure(nullptr, entry.top_k, 1, stream)) { return false; }
+                host_leg_armed = true;
+            } else {
+                s->rebase_host_leg_partition();
+            }
         } else if (s->draft_block()) {
             // The draft block is not part of the permanent host-leg partition. A synthetic host
             // route list lets the planned_tier branch build its static set without a device read.
-            armed = s->ensure(nullptr, entry.top_k, 1, stream, zero_routes);
+            if (!s->ensure(nullptr, entry.top_k, 1, stream, zero_routes)) { return false; }
+        } else {
+            return false;
         }
-        if (!armed) { return false; }
     }
+    const auto prepare_t_ensure = std::chrono::steady_clock::now();
     // 2. Re-derive the static sets from the seats the pool holds now and seed the device
     //    admission/seat mirror (per run, incl. the MTP draft banks 120-122) from that exact state.
     for (const auto& entry : streams) { entry.stream->resync_split_set_from_seats(); }
+    const auto prepare_t_resync2 = std::chrono::steady_clock::now();
     {
         static const bool spec_prepare_debug = std::getenv("NINFER_SEAT_DEBUG") != nullptr;
         if (spec_prepare_debug) {
@@ -5859,11 +5935,37 @@ bool spec_verify_device_prepare(const Parameters& parameters, cudaStream_t strea
             }
         }
     }
+    bool staged = false;
     for (const auto& entry : streams) {
         if (!CpuDoorbellRuntime::instance().admit_seed(
-                entry.stream->split_bank(ExpertMatrixRole::Gate), *entry.stream)) {
+                entry.stream->split_bank(ExpertMatrixRole::Gate), *entry.stream, stream, false)) {
+            // Complete the copies that earlier streams queued before falling back to eager.
+            if (staged) { (void)cudaStreamSynchronize(stream); }
             return false;
         }
+        staged = true;
+    }
+    const auto prepare_t_seed = std::chrono::steady_clock::now();
+    if (staged && cudaStreamSynchronize(stream) != cudaSuccess) {
+        return false;
+    }
+    if (prepare_timing) {
+        const auto prepare_t_done = std::chrono::steady_clock::now();
+        const auto prepare_ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        static std::uint64_t prepare_calls = 0;
+        std::fprintf(stderr,
+                     "[poolupload-prepare] call=%llu streams=%zu per-round ms=%.3f "
+                     "(resync1 %.3f ensure %.3f resync2 %.3f seed %.3f sync %.3f)\n",
+                     static_cast<unsigned long long>(++prepare_calls), streams.size(),
+                     prepare_ms(prepare_t0, prepare_t_done),
+                     prepare_ms(prepare_t0, prepare_t_resync1),
+                     prepare_ms(prepare_t_resync1, prepare_t_ensure),
+                     prepare_ms(prepare_t_ensure, prepare_t_resync2),
+                     prepare_ms(prepare_t_resync2, prepare_t_seed),
+                     prepare_ms(prepare_t_seed, prepare_t_done));
+        std::fflush(stderr);
     }
     return true;
 }
@@ -6120,6 +6222,10 @@ const Tensor* router_probe_input(Device device) {
     static thread_local Tensor view;
     view = Tensor{buffer.data, device, DType::BF16, {buffer.hidden, 1}};
     return &view;
+}
+
+void shutdown_cpu_doorbell_graph_workers() noexcept {
+    CpuDoorbellRuntime::shutdown_graph_workers_if_created();
 }
 
 } // namespace ninfer::models::text_arch::execution

@@ -19,6 +19,7 @@
 #include "models/common/text_arch/execution/expert_prefetch.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/expert_stream.h"
+#include "models/common/text_arch/execution/ffn.h"
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/host_expert_reader.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
@@ -2809,6 +2810,9 @@ ModelInstance::~ModelInstance() {
         models::text_arch::execution::ExpertPrefetchQueue::instance().release();
         expert_prefetch_retained = false;
     }
+    // The captured-graph doorbell workers hold raw ExpertStream/HostExpertResidency pointers.
+    // Join them before any member is destroyed; a later Engine restarts them on first graph use.
+    models::text_arch::execution::shutdown_cpu_doorbell_graph_workers();
 }
 
 std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,

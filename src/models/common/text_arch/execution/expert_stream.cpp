@@ -917,6 +917,16 @@ void ExpertStream::rebase_split() {
     experts_.bank.device  = pool.device;
 }
 
+void ExpertStream::rebase_host_leg_partition() noexcept {
+    if (!split_banks_ || cache_ == nullptr) { return; }
+    // ensure_split's host-leg fast path calls pivot_partition(), which validates the permanent
+    // partition across every registered stream. spec_verify_device_prepare arms all streams once;
+    // the others only re-point their device views (and clear the last step cost) like that path.
+    decode_step_ = true;
+    rebase_split();
+    last_cost_ = StepCost{};
+}
+
 const ExpertMatrixBankDesc& ExpertStream::split_desc(ExpertMatrixRole role) const {
     if (!split_banks_) {
         throw std::logic_error("expert stream: this stream is not in the gate/up/down form");

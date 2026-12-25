@@ -63,4 +63,9 @@ void graph_pool_admit_check(cudaStream_t stream);
                                                        std::int32_t columns);
 [[nodiscard]] bool spec_verify_device_prepare(const Parameters& parameters, cudaStream_t stream);
 
+// Stop and join the process-wide graph CPU-doorbell workers. The workers hold raw pointers into
+// ExpertStream/cache objects, so model teardown must call this before those members are destroyed.
+// Safe to call when the workers were never started; a later graph use restarts them.
+void shutdown_cpu_doorbell_graph_workers() noexcept;
+
 } // namespace ninfer::models::text_arch::execution

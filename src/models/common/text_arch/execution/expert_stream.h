@@ -314,6 +314,11 @@ public:
     // residency decision or set update happens. Prefill (columns > kSplitSetUpdateTokens) is false by
     // form, which keeps the upload-turn prefill exactly on today's path.
     [[nodiscard]] bool host_leg_decode(int columns) const noexcept;
+    // The first host-leg ensure() of a round validates the permanent partition for EVERY registered
+    // stream (pivot_partition walks the whole registry). Later streams in the same
+    // spec_verify_device_prepare loop only need the cheap view rebase, not another O(all streams)
+    // integrity walk.
+    void rebase_host_leg_partition() noexcept;
     // task-57: the fused MTP draft block is a real routed MoE stream but not one of the text
     // layers. It does not participate in the permanent host-leg partition/pivot; its FFN stays
     // on the split path (see ffn.cpp's MtpDraftBlockScope) until device-only verify placement.

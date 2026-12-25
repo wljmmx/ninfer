@@ -1386,27 +1386,25 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             impl->graph_allowance_bytes = checked_mul(per_batch_allowance, impl->max_concurrency,
                                                       "MTP exact-b graph allowance");
         } else {
-            const auto profiles = dflash_graph_profiles(impl->speculative_backend, impl->capacity,
-                                                        impl->draft_window);
-            const auto per_class_allowance = graph_topology_allowance(
-                profiles,
-                [&](GraphExecutionProfile) {
-                    // Measured, not assumed, at capacity 204800 with --spec dflash2 on this
-                    // machine: the whole installed family (six topology classes, forward + finish +
-                    // merged round) captured +100.1 MiB for one lane and -107.4 MiB for two lanes -
-                    // i.e. below the noise floor of the driver's free-memory count, so the batch
-                    // dimension is not what costs bytes. The executables are per (topology, batch),
-                    // not per lane, and they share one arena, so the arena is priced once for the
-                    // configured family: 64 MiB a class is still ~4x the measured family cost. A
-                    // family that ever needs more is caught by the capture check, which keeps the
-                    // arena and records the measured cost instead of failing the run.
-                    return 64ULL * kMiB;
-                },
-                "DFlash graph allowance");
-            // Forward retains the draft's topology classes; finish has one small executable
-            // per exact B, independently of context length.
+            // task126 measured envelope (2026-12-25, q4native 262k, release build):
+            //   C1 k1..7 +548.0..+554.5 MiB; C2 k3 +412.0 MiB;
+            //   C4 k1..7 +582.5..+695.0 MiB (k1 +695.0, k4 +655.4); C8 k3 +742.3 MiB.
+            // DFlash2 captures only the Finish family. graphs.cpp collapses every frontier profile
+            // to topology_class 0 before the per-batch multiplier, so one executable topology is
+            // built per batch (up to 6 frontier profiles each), not the six forward topology
+            // classes that dflash_graph_profiles() describes. The old 6-class × 64 MiB + 8 MiB
+            // allowance was therefore both structurally stale and ~0.2 GiB too small.
+            // Measured-fit reserve with margin: 640 MiB + 32 MiB * (B - 1)
+            // = 640/672/736/864 for B=1/2/4/8. Worst measured C4 (695) margin 41 MiB;
+            // C8 (742.3) margin 121.7 MiB; C1 (554.5) margin 85.5 MiB.
+            const std::size_t batch_topologies =
+                impl->max_concurrency > 1 ? static_cast<std::size_t>(impl->max_concurrency - 1U)
+                                          : std::size_t{0};
             impl->graph_allowance_bytes = checked_add(
-                per_class_allowance, 8ULL * kMiB, "DFlash exact-b graph allowance");
+                640ULL * kMiB,
+                checked_mul(batch_topologies, 32ULL * kMiB,
+                            "DFlash Finish per-batch graph allowance"),
+                "DFlash Finish graph allowance");
         }
         // appendix FS: when the draft cannot cover the capacity, graphs.cpp builds the ordinary family
         // AS WELL to serve those rounds, so its allowance is paid on top of the backend's - the same
