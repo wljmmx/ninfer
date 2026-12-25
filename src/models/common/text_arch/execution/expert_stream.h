@@ -419,6 +419,11 @@ public:
     // tables on the device (same call publish_split_run's changed branch makes).
     void expand_split_from_device(ExpertMatrixRole role, const std::uint32_t* placement_device,
                                   cudaStream_t stream);
+    // task131 P1: the three runs of one layer in ONE launch, through the same
+    // moe_expand_expert_placements_batch the eager path already uses (expert_table.cu:149-160).
+    // Semantics and per-run tables are identical to three calls of the single-run form.
+    void expand_split_from_device_batch(const std::uint32_t* const placement_device[3],
+                                        cudaStream_t stream);
     // task-57 P2b: all three runs of one layer in a single upload turn (one prepare, one
     // wait_for_progress, one stream synchronize). The captured verify body publishes the three seat
     // mirrors for a layer and then waits; servicing each mirror with its own prepare/wait/sync paid

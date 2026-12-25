@@ -1106,6 +1106,28 @@ void ExpertStream::expand_split_from_device(ExpertMatrixRole role,
         run.host_leg ? static_cast<std::int32_t*>(run.host_flags_device->p) : nullptr, stream);
 }
 
+void ExpertStream::expand_split_from_device_batch(const std::uint32_t* const placement_device[3],
+                                                  cudaStream_t stream) {
+    static const ExpertMatrixRole kRoles[3] = {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
+                                               ExpertMatrixRole::Down};
+    ops::ExpertPlacementRun runs[3];
+    for (int r = 0; r < 3; ++r) {
+        auto& run = split_[split_index(kRoles[r])];
+        runs[r].placements        = placement_device[r];
+        runs[r].pool_slot_bytes   = cache_->slot_stride(run.bank);
+        runs[r].pool_bias_bytes   = cache_->slot_bias(run.bank);
+        runs[r].host_slot_bytes   = run.host_leg ? host_->stride_of_bank(run.bank) : 0;
+        runs[r].host_slot_offsets = run.host_leg ? host_slot_offset_table() : nullptr;
+        runs[r].pool_offsets      = static_cast<std::uint64_t*>(run.offsets_device->p);
+        runs[r].pool_mask         = static_cast<std::int32_t*>(run.mask_device->p);
+        runs[r].host_offsets =
+            run.host_leg ? static_cast<std::uint64_t*>(run.host_offsets_device->p) : nullptr;
+        runs[r].host_flags =
+            run.host_leg ? static_cast<std::int32_t*>(run.host_flags_device->p) : nullptr;
+    }
+    ops::moe_expand_expert_placements_batch(runs, 3, static_cast<int>(count_), stream);
+}
+
 std::uint32_t ExpertStream::spill_slots(std::uint32_t capacity) const noexcept {
     // Still a fixed eight, and the measurement below says why: on the 35B at a 12 GiB pool the
     // measured p99 of a decode step's churn against the previous set is exactly eight - one token's

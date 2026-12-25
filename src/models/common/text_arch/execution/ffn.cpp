@@ -1986,6 +1986,10 @@ public:
         }
         if (seat_this_layer && std::getenv("NINFER_POOL_SEAT") != nullptr &&
             entry->seat_valid) {
+            static const bool node_fuse = [] {
+                const char* value = std::getenv("NINFER_POOL_NODE_FUSE");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
             // Slot/free-list half: turn the new wanted set into pool slots, then regenerate the
             // run's offsets/mask tables on the device (same expansion kernel publish_split_run
             // calls). The masked GEMM/and3 read the fresh device mask after these nodes.
@@ -1995,7 +1999,17 @@ public:
                     entry->runs[r].slots,    entry->runs[r].free_slots, entry->runs[r].free_count,
                     entry->runs[r].placement, entry->count,              entry->runs[r].free_capacity};
                 ops::moe_pool_seat(state, stream);
-                expert_stream.expand_split_from_device(kRoles[r], entry->runs[r].placement, stream);
+                if (!node_fuse) {
+                    expert_stream.expand_split_from_device(kRoles[r], entry->runs[r].placement, stream);
+                }
+            }
+            if (node_fuse) {
+                // task131 P1: one launch for the layer's three runs (was three). The per-run
+                // seat kernels above still write each run's placement word before this node.
+                const std::uint32_t* placements[3] = {entry->runs[0].placement,
+                                                      entry->runs[1].placement,
+                                                      entry->runs[2].placement};
+                expert_stream.expand_split_from_device_batch(placements, stream);
             }
             if (seat_this_layer && seat_upload_active_ &&
                 std::getenv("NINFER_POOL_UPLOAD") != nullptr) {
@@ -2020,7 +2034,15 @@ public:
                     // (one per run mirror's gen) all observe that word.
                     auto* const layer_done = mirrors + layer_slot * 3 * kSeatMirrorWords +
                                              kSeatMirrorDoneWord;
-                    for (int r = 0; r < 3; ++r) {
+                    // task131 P1: the three run mirrors advance their own mirror[0] once per
+                    // layer in lockstep (pool_seat.cu:72) and every wait compares the same
+                    // layer_done word, so the first wait is the only one that can spin.
+                    // Fused: one wait on the gate run; off: the original three.
+                    static const bool wait_fuse = [] {
+                        const char* value = std::getenv("NINFER_POOL_NODE_FUSE");
+                        return value != nullptr && value[0] != '\0' && value[0] != '0';
+                    }();
+                    for (int r = 0; r < (wait_fuse ? 1 : 3); ++r) {
                         auto* const m =
                             mirrors + (layer_slot * 3 + static_cast<std::size_t>(r)) *
                                           kSeatMirrorWords;

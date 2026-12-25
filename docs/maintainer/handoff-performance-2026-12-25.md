@@ -247,3 +247,20 @@ prefill/total still lose. Natural-server C1 k4 graph/eager hashes and acceptance
 (`96475b5d9c09b7ef`, 142/451), gates exact. **Keep the six Finish envs off and pack-block graph
 on; do not enable Finish/MTP graphs as a default on the evidence at this HEAD.** The full
 measurements and remaining device-side/prefill-memory work are in the task130 report.
+
+## 9. task131 follow-up — Strata prefill and opt-in graph wins
+
+Read `task131-strata-prefill-and-graph-tuning.md`. Strata's 7757 C4 prefill is the sum of serial
+per-prompt active rates over 261k-token prompts (`Σprompt_ms/wall=0.767`), not four simultaneous
+lanes; the 4K 2k figure is a first/only-chunk figure. The largest confirmed lever is the expert
+pool: EC14900→17000 raised C1 114,688-token prefill 3400→4810 tok/s (+41%) and 4K warm
+1980→2624 (+32.5%); EC15700 + QSA slots32768 cut C4 4K bench total 10.29→9.15 s. Raising EC
+blindly overcommits C4 (EC17000 state4 governor) and MTP (EC17000 WDDM), so keep it a gated
+recipe (state1/C4 natural wall 8.88→8.35 s with EC15700, free 1852 MiB, governor 0).
+
+Two opt-in graph improvements are now in source (both default off): `NINFER_POOL_NODE_FUSE=1`
+cuts Finish-graph nodes 1817→1657 and improves natural C1 graph+eager decode 80.6→85.6 tok/s with
+exact hash `96475b5d9c09b7ef` (142/451); `NINFER_MTP_GRAPH_ROUND=1` restores the merged Round
+graph (94.4→98.1 tok/s bench; natural C1 91.5 vs eager 89.5, hash `64c3ffa335f705ec`, 148/319).
+Controlled C4 warmed bench still favors eager for DFlash2, and MTP Round C2/C4 was not rerun; keep
+the six graph envs off in live and treat these as opt-in wins, not a new default.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 
 namespace ninfer::models::text_arch::execution {
@@ -21,6 +22,48 @@ inline std::atomic<bool>& layer_stack_capturable_flag() noexcept {
 
 inline void set_layer_stack_capturable(bool on) noexcept { layer_stack_capturable_flag().store(on); }
 inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_flag().load(); }
+
+// task131: opt-in merged MTP Round graph (NINFER_MTP_GRAPH_ROUND=1). Off by default: the
+// VerifyAccept capture + eager Draft split stays the default. With the switch on, graphs.cpp
+// captures SpeculativePhase::Round (verify + accept + alignment/AR draft) and decode.cpp launches
+// it once, so the mid-round device synchronize and the second eager body disappear.
+//
+// The captured Draft body must not contain a host synchronize or a host allocation. The
+// experimental MTP own-QSA tail snapshot (a D2H copy followed by cudaStreamSynchronize) and the
+// draft probes (cudaMalloc/cudaStreamSynchronize) still do; refuse those combinations here. Both
+// graphs.cpp and decode.cpp call this one function, so a refused switch falls back to the split
+// capture AND the split launch, never to a mismatched pair.
+inline bool mtp_round_graph_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("NINFER_MTP_GRAPH_ROUND");
+        if (value == nullptr || value[0] == '\0' || value[0] == '0') { return false; }
+        // The MTP own-QSA switch is numeric; its tail snapshot is the host synchronize Round skips.
+        const char* const qsa = std::getenv("NINFER_MTP_QSA");
+        const char* blocked = (qsa != nullptr && qsa[0] != '\0' && qsa[0] != '0')
+                                  ? "NINFER_MTP_QSA"
+                                  : nullptr;
+        // The probes and NINFER_MTP_SKIP_DRAFT test presence, so any value (even "0") takes the
+        // host-synchronizing / skipping branch; refuse the switch for all of them.
+        if (blocked == nullptr) {
+            const char* const presence_blocked[] = {"NINFER_MTP_ALIGN_PROBE",
+                                                    "NINFER_MTP_COLUMN_PROBE",
+                                                    "NINFER_MTP_DRAFT_PROBE",
+                                                    "NINFER_MTP_SKIP_DRAFT"};
+            for (const char* const name : presence_blocked) {
+                if (std::getenv(name) != nullptr) { blocked = name; break; }
+            }
+        }
+        if (blocked == nullptr) { return true; }
+        std::fprintf(stderr,
+                     "[spec-graph] NINFER_MTP_GRAPH_ROUND refused: %s is set (the MTP QSA tail "
+                     "snapshot / draft probes take a host synchronize or allocation that capture "
+                     "forbids); keeping the VerifyAccept + Draft path\n",
+                     blocked);
+        std::fflush(stderr);
+        return false;
+    }();
+    return enabled;
+}
 
 } // namespace ninfer::models::text_arch::execution
 // P4.3'': PLE staging for a captured token body (the boundary Strata's `ple_stage_token` owns).

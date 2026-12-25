@@ -1920,35 +1920,55 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                              mtp_host_ingress->mtp_kv_table_rows[0]);
                 std::fflush(stderr);
             }
-            {
-                ::SpecVerifyGraphScope verify_scope(round != nullptr);
+            // task131: NINFER_MTP_GRAPH_ROUND=1 (default off) restores the merged Round capture:
+            // verify + accept + alignment/AR draft in one graph. The captured body reads no host
+            // state back between accept and draft (the draft consumes device tensors only), so the
+            // mid-round synchronize and the second eager Draft body are not taken on this path.
+            // The switch is refused for MTP QSA / draft-probe combinations, with the same answer in
+            // graphs.cpp, so the captured family and the launch always agree. Off or refused, the
+            // code in the else branch is the unchanged VerifyAccept + Draft split.
+            const bool round_graph =
+                round != nullptr && execution::mtp_round_graph_enabled();
+            if (round_graph) {
+                ::SpecVerifyGraphScope verify_scope(true);
                 execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,
-                                            execution::SpeculativePhase::VerifyAccept);
-            }
-            if (round != nullptr) {
-                // task-57 P2v: drain the captured verify+accept graph before the eager Draft body
-                // submits its first host-side CUDA API call. Without this the Draft body's
-                // draft-block ffn (columns=4) stopped right after route-select, in
-                // RouteIdsPipeline::issue (the first cudaEventRecord after the graph launch), and
-                // the scheduling pass never returned. With the synchronize here the round completes
-                // (C1: 256 tokens, accepted 158/290 = the eager acceptance).
-                device.synchronize();
+                                            execution::SpeculativePhase::Round);
                 if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
-                    std::fprintf(stderr, "[spec-mtp] verify-accept graph completed (synced)\n");
+                    std::fprintf(stderr,
+                                 "[spec-mtp] merged round graph queued (verify+accept+draft)\n");
                     std::fflush(stderr);
                 }
-            }
-            // task-57 P2u: the draft pass is an eager body, not part of the captured verify: run it
-            // outside the verify-graph scope. Inside the scope `spec_verify_place` sent the draft
-            // block (banks 120-122) to the device-only admit/seat path, which blocked on the
-            // seat-upload service (hang in the first decode round after the seat restore); outside
-            // the scope the ordinary eager split path runs, as in the eager (no graph) run and the
-            // prefill AR step.
-            // task-57 P2q diagnostic: NINFER_MTP_SKIP_DRAFT=1 drops the eager draft call to see
-            // whether the post-repivot crash lives in the verify+accept half or the draft half.
-            if (std::getenv("NINFER_MTP_SKIP_DRAFT") == nullptr) {
-                execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, nullptr,
-                                            execution::SpeculativePhase::Draft);
+            } else {
+                {
+                    ::SpecVerifyGraphScope verify_scope(round != nullptr);
+                    execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes,
+                                                round, execution::SpeculativePhase::VerifyAccept);
+                }
+                if (round != nullptr) {
+                    // task-57 P2v: drain the captured verify+accept graph before the eager Draft body
+                    // submits its first host-side CUDA API call. Without this the Draft body's
+                    // draft-block ffn (columns=4) stopped right after route-select, in
+                    // RouteIdsPipeline::issue (the first cudaEventRecord after the graph launch), and
+                    // the scheduling pass never returned. With the synchronize here the round
+                    // completes (C1: 256 tokens, accepted 158/290 = the eager acceptance).
+                    device.synchronize();
+                    if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
+                        std::fprintf(stderr, "[spec-mtp] verify-accept graph completed (synced)\n");
+                        std::fflush(stderr);
+                    }
+                }
+                // task-57 P2u: the draft pass is an eager body, not part of the captured verify: run
+                // it outside the verify-graph scope. Inside the scope `spec_verify_place` sent the
+                // draft block (banks 120-122) to the device-only admit/seat path, which blocked on
+                // the seat-upload service (hang in the first decode round after the seat restore);
+                // outside the scope the ordinary eager split path runs, as in the eager (no graph)
+                // run and the prefill AR step.
+                // task-57 P2q diagnostic: NINFER_MTP_SKIP_DRAFT=1 drops the eager draft call to see
+                // whether the post-repivot crash lives in the verify+accept half or the draft half.
+                if (std::getenv("NINFER_MTP_SKIP_DRAFT") == nullptr) {
+                    execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes,
+                                                nullptr, execution::SpeculativePhase::Draft);
+                }
             }
         }
         if (spec_ple_graph) { ple->stage().set_capture_embedding(false); }

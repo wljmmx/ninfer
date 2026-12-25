@@ -696,7 +696,15 @@ void ProgramImpl::prepare_graphs() {
                     const char* v = std::getenv("NINFER_MTP_WARM_VERIFY_SCOPE");
                     return v == nullptr || v[0] == '\0' || v[0] != '0';
                 }();
-                if (warm_verify_scope) {
+                if (execution::mtp_round_graph_enabled()) {
+                    // task131: the opt-in merged Round family records verify+accept AND the
+                    // alignment/AR draft in one body. Warm it the same way (one scoped Round call);
+                    // NINFER_MTP_WARM_VERIFY_SCOPE is ignored on this path so the draft block is
+                    // shaped through the device-placement branch the capture bakes.
+                    ::SpecVerifyGraphScope verify_scope;
+                    run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max,
+                        nullptr);
+                } else if (warm_verify_scope) {
                     // task-57 P2q: the captured family is verify+accept only; the draft is a second
                     // eager body call, so warm both halves the same way decode runs them.
                     {
@@ -837,10 +845,14 @@ void ProgramImpl::prepare_graphs() {
                                      batch, planned.min, planned.max);
                         std::fflush(stderr);
                     }
-                    // task-57 P2q: capture target verify + accept only; alignment/AR draft stays
-                    // eager (Draft phase) to isolate the post-repivot crash and keep draft host
-                    // state (per-round extents, host drafts) out of the capture.
-                    capture(SpeculativePhase::VerifyAccept, profile);
+                    // task131: NINFER_MTP_GRAPH_ROUND=1 captures the merged Round body (verify +
+                    // accept + alignment/AR draft) so decode.cpp launches it once and drops the
+                    // mid-round synchronize. Off (default, and also when the switch was refused for
+                    // MTP QSA / probe combinations) keeps the VerifyAccept split.
+                    capture(execution::mtp_round_graph_enabled()
+                                ? SpeculativePhase::Round
+                                : SpeculativePhase::VerifyAccept,
+                            profile);
                     release_spec_ple_window();
                 }
             }
