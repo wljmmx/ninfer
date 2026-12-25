@@ -281,3 +281,16 @@ Also: the shared-expert early-fill graph experiment regressed controlled C1/C4 a
 reverted; prefill host-tier union prewarm is only a documented hypothesis pending the
 `NINFER_PREFILL_GPU/STAGE/SPLIT` diagnostic. Live remains restored final7 PID 79864; source
 `build-win` contains the controller wiring, not a release/default change.
+
+## 11. task133 final gate — controller-owned base capabilities
+
+Everything above about env "opt-in" is superseded for the release: **controller and engine own
+these as base capabilities; no env feature list in console/recipe**, only explicit `=0` opt-outs.
+See `task133-controller-base-capabilities-release.md`. Static-seat WDDM shrink/grow is default
+on all static-host-seat models, with `wait_for_progress` lease release and defer-retry; QSA
+window/slots have a real runtime resize executor; alias excess trades QSA slots for a measured
+pool step only under controller conditions. Graph services, node fuse, batch1-only Finish and
+MTP Round are generic defaults for supported backends; admit-low kernel restores seat parity.
+Natural C1/C4 both win with no graph env; C4 warmed bench is still +3–4% (recorded, not hidden)
+and precision lacks static-placement prerequisites. Final HEAD and release metadata are in the
+manifest; build/tests/24-id/PPL and live restore are in the manifest task133 block.

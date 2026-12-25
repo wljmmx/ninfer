@@ -1,5 +1,65 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-25 — final7 in-place update (task132/133): controller-owned dynamic memory + generic graph capability defaults
+
+Runtime/source HEAD: **`a8624ce79`** (docs commit follows). Final7 updated in place; exes rebuilt
+from that source at 2026-12-25 13:51 +08. This release has **no env feature switches**: controller
+and engine decide; the historical env names are only explicit `=0` experiment opt-outs. Console
+and recipe defaults were cleared (no `NINFER_WDDM_STATIC_REPLAN` or DFlash2 graph env list).
+
+### Controller dynamic memory (default on)
+
+- Expert pool: real VMM ceiling in ParamBus; WDDM pressure fed to `SlowPoolDial`; Auto/Performance
+  grow on miss cost, Stable never grows; pressure blocks/cancels growth. Static-seat shrink/grow
+  replan is default for all static-host-seat models. `ExpertCache::wait_for_progress(nullptr)`
+  releases landed per-slab leases; in-flight leases defer and retry without bypassing the safety
+  check. First static replan falls back to eager decode (documented).
+- Prefill host-alias signal drives a memory trade: auto/performance, no pressure, free above the
+  governor high mark and positive alias excess → park QSA stream-slot reduction → on ack use the
+  measured freed slot bytes → allow the existing +512 MiB pool step. No fixed EC/QSA recipe.
+- QSA host tier is runtime-resizable: pinned mapped window rebuild (`resize_window`, retain
+  prefix, flush evicted blocks, rollback on failure) and device-state resize (`resize_capacity`),
+  through the engine idle executor; WDDM pressure/mode changes park targets. Forced-pressure
+  evidence: 49152→32768 slots, window 131072→65536, **+348 MiB free**, baseline token hashes and
+  acceptance exact. QSA window policy (not the old 524288 env) owns the cap.
+- GPU gates: shrink 14800→13776, release→grow 13776→14288 with lease retry 1/20, 2/20; hash all
+  equal, det PASS. Graph-captured shrink succeeds after the lease fix (deferred=0, 180
+  request_done hashes stable). 24-id/PPL exact.
+
+### Graph base capabilities (default on for every supported backend)
+
+- DFlash2 Finish graph, six placement/doorbell/pool services, node fuse, batch1-only capture and
+  MTP merged Round graph are engine/controller defaults (not a q4native/tuned list; explicit `=0`
+  opts out). `pool_admit_kernel` now evicts the lowest non-routed id to match eager seats; this
+  restored host_routes 9329→8832 and C1 prefill +2.9%, acceptance unchanged.
+- Natural serve without graph env: q4native C1 wall **1.938 vs eager 2.111 s (−8.2%)**; C4
+  **7.081 vs 7.796 s (−9.2%)**; hashes/acceptance/serial-control identical. MTP Round captures
+  with no env, hashes exact. Capture C1 546–553 MiB / C4 497–507 MiB (allowance 640); no WDDM
+  entry in final natural runs.
+- Residual (not hidden): C4 warmed bench under universal defaults **9.616 s vs eager
+  9.257/9.342 s (+3–4%)**, whereas tuned-only batch1 C4 was parity (+0.7%); C1 bench wins
+  (2.644 vs 2.703 s). Precision qwen4_35b_a3b still lacks host-leg/static-placement/full-pin/
+  profile prerequisites for Finish capture; outputs unchanged. `HOST_LEG_GRAPH` was not globally
+  defaulted.
+
+### Prefill conclusion and rejected work
+
+First-chunk cost is PCIe host-alias reads (host_routes 26.6% vs ~10% steady; upload-src ssd=0;
+host fill ~30 ms), not SSD/host fill; 16K steady chunk ~1.0 s. Static EC17000 is not the answer:
+the controller aliases memory from QSA slots only under its measured conditions. Host union
+prewarm, wide merged route-pipeline, q4native skip-host-fill, shared-expert early scheduling,
+coarse repivot restore and existing `restore_seat_state` rollback were all rejected (no gain or
+acceptance change); source contains only the validated changes.
+
+### Final gate
+
+Build rc0 for ninfer/ninfer-serve/ninfer-perplexity/ninfer_bench + five unit tests
+(`controller recipe: ok`, `controller split pool: all checks passed`, `layer capture defaults: ok`,
+`QSA stream host tier: PASS`, `QSA stream runtime resize: PASS`). Clean-env 24-id/PPL rc0:
+q4native 24-id `760 1156 682 8194 … 33`, PPL `overall 1441 0.161607 1.175399`; precision 24-id
+`760 1156 369 30506 … 33`, PPL 0.163670/1.177825; e2 PPL 0.161579/1.175366. Full details:
+`docs/task133-controller-base-capabilities-release.md`.
+
 ## 2026-12-25 — final7 in-place update (task126/127/128): DFlash2 Finish graph teardown/capture/perf fixes, live restart, performance handover + Strata v0.2.42 evidence
 
 Runtime/source HEAD: **`e02f46a5f7e9aaaa5a6346e057c76c0971c30720`** (task126 on task122
