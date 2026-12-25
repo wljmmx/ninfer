@@ -380,9 +380,10 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     add("NINFER_STATE_IMAGE_DEVICE_SLOTS", std::to_string(profile.state_image_slots));
     add("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", c);
     add("NINFER_KV_AUTO_LANE_TOKENS", "262144");
-    if (profile.mode != ControllerMode::Stable) {
-        add("NINFER_QSA_HOST_TIER_WINDOW", "524288");
-    }
+    // The QSA host-tier window is owned by qsa_host_tier_policy(mode) in controller_mode.h.
+    // NINFER_QSA_HOST_TIER_WINDOW stays an operator-only experiment override; a recipe default
+    // (the old 524288 literal) bypassed the policy's bounded cap (auto/stable 131072, large
+    // geometry 32768; performance large 131072).
     if (profile.allow_big_prefill_chunk) add("NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
 
     // Measured runtime flags. These are read after planning at startup; QSA kernel choices are

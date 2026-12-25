@@ -80,6 +80,31 @@ int main() {
           "runtime WDDM governor stays enabled without the recipe gate");
     set_env_value("NINFER_CONTROLLER_RECIPE", "1");
 
+    // task14/04: no recipe mode may pin NINFER_QSA_HOST_TIER_WINDOW. The old non-stable 524288
+    // literal bypassed qsa_host_tier_policy(mode); leaving the env unset lets tier_window_blocks()
+    // take the mode's bounded cap (auto/stable 131072, large geometry 32768; performance 131072).
+    for (const ControllerMode mode :
+         {ControllerMode::Auto, ControllerMode::Stable, ControllerMode::Performance}) {
+        check(env_value(controller_recipe_env_defaults(controller_recipe_profile(mode, 4)),
+                        "NINFER_QSA_HOST_TIER_WINDOW") == nullptr,
+              "recipe never emits NINFER_QSA_HOST_TIER_WINDOW; qsa_host_tier_policy owns the cap");
+    }
+    const auto auto_tier = qsa_host_tier_policy(ControllerMode::Auto);
+    check(auto_tier.window_cap_blocks == 131072 &&
+              auto_tier.large_geometry_window_cap_blocks == 32768 &&
+              auto_tier.demand_paging && auto_tier.pager_batch_blocks == 8192,
+          "auto QSA host-tier policy: 131072 window, 32768 large-geometry cap, batch 8192");
+    const auto stable_tier = qsa_host_tier_policy(ControllerMode::Stable);
+    check(stable_tier.window_cap_blocks == 131072 &&
+              stable_tier.large_geometry_window_cap_blocks == 32768 &&
+              stable_tier.demand_paging && stable_tier.pager_batch_blocks == 8192,
+          "stable QSA host-tier policy: 131072 window, 32768 large-geometry cap, batch 8192");
+    const auto perf_tier = qsa_host_tier_policy(ControllerMode::Performance);
+    check(perf_tier.window_cap_blocks == 131072 &&
+              perf_tier.large_geometry_window_cap_blocks == 131072 &&
+              perf_tier.demand_paging && perf_tier.pager_batch_blocks == 16384,
+          "performance QSA host-tier policy: 131072 cap for every geometry, batch 16384");
+
     // Every supported lane count has a profile; arbitrary lane counts are refused.
     for (const std::uint32_t c : {1U, 2U, 4U, 8U}) {
         check(controller_recipe_profile(ControllerMode::Auto, c).supported,
@@ -130,7 +155,8 @@ int main() {
     check_env(c4_env, "NINFER_QSA_STREAM_SLOTS", "49152");
     check_env(c4_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
     check_env(c4_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
-    check_env(c4_env, "NINFER_QSA_HOST_TIER_WINDOW", "524288");
+    check(env_value(c4_env, "NINFER_QSA_HOST_TIER_WINDOW") == nullptr,
+          "auto recipe lets qsa_host_tier_policy own the bounded host-tier window");
     check_env(c4_env, "NINFER_MIN_FREE_AFTER_MIB", "600");
 
     // Artifact variant recognition and the two non-q4native profiles. Precision (K-quant/GGML

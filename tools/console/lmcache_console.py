@@ -880,7 +880,8 @@ _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4"),
     ("NINFER_QSA_STREAM_SLOTS", "49152"),
     ("NINFER_KV_AUTO_LANE_TOKENS", "262144"),
-    ("NINFER_QSA_HOST_TIER_WINDOW", "524288"),
+    # The host-tier window is controller-owned (qsa_host_tier_policy(mode)); do not set
+    # NINFER_QSA_HOST_TIER_WINDOW here - the old 524288 literal bypassed its bounded cap.
     ("NINFER_QSA_TIER_DIRECT_GUARD", "1"),
     ("NINFER_QSA_SAFE_HOST_FALLBACK", "1"),
     ("NINFER_EXPERT_CACHE_MB", "16000"),

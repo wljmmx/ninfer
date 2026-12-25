@@ -58,6 +58,11 @@ assert env["NINFER_EXPERT_PROFILE_ADAPTIVE"] == "1"
 assert env["NINFER_QSA_STREAM_SLOTS"] == "49152" and env["NINFER_EXPERT_CACHE_MB"] == "16000"
 assert "NINFER_EXPERT_PROFILE" not in applied
 
+# Task14/04: the tuned preset never pins the QSA host-tier window to the old 524288 literal;
+# qsa_host_tier_policy(mode) owns the bounded window cap (auto/stable 131072, large geometry
+# 32768; performance 131072). The env stays an operator-only experiment override.
+assert all(key != "NINFER_QSA_HOST_TIER_WINDOW" for key, _ in mod._Q4NATIVE_C4_TUNED_ENV)
+
 # The legacy q4native preset is opt-in only: default off, enabled only by an explicit flag.
 qmodel = r"R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer"
 os.environ.pop("NINFER_CONSOLE_TUNED", None)
@@ -69,6 +74,7 @@ if optin_profile.is_file():
     optin = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
     assert optin and optin["NINFER_EXPERT_PROFILE"].endswith("q4_expert_profile.bin")
     assert optin["NINFER_TUNED_CONSOLE_PRESET"] == "q4native-262k-c4"
+    assert "NINFER_QSA_HOST_TIER_WINDOW" not in optin
     # Task119: the abliterated q4native re-encode is the same Qwen4-35B q4native geometry
     # and must receive the same opt-in tuned preset (old gate dropped it because the filename
     # has `abliterated_` before `q4native`).
