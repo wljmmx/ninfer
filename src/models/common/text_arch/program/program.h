@@ -842,6 +842,10 @@ public:
     resize_qsa_stream_capacity(std::int32_t slots, std::uint64_t window_blocks);
     // task-39 manual-target state-image slot resize (opt-in slot-major only; idle caller).
     [[nodiscard]] bool resize_state_image_slots(std::uint32_t target_base_slots);
+    [[nodiscard]] bool state_image_elastic_enabled() const noexcept;
+    [[nodiscard]] std::uint32_t state_image_active_base_slots() const noexcept;
+    [[nodiscard]] std::uint32_t state_image_max_base_slots() const noexcept;
+    [[nodiscard]] std::uint64_t state_image_bytes_per_base_slot() const noexcept;
     [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;

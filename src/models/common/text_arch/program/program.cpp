@@ -645,6 +645,22 @@ bool Program::resize_state_image_slots(std::uint32_t target_base_slots) {
     return impl_->resize_state_image_slots(target_base_slots);
 }
 
+bool Program::state_image_elastic_enabled() const noexcept {
+    return impl_ && impl_->state_image_elastic_enabled();
+}
+
+std::uint32_t Program::state_image_active_base_slots() const noexcept {
+    return impl_ ? impl_->state_image_active_base_slots() : 0U;
+}
+
+std::uint32_t Program::state_image_max_base_slots() const noexcept {
+    return impl_ ? impl_->state_image_max_base_slots() : 0U;
+}
+
+std::uint64_t Program::state_image_bytes_per_base_slot() const noexcept {
+    return impl_ ? impl_->state_image_bytes_per_base_slot() : 0U;
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {
     return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));

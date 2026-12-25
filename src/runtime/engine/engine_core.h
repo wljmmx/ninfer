@@ -2970,6 +2970,54 @@ public:
     }
 
     // The worker's own scheduling point: apply a parked pool target while idle. Runs OUTSIDE
+    // task-39: quiescent admission-pre window (no executing unit, no resident/context
+    // transaction, pending queue allowed). Compute demand from the actual queue, grow the opt-in
+    // state image slots before admitting, then let the normal scheduler probe admission.
+    [[nodiscard]] bool try_resize_state_images_before_admission() {
+        if (!instance_.program || !instance_.program->state_image_elastic_enabled()) { return false; }
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock()) { return false; }
+        std::unique_lock queue(queue_mutex_);
+        if (pending_.empty() || !resident_empty() || !paused_.empty() ||
+            instance_.program->has_context_transaction()) {
+            return false;
+        }
+        const auto active = instance_.program->state_image_active_base_slots();
+        const auto max_slots = instance_.program->state_image_max_base_slots();
+        if (active == 0 || max_slots == 0) { return false; }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
+        const auto demand = models::text_arch::execution::admission_pre_state_image_demand(
+            max_slots, active, static_cast<std::uint32_t>(pending_.size()),
+            wddm_governor_active_);
+        const auto plan = models::text_arch::execution::plan_state_image_elastic(
+            demand, static_cast<ninfer::ControllerMode>(
+                        models::text_arch::execution::policy_controller().mode),
+            instance_.program->state_image_bytes_per_base_slot(), free_bytes, 0, 0);
+        if (!plan.grow) { return false; }
+        if (!plan.feasible) {
+            std::fprintf(stderr,
+                         "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
+                         "target=%u need=%zu free=%zu (QSA/expert trade not yet wired)\n",
+                         active, static_cast<unsigned>(pending_.size()), plan.target_slots,
+                         plan.bytes_needed, free_bytes);
+            std::fflush(stderr);
+            return false;
+        }
+        device_.synchronize();
+        if (!instance_.program->release_decode_graphs_for_memory()) { return false; }
+        models::text_arch::execution::discard_layer_graph_captures();
+        const bool resized = instance_.program->resize_state_image_slots(plan.target_slots);
+        if (resized) { (void)instance_.program->recapture_decode_graphs_for_memory(); }
+        std::fprintf(stderr,
+                     "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu\n",
+                     active, resized ? plan.target_slots : active,
+                     static_cast<unsigned>(pending_.size()), free_bytes);
+        std::fflush(stderr);
+        return resized;
+    }
+
+    // The worker's own scheduling point: apply a parked pool target while idle. Runs OUTSIDE
     // execution_mutex_ on purpose - any_inflight()'s try-lock must be able to see the queue, and
     // the worker must not hold the very lock the contract probes. A refusal is logged and the
     // bus is noted back to the pre-step capacity; it is never bypassed.
@@ -5078,6 +5126,7 @@ private:
                 models::text_arch::execution::policy_controller().observe_kv_pool(kv_window_peak_);
                 kv_window_peak_ = 0.0;
             }
+            (void)try_resize_state_images_before_admission();
             std::unique_lock execution_lock(execution_mutex_);
             bool executed = false;
             try {

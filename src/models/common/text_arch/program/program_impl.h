@@ -316,6 +316,10 @@ public:
     // pool tail. Uses StateImageVmmBlockArena mapping + DevicePool active slots + StateImageStore
     // free slots as one operation; no controller trade and no default-path effect.
     [[nodiscard]] bool resize_state_image_slots(std::uint32_t target_base_slots);
+    [[nodiscard]] bool state_image_elastic_enabled() const noexcept;
+    [[nodiscard]] std::uint32_t state_image_active_base_slots() const noexcept;
+    [[nodiscard]] std::uint32_t state_image_max_base_slots() const noexcept;
+    [[nodiscard]] std::uint64_t state_image_bytes_per_base_slot() const noexcept;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPromptData&&,
                                                const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] std::vector<float> causal_score(PreparedPromptData&&, std::uint32_t first_target);

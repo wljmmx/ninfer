@@ -1650,4 +1650,25 @@ bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
     return true;
 }
 
+bool ProgramImpl::state_image_elastic_enabled() const noexcept {
+    return state_slot_major_preview != nullptr && state_images != nullptr && state_store != nullptr;
+}
+
+std::uint32_t ProgramImpl::state_image_active_base_slots() const noexcept {
+    if (!state_images || !state_slot_major_preview) { return 0U; }
+    const auto passes = state_slot_major_preview->layout().loop_passes;
+    return passes == 0 ? 0U : static_cast<std::uint32_t>(state_images->slot_count()) / passes;
+}
+
+std::uint32_t ProgramImpl::state_image_max_base_slots() const noexcept {
+    return state_slot_major_preview ? state_slot_major_preview->layout().max_base_slots : 0U;
+}
+
+std::uint64_t ProgramImpl::state_image_bytes_per_base_slot() const noexcept {
+    if (!state_slot_major_preview) { return 0U; }
+    const auto& layout = state_slot_major_preview->layout();
+    const auto passes = layout.loop_passes == 0 ? 1U : layout.loop_passes;
+    return static_cast<std::uint64_t>(layout.slot_bytes) * passes;
+}
+
 } // namespace ninfer::models::text_arch::detail
