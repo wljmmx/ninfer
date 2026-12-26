@@ -1,5 +1,29 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-26 — final7 task146: unified controller recipe default-enabled; console-tuned absorbed
+
+Controller recipe and the legacy console-tuned preset are now one default path for q4native
+262k. `NINFER_CONTROLLER_RECIPE` unset = gate default: q4native auto-enabled, precision/e2 keep
+old defaults; explicit 1 = old all-variant behavior, 0 = off. The q4native recipe now carries the
+console-tuned extra flags (UPLOAD_ARENA_LEASE=1, MTP_RESIDENT_EXPERTS=2, MTP graph flags when
+mtp, PREFILL_KEEP_TAIL_CAPTURE=1, HOST_LEG_GRAPH_BATCH=C, active concurrency=C, token-fast for
+C>=2, TIER_PLE=1, DFLASH2_PACK_GRAPH=1), plus its own measured profile (C1/2/4/8 ×
+auto/performance/stable). Auto-safe ports the console NVML tiers to cudaMemGetInfo:
+heavy=vision|DFlash2 → full<24300, light<22750; near>=22000 → C4 EC14500/C1-C2 EC14900,
+QSA49152, state1; low → EC14000/QSA32768/state1; chunk4096+ALLOW_BIG kept; state1 grows
+dynamically. Hot-set is not env-locked: unified default is dynamic bootstrap→learning→profiled
+(`dynamic=true`, phase=learning); legacy fixed profile remains only via
+NINFER_CONSOLE_TUNED=1 (console forces recipe=0). `/control/state.recipe` now exposes gate,
+default_enabled, unified, auto_safe(_tier/_heavy/_free_mib), dynamic, mtp_backend.
+Console HTML: default recipe gate auto (no env), optional on/off select; old tuned checkbox is
+legacy opt-in default off; old localStorage forced-tuned migrates off; recipe auto-safe/dynamic
+status shown. Unified default also restores DFlash2 k12 draft default for q4native 262k when
+`--draft-tokens` is not explicit. Verified: fresh live default launch gate=default, enabled/
+applied unified, auto_safe=near (free23036, EC14500/QSA49152/state1, 39 env defaults),
+dynamic=true phase=learning (no env lock); short 737-token prompt decode 61.8-64.6 tok/s,
+PPL `1441 0.161607 1.175399`, q4native 24id baseline exact. See
+`docs/unified-controller-recipe.md`.
+
 ## 2026-12-26 — final7 task145: WDDM pressure recovery + exception-safe recapture
 
 A 147k-token prefill hit WDDM low (free 635MiB): expert pool shrank 14463→13950,
