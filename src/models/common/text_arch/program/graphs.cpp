@@ -133,6 +133,27 @@ DecodeGraphExecutable& DecodeGraphFamily::install(DecodeGraphProfile& profile) {
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    // A static-seat replan bumps the host-tier layout generation, invalidating every stream's
+    // Device copy of the host slot-offset table. Its first use publishes with a synchronous
+    // host-to-device copy (DeviceBuffer::copy_from_host); if that first use is in the capture dry
+    // run, the stream synchronise is illegal (cudaErrorStreamCaptureUnsupported). Refresh every
+    // split stream's table here, before any capture starts.
+    {
+        const auto refresh_host_offsets = [](execution::ExpertStream* stream) {
+            if (stream != nullptr) { stream->prepare_host_slot_offsets(); }
+        };
+        for (const auto& layer : parameters.text.layers) {
+            if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn)) {
+                refresh_host_offsets(moe->stream.get());
+            }
+        }
+        if (parameters.mtp.has_value()) {
+            if (const auto* moe =
+                    std::get_if<execution::RoutedMoeParameters>(&parameters.mtp->ffn)) {
+                refresh_host_offsets(moe->stream.get());
+            }
+        }
+    }
     // A failed runtime recapture is caught by the caller and turned into the eager fallback. The
     // capture-only PLE window and its preset flags must not stay armed for the next eager request;
     // abort the open window and restore the entry flag values on unwind. On a normal path the
@@ -178,7 +199,15 @@ void ProgramImpl::prepare_graphs() {
     // slots. Rows share the physical images round-robin (see above), so use whatever device slots
     // are free instead of demanding max_concurrency free images and failing with bad_alloc.
     const std::uint32_t device_capacity = state_store->device_capacity();
-    const std::uint32_t device_occupied = state_store->device_occupied();
+    std::uint32_t device_occupied = state_store->device_occupied();
+    if (device_occupied >= device_capacity) {
+        // Retained prefix checkpoints can occupy every Device StateImage slot while their Host
+        // replica stays authoritative. The capture dry run needs at least one real Device slot:
+        // drop just enough checkpoint Device replicas (a later restore re-uploads from Host)
+        // instead of discarding the retained checkpoint or failing with bad_alloc.
+        (void)state_store->drop_checkpoint_device_replicas(1U);
+        device_occupied = state_store->device_occupied();
+    }
     const std::uint32_t available_images =
         device_capacity > device_occupied ? device_capacity - device_occupied : 0U;
     const std::uint32_t capture_images =

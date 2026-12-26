@@ -639,6 +639,8 @@ const std::uint64_t* ExpertStream::host_slot_offset_table() {
     return static_cast<const std::uint64_t*>(host_slot_offsets_device_->p);
 }
 
+void ExpertStream::prepare_host_slot_offsets() { (void)host_slot_offset_table(); }
+
 void ExpertStream::attach(ExpertCache& cache, std::uint32_t bank, const ExpertBankLayout& entry) {
     if (split_banks_) {
         throw std::logic_error("expert stream: attach() describes one fused bank; this stream was "

@@ -610,6 +610,10 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
     } catch (const std::exception& error) {
         clear_all();
         impl_->decode_graphs_released = true;
+        // A failed capture leaves the CUDA last-error set (cudaErrorStreamCaptureUnsupported /
+        // cudaErrorStreamCaptureInvalidated). Clear it so the next eager request's first
+        // CUDA_CHECK does not observe the stale capture error and take the worker down.
+        (void)cudaGetLastError();
         std::fprintf(stderr,
                      "[wddm-governor] decode graph recapture failed: %s (eager until restart)\n",
                      error.what());
@@ -618,6 +622,7 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
     } catch (...) {
         clear_all();
         impl_->decode_graphs_released = true;
+        (void)cudaGetLastError();
         std::fprintf(stderr,
                      "[wddm-governor] decode graph recapture failed (unknown exception; eager "
                      "until restart)\n");

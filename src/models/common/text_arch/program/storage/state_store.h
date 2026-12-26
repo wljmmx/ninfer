@@ -406,6 +406,26 @@ public:
         return true;
     }
 
+    // Graph recapture needs at least one free Device StateImage slot for its capture dry run.
+    // Retained prefix checkpoints may occupy all of them while their Host replica stays
+    // authoritative. Drop up to `wanted` redundant Device replicas (the next restore re-uploads
+    // from Host) so capture can proceed without discarding the retained checkpoint itself.
+    // Caller holds the idle contract: no live source pin, destination pin or pending replica.
+    // Returns the number of slots released.
+    [[nodiscard]] std::uint32_t drop_checkpoint_device_replicas(std::uint32_t wanted) noexcept {
+        std::uint32_t freed = 0;
+        for (std::uint32_t index = 0; index < objects_.size() && freed < wanted; ++index) {
+            Object& object = objects_[index];
+            if (object.role != StateImageRole::CheckpointImmutable || !object.device_slot ||
+                !object.host_slot || object.source_pins != 0 || object.destination_pinned ||
+                has_pending_replica(object)) {
+                continue;
+            }
+            if (drop_device_replica(StateImageHandle(this, index, object.generation))) { ++freed; }
+        }
+        return freed;
+    }
+
     [[nodiscard]] bool drop_host_replica(StateImageHandle handle) noexcept {
         if (!valid(handle)) { return false; }
         Object& object = objects_[handle.index_];

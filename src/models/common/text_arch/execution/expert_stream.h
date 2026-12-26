@@ -405,6 +405,10 @@ public:
     // without going through ensure_split, so the cached set must be re-derived from the seat state
     // before it is used to seed the device mirror again (or by a later ensure()).
     void resync_split_set_from_seats();
+    // Upload this stream's host slot-offset table for the current host-tier layout generation.
+    // The publish path calls it lazily with a synchronous host->device copy; graph recapture calls
+    // this first, outside any capture, so that copy can never land in a capture dry run.
+    void prepare_host_slot_offsets();
     // task-57 P2u: drop the cached planned-tier static set so the next ensure() rebuilds it from
     // the installed seat plan's complement (the build path taken when static_set_ is empty). The
     // speculation capture's device seat kernels leave the MTP draft banks (120-122) on a churned
