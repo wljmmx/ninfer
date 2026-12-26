@@ -6,6 +6,7 @@
 // against a live recovery without touching a GPU.
 
 #include "core/controller_mode.h"
+#include "core/controller_recipe.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/param_bus.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
@@ -455,6 +456,89 @@ int main() {
         p.slow_pool_headroom_step();
         require(!p.pool_dial.in_flight && pool == 14112.0 && p.pool_dial.headroom_steps == 1,
                 "graph Performance worker did not settle after the applied step");
+    }
+
+    // ---- task-44: C8 true-8 state reservation holds EC12800 against Auto idle regrowth ----
+    // task-43 measured the C8 burst trough at 812.9 MiB with EC13000/state8; EC12800 is expected
+    // to leave ~1013. The C8 near default seeds all 8 StateImages. The Auto headroom band
+    // [1200,1300] would take an idle sample of ~1554 and grow the pool ~254 MiB back toward
+    // 13004 after its 60 s window, restoring the old trough - so the C8 reservation clamps the
+    // dial's ceiling to the startup/live pool capacity. C4 and the Auto band stay untouched.
+    {
+        ninfer::ControllerRecipeStartup c8{};
+        c8.applied = true;
+        c8.variant = ninfer::ControllerRecipeVariant::Q4Native;
+        c8.concurrency = 8;
+        c8.state_image_slots = 8;
+        constexpr double kC8Pool = 12750.25; // EC12800 named pool (task-43 EC13000 pool 12950.25 - 200)
+        const auto auto_band = pool_headroom_policy_for(ControllerMode::Auto, 1100.0);
+        // Control: without the reservation clamp the full VMM ceiling WOULD take the 254 MiB step.
+        const auto would_grow = plan_pool_headroom_growth(auto_band, 1554.0, kC8Pool, 15999.0);
+        require(would_grow.grow && would_grow.step_mb == 254.0 &&
+                    would_grow.target_mb == 13004.0,
+                "task-44 control: idle 1554 against the full VMM ceiling should plan the 254 MiB grow");
+        const double c8_ceiling = ninfer::controller_recipe_pool_growth_ceiling_mb(
+            c8, 8, 15999.0, kC8Pool);
+        require(c8_ceiling == kC8Pool,
+                "task-44 C8 true-8 did not clamp the pool-dial ceiling to the startup EC12800 pool");
+        require(!plan_pool_headroom_growth(auto_band, 1554.0, kC8Pool, c8_ceiling).grow,
+                "task-44 C8 true-8 ceiling still allowed a headroom growth step");
+
+        // Host FFN/split-path window: >60 s at idle free 1554, the pool must remain at EC12800.
+        fake_now = {};
+        double pool = kC8Pool;
+        attach_pool(pool, c8_ceiling);
+        PolicyController c;
+        configure(c, ControllerMode::Auto);
+        c.observe_device_pressure(false, 1554.0, 1100.0);
+        window(c); // starts the observation epoch
+        for (int i = 0; i < 4; ++i) {
+            fake_now += std::chrono::seconds{61};
+            window(c);
+            require(pool == kC8Pool && !c.pool_dial.in_flight &&
+                        c.pool_dial.headroom_steps == 0,
+                    "task-44 C8 true-8 pool changed while idle for >60 s at free 1554");
+        }
+        require(c.pool_dial.blocked_ceiling > 0,
+                "task-44 C8 true-8 idle growth was not blocked by the pool ceiling");
+
+        // Whole-step graph decode drives slow_pool_headroom_step() on the worker loop instead.
+        fake_now = {};
+        double worker_pool = kC8Pool;
+        attach_pool(worker_pool, c8_ceiling);
+        PolicyController w;
+        configure(w, ControllerMode::Auto);
+        w.signals.decode_tps = -1.0; // graph decode never updates the score/tps
+        w.signals.in_prefill = true; // even a stale prefill flag must not let it grow
+        w.observe_device_pressure(false, 1554.0, 1100.0);
+        w.slow_pool_headroom_step(); // starts the observation epoch
+        for (int i = 0; i < 5; ++i) {
+            fake_now += std::chrono::seconds{61};
+            w.slow_pool_headroom_step();
+            require(worker_pool == kC8Pool && !w.pool_dial.in_flight &&
+                        w.pool_dial.headroom_steps == 0,
+                    "task-44 C8 true-8 worker headroom dial grew after >60 s at free 1554");
+        }
+
+        // C4 Auto band/ceiling unchanged: the helper returns the full VMM ceiling and the same
+        // free sample still grows as before.
+        auto c4 = c8;
+        c4.concurrency = 4;
+        c4.state_image_slots = 4;
+        require(ninfer::controller_recipe_pool_growth_ceiling_mb(c4, 4, 15999.0, 14000.0) ==
+                    15999.0,
+                "task-44 changed the C4 Auto pool growth ceiling");
+        require(plan_pool_headroom_growth(auto_band, 1554.0, 14000.0, 15999.0).grow,
+                "task-44 changed C4 Auto free-headroom growth");
+        // An operator state-slot override below 8 opts out; C8 low (state1) is not clamped.
+        require(ninfer::controller_recipe_pool_growth_ceiling_mb(c8, 4, 15999.0, kC8Pool) ==
+                    15999.0,
+                "task-44 C8 clamp did not opt out for an operator state-slot override");
+        auto c8_low = c8;
+        c8_low.state_image_slots = 1;
+        require(ninfer::controller_recipe_pool_growth_ceiling_mb(c8_low, 1, 15999.0, 14000.0) ==
+                    15999.0,
+                "task-44 C8 low (state1) was clamped");
     }
 
     if (failures != 0) {

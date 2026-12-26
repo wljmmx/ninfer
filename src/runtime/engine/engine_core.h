@@ -5611,8 +5611,26 @@ private:
         // that clamp. The executor only parks a target; the worker applies it when idle.
         const double pool_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         if (pool_mb > 0.0) {
-            const double pool_limit_mb = std::max(
+            const double vmm_limit_mb = std::max(
                 pool_mb, static_cast<double>(instance_.expert_pool_limit() >> 20));
+            // task-44: the C8 true-8 default seeds all 8 StateImages and pays for them with
+            // EC12800, leaving only ~163 MiB above WDDM LOW 850 at the burst trough. The ordinary
+            // Auto headroom band [1200,1300] would grow the expert pool by up to ~254 MiB from an
+            // idle ~1554 MiB sample after its 60 s window and undo that margin, so the state
+            // reservation holds the controller's growth ceiling at the startup/live capacity.
+            // VMM reservation and WDDM shrink/recovery baseline are unchanged; C1/C2/C4 never
+            // take this branch (controller_recipe_c8_true8_pool_growth_capped).
+            const std::uint32_t state_base_slots =
+                instance_.program ? instance_.program->state_image_max_base_slots() : 0U;
+            const double pool_limit_mb = ninfer::controller_recipe_pool_growth_ceiling_mb(
+                ninfer::controller_recipe_startup(), state_base_slots, vmm_limit_mb, pool_mb);
+            if (pool_limit_mb < vmm_limit_mb) {
+                std::fprintf(stderr,
+                             "[ctl] expert pool dial ceiling %.0f MiB (C8 true-8 reservation: "
+                             "state_images=%u, EC growth above the startup capacity disabled)\n",
+                             pool_limit_mb, state_base_slots);
+                std::fflush(stderr);
+            }
             models::text_arch::execution::param_bus().attach_applier(
                 "expert_pool_mb", pool_mb, 1024.0, pool_limit_mb,
                 [this](double value) { return park_expert_pool_resize(value); });

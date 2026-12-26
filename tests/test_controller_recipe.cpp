@@ -274,6 +274,10 @@ int main() {
                   ControllerRecipeAutoSafeTier::Near,
           "heavy full threshold is 24300 MiB");
     check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Auto, 23036.0, true, thresholds) ==
+              ControllerRecipeAutoSafeTier::Near,
+          "task-43 observed default C8 free_gpu_mib=23036 heavy is the near tier");
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
                                            ControllerMode::Auto, 22750.0, false, thresholds) ==
               ControllerRecipeAutoSafeTier::Full &&
               controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
@@ -315,13 +319,76 @@ int main() {
           "C4 near no longer pins NINFER_QSA_STREAM_SLOTS=49152");
     check_env(c4_near_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
     check_env(c4_near_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    // task-44: C8 near is the true-8 default. task-43 proved EC14000/state1 is effectively C1
+    // (state-slot-major admission grow deferred at ~1.4 GiB free), so the C8 near tier seeds and
+    // holds all 8 StateImages and lowers EC to 12800 for WDDM margin. QSA stays auto (vision C8
+    // resolves to 4096 slots / 32768 window blocks at the engine default), chunk/ALLOW_BIG/keep-tail
+    // stay the C8 profile's values.
     const auto c8_near = controller_recipe_apply_auto_safe(
         controller_recipe_profile(ControllerMode::Auto, 8),
         ControllerRecipeAutoSafeTier::Near);
-    check(c8_near.expert_cache_mb == 14000 && c8_near.qsa_stream_slots == 0 &&
-              c8_near.state_image_slots == 1 && c8_near.prefill_chunk == 4096 &&
-              c8_near.auto_safe_tier == ControllerRecipeAutoSafeTier::Near,
-          "C8 near stays EC14000/state1 with QSA auto (C4-only EC14000 tuning)");
+    check(c8_near.auto_safe && c8_near.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
+              c8_near.variant == ControllerRecipeVariant::Q4Native && c8_near.concurrency == 8 &&
+              c8_near.expert_cache_mb == 12800 && c8_near.qsa_stream_slots == 0 &&
+              c8_near.state_image_slots == 8 && c8_near.prefill_chunk == 4096 &&
+              c8_near.allow_big_prefill_chunk && !c8_near.keep_tail_capture &&
+              c8_near.lane_quantum == 8,
+          "task-44 C8 near seeds state_images=8 with EC12800, QSA auto, chunk4096/ALLOW_BIG");
+    const auto c8_near_env = controller_recipe_env_defaults(c8_near);
+    check_env(c8_near_env, "NINFER_EXPERT_CACHE_MB", "12800");
+    check_env(c8_near_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "8");
+    check_env(c8_near_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    check_env(c8_near_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "0");
+    check(env_value(c8_near_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
+          "C8 near leaves QSA stream slots auto (vision C8 engine default resolves 4096)");
+    check(env_value(c8_near_env, "NINFER_QSA_HOST_TIER_WINDOW") == nullptr,
+          "C8 near leaves the QSA host-tier window to qsa_host_tier_policy (32768 blocks)");
+    const auto c8_low = controller_recipe_apply_auto_safe(
+        controller_recipe_profile(ControllerMode::Auto, 8),
+        controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                         ControllerMode::Auto, 20000.0, true, thresholds));
+    check(c8_low.auto_safe && c8_low.auto_safe_tier == ControllerRecipeAutoSafeTier::Low &&
+              c8_low.expert_cache_mb == 14000 && c8_low.qsa_stream_slots == 0 &&
+              c8_low.state_image_slots == 1 && c8_low.prefill_chunk == 4096 &&
+              c8_low.allow_big_prefill_chunk,
+          "C8 low stays the conservative EC14000/state1 tier (below the 22000 near floor)");
+    const auto c8_full = controller_recipe_apply_auto_safe(
+        controller_recipe_profile(ControllerMode::Auto, 8), ControllerRecipeAutoSafeTier::Full);
+    check(!c8_full.auto_safe && c8_full.state_image_slots == 8 &&
+              c8_full.expert_cache_mb == 15300,
+          "task-44 C8 full profile is unchanged (EC15300/state8)");
+    // task-44: the C8 true-8 state reservation clamps the free-headroom pool dial ceiling to the
+    // startup/live capacity (EC12800's pool) so an idle sample of ~1554 MiB cannot grow the pool
+    // back toward ~13004 after 60 s. C4, C8 low and an operator state-slot override opt out.
+    ControllerRecipeStartup c8_reserved{};
+    c8_reserved.applied = true;
+    c8_reserved.variant = ControllerRecipeVariant::Q4Native;
+    c8_reserved.concurrency = 8;
+    c8_reserved.state_image_slots = 8;
+    check(controller_recipe_c8_true8_pool_growth_capped(c8_reserved, 8),
+          "task-44 C8 state8 reservation caps the free-headroom pool growth");
+    check(controller_recipe_pool_growth_ceiling_mb(c8_reserved, 8, 15999.0, 12750.25) ==
+              12750.25,
+          "task-44 C8 state8 pool-dial ceiling is the EC12800 startup capacity (~12750.25 MiB)");
+    check(!controller_recipe_c8_true8_pool_growth_capped(c8_reserved, 4) &&
+              controller_recipe_pool_growth_ceiling_mb(c8_reserved, 4, 15999.0, 12750.25) ==
+                  15999.0,
+          "task-44 C8 pool cap opts out without 8 effective state images");
+    ControllerRecipeStartup c4_reserved = c8_reserved;
+    c4_reserved.concurrency = 4;
+    c4_reserved.state_image_slots = 4;
+    check(!controller_recipe_c8_true8_pool_growth_capped(c4_reserved, 4) &&
+              controller_recipe_pool_growth_ceiling_mb(c4_reserved, 4, 15999.0, 14000.0) ==
+                  15999.0,
+          "task-44 C4 startup never takes the C8 pool-growth clamp (Auto band unchanged)");
+    ControllerRecipeStartup c8_low_reserved = c8_reserved;
+    c8_low_reserved.state_image_slots = 1;
+    check(!controller_recipe_c8_true8_pool_growth_capped(c8_low_reserved, 1) &&
+              controller_recipe_pool_growth_ceiling_mb(c8_low_reserved, 1, 15999.0, 14000.0) ==
+                  15999.0,
+          "task-44 C8 low (state1) is not pool-growth clamped");
+    check(controller_recipe_pool_growth_ceiling_mb(c8_reserved, 8, 12000.0, 12750.25) == 12000.0,
+          "task-44 C8 pool cap never exceeds a smaller VMM ceiling");
     const auto c2_near = controller_recipe_apply_auto_safe(
         c2, controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
                                              ControllerMode::Auto, 23000.0, true, thresholds));
@@ -552,6 +619,27 @@ int main() {
           "startup profile keeps QSA stream slots auto after auto-safe");
     check_env(applied_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
     check_env(applied_env, "NINFER_AHEAD_BARRIER", "1");
+
+    // task-44: the startup record must expose the true-8 C8 near geometry so /control/state.recipe
+    // (startup_env_defaults and the reconstructed startup profile) reports state8 / EC12800, not
+    // the old state1 / EC14000.
+    controller_recipe_mark_applied(ControllerMode::Auto, 8, 262144, &c8_near);
+    const auto c8_startup = controller_recipe_startup();
+    check(c8_startup.applied && c8_startup.auto_safe && c8_startup.concurrency == 8 &&
+              c8_startup.expert_cache_mb == 12800 && c8_startup.state_image_slots == 8 &&
+              c8_startup.qsa_stream_slots == 0 &&
+              c8_startup.auto_safe_tier == ControllerRecipeAutoSafeTier::Near,
+          "task-44 startup record keeps C8 near state_images=8 / EC12800");
+    const auto c8_started_profile = controller_recipe_startup_profile(c8_startup);
+    check(c8_started_profile.state_image_slots == 8 && c8_started_profile.expert_cache_mb == 12800 &&
+              c8_started_profile.qsa_stream_slots == 0 && c8_started_profile.auto_safe &&
+              c8_started_profile.auto_safe_tier == ControllerRecipeAutoSafeTier::Near,
+          "task-44 startup profile reconstructs C8 near at state8 / EC12800 / QSA auto");
+    const auto c8_started_env = controller_recipe_env_defaults(c8_started_profile);
+    check_env(c8_started_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "8");
+    check_env(c8_started_env, "NINFER_EXPERT_CACHE_MB", "12800");
+    check(env_value(c8_started_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
+          "task-44 C8 startup profile keeps QSA stream slots auto");
 
     // The startup record must carry the loop-runtime flag so /control/state reports keep-tail=1
     // and same-mode restart_required stays empty for a C8 loop launch.

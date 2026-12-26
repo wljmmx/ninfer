@@ -26,9 +26,10 @@ kept only as an explicit opt-in fallback.
   heavy = enable_vision || speculative.backend==DFlash2:
   - full threshold light 22750 / heavy 24300 MiB;
   - free >= full: profile full (e.g. C4 EC16000/state4);
-  - free < full and >=22000: near => **C4 EC14800 (stable-EC), C8 EC14000, C1/C2 EC14900**,
-    state1, chunk4096, ALLOW_BIG kept (state1 grows dynamically); QSA auto;
-  - free <22000: low => EC14000/state1, chunk4096/ALLOW_BIG kept; QSA auto;
+  - free < full and >=22000: near => **C4 EC14000 (final task147), C8 EC12800 + state8 (task-44
+    true-8 default, see the last section), C1/C2 EC14900**; C1/C2/C4 keep state1 (grows
+    dynamically), chunk4096, ALLOW_BIG; QSA auto;
+  - free <22000: low => EC14000/state1, chunk4096/ALLOW_BIG kept (C8 included); QSA auto;
   - overrides NINFER_RECIPE_AUTO_SAFE, _FULL_BELOW_MIB, _HEAVY_FULL_BELOW_MIB, _NEAR_FLOOR_MIB.
 - No NINFER_EXPERT_PROFILE is set by the unified recipe itself: without an operator/console
   profile env the hot-set stays dynamic (bootstrap/learning/profiled). Console-default launches
@@ -126,3 +127,60 @@ startup because state-slot-major traded QSA slots 8192→6372→436 (EC14700: �
 the resolver overflowed at a single-query group; EC14000 is the stable-EC point. QSA auto is
 not a fixed 49152, and default q4native context files also stay model-driven for thinking budget
 (unset by default; request/global overrides only).
+
+## C8 true-8 auto-safe default (task-44, 2026-12-27)
+
+task-43 measured the literal unified C8 262k / vision DFlash2 launch at `free_gpu_mib=23036`
+(heavy -> **near**): the old near geometry **EC14000 / state1** left the state-slot-major
+admission grow deferred (`active=1 queued=8 target=8 need=1008 MiB free~1396 MiB`, QSA/EC
+release disabled), so the burst ran `max_running=1`, `max_prefilling=1`, `waiting=7` and no
+merged pass could form (effectively C1). True C8 only worked with the test-only overrides
+`NINFER_STATE_IMAGE_DEVICE_SLOTS=8` + `NINFER_EXPERT_CACHE_MB=13000`: state base 8/8,
+pool 12950.25 MiB, QSA 4096 / window 32768, 8 long prompts merged 4x1024 with equal service,
+but sampled min WDDM free **812.9 MiB** (below LOW 850; enter 0 only because trigger=3 did not
+accumulate).
+
+Code-level default (no env override), `controller_recipe_apply_auto_safe(Near)`:
+
+- **C8 (concurrency >= 8) near seeds and holds `state_image_slots = concurrency = 8`** and
+  **`expert_cache_mb = 12800`**. All 8 lanes bind at admission; there is no grow to defer.
+- QSA is still **auto/unset** for q4native: the engine family auto selects **4096 stream slots**
+  and `qsa_host_tier_policy` the **32768-block window** for vision C>=8. No QSA literal is
+  emitted by the recipe; C4's validated 16K QSA startup default is untouched.
+- `chunk4096`, `ALLOW_BIG=1`, `keep_tail=0`, live quantum 8 stay the C8 profile's values.
+- **C8-only headroom guard** (`controller_recipe_c8_true8_pool_growth_capped` /
+  `controller_recipe_pool_growth_ceiling_mb`, used at the engine worker's `expert_pool_mb` bus
+  attach): the Auto free-headroom pool dial's band [1200,1300] (trigger 1364, 60 s window) would
+  take the idle EC12800 sample ~1554 MiB and grow the pool by ~254 MiB back toward ~13004 MiB
+  after 60 s idle, restoring the old 813 MiB trough. When the applied q4native recipe is C8 and
+  the engine really holds 8 base StateImages (an operator state-slot override below 8 opts out),
+  the dial's ceiling is clamped to the startup/live pool capacity; no headroom growth above
+  EC12800. The VMM reservation and the WDDM shrink/recovery baseline are unchanged (recovery can
+  still restore the saved baseline), and C1/C2/C4 + the Auto band [1200,1300] are untouched.
+- C4 near stays **EC14000 / state1** (C4 behavior unchanged); C1/C2 near stay EC14900 / state1.
+  C8 **low** (`free < 22000`) stays the conservative EC14000 / state1 tier, and C8 **full**
+  (`free >= 24300` heavy) stays the pure profile EC15300 / state8.
+
+Expected budget: task-43's device plan cap is 16920 MiB and its KV leg was already at the
+declared 37450-page ceiling with EC13000 / state8, so the 200 MiB taken out of the named expert
+pool (12950.25 -> ~12750.25 MiB) returns directly to free memory. Expected idle WDDM free
+~1554 MiB and expected burst min ~1013 MiB (812.91 + ~200), i.e. ~163 MiB above LOW 850;
+EC12900 would be only ~913 MiB (~63 above LOW). Expected runtime: EC pool 12750.25 MiB,
+state base 8/8, QSA 4096 / window 32768, 8/8 max_running.
+
+Host validation: `tests/test_controller_recipe.cpp` covers C8 near state8 / EC12800 / QSA auto /
+window-unset / chunk / keep-tail, the startup record and reconstructed startup profile, C8 low
+stays state1, C8 full unchanged, C4 near unchanged, the observed 23036 MiB -> near tier, and the
+C8 state8 pool-growth ceiling clamp (C4 / C8 low / state-slot override opt out).
+`tests/core/test_controller_headroom.cpp` simulates C8 state8 + EC12800 with idle free 1554 MiB
+for >60 s on both the split-path and the worker/graph headroom dial: the pool stays at
+12750.25 MiB (control without the clamp plans the 254 MiB grow to 13004); C4 Auto growth is
+unchanged. Build and test ran through `.temp/task131/resource_gate.py`
+(`ninfer_controller_recipe_test`, `ninfer_controller_headroom_test`, ninfer-serve). Remaining
+**GPU validation is task-45**: the same default C8 burst without
+`NINFER_STATE_IMAGE_DEVICE_SLOTS` / `NINFER_EXPERT_CACHE_MB` overrides, confirming state8/8,
+max_running=8 / prefilling=8, merged 4x1024 fairness, min WDDM free > 850 with WDDM enter=0,
+EC ~12800 (pool ~12750 MiB), QSA 4096 / 32768 not folded, recapture 0. Also include a
+post-idle-wait arm: wait >60 s after ready (no requests) before the 8x132k burst and confirm the
+pool stays ~12750.25 MiB (no `[ctl] pool headroom up` for the C8 state8 scene) and the min free
+stays ~1013 MiB above LOW 850.

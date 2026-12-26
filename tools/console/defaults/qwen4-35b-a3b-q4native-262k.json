@@ -69,13 +69,15 @@
     "c8": {
       "enabled": true,
       "max_concurrency": 8,
-      "expert_cache_mb": 14000,
-      "prefill_chunk": 4096
+      "expert_cache_mb": 12800,
+      "prefill_chunk": 4096,
+      "state_image_device_slots": 8
     }
   },
   "notes": [
-    "262k C4 is the measured live profile: EC14800 + QSA auto (8192 slots at C4/vision) targets idle free 1.1-1.2 GiB.",
-    "C1/C2/C8 use the controller recipe near profiles; QSA slots follow engine auto (C1/C2 32768 default, C8 vision 4096).",
+    "262k C4 is the measured live profile: EC14000 + QSA auto (8192 slots at C4/vision) targets idle free 1.1-1.2 GiB.",
+    "C1/C2/C8 use the controller recipe near profiles; QSA slots follow engine auto (C1/C2 32768 default, C8 vision 4096, window 32768 blocks).",
+    "task-44: C8 near is the true-8 default: state_image_device_slots=8 (seeded, no admission grow) and EC12800 for WDDM headroom; EC13000/state8 measured min free 812.9 MiB, EC12800 is expected to add ~200 MiB. C1/C2/C4 stay state1 dynamic grow. C8 low tier (<22000 MiB free) stays EC14000/state1.",
     "default_max_tokens is a standalone config default (32768), same for C1/C2/C4/C8. The remaining-context calculation is only a hard admission clamp, not part of the default value."
   ]
 }

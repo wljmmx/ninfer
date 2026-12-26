@@ -2596,13 +2596,15 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     // instead of tools/console's NVML check. The q4native decision uses the real cudaMemGetInfo
     // reading and the scene's heavy axes (vision or DFlash2 keep extra resident media/draft
     // buffers, raising the full-geometry threshold): below that, near (>=22000) is the final
-    // stable-EC C4 tier EC14800, C8 EC14000, C1-C2 EC14900, state1; below 22000 is the low tier
-    // EC14000 / state1. NINFER_QSA_STREAM_SLOTS is not emitted for q4native: QSA stays on the
+    // stable-EC C4 tier EC14000, C8 EC12800 with state_images=8 (task-44 true-8 default: seeds and
+    // holds all lanes so the admission grow cannot defer at the near headroom), C1-C2 EC14900,
+    // state1 for C1/C2/C4; below 22000 is the low tier EC14000 / state1. NINFER_QSA_STREAM_SLOTS
+    // is not emitted for q4native: QSA stays on the
     // KV/engine auto logic (QsaStreamRuntime min(n_blocks,32768) for C1/C2, family auto 8192
     // for C>=4 and 4096 for vision C>=8) and the state-slot-major dynamic trade uses that real
     // capacity. chunk4096 + ALLOW_BIG stay (the console tuned tiers were measured with them) and
-    // the one StateImage grows through the existing state-slot-major admission path when memory
-    // allows. Stable already owns the low geometry and is unchanged;
+    // the one StateImage of C1/C2/C4 near grows through the existing state-slot-major admission
+    // path when memory allows. Stable already owns the low geometry and is unchanged;
     // other variants keep the earlier chunk2048 / EC14000 thresholds. Thresholds are overridable
     // for A/B with NINFER_RECIPE_AUTO_SAFE_FULL_BELOW_MIB / _HEAVY_FULL_BELOW_MIB /
     // _NEAR_FLOOR_MIB (the older _CHUNK_BELOW_MIB / _GEOMETRY_BELOW_MIB names remain fallbacks).

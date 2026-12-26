@@ -1,5 +1,26 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-27 — task-44: C8 near true-8 default (state8 / EC12800)
+
+task-43 proved the unified C8 262k / vision default at free23036 MiB took auto-safe near
+EC14000 / state1 and could not grow (state-slot-major admission grow deferred at free ~1396 MiB;
+max_running1, 0 merged passes). The C8 near tier now seeds and holds **state_images=8** and uses
+**EC12800** so the eight lanes bind without any grow. QSA stays auto (vision C8 engine default
+4096 slots / 32768 block window; no QSA literal emitted); chunk4096/ALLOW_BIG/keep_tail=0/live
+quantum8 unchanged. C4 near stays EC14000/state1 with its 16K QSA default untouched; C1/C2 near
+EC14900/state1; C8 low (<22000 MiB free) stays EC14000/state1; C8 full stays EC15300/state8.
+The task-43 true-8 arm EC13000/state8 measured min WDDM free 812.9 MiB (below LOW 850, enter0);
+with the 16920 MiB device cap already holding KV at its 37450-page ceiling, EC12800 returns
+~200 MiB to free: expected min ~1013 MiB (~163 above LOW), idle ~1554 MiB, pool ~12750.25 MiB.
+Because the Auto free-headroom pool dial (band [1200,1300], trigger 1364, 60 s window) would
+otherwise grow the pool ~254 MiB back toward ~13004 after idle from that ~1554 sample and
+restore the old trough, the C8 true-8 reservation clamps the dial ceiling to the startup/live
+pool capacity (C8-only: applied q4native C8 + 8 base StateImages; C4/C1/C2 and the Auto band
+are unchanged; VMM and WDDM recovery baseline unchanged). Host-tested (recipe + headroom tests:
+C8 state8/EC12800 with idle 1554 for >60 s stays at 12750.25; C4 unchanged; split-pool/scheduler;
+resource gate build). GPU validation of the no-override default, including a >60 s post-idle
+wait then the C8 burst, is task-45. See `docs/maintainer/unified-controller-recipe.md`.
+
 ## 2026-12-26 — final7 task147: EC/QSA-auto/WDDM final tuning (measured)
 
 Unified q4native 262k C4 final layout: EC14000, QSA auto (8192 at C4/vision), state1 dynamic grow, fixed q4_expert_profile, chunk4096. Fresh launch: startup free_after2823MiB, settled idle free ~1106–1156MiB (target1.1–1.2GiB), after 132,037-token prompt min free 928MiB; WDDM enter count0, no recapture failures. Final WDDM defaults: LOW=850MiB, HIGH=1100MiB, sample200ms, trigger3, release10, step512, pool_floor1024. (850 gives ~78MiB below measured132k transient floor; 1100 is below target band so release is reachable.) EC14500/14700 + QSA auto failed at startup: state-slot-major traded QSA 8192→6372→436 (or →289→1) causing QSA demand resolver overflow at single-query group; reverted to EC14000. EC14000 + QSA auto is the stable-EC point meeting the1.1–1.2GiB target. Default output: model-driven thinking_budget unset; OpenAI Chat top-level thinking_budget documented/supported; global --default-thinking-budget range0..262144; default_max_tokens config files262144 with hard context clamp separate. See unified-controller-recipe.md and presets.

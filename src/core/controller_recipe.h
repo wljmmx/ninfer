@@ -34,6 +34,7 @@
 
 #include "core/controller_mode.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -148,9 +149,12 @@ enum class ControllerRecipeGate : std::uint8_t {
 // Unified q4native startup memory tiers (ported from the console-tuned preset measurements,
 // task51/console C4). The full profile is used only when the device starts with enough free
 // VRAM; a heavy scene (vision or DFlash2) keeps extra resident media/draft buffers and therefore
-// reserves more. Near keeps chunk4096/ALLOW_BIG (measured with those tiers) and starts with one
-// StateImage: the existing state-slot-major admission path grows it up to max_concurrency when
-// memory allows. Low is the conservative EC14000 / state1 tier. Neither tier pins QSA stream
+// reserves more. Near keeps chunk4096/ALLOW_BIG (measured with those tiers). C1/C2/C4 near start
+// with one StateImage: the existing state-slot-major admission path grows it up to max_concurrency
+// when memory allows. C8 near is the exception (task-44): one StateImage cannot grow under the
+// measured near headroom (task-43 saw the admission grow deferred at 1.4 GiB free), so C8 seeds
+// and holds all 8 StateImages and pays for them with EC12800 instead of the old EC14000. Low is
+// the conservative EC14000 / state1 tier for every C, including C8. Neither tier pins QSA stream
 // slots (qsa_stream_slots stays 0); the engine picks the validated 16K q4native C4/262k default
 // separately (controller_recipe_qsa_stream_slots_default), leaving other scenes on auto.
 enum class ControllerRecipeAutoSafeTier : std::uint8_t { Full = 0, Near = 1, Low = 2 };
@@ -435,17 +439,41 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     profile.auto_safe = true;
     profile.auto_safe_tier = tier;
     if (tier == ControllerRecipeAutoSafeTier::Near) {
-        // Fresh-launch final tuning (2026-12-26): C4 near uses EC14000. EC14000 + QSA auto left
-        // warm idle free ~1979.8 MiB against the long-term 1.1-1.2 GiB target; +800 MiB of
-        // expert cache (pool ~14759) targets idle ~1.18 GiB. C8 keeps EC14000, C1/C2 keep the
-        // measured EC14900 near ceiling. state1/chunk4096/ALLOW_BIG stay unchanged; QSA stream
-        // slots remain unset (KV/engine auto), not a fixed 49152.
-        profile.expert_cache_mb = profile.concurrency == 4
-                                      ? 14000U
-                                      : (profile.concurrency >= 8 ? 14000U : 14900U);
+        // task-44 (2026-12-27): C8 near is the true-8 default and is a different memory geometry
+        // from the other lanes. task-43 measured the literal C8 recipe (EC14000 + state1) on the
+        // 24 GB / 262k / vision DFlash2 scene: free_gpu_mib=23036 -> near, the state-slot-major
+        // admission grow then deferred (active=1 queued=8 target=8 need=1008 MiB, free ~1396 MiB;
+        // the plan keeps the WDDM high watermark plus the restore staging reserve), so max_running
+        // stayed 1 and no merged pass could form. Seeding state_images=8 lets the 8 lanes bind at
+        // admission without any grow. The EC must come down so the 8th image fits the same device
+        // cap: task-43's true-C8 arm ran EC13000 (pool 12950.25 MiB, 8/8, merged 4x1024) with
+        // idle WDDM free 1354.25 MiB but a sampled min of 812.91 MiB - below LOW 850, enter=0
+        // only because trigger=3 did not accumulate. The device plan (cap 16920 MiB) already has
+        // KV at its declared 37450-page ceiling, so lowering the named expert cache returns the
+        // bytes directly to free memory: EC12800 is expected to raise the min to ~1013 MiB
+        // (~163 above LOW); EC12900 would be only ~913 MiB (~63 above LOW, thinner than the
+        // measured 100-sample noise band). EC12800 is the default; task-45 re-measures it on GPU.
+        // QSA stays auto/unset: vision C>=8 picks 4096 stream slots / 32768 window blocks, and
+        // chunk4096 + ALLOW_BIG + keep_tail=0 are preserved from the C8 profile. The Auto
+        // free-headroom pool dial is clamped to the startup capacity for this C8 state8
+        // reservation (controller_recipe_c8_true8_pool_growth_capped below) so an idle sample of
+        // ~1554 MiB cannot grow the pool back toward ~13004 after its 60 s window.
+        if (profile.concurrency >= 8) {
+            profile.expert_cache_mb = 12800U;
+            profile.state_image_slots = profile.concurrency; // 8: seed/hold all lanes, no grow
+            return profile;
+        }
+        // C4 near uses EC14000. EC14000 + QSA auto left warm idle free ~1979.8 MiB against the
+        // long-term 1.1-1.2 GiB target; +800 MiB of expert cache (pool ~14759) targets idle
+        // ~1.18 GiB. C1/C2 keep the measured EC14900 near ceiling. state1/chunk4096/ALLOW_BIG
+        // stay unchanged; QSA stream slots remain unset (KV/engine auto), not a fixed 49152.
+        profile.expert_cache_mb = profile.concurrency == 4 ? 14000U : 14900U;
         profile.state_image_slots = 1;
         return profile;
     }
+    // Low keeps the conservative EC14000 / state1 geometry for every C (including C8): below the
+    // 22000 MiB near floor there is not enough headroom for the 8-image C8 budget, so the low tier
+    // is deliberately not a true-8 promise.
     profile.expert_cache_mb = 14000;
     profile.state_image_slots = 1;
     return profile;
@@ -613,6 +641,37 @@ struct ControllerRecipeStartup {
     std::uint32_t state_image_slots = 0;
     bool allow_big_prefill_chunk = false;
 };
+
+// task-44 (2026-12-27): C8 true-8 state reservation guard for the free-headroom expert-pool dial.
+// The C8 near auto-safe default seeds all 8 StateImages (controller_recipe_apply_auto_safe) so
+// the eight lanes bind at admission without the state-slot-major grow, paying for the extra
+// images with EC12800. That leaves the measured burst trough only ~163 MiB above the WDDM LOW
+// 850. The ordinary Auto headroom band [1200,1300] (trigger 1364, 60 s observation period) would
+// take an idle sample of ~1554 MiB and grow the pool by ~254 MiB back toward ~13004, restoring
+// the old ~813 MiB trough. The state reservation must win: when the applied q4native recipe is C8
+// and the engine really holds 8 base StateImages (an operator state-slot override below 8 still
+// opts out), the controller's expert-pool growth ceiling is clamped to the startup/live capacity.
+// The VMM reservation is unchanged; only the dial's bus hi is clamped, so a WDDM shrink can still
+// be restored to the saved baseline. C1/C2/C4 and the Auto band [1200,1300] are untouched.
+[[nodiscard]] inline bool controller_recipe_c8_true8_pool_growth_capped(
+    const ControllerRecipeStartup& startup,
+    std::uint32_t effective_state_image_base_slots) noexcept {
+    return startup.applied && startup.variant == ControllerRecipeVariant::Q4Native &&
+           startup.concurrency >= 8U &&
+           effective_state_image_base_slots >= startup.concurrency;
+}
+
+// The free-headroom pool dial's bus ceiling for this startup: the VMM ceiling normally, the
+// live/startup pool capacity for the C8 true-8 reservation (no controller growth above EC12800).
+[[nodiscard]] inline double controller_recipe_pool_growth_ceiling_mb(
+    const ControllerRecipeStartup& startup, std::uint32_t effective_state_image_base_slots,
+    double vmm_ceiling_mb, double live_pool_mb) noexcept {
+    if (!controller_recipe_c8_true8_pool_growth_capped(startup,
+                                                       effective_state_image_base_slots)) {
+        return vmm_ceiling_mb;
+    }
+    return std::min(vmm_ceiling_mb, live_pool_mb);
+}
 
 namespace controller_recipe_detail {
 

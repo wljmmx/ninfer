@@ -7,7 +7,8 @@ Three context presets, one per KV/context class:
 - `qwen4-35b-a3b-q4native-1m.json` — memory-model candidate (C1/C2 only; C4/C8 disabled by default)
 
 Each file contains `tiers.c1`, `tiers.c2`, `tiers.c4`, `tiers.c8`. A tier carries its own
-`max_concurrency`, `expert_cache_mb` (stable EC), and `prefill_chunk`. Tiers with
+`max_concurrency`, `expert_cache_mb` (stable EC), and `prefill_chunk` (and may override a
+common field, as the 262k C8 tier does for `state_image_device_slots`). Tiers with
 `enabled: false` document the reason (RAM/headroom infeasible on this 24GB/65GB box under the
 default 19GiB expert arena) and must not be advertised as supported defaults.
 
@@ -26,7 +27,11 @@ Common memory/engine policy in these files:
   with state-slot-major trade and WDDM recovery.
 - `qsa_visible_tokens` is the context ceiling (512k/1m auto-raise path).
 - `expert_host_arena_mb=19000`, `kv_dtype=rk4v4`, `kv_capacity=auto`.
-- `state_image_device_slots=1` (dynamic grow), fixed `q4_expert_profile.bin` baseline via console.
+- `state_image_device_slots=1` for C1/C2/C4 (dynamic grow), fixed `q4_expert_profile.bin`
+  baseline via console. The 262k C8 near tier is the task-44 true-8 exception:
+  `state_image_device_slots=8` and `expert_cache_mb=12800` so all 8 lanes bind without the
+  state-slot-major admission grow (EC13000/state8 measured min WDDM free 812.9 MiB; EC12800
+  is expected to restore ~200 MiB of headroom).
 - WDDM target band `target_free_mib` [1126,1229] with LOW=850 / HIGH=1100 MiB; HIGH is deliberately
   below the target band so a pressure entry can release again.
 - EC values are estimated to hold the same ~1.1-1.2GiB free target for longer contexts by
@@ -35,6 +40,5 @@ Common memory/engine policy in these files:
 
 These files are configuration documents / presets. A launcher can map them to
 `/api/launch` fields and env knobs; they do not alter engine behavior unless passed.
-
 
 
