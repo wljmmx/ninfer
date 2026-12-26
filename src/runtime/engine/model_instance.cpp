@@ -2538,14 +2538,18 @@ namespace {
 void set_env_default(const char* name, const char* value);
 } // namespace
 
-// Opt-in controller recipe (docs section 186): choose the tested env block from the deployment
-// mode and the lane count once, before normalize_engine_options reads NINFER_EXPERT_CACHE_MB and
-// before the family defaults price the chunk. Only the q4native 262k generation scene the
-// campaign measured is eligible; every explicit NINFER_* env still wins through set_env_default.
-// The runtime half of the mode is the existing /control/mode path; startup-only differences are
-// reported as restart_required by GET /control/state rather than silently ignored.
+// Unified controller recipe (docs section 186; 2026-12-26 default-on q4native merge of the
+// console-tuned preset): choose the tested env block from the deployment mode and the lane count
+// once, before normalize_engine_options reads NINFER_EXPERT_CACHE_MB and before the family
+// defaults price the chunk. The gate is: unset/empty -> q4native only (default); explicit "0" ->
+// off; explicit non-zero -> the legacy path for every recognized variant. Only the q4native 262k
+// generation scene the campaign measured is default-eligible; every explicit NINFER_* env still
+// wins through set_env_default. The runtime half of the mode is the existing /control/mode path;
+// startup-only differences are reported as restart_required by GET /control/state rather than
+// silently ignored.
 void apply_controller_recipe_defaults(EngineOptions& options) {
-    if (!ninfer::controller_recipe_enabled()) return;
+    const auto gate = ninfer::controller_recipe_gate();
+    if (gate == ninfer::ControllerRecipeGate::Off) return;
     if (ninfer::controller_recipe_startup().applied) return;
 
     std::string artifact_name = options.artifact_path.filename().string();
@@ -2555,9 +2559,14 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     const auto mode = ninfer::controller_mode();
     const auto variant =
         ninfer::controller_recipe_variant_from_artifact(artifact_name);
+    if (!ninfer::controller_recipe_enabled_for_variant(variant)) {
+        // Default gate: only the q4native scene; precision/e2/qwen4exp keep their old defaults.
+        return;
+    }
     ninfer::controller_recipe_note_variant(variant);
     auto profile =
         ninfer::controller_recipe_profile_for(variant, mode, options.max_concurrency);
+    profile.mtp_backend = options.speculative.backend == SpeculativeBackend::Mtp;
     const bool qwen4exp_variant =
         variant == ninfer::ControllerRecipeVariant::Qwen4ExpPrecision ||
         variant == ninfer::ControllerRecipeVariant::Qwen4ExpE2 ||
@@ -2570,9 +2579,10 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
          std::strcmp(std::getenv("NINFER_FAMILY_DEFAULTS"), "0") != 0);
     if (!eligible) {
         std::fprintf(stderr,
-                     "[recipe] NINFER_CONTROLLER_RECIPE=1 ignored for variant=%s mode=%s C=%u "
+                     "[recipe] gate=%s ignored for variant=%s mode=%s C=%u "
                      "context=%u purpose=%d artifact=%s (requires q4native/precision/e2 262k "
                      "generation, C in 1/2/4/8, NINFER_FAMILY_DEFAULTS!=0)\n",
+                     ninfer::controller_recipe_gate_name(gate),
                      ninfer::controller_recipe_variant_name(variant),
                      ninfer::controller_mode_name(mode), options.max_concurrency,
                      options.max_context, static_cast<int>(options.purpose),
@@ -2581,13 +2591,18 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
         return;
     }
 
-    // NINFER_RECIPE_AUTO_SAFE (default on with the gate): select a lower-memory profile when the
-    // device starts with less free VRAM than the measured recipe expects. Healthy baseline on the
-    // 24 GB card is free_now ~22.7-22.95 GiB (measured free_after 698-922 MiB for auto C1-C8).
-    // Two steps: chunk 2048 saves ~400-430 MiB of prefill workspace; the stable memory geometry
-    // (EC14000 / slots32768 / state1 / chunk2048) saves >2 GiB. The thresholds keep ~100 MiB above
-    // the measured floor. Env-overridable for A/B; NINFER_RECIPE_AUTO_SAFE=0 restores the pure
-    // measured profile.
+    // Unified auto-safe (default on; NINFER_RECIPE_AUTO_SAFE=0 disables and restores the pure
+    // measured profile). The console-tuned q4native preset's free-VRAM tiers are now owned here
+    // instead of tools/console's NVML check. The q4native decision uses the real cudaMemGetInfo
+    // reading and the scene's heavy axes (vision or DFlash2 keep extra resident media/draft
+    // buffers, raising the full-geometry threshold): below that, near (>=22000) is the measured
+    // console C4 tier EC14500 / C1-C2 EC14900 / slots49152 / state1; below 22000 is the low tier
+    // EC14000 / slots32768 / state1. chunk4096 + ALLOW_BIG stay (the console tuned tiers were
+    // measured with them) and the one StateImage grows through the existing state-slot-major
+    // admission path when memory allows. Stable already owns the low geometry and is unchanged;
+    // other variants keep the earlier chunk2048 / EC14000 thresholds. Thresholds are overridable
+    // for A/B with NINFER_RECIPE_AUTO_SAFE_FULL_BELOW_MIB / _HEAVY_FULL_BELOW_MIB /
+    // _NEAR_FLOOR_MIB (the older _CHUNK_BELOW_MIB / _GEOMETRY_BELOW_MIB names remain fallbacks).
     bool auto_safe = true;
     if (const char* value = std::getenv("NINFER_RECIPE_AUTO_SAFE");
         value != nullptr && *value != '\0' && std::strcmp(value, "0") == 0) {
@@ -2600,31 +2615,67 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
             const double parsed = std::atof(text);
             return parsed > 0.0 ? parsed : fallback;
         };
-        const double chunk_below = mib_env("NINFER_RECIPE_AUTO_SAFE_CHUNK_BELOW_MIB", 22750.0);
-        const double geometry_below =
-            mib_env("NINFER_RECIPE_AUTO_SAFE_GEOMETRY_BELOW_MIB", 22500.0);
         std::size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes != 0) {
             const double free_mib = static_cast<double>(free_bytes) / 1048576.0;
-            const char* action = "none";
-            if (free_mib < geometry_below && mode != ninfer::ControllerMode::Stable) {
-                profile.expert_cache_mb = 14000;
-                profile.qsa_stream_slots = 32768;
-                profile.state_image_slots = 1;
-                profile.prefill_chunk = 2048;
-                profile.allow_big_prefill_chunk = false;
-                profile.auto_safe = true;
-                action = "memory-geometry(EC14000,slots32768,state1,chunk2048)";
-            } else if (free_mib < chunk_below && profile.prefill_chunk > 2048) {
-                profile.prefill_chunk = 2048;
-                profile.allow_big_prefill_chunk = false;
-                profile.auto_safe = true;
-                action = "chunk2048";
+            const bool heavy = options.enable_vision ||
+                               options.speculative.backend == SpeculativeBackend::DFlash2;
+            profile.auto_safe_heavy = heavy;
+            profile.auto_safe_free_mib = static_cast<float>(free_mib);
+            if (variant == ninfer::ControllerRecipeVariant::Q4Native) {
+                const double light_full_below =
+                    mib_env("NINFER_RECIPE_AUTO_SAFE_FULL_BELOW_MIB",
+                            mib_env("NINFER_RECIPE_AUTO_SAFE_CHUNK_BELOW_MIB", 22750.0));
+                const double heavy_full_below =
+                    mib_env("NINFER_RECIPE_AUTO_SAFE_HEAVY_FULL_BELOW_MIB",
+                            std::max(24300.0, light_full_below));
+                const double near_floor =
+                    mib_env("NINFER_RECIPE_AUTO_SAFE_NEAR_FLOOR_MIB",
+                            mib_env("NINFER_RECIPE_AUTO_SAFE_GEOMETRY_BELOW_MIB", 22000.0));
+                ninfer::ControllerRecipeAutoSafeThresholds thresholds;
+                thresholds.full_below_mib = light_full_below;
+                thresholds.heavy_full_below_mib = heavy_full_below;
+                thresholds.near_floor_mib = near_floor;
+                const auto tier = ninfer::controller_recipe_auto_safe_tier(
+                    variant, mode, free_mib, heavy, thresholds);
+                profile = ninfer::controller_recipe_apply_auto_safe(profile, tier);
+                std::fprintf(stderr,
+                             "[recipe] auto-safe: free_gpu_mib=%.1f heavy=%d thresholds "
+                             "full<%.0f (light %.0f heavy %.0f) near_floor=%.0f -> %s "
+                             "(EC=%u slots=%u state=%u chunk=%u)\n",
+                             free_mib, heavy ? 1 : 0,
+                             heavy ? heavy_full_below : light_full_below, light_full_below,
+                             heavy_full_below, near_floor,
+                             ninfer::controller_recipe_auto_safe_tier_name(tier),
+                             profile.expert_cache_mb, profile.qsa_stream_slots,
+                             profile.state_image_slots, profile.prefill_chunk);
+            } else {
+                const double chunk_below =
+                    mib_env("NINFER_RECIPE_AUTO_SAFE_CHUNK_BELOW_MIB", 22750.0);
+                const double geometry_below =
+                    mib_env("NINFER_RECIPE_AUTO_SAFE_GEOMETRY_BELOW_MIB", 22500.0);
+                const char* action = "none";
+                if (free_mib < geometry_below && mode != ninfer::ControllerMode::Stable) {
+                    profile.expert_cache_mb = 14000;
+                    profile.qsa_stream_slots = 32768;
+                    profile.state_image_slots = 1;
+                    profile.prefill_chunk = 2048;
+                    profile.allow_big_prefill_chunk = false;
+                    profile.auto_safe = true;
+                    profile.auto_safe_tier = ninfer::ControllerRecipeAutoSafeTier::Low;
+                    action = "memory-geometry(EC14000,slots32768,state1,chunk2048)";
+                } else if (free_mib < chunk_below && profile.prefill_chunk > 2048) {
+                    profile.prefill_chunk = 2048;
+                    profile.allow_big_prefill_chunk = false;
+                    profile.auto_safe = true;
+                    profile.auto_safe_tier = ninfer::ControllerRecipeAutoSafeTier::Near;
+                    action = "chunk2048";
+                }
+                std::fprintf(stderr,
+                             "[recipe] auto-safe: free_gpu_mib=%.1f thresholds chunk<%.0f "
+                             "geometry<%.0f -> %s\n",
+                             free_mib, chunk_below, geometry_below, action);
             }
-            std::fprintf(stderr,
-                         "[recipe] auto-safe: free_gpu_mib=%.1f thresholds chunk<%.0f geometry<%.0f "
-                         "-> %s\n",
-                         free_mib, chunk_below, geometry_below, action);
             std::fflush(stderr);
         } else {
             std::fprintf(stderr, "[recipe] auto-safe: cudaMemGetInfo failed; profile unchanged\n");
@@ -2661,15 +2712,21 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
                                            &profile);
 
     std::fprintf(stderr,
-                 "[recipe] variant=%s family_policy=%s mode=%s C=%u context=%u profile=%s: %zu "
+                 "[recipe] gate=%s variant=%s family_policy=%s mode=%s C=%u context=%u profile=%s: %zu "
                  "env defaults (explicit env wins) chunk=%u EC=%uMiB slots=%u state_images=%u "
-                 "allow_big=%d keep_tail=%d live_quantum=%u\n",
+                 "allow_big=%d keep_tail=%d live_quantum=%u auto_safe=%s heavy=%d "
+                 "free_gpu_mib=%.1f mtp=%d\n",
+                 ninfer::controller_recipe_gate_name(gate),
                  ninfer::controller_recipe_variant_name(variant), profile.family_policy,
                  ninfer::controller_mode_name(mode), options.max_concurrency, options.max_context,
                  profile.name, env_defaults.size(), options.prefill_chunk,
                  profile.expert_cache_mb, profile.qsa_stream_slots, profile.state_image_slots,
                  profile.allow_big_prefill_chunk ? 1 : 0, profile.keep_tail_capture ? 1 : 0,
-                 profile.lane_quantum);
+                 profile.lane_quantum,
+                 ninfer::controller_recipe_auto_safe_tier_name(profile.auto_safe_tier),
+                 profile.auto_safe_heavy ? 1 : 0,
+                 profile.auto_safe_free_mib >= 0.0f ? profile.auto_safe_free_mib : -1.0f,
+                 profile.mtp_backend ? 1 : 0);
     for (const auto& [name, wanted] : env_defaults) {
         const char* actual = std::getenv(name.c_str());
         const bool overridden = actual != nullptr && std::strcmp(actual, wanted.c_str()) != 0;
@@ -6433,7 +6490,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             };
             const double min_free_mib = env_positive("NINFER_MIN_FREE_AFTER_MIB", 600.0);
             bool wddm_governor_active = ninfer::controller_wddm_governor_enabled();
-            if (wddm_governor_active && ninfer::controller_recipe_enabled() &&
+            if (wddm_governor_active && ninfer::controller_recipe_explicit_requested() &&
                 !ninfer::controller_recipe_startup().applied) {
                 wddm_governor_active = false;
             }

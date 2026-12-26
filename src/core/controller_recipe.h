@@ -1,6 +1,6 @@
 #pragma once
 
-// Opt-in controller-owned recipe profile for the tuned q4native 262k scene.
+// Unified controller-owned recipe profile for the tuned q4native 262k scene.
 //
 // The 2026-12-20 campaigns found the best-known env block by hand (docs section 186). Asking an
 // operator to reproduce ~35 NINFER_* flags per launch is not a controller contract: the mode
@@ -8,8 +8,18 @@
 // the gate, the three profiles and the env defaults derived from them. Nothing here allocates or
 // touches CUDA, so the mapping is testable without a GPU.
 //
-// Gate: NINFER_CONTROLLER_RECIPE must be set and not "0". Without it this header is never
-// consulted and every existing default stays byte-for-byte on its old path.
+// Gate (unified, 2026-12-26):
+//   * NINFER_CONTROLLER_RECIPE unset/empty: gate "default" -> the unified recipe is ON for the
+//     q4native scene only (the console-tuned q4native C1/2/4/8 recipe is the default path).
+//   * explicit "0": off for every variant, back to the old defaults byte-for-byte.
+//   * explicit non-zero: gate "on" -> the historical explicit path for every recognized variant
+//     (precision / e2 / qwen4exp keep their variant-specific recipe defaults).
+// The unified q4native recipe absorbs tools/console's legacy console-tuned preset: its extra
+// flags, its C4 near/low memory tiers (auto-safe from real free VRAM + heavy scene) and its
+// dynamic state growth. It deliberately does NOT set NINFER_EXPERT_PROFILE: the engine's default
+// hot-set state machine (dynamic bootstrap -> learning -> profiled/fallback_dynamic, docs
+// sections 250/252) stays in charge; the old fixed-profile console preset remains an explicit
+// legacy opt-in through tools/console's NINFER_CONSOLE_TUNED path.
 //
 // Ownership split:
 //   * Startup defaults (model layout, pools, buffers) are applied once, before
@@ -88,14 +98,97 @@ enum class ControllerRecipeVariant {
     return ControllerRecipeVariant::Precision;
 }
 
-[[nodiscard]] inline bool controller_recipe_enabled() noexcept {
-    const char* value = std::getenv("NINFER_CONTROLLER_RECIPE");
-    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+enum class ControllerRecipeGate : std::uint8_t {
+    Off = 0,     // explicit NINFER_CONTROLLER_RECIPE=0: every variant keeps its old defaults
+    Default = 1, // unset/empty: unified q4native recipe only
+    On = 2,      // explicit non-zero: legacy explicit path for every recognized variant
+};
+
+[[nodiscard]] inline const char* controller_recipe_gate_name(
+    ControllerRecipeGate gate) noexcept {
+    switch (gate) {
+    case ControllerRecipeGate::Off: return "off";
+    case ControllerRecipeGate::On: return "on";
+    default: return "default";
+    }
 }
 
-// The runtime WDDM governor is part of the gated recipe (default on) and has its own explicit
-// opt-out so a recipe launch can keep the startup-only auto-safe behavior without runtime policy.
-// Without the recipe gate nothing changes: this is false even if the opt-out is unset.
+[[nodiscard]] inline ControllerRecipeGate controller_recipe_gate() noexcept {
+    const char* value = std::getenv("NINFER_CONTROLLER_RECIPE");
+    if (value == nullptr || *value == '\0') return ControllerRecipeGate::Default;
+    if (std::strcmp(value, "0") == 0) return ControllerRecipeGate::Off;
+    return ControllerRecipeGate::On;
+}
+
+// "Not explicitly disabled": the unified q4native recipe is on by default. Callers that actually
+// need the historical "operator explicitly asked for the gate" distinction use
+// controller_recipe_explicit_requested().
+[[nodiscard]] inline bool controller_recipe_enabled() noexcept {
+    return controller_recipe_gate() != ControllerRecipeGate::Off;
+}
+
+// True only for an explicit non-zero NINFER_CONTROLLER_RECIPE (the old gate semantics). Used by
+// the WDDM governor/vision preflight only: an unset env keeps their universal old-path default,
+// an explicit gate that fails scene eligibility still keeps its documented refusal.
+[[nodiscard]] inline bool controller_recipe_explicit_requested() noexcept {
+    return controller_recipe_gate() == ControllerRecipeGate::On;
+}
+
+// Scene-aware gate. Default (unset/empty) enables the unified recipe for the q4native variant
+// only; explicit non-zero keeps the old all-recognized-variants contract; explicit zero is off.
+[[nodiscard]] inline bool controller_recipe_enabled_for_variant(
+    ControllerRecipeVariant variant) noexcept {
+    switch (controller_recipe_gate()) {
+    case ControllerRecipeGate::Off: return false;
+    case ControllerRecipeGate::On: return true;
+    default: return variant == ControllerRecipeVariant::Q4Native;
+    }
+}
+
+// Unified q4native startup memory tiers (ported from the console-tuned preset measurements,
+// task51/console C4). The full profile is used only when the device starts with enough free
+// VRAM; a heavy scene (vision or DFlash2) keeps extra resident media/draft buffers and therefore
+// reserves more. Near keeps chunk4096/ALLOW_BIG (measured with those tiers) and starts with one
+// StateImage: the existing state-slot-major admission path grows it up to max_concurrency when
+// memory allows. Low is the conservative EC14000 / slots32768 / state1 tier.
+enum class ControllerRecipeAutoSafeTier : std::uint8_t { Full = 0, Near = 1, Low = 2 };
+
+[[nodiscard]] inline const char* controller_recipe_auto_safe_tier_name(
+    ControllerRecipeAutoSafeTier tier) noexcept {
+    switch (tier) {
+    case ControllerRecipeAutoSafeTier::Near: return "near";
+    case ControllerRecipeAutoSafeTier::Low: return "low";
+    default: return "full";
+    }
+}
+
+struct ControllerRecipeAutoSafeThresholds {
+    double full_below_mib = 22750.0;        // light scene: full geometry threshold
+    double heavy_full_below_mib = 24300.0;  // vision / DFlash2: measured higher reserve need
+    double near_floor_mib = 22000.0;        // below this the low tier applies
+};
+
+[[nodiscard]] inline ControllerRecipeAutoSafeTier
+controller_recipe_auto_safe_tier(ControllerRecipeVariant variant, ControllerMode mode,
+                                 double free_mib, bool heavy,
+                                 const ControllerRecipeAutoSafeThresholds& thresholds = {}) noexcept {
+    // Stable already owns the conservative geometry; other variants keep their legacy auto-safe
+    // path in the caller. A negative reading means the probe did not run/failed: no downgrade.
+    if (variant != ControllerRecipeVariant::Q4Native || mode == ControllerMode::Stable ||
+        free_mib < 0.0) {
+        return ControllerRecipeAutoSafeTier::Full;
+    }
+    const double full_below =
+        heavy ? thresholds.heavy_full_below_mib : thresholds.full_below_mib;
+    if (free_mib >= full_below) return ControllerRecipeAutoSafeTier::Full;
+    return free_mib >= thresholds.near_floor_mib ? ControllerRecipeAutoSafeTier::Near
+                                                 : ControllerRecipeAutoSafeTier::Low;
+}
+
+// The runtime WDDM governor is universal (default on) and has its own explicit opt-out so a
+// launch can keep the startup-only auto-safe behavior without runtime policy. The unified
+// q4native recipe's startup auto-safe tiers are the only VRAM-tier logic; the governor handles
+// pressure after startup.
 [[nodiscard]] inline bool controller_wddm_governor_enabled() noexcept {
     const char* value = std::getenv("NINFER_WDDM_GOVERNOR");
     return !(value != nullptr && std::strcmp(value, "0") == 0);
@@ -121,6 +214,12 @@ struct ControllerRecipeProfile {
     bool dflash2_pack_graph = true;
     bool token_fast = false; // MOE_TOKEN_FAST / Q5_C8 / DEC_Q8_SHARED for batch recipes
     bool auto_safe = false;  // startup auto-safe free-memory downgrade was applied
+    ControllerRecipeAutoSafeTier auto_safe_tier = ControllerRecipeAutoSafeTier::Full;
+    bool auto_safe_heavy = false; // vision or DFlash2 at startup
+    float auto_safe_free_mib = -1.0f; // < 0: cudaMemGetInfo probe did not run/failed
+    // Startup scene runs the MTP backend. The console-tuned MTP-only envs are emitted only when
+    // this is true (they were never part of the global console-tuned tuple).
+    bool mtp_backend = false;
     // The loop runtime was requested at startup (adapter + experiment), so a C8 auto/performance
     // profile selected keep-tail capture for its prefill cache reuse (docs section 200/201).
     bool loop_runtime_requested = false;
@@ -311,6 +410,28 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     return profile;
 }
 
+[[nodiscard]] inline ControllerRecipeProfile controller_recipe_apply_auto_safe(
+    ControllerRecipeProfile profile, ControllerRecipeAutoSafeTier tier) noexcept {
+    if (profile.variant != ControllerRecipeVariant::Q4Native ||
+        tier == ControllerRecipeAutoSafeTier::Full) {
+        return profile;
+    }
+    profile.auto_safe = true;
+    profile.auto_safe_tier = tier;
+    if (tier == ControllerRecipeAutoSafeTier::Near) {
+        // console-tuned task51: C4 EC14500 (4x2k warm burst stays above the WDDM low mark), C1/C2
+        // keep the measured EC14900 ceiling; both reduce the resident StateImages to one slot.
+        profile.expert_cache_mb = profile.concurrency >= 4 ? 14500U : 14900U;
+        profile.qsa_stream_slots = 49152;
+        profile.state_image_slots = 1;
+        return profile;
+    }
+    profile.expert_cache_mb = 14000;
+    profile.qsa_stream_slots = 32768;
+    profile.state_image_slots = 1;
+    return profile;
+}
+
 // Loop T>=2 runtime is requested by a loaded adapter (NINFER_LOOP_ADAPTER, including the
 // auto-discovered adapter set by normalize_engine_options). There is no experiment env gate;
 // stock T=1 is the startup default via NINFER_LOOP_BYPASS for auto-discovered adapters.
@@ -392,6 +513,10 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     add("NINFER_SEAT_PRESERVE", "1");
     add("NINFER_EXPERT_HOST_ARENA_MB", "19000");
     add("NINFER_HOST_FULL_PIN", "1");
+    // Unified recipe = controller recipe + the console-tuned q4native preset's extra flags (the
+    // legacy preset used to set these from tools/console only). Explicit operator env wins.
+    add("NINFER_UPLOAD_ARENA_LEASE", "1");
+    add("NINFER_MTP_RESIDENT_EXPERTS", "2");
     add("NINFER_HOST_LEG_GRAPH", "1");
     add("NINFER_HOST_LEG_GRAPH_BATCH", c);
     add("NINFER_PREFILL_HOST_FULL", "1");
@@ -414,12 +539,27 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     add("NINFER_MIN_FREE_AFTER_MIB", "600");
     add("NINFER_PREFILL_KEEP_TAIL_CAPTURE",
         profile.keep_tail_capture ? "1" : "0");
-    // Q54 PLE/QSA sidecars are now default-on for the gated q4native-262k recipe (docs 206):
+    // Q54 PLE/QSA sidecars are now default-on for the q4native-262k recipe (docs 206):
     // the third-tier/LMCache payload carries PLE history, QSA tail/index, streamed rows and the
     // loop pass>=1 sidecars; measured C1/C2 262k LMCache restores OK with this on. This is only
-    // reachable when NINFER_CONTROLLER_RECIPE=1 and the scene is eligible; an operator's explicit
+    // reachable on the unified q4native path (or explicit NINFER_CONTROLLER_RECIPE=1); an operator's explicit
     // NINFER_TIER_PLE=0 still wins through set_env_default and restores the safe-miss path.
     add("NINFER_TIER_PLE", "1");
+    // Console-tuned's MTP-only tuning. The six graph features already default on for every
+    // speculative backend (layer_capture.h) and are written explicitly for parity; an explicit
+    // "0" still wins. The last three change the host fill/ahead policy and were measured only
+    // with the MTP draft banks, so they are never emitted for DFlash2/none.
+    if (profile.mtp_backend) {
+        add("NINFER_SPEC_GRAPH", "1");
+        add("NINFER_CPU_DOORBELL", "1");
+        add("NINFER_CPU_DOORBELL_GRAPH", "1");
+        add("NINFER_POOL_ADMIT", "1");
+        add("NINFER_POOL_SEAT", "1");
+        add("NINFER_POOL_UPLOAD", "1");
+        add("NINFER_AHEAD_BARRIER", "1");
+        add("NINFER_SKIP_DRAFT_AHEAD", "1");
+        add("NINFER_PUBLISH_FILL_WINDOW", "1");
+    }
     if (profile.token_fast) {
         add("NINFER_MOE_TOKEN_FAST", "1");
         add("NINFER_Q5_C8", "1");
@@ -438,6 +578,10 @@ struct ControllerRecipeStartup {
     // The profile actually applied at startup after the auto-safe free-memory downgrade (if any).
     // Zero prefill_chunk means "no recorded override" (the pure profile applies).
     bool auto_safe = false;
+    ControllerRecipeAutoSafeTier auto_safe_tier = ControllerRecipeAutoSafeTier::Full;
+    bool auto_safe_heavy = false;
+    float auto_safe_free_mib = -1.0f;
+    bool mtp_backend = false;
     bool loop_runtime_requested = false;
     std::uint32_t prefill_chunk = 0;
     std::uint32_t expert_cache_mb = 0;
@@ -488,6 +632,22 @@ inline std::atomic<bool>& auto_safe_cell() {
     static std::atomic<bool> value{false};
     return value;
 }
+inline std::atomic<int>& auto_safe_tier_cell() {
+    static std::atomic<int> value{static_cast<int>(ControllerRecipeAutoSafeTier::Full)};
+    return value;
+}
+inline std::atomic<bool>& auto_safe_heavy_cell() {
+    static std::atomic<bool> value{false};
+    return value;
+}
+inline std::atomic<int>& auto_safe_free_mib_cell() {
+    static std::atomic<int> value{-1};
+    return value;
+}
+inline std::atomic<bool>& mtp_backend_cell() {
+    static std::atomic<bool> value{false};
+    return value;
+}
 inline std::atomic<bool>& loop_runtime_cell() {
     static std::atomic<bool> value{false};
     return value;
@@ -533,6 +693,18 @@ inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t co
         applied != nullptr && applied->allow_big_prefill_chunk, std::memory_order_relaxed);
     controller_recipe_detail::auto_safe_cell().store(
         applied != nullptr && applied->auto_safe, std::memory_order_relaxed);
+    controller_recipe_detail::auto_safe_tier_cell().store(
+        applied != nullptr ? static_cast<int>(applied->auto_safe_tier) : 0,
+        std::memory_order_relaxed);
+    controller_recipe_detail::auto_safe_heavy_cell().store(
+        applied != nullptr && applied->auto_safe_heavy, std::memory_order_relaxed);
+    controller_recipe_detail::auto_safe_free_mib_cell().store(
+        applied != nullptr && applied->auto_safe_free_mib >= 0.0f
+            ? static_cast<int>(applied->auto_safe_free_mib + 0.5f)
+            : -1,
+        std::memory_order_relaxed);
+    controller_recipe_detail::mtp_backend_cell().store(
+        applied != nullptr && applied->mtp_backend, std::memory_order_relaxed);
     controller_recipe_detail::loop_runtime_cell().store(
         applied != nullptr && applied->loop_runtime_requested, std::memory_order_relaxed);
     const ControllerRecipeVariant variant =
@@ -566,6 +738,15 @@ inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t co
     out.allow_big_prefill_chunk =
         controller_recipe_detail::allow_big_cell().load(std::memory_order_relaxed);
     out.auto_safe = controller_recipe_detail::auto_safe_cell().load(std::memory_order_relaxed);
+    out.auto_safe_tier = static_cast<ControllerRecipeAutoSafeTier>(
+        controller_recipe_detail::auto_safe_tier_cell().load(std::memory_order_relaxed));
+    out.auto_safe_heavy =
+        controller_recipe_detail::auto_safe_heavy_cell().load(std::memory_order_relaxed);
+    out.auto_safe_free_mib =
+        static_cast<float>(controller_recipe_detail::auto_safe_free_mib_cell().load(
+            std::memory_order_relaxed));
+    out.mtp_backend =
+        controller_recipe_detail::mtp_backend_cell().load(std::memory_order_relaxed);
     out.loop_runtime_requested =
         controller_recipe_detail::loop_runtime_cell().load(std::memory_order_relaxed);
     return out;
@@ -587,6 +768,10 @@ controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexce
     }
     profile = controller_recipe_with_loop_capture(profile, startup.loop_runtime_requested);
     profile.auto_safe = startup.auto_safe;
+    profile.auto_safe_tier = startup.auto_safe_tier;
+    profile.auto_safe_heavy = startup.auto_safe_heavy;
+    profile.auto_safe_free_mib = startup.auto_safe_free_mib;
+    profile.mtp_backend = startup.mtp_backend;
     return profile;
 }
 
@@ -594,9 +779,14 @@ controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexce
 // controller_mode() on every call, so /control/mode auto -> performance -> stable -> auto moves
 // Q between rounds without forcing a restart.
 [[nodiscard]] inline std::uint32_t controller_recipe_prefill_lane_quantum() noexcept {
-    if (!controller_recipe_enabled()) return 0;
+    const auto gate = controller_recipe_gate();
+    if (gate == ControllerRecipeGate::Off) return 0;
     const auto startup = controller_recipe_startup();
     if (!startup.applied) return 0;
+    if (gate == ControllerRecipeGate::Default &&
+        startup.variant != ControllerRecipeVariant::Q4Native) {
+        return 0;
+    }
     const auto profile =
         controller_recipe_profile_for(startup.variant, controller_mode(), startup.concurrency);
     return profile.supported ? profile.lane_quantum : 0;

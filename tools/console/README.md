@@ -231,26 +231,43 @@ reports. A valid write can leave the state unchanged when that artifact has no a
   no explicit `--draft-tokens`, the tuned long-context recipe fills k12; explicit 1..15 values
   are untouched.
 
-### Startup env hot-set controls (advanced / opt-out)
+### Unified controller recipe and startup env controls
 
 The launch form also keeps the startup environment variables (restart to apply) as the advanced
 override path; it passes a validated `console_env` object to `/api/launch`:
 
 | field | env | values |
 |---|---|---|
+| Controller recipe | `NINFER_CONTROLLER_RECIPE` | unset = gate `default` (q4native unified recipe on; precision / e2 / q4x keep old defaults), `1` = every recognized variant uses the recipe, `0` = off (rollback) |
 | Adaptive | `NINFER_EXPERT_PROFILE_ADAPTIVE` | unset (backend default), `1` on, `0` off |
 | Profile policy | `NINFER_EXPERT_PROFILE_POLICY` | unset = dynamic controller state machine, `auto` = static bucket/KV file policy, `off` = legacy discovery |
 | Bucket seed | `NINFER_EXPERT_PROFILE_BUCKET` | `4k`, `32k`, `262k` (only with explicit `policy=auto`) |
 | Explicit profile | `NINFER_EXPERT_PROFILE` | existing file path; wins over policy and disables adaptive by default |
 | WDDM governor | `NINFER_WDDM_GOVERNOR` | unset = default on, `1` on, `0` opt-out |
-| Enable old preset | `NINFER_CONSOLE_TUNED` | unset/`0` = off (default), `1` = opt in to the legacy q4native 262k/C4 tuned preset |
+| Enable legacy preset | `NINFER_CONSOLE_TUNED` | unset/`0` = off (default), `1` = manual legacy fallback; the page also sends `NINFER_CONTROLLER_RECIPE=0` |
 
-The console's default path no longer applies the legacy q4native 262k/C4 tuned preset. With no
-explicit profile or policy env the engine reports the controller's dynamic state machine
-(`policy=dynamic`, `phase=bootstrap → learning → profiled / fallback_dynamic`, `adaptive=true`).
-The opt-in "启用旧 q4native 调优预设" checkbox (or `NINFER_CONSOLE_TUNED=1`) sets the old static
-envs and an explicit legacy profile, which makes the engine report `policy=fixed-env` and
-`adaptive=false` by default. It is labelled as a restart-to-apply choice.
+The page's "Controller recipe" select is three-state: **auto** (default, the env is not sent;
+engine gate `default` enables the unified recipe for q4native and leaves precision/e2/q4x on their
+old defaults), **on** (`NINFER_CONTROLLER_RECIPE=1` for every recognized variant) and **off**
+(`0`, rollback). The unified recipe keeps the controller's dynamic hot-set state machine (no
+explicit profile/policy/adaptive envs): `policy=dynamic`, `phase=bootstrap → learning → profiled /
+fallback_dynamic`, `adaptive=true`. It also owns the q4native auto-safe VRAM tier and the
+console-tuned flags, so the console no longer applies `NINFER_CONSOLE_TUNED` or the old tuned env
+block by default.
+
+The "Legacy: 旧 q4native 262k/C4 调优预设" checkbox is a manual fallback only. Checking it sends
+`NINFER_CONSOLE_TUNED=1` **and** `NINFER_CONTROLLER_RECIPE=0`, keeping the old fixed-profile path
+exclusive (`policy=fixed-env`, `adaptive=false`). Saves from the pre-unified page
+(`lUseTuned=true`, old localStorage schema) are migrated to legacy-off on load and never
+automatically inject `NINFER_CONSOLE_TUNED`.
+
+`/control/state.recipe` reports `gate` (`default`/`on`/`off`), `default_enabled`, `enabled`,
+`unified`, `applied`, `auto_safe`, `auto_safe_tier`, `auto_safe_heavy`, `auto_safe_free_mib`,
+`mtp_backend` and `dynamic` (the hot-set adaptive flag), which the model page displays directly.
+
+For the q4native 262k C1/2/4/8 scene with `--spec dflash2` and no explicit `--draft-tokens`, the
+console fills the measured long-context draft default **k12** for the unified recipe (the same
+default as the legacy tuned preset). An explicit operator `--draft-tokens` value is never capped.
 
 ### Operator-selected model artifact
 

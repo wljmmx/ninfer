@@ -2385,12 +2385,12 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         // skipping "auto" silently ran performance instead of the mode the operator asked for.
         (void)ninfer::set_controller_mode_initial(options_.launch.controller_mode);
     }
-    // The opt-in controller recipe must land before the request-deadline copy below is used.
-    // Engine normalization is too late for this serve-side copy (it would still scale the
-    // engine's own copy); apply here, once, and mirror the scaled deadline. The Engine's
-    // normalize call is a no-op after this.
-    if (ninfer::controller_recipe_enabled()) {
-        ninfer::runtime::apply_controller_recipe_defaults(options_.launch.engine);
+    // The unified controller recipe (default on for q4native; explicit 0 opts out) must land
+    // before the request-deadline copy below is used. Engine normalization is too late for this
+    // serve-side copy (it would still scale the engine's own copy); apply here, once, and mirror
+    // the scaled deadline. The Engine's normalize call is a no-op after this.
+    ninfer::runtime::apply_controller_recipe_defaults(options_.launch.engine);
+    if (ninfer::controller_recipe_startup().applied) {
         if (!expert_env_was_set && std::getenv("NINFER_EXPERT_CACHE_MB") != nullptr &&
             options_.launch.engine.max_concurrency > 1) {
             options_.launch.engine.pending_timeout_ms *= options_.launch.engine.max_concurrency;
@@ -2412,7 +2412,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         std::string ple_basis;
         if (lmcache_ple_env_explicit) {
             ple_basis = "env";
-        } else if (ple_on && ninfer::controller_recipe_enabled()) {
+        } else if (ple_on && ninfer::controller_recipe_startup().applied) {
             ple_basis = "recipe";
         } else {
             // Auto PLE for Qwen4Exp is decided only after the bounded service probe/attach

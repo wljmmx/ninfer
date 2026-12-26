@@ -9,7 +9,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const html = fs.readFileSync(path.join(here, 'console.html'), 'utf8');
 
 // The new state panel and the startup-env controls must be part of the page, not a side document.
-for (const id of ['ctrlStateCard', 's-recipe-state', 's-variant', 's-family', 's-profile',
+for (const id of ['ctrlStateCard', 's-recipe-state', 's-recipe-gate', 's-recipe-unified',
+  's-recipe-dynamic', 's-recipe-mtp', 's-variant', 's-family', 's-profile',
   's-r-modes', 's-geom', 's-autosafe', 's-recipe-loop', 's-restart', 's-r-live',
   's-hs-phase', 's-hs-policy', 's-hs-key', 's-hs-cov', 's-hs-low', 's-hs-gen', 's-hs-last',
   's-hs-profile', 's-hs-reason', 's-hs-pending', 's-hs-applied', 's-hs-lock',
@@ -18,13 +19,28 @@ for (const id of ['ctrlStateCard', 's-recipe-state', 's-variant', 's-family', 's
   's-env-sum', 's-startup-env']) {
   assert.match(html, new RegExp(`id="${id}"`), `missing state element ${id}`);
 }
-for (const id of ['lHsAdaptive', 'lHsPolicy', 'lHsBucket', 'lHsProfile', 'lWddm', 'lUseTuned'])
+for (const id of ['lRecipeGate', 'lHsAdaptive', 'lHsPolicy', 'lHsBucket', 'lHsProfile', 'lWddm', 'lUseTuned'])
   assert.match(html, new RegExp(`id="${id}"`), `missing startup env control ${id}`);
 assert.doesNotMatch(html, /id="lNoTuned"/, 'old disable-preset checkbox must be replaced by opt-in');
 assert.doesNotMatch(html, /id="lUseTuned"[^>]*checked/, 'legacy tuned preset must be opt-in, not checked by default');
 for (const knob of ['NINFER_EXPERT_PROFILE_ADAPTIVE', 'NINFER_EXPERT_PROFILE_POLICY',
-  'NINFER_EXPERT_PROFILE_BUCKET', 'NINFER_EXPERT_PROFILE', 'NINFER_WDDM_GOVERNOR', 'NINFER_CONSOLE_TUNED'])
+  'NINFER_EXPERT_PROFILE_BUCKET', 'NINFER_EXPERT_PROFILE', 'NINFER_WDDM_GOVERNOR',
+  'NINFER_CONSOLE_TUNED', 'NINFER_CONTROLLER_RECIPE'])
   assert.match(html, new RegExp(knob), `startup env knob ${knob} is not named in the page`);
+// Unified recipe gate is a three-state control, auto (env unset) by default; legacy is off by
+// default and only a manual rollback. Legacy is forced exclusive with the unified recipe.
+const recipeGateSelect = html.slice(html.indexOf('<select id="lRecipeGate"'),
+  html.indexOf('</select>', html.indexOf('<select id="lRecipeGate"')));
+assert.match(recipeGateSelect, /<option value="" selected>/);
+assert.match(recipeGateSelect, /<option value="1">[^<]*NINFER_CONTROLLER_RECIPE=1/);
+assert.match(recipeGateSelect, /<option value="0">[^<]*NINFER_CONTROLLER_RECIPE=0/);
+assert.match(html, /id="lUseTuned"[^>]*>[^<]*Legacy[^<]*NINFER_CONSOLE_TUNED=1/);
+assert.match(html, /env\['NINFER_CONSOLE_TUNED'\] = '1';[\s\S]*?env\['NINFER_CONTROLLER_RECIPE'\] = '0';/,
+  'legacy preset must force the unified recipe gate off');
+assert.match(html, /const FORM_SCHEMA = 2;/);
+assert.match(html, /const currentSchema = o\.schema === FORM_SCHEMA;/);
+assert.doesNotMatch(html, /L\('lUseTuned'\)\.checked = !!o\.lUseTuned/,
+  'old unversioned localStorage lUseTuned=true must not auto-check legacy');
 assert.match(html, /data-hs-btn="1"/, 'runtime hot-set buttons missing');
 assert.match(html, /postHotSet\(\{adaptive:true\}\)/);
 assert.match(html, /postHotSet\(\{policy:'auto'\}\)/);
@@ -148,9 +164,12 @@ const state = {
     wddm_governor: { enabled: true, active: true, free_mib: 645.5, pool_shrinks: 2 },
   },
   recipe: {
-    enabled: true, applied: true, recognized: true, variant: 'q4native',
+    gate: 'on', default_enabled: false, enabled: true, applied: true, recognized: true,
+    unified: true, variant: 'q4native',
     profile: 'q4native-262k-c4', family_policy: 'q4native-resident-262k',
-    auto_safe: false, loop_runtime_requested: false, loop_capture_override: false,
+    auto_safe: true, auto_safe_tier: 'near', auto_safe_heavy: true, auto_safe_free_mib: 22165.0,
+    mtp_backend: false, dynamic: true,
+    loop_runtime_requested: false, loop_capture_override: false,
     prefill_chunk: 4096, concurrency: 4, max_context: 262144,
     startup_mode: 'auto', active_mode: 'stable',
     live: { prefill_lane_quantum: 8, decode_turns_per_prefill: 3, prefill_decode_order: 'mixed-batch',
@@ -188,13 +207,17 @@ const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postH
 await refreshLoopState();
 assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
 assert.ok(syncCalls >= 1);
-assert.equal(el('s-recipe-state').textContent, 'applied');
+assert.equal(el('s-recipe-gate').textContent, 'gate=on');
+assert.equal(el('s-recipe-state').textContent, 'enabled · applied');
+assert.equal(el('s-recipe-unified').textContent, 'on');
+assert.equal(el('s-recipe-dynamic').textContent, 'on');
+assert.equal(el('s-recipe-mtp').textContent, 'off');
 assert.equal(el('s-variant').textContent, 'q4native');
 assert.equal(el('s-family').textContent, 'q4native-resident-262k');
 assert.equal(el('s-profile').textContent, 'q4native-262k-c4');
 assert.equal(el('s-r-modes').textContent, 'auto → stable');
 assert.match(el('s-geom').textContent, /C=4.*ctx=262144.*chunk=4096/);
-assert.equal(el('s-autosafe').textContent, 'off');
+assert.equal(el('s-autosafe').textContent, '降级 · near · heavy · free 22165.0 MiB');
 assert.equal(el('s-recipe-loop').textContent, 'off / off');
 assert.equal(el('s-restart').textContent, 'NINFER_PREFILL_KEEP_TAIL_CAPTURE');
 assert.match(el('s-r-live').textContent, /quantum=8.*turns=3.*mixed-batch.*freeze=4 \(armed\)/);
@@ -214,6 +237,29 @@ assert.equal(el('s-hs-profiles-count').textContent, '2');
 assert.match(el('hsProfileSelect').innerHTML, /profiles\/expert-profile-4k-rk4v4\.bin/);
 assert.equal(el('hsProfileSelect').disabled, false);
 assert.ok(hsButtons.every(b => b.disabled === false));
+
+// Unified recipe default gate (NINFER_CONTROLLER_RECIPE unset): q4native enables unified;
+// auto-safe has no downgrade yet (full tier) and dynamic can be turned off by a fixed profile.
+globalThis.ENGINE.recipe = { ...state.recipe, gate: 'default', default_enabled: true,
+  unified: true, auto_safe: false, auto_safe_tier: 'full', auto_safe_heavy: true,
+  auto_safe_free_mib: 24500.0, dynamic: false };
+renderControlState();
+assert.equal(el('s-recipe-gate').textContent, 'gate=default · default_enabled');
+assert.equal(el('s-recipe-state').textContent, 'enabled · applied');
+assert.equal(el('s-recipe-unified').textContent, 'on');
+assert.equal(el('s-recipe-dynamic').textContent, 'off');
+assert.equal(el('s-recipe-mtp').textContent, 'off');
+assert.equal(el('s-autosafe').textContent, '未降级 · full · heavy · free 24500.0 MiB');
+// Gate=default on a non-q4native scene stays on the old defaults (recipe not enabled).
+globalThis.ENGINE.recipe = { ...state.recipe, gate: 'default', default_enabled: true,
+  enabled: false, applied: false, unified: false };
+renderControlState();
+assert.equal(el('s-recipe-gate').textContent, 'gate=default · default_enabled');
+assert.equal(el('s-recipe-state').textContent, 'disabled（gate=default）');
+assert.equal(el('s-recipe-unified').textContent, 'off');
+assert.equal(el('s-autosafe').textContent, '—');
+globalThis.ENGINE.recipe = state.recipe;
+renderControlState();
 
 // Task-62 rate basis text: band uses decode/prefill keys (not decode_tps) and labels 5 s/15 s/cumulative.
 globalThis.ENGINE.rate = {
@@ -281,12 +327,19 @@ assert.equal(controlPct(null), '—');
 assert.equal(controlPct(0.91234), '91.2%');
 
 // Recipe gate disabled: do not claim the profile/hot-set state is applied.
-globalThis.ENGINE.recipe = { enabled: false, hot_set: { ...state.recipe.hot_set, phase: 'bootstrap',
+globalThis.ENGINE.recipe = { gate: 'off', default_enabled: false, enabled: false, unified: false,
+  hot_set: { ...state.recipe.hot_set, phase: 'bootstrap',
   policy: 'dynamic', adaptive: true, profile: '' } };
 globalThis.ENGINE.loop = null;
 globalThis.ENGINE.info.loop = null;
 renderControlState();
 assert.match(el('s-recipe-state').textContent, /disabled/);
+assert.equal(el('s-recipe-gate').textContent, 'gate=off');
+assert.equal(el('s-recipe-state').textContent, 'disabled（gate=off）');
+assert.equal(el('s-recipe-unified').textContent, 'off');
+assert.equal(el('s-recipe-dynamic').textContent, 'on');
+assert.equal(el('s-recipe-mtp').textContent, '—');
+assert.equal(el('s-autosafe').textContent, '—');
 assert.equal(el('s-loop-active').textContent, '未加载');
 assert.equal(el('s-profile').textContent, '—');
 
@@ -391,5 +444,71 @@ assert.equal(graphDisplay.detail, 'engine.cuda_graph=off');
 assert.match(html, /engineGraphDisplayFromInfo\(\)/);
 assert.match(html, /\$\('p-graph'\)\.textContent = graphDisplay\.state/);
 assert.match(html, /\$\('d-graph'\)\.textContent = graphDisplay\.detail/);
+
+// Startup env form: a pre-unified localStorage object with lUseTuned=true must be migrated to
+// legacy-off (never auto-inject NINFER_CONSOLE_TUNED); the three-state gate defaults to auto
+// (env unset), and the legacy checkbox forces NINFER_CONSOLE_TUNED=1 + NINFER_CONTROLLER_RECIPE=0.
+const formStart = html.indexOf('const FORM_KEY =');
+const formEnd = html.indexOf('const LOPTS = [', formStart);
+assert.ok(formStart > 0 && formEnd > formStart, 'startup env form block must exist');
+const formBlock = html.slice(formStart, formEnd);
+let formStored = new Map();
+const formStorage = {
+  getItem: k => formStored.has(k) ? formStored.get(k) : null,
+  setItem: (k, v) => formStored.set(k, String(v)),
+};
+let formEls = new Map();
+const formEl = id => {
+  let e = formEls.get(id);
+  if (!e) { e = { id, value: '', checked: false }; formEls.set(id, e); }
+  return e;
+};
+const form = new Function('L', 'localStorage',
+  formBlock + '; return { collectConsoleEnv, saveHotSetForm, restoreHotSetForm, syncLegacyRecipe, HS_KEYS };'
+)(formEl, formStorage);
+assert.ok(form.HS_KEYS.some(([id, key]) => id === 'lRecipeGate' && key === 'NINFER_CONTROLLER_RECIPE'));
+assert.ok(!form.HS_KEYS.some(([id]) => id === 'lUseTuned'), 'legacy preset is not a normal env select');
+formEl('lRecipeGate').value = '';
+formStorage.setItem('ninfer.hotset.launch', JSON.stringify({
+  lUseTuned: true, lRecipeGate: '1', lHsAdaptive: '1', lWddm: '0',
+}));
+form.restoreHotSetForm();
+assert.equal(formEl('lUseTuned').checked, false, 'old lUseTuned=true must not re-enable legacy');
+assert.equal(formEl('lRecipeGate').value, '', 'pre-unified saved gate must fall back to auto');
+assert.equal(formEl('lHsAdaptive').value, '1');
+assert.equal(formEl('lWddm').value, '0');
+let envFromForm = form.collectConsoleEnv();
+assert.equal(envFromForm.NINFER_CONSOLE_TUNED, undefined);
+assert.equal(envFromForm.NINFER_CONTROLLER_RECIPE, undefined, 'auto gate must not send the env');
+assert.equal(envFromForm.NINFER_EXPERT_PROFILE_ADAPTIVE, '1');
+const migrated = JSON.parse(formStorage.getItem('ninfer.hotset.launch'));
+assert.equal(migrated.schema, 2);
+assert.equal(migrated.lUseTuned, false);
+assert.equal(migrated.lRecipeGate, '');
+// Auto = env unset; explicit 0/1 are pass-through options.
+formEl('lRecipeGate').value = '0';
+assert.equal(form.collectConsoleEnv().NINFER_CONTROLLER_RECIPE, '0');
+formEl('lRecipeGate').value = '1';
+envFromForm = form.collectConsoleEnv();
+assert.equal(envFromForm.NINFER_CONTROLLER_RECIPE, '1');
+assert.equal(envFromForm.NINFER_CONSOLE_TUNED, undefined);
+// Manual legacy rollback: the checkbox forces recipe=0 even when the select says 1.
+formEl('lUseTuned').checked = true;
+envFromForm = form.collectConsoleEnv();
+assert.equal(envFromForm.NINFER_CONSOLE_TUNED, '1');
+assert.equal(envFromForm.NINFER_CONTROLLER_RECIPE, '0');
+form.syncLegacyRecipe();
+assert.equal(formEl('lRecipeGate').value, '0');
+formEl('lUseTuned').checked = false;
+form.syncLegacyRecipe();
+assert.equal(formEl('lRecipeGate').value, '', 'unchecking legacy returns to auto/default');
+// Saving the new schema keeps an explicit modern gate choice, while the legacy flag is still
+// persisted only after an intentional manual tick (never from old storage).
+formEl('lRecipeGate').value = '1';
+form.saveHotSetForm();
+const savedModern = JSON.parse(formStorage.getItem('ninfer.hotset.launch'));
+assert.equal(savedModern.schema, 2);
+assert.equal(savedModern.lUseTuned, false);
+assert.equal(savedModern.lRecipeGate, '1');
 
 console.log('console recipe/hot_set state: ok');

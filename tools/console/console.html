@@ -371,8 +371,15 @@ th.c,td.c{text-align:center}
     <label>KV 类型<select id="lKv"><option>bf16</option><option>int8</option><option>fp8</option><option>nvfp4</option><option>k8v4</option><option>rk8v4</option><option>rk4v4</option><option>rk4v4-e8</option><option>rk2v4-e8</option><option>rk4v2-e8</option></select></label>
   </div>
   <details><summary class="sub">额外参数（可选）</summary><div class="opts" id="lOpts"></div></details>
-  <details id="lHotSetDetails"><summary class="sub">Hot-set 启动 env / 策略（重启生效；运行期热集控件见模型页）</summary>
+  <details id="lHotSetDetails"><summary class="sub">启动 env / controller recipe / 策略（重启生效；运行期热集控件见模型页）</summary>
     <div class="lgrid">
+      <label>Controller recipe（unified）
+        <select id="lRecipeGate">
+          <option value="" selected>auto · 默认（不设 env；q4native 走 unified）</option>
+          <option value="1">on · NINFER_CONTROLLER_RECIPE=1</option>
+          <option value="0">off · NINFER_CONTROLLER_RECIPE=0（回退）</option>
+        </select>
+      </label>
       <label>Adaptive hot-set
         <select id="lHsAdaptive">
           <option value="">默认（后端自动）</option>
@@ -406,16 +413,16 @@ th.c,td.c{text-align:center}
         <input id="lHsProfile" type="text" placeholder="留空；或 .bin/.json profile 的绝对路径">
       </label>
       <label style="flex-direction:row;align-items:center;gap:6px;grid-column:1/-1;color:var(--ink);font-size:12.5px">
-        <input type="checkbox" id="lUseTuned"> 启用旧 q4native 262k/C4 调优预设（显式 opt-in，覆盖 dynamic/adaptive 默认）
+        <input type="checkbox" id="lUseTuned"> Legacy：旧 q4native 262k/C4 调优预设（NINFER_CONSOLE_TUNED=1；默认关；勾选会关闭 unified recipe）
       </label>
     </div>
-    <div class="note"><b>启动期</b> env（改后需重启才会生效）：不设 policy（默认）时走 controller 的 dynamic 状态机；policy=auto 为按 bucket/KV 选 profile 的静态策略，policy=off 回退旧 discovery。bucket 只对 policy=auto 生效；显式 profile 优先级最高并默认关闭 adaptive。WDDM 默认开（=0 仅用于诊断）；旧 q4native C4 调优预设默认关闭，需显式勾选。</div>
+    <div class="note"><b>启动期</b> env（改后需重启才会生效）：<code>NINFER_CONTROLLER_RECIPE</code> 默认不设＝gate=default（q4native 自动走 unified recipe；precision / e2 仍走旧默认）；显式 0 关闭回退，1 强制全部识别变体开启。不设 hot-set policy 时走 controller 的 dynamic 状态机；policy=auto 为按 bucket/KV 选 profile 的静态策略，policy=off 回退旧 discovery；bucket 只对 policy=auto 生效，显式 profile 优先级最高并默认关闭 adaptive。WDDM 默认开（=0 仅用于诊断）；旧 q4native C4 调优预设是 legacy 回退，默认关闭，勾选时自动关闭 unified recipe。</div>
   </details>
   <div class="lrow"><label style="flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:12.5px"><input type="checkbox" id="lLmcache"> 接入 LMCache<span id="lLmcacheCost" style="color:#e0a030;font-size:11px"></span></label>
     <button id="lStart" class="primary">启动</button><button id="lStop">停止</button><span class="sub" id="lState">—</span></div>
   <pre id="lLog" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
   <details style="margin-top:6px"><summary class="sub">日志提示</summary>
-    <div class="note">[vision] host-resident 表示权重常驻主机；[vision-reclaim] 的 shrink / no shrink 是显存保护（非错误）；[graph] disabled: speculative decoding 表示 target/spec graph 仍走 eager。DFlash2 pack-block graph 默认开启（NINFER_DFLASH2_PACK_GRAPH=0 仅调试关闭）；实验性 MTP graph 仅在旧调优预设 + --spec mtp 下启用；控制台从不自动加 --no-cuda-graph。</div>
+    <div class="note">[vision] host-resident 表示权重常驻主机；[vision-reclaim] 的 shrink / no shrink 是显存保护（非错误）；[graph] disabled: speculative decoding 表示 target/spec graph 仍走 eager。DFlash2 pack-block graph 默认开启（NINFER_DFLASH2_PACK_GRAPH=0 仅调试关闭）；MTP graph 在 q4native unified recipe 或旧调优预设 + --spec mtp 下启用；控制台从不自动加 --no-cuda-graph。</div>
   </details>
 </div>
 <style>
@@ -599,14 +606,18 @@ th.c,td.c{text-align:center}
     <h3>控制器 / 配方 / Hot-set / WDDM <span class="r" id="s-driven">等待 /control/state</span></h3>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:0 26px">
       <div>
-        <div class="sub" style="margin:2px 0 3px">Recipe（/control/state.recipe）</div>
+        <div class="sub" style="margin:2px 0 3px">Recipe · unified / legacy（/control/state.recipe）</div>
+        <div class="row"><span>gate</span><b id="s-recipe-gate">—</b></div>
         <div class="row"><span>enabled / applied</span><b id="s-recipe-state">—</b></div>
+        <div class="row"><span>unified</span><b id="s-recipe-unified">—</b></div>
         <div class="row"><span>variant</span><b id="s-variant">—</b></div>
         <div class="row"><span>family_policy</span><b id="s-family">—</b></div>
         <div class="row"><span>profile</span><b id="s-profile">—</b></div>
         <div class="row"><span>startup → active mode</span><b id="s-r-modes">—</b></div>
         <div class="row"><span>C / max_context / prefill_chunk</span><b id="s-geom">—</b></div>
-        <div class="row"><span>auto_safe</span><b id="s-autosafe">—</b></div>
+        <div class="row"><span>auto-safe（tier / heavy / free）</span><b id="s-autosafe">—</b></div>
+        <div class="row"><span>dynamic · hot_set.adaptive</span><b id="s-recipe-dynamic">—</b></div>
+        <div class="row"><span>mtp_backend</span><b id="s-recipe-mtp">—</b></div>
         <div class="row"><span>loop_runtime_requested / capture_override</span><b id="s-recipe-loop">—</b></div>
         <div class="row"><span>restart_required</span><b id="s-restart">—</b></div>
         <div class="row"><span>live quantum / turns / order / freeze</span><b id="s-r-live">—</b></div>
@@ -665,7 +676,7 @@ th.c,td.c{text-align:center}
       <pre id="s-startup-env" style="margin-top:4px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45">—</pre></details>
     <div class="note">数据每秒取自 <code>/control/state</code>（同源 /api/control/state），均为引擎自报。请求级 <code>loop_passes</code> 只作用于单次 /v1/chat/completions；这里只控持久 mode（auto/off/tN）。</div>
     <details style="margin-top:4px"><summary class="sub">状态与写入说明</summary>
-      <div class="note">hot_set 状态机：bootstrap → learning → profiled / fallback_dynamic。startup_env_defaults 是 profile 默认值，显式 NINFER_* env 优先；restart_required 中的项需重启。WDDM 字段来自 <code>controller.wddm_governor</code>，auto-fit 后的容量见 loop.max_passes / available_passes。运行期热集写入 <code>POST /api/control/hot_set</code>（同源 /control/hot_set）；env_locked 时按钮禁用并显示 env_lock_reason。启动 env 控件是高级 opt-out / 固定配置（需重启），不能替代运行期控件。</div>
+      <div class="note">Recipe gate：<code>NINFER_CONTROLLER_RECIPE</code> 未设 = default（q4native 场景默认启用 unified recipe；precision / e2 / q4x 仍走旧默认），显式 1 = 全部识别变体启用，0 = 关闭。unified 路径的 auto-safe 由引擎按显存自报 tier / heavy / free，控制台只显示不再本地降档；dynamic 跟随 hot_set.adaptive（固定 profile / env 锁定时为 off）。hot_set 状态机：bootstrap → learning → profiled / fallback_dynamic。startup_env_defaults 是 profile 默认值，显式 NINFER_* env 优先；restart_required 中的项需重启。WDDM 字段来自 <code>controller.wddm_governor</code>，auto-fit 后的容量见 loop.max_passes / available_passes。运行期热集写入 <code>POST /api/control/hot_set</code>（同源 /control/hot_set）；env_locked 时按钮禁用并显示 env_lock_reason。启动 env 控件是高级 opt-out / 固定配置（需重启），不能替代运行期控件。</div>
     </details>
   </div>
 
@@ -1089,6 +1100,34 @@ function engineGraphDisplayFromInfo(){
     detail: base + (backend ? ' · backend=' + backend : ''),
   };
 }
+/* Unified controller-recipe status helpers. The engine is authoritative: gate=default
+   enables unified for q4native only, explicit 1 enables every recognized variant, 0 is off. */
+function recipeGateText(R){
+  if (!R) return '—';
+  const gate = R.gate || (R.enabled ? 'on' : 'off');
+  return 'gate=' + gate + (R.default_enabled ? ' · default_enabled' : '');
+}
+function recipeEnabledText(R){
+  if (!R) return '—';
+  if (!R.enabled) return 'disabled' + (R.gate ? '（gate=' + R.gate + '）' : '');
+  return R.applied ? 'enabled · applied' : ('enabled · 未应用' + (R.detail ? ' · ' + R.detail : ''));
+}
+function recipeAutoSafeText(R){
+  if (!R || !R.enabled || !R.applied) return '—';
+  if (R.auto_safe_tier == null && R.auto_safe_heavy == null && R.auto_safe_free_mib == null)
+    return R.auto_safe ? 'on · 启动低显存已降档' : 'off';
+  const bits = [R.auto_safe ? '降级' : '未降级'];
+  if (R.auto_safe_tier != null) bits.push(String(R.auto_safe_tier));
+  if (typeof R.auto_safe_heavy === 'boolean') bits.push(R.auto_safe_heavy ? 'heavy' : 'light');
+  if (typeof R.auto_safe_free_mib === 'number' && isFinite(R.auto_safe_free_mib))
+    bits.push('free ' + R.auto_safe_free_mib.toFixed(1) + ' MiB');
+  return bits.join(' · ');
+}
+function recipeDynamicText(R, hs){
+  const dynamic = (R && typeof R.dynamic === 'boolean') ? R.dynamic
+    : (hs && typeof hs.adaptive === 'boolean' ? hs.adaptive : null);
+  return dynamic == null ? '—' : controlBool(dynamic);
+}
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
    short-context recognition without profile application, or no adapter) read as "—". */
@@ -1099,17 +1138,18 @@ function renderControlState(){
   const L = engLoop();
   const at = ENGINE.controlStateAt ? new Date(ENGINE.controlStateAt).toLocaleTimeString() : '—';
   stateText('s-driven', ENGINE.controlStateError ? ('控制面不可用：' + ENGINE.controlStateError) : ('控制面 ' + at));
-  if (!R){ stateText('s-recipe-state', '—'); }
-  else if (!R.enabled) stateText('s-recipe-state', 'disabled（NINFER_CONTROLLER_RECIPE 未启用）');
-  else if (!R.applied) stateText('s-recipe-state', 'recognized 但未应用' + (R.detail ? ' · ' + R.detail : ''));
-  else stateText('s-recipe-state', 'applied');
+  stateText('s-recipe-gate', recipeGateText(R));
+  stateText('s-recipe-state', recipeEnabledText(R));
+  stateText('s-recipe-unified', (R && typeof R.unified === 'boolean') ? controlBool(R.unified) : '—');
+  stateText('s-recipe-dynamic', recipeDynamicText(R, hs));
+  stateText('s-recipe-mtp', (R && typeof R.mtp_backend === 'boolean') ? controlBool(R.mtp_backend) : '—');
+  stateText('s-autosafe', recipeAutoSafeText(R));
   stateText('s-variant', R ? (R.variant || '—') : '—');
   stateText('s-family', R ? (R.family_policy || '—') : '—');
   stateText('s-profile', R ? (R.profile || '—') : '—');
   const applied = !!(R && R.enabled && R.applied);
   stateText('s-r-modes', applied ? ((R.startup_mode || '—') + ' → ' + (R.active_mode || '—')) : '—');
   stateText('s-geom', applied ? ('C=' + (R.concurrency ?? '—') + ' · ctx=' + (R.max_context ?? '—') + ' · chunk=' + (R.prefill_chunk ?? '—')) : '—');
-  stateText('s-autosafe', applied ? (R.auto_safe ? 'on · 启动低显存已降档' : 'off') : '—');
   stateText('s-recipe-loop', applied ? (controlBool(R.loop_runtime_requested) + ' / ' + controlBool(R.loop_capture_override)) : '—');
   stateText('s-restart', applied ? stateNameList(R.restart_required) : '—');
   if (applied && R.live){
@@ -2987,7 +3027,10 @@ $('clock').textContent = new Date().toLocaleTimeString();
 /* ===== 启动面板 + LMCache 控制（在定稿大屏上补充，不改原有渲染） ===== */
 (function(){
   const L = id => document.getElementById(id);
+  const FORM_KEY = 'ninfer.hotset.launch';
+  const FORM_SCHEMA = 2;
   const HS_KEYS = [
+    ['lRecipeGate', 'NINFER_CONTROLLER_RECIPE'],
     ['lHsAdaptive', 'NINFER_EXPERT_PROFILE_ADAPTIVE'],
     ['lHsPolicy', 'NINFER_EXPERT_PROFILE_POLICY'],
     ['lHsBucket', 'NINFER_EXPERT_PROFILE_BUCKET'],
@@ -3001,22 +3044,47 @@ $('clock').textContent = new Date().toLocaleTimeString();
       const v = String(el.value || '').trim();
       if (v) env[key] = v;
     }
-    if (L('lUseTuned') && L('lUseTuned').checked) env['NINFER_CONSOLE_TUNED'] = '1';
+    if (L('lUseTuned') && L('lUseTuned').checked){
+      // Legacy preset and unified recipe are exclusive paths: selecting the old preset
+      // forces the engine gate off even if the recipe select is left on auto.
+      env['NINFER_CONSOLE_TUNED'] = '1';
+      env['NINFER_CONTROLLER_RECIPE'] = '0';
+    }
     return env;
   }
   function saveHotSetForm(){
-    const o = {};
+    const o = {schema: FORM_SCHEMA};
     for (const [id] of HS_KEYS){ const el = L(id); if (el) o[id] = el.value; }
     o.lUseTuned = !!(L('lUseTuned') && L('lUseTuned').checked);
-    try { localStorage.setItem('ninfer.hotset.launch', JSON.stringify(o)); } catch (e) {}
+    try { localStorage.setItem(FORM_KEY, JSON.stringify(o)); } catch (e) {}
   }
   function restoreHotSetForm(){
     try {
-      const o = JSON.parse(localStorage.getItem('ninfer.hotset.launch') || 'null');
+      const o = JSON.parse(localStorage.getItem(FORM_KEY) || 'null');
       if (!o) return;
       for (const [id] of HS_KEYS){ const el = L(id); if (el && typeof o[id] === 'string') el.value = o[id]; }
-      if (L('lUseTuned')) L('lUseTuned').checked = !!o.lUseTuned;
+      const currentSchema = o.schema === FORM_SCHEMA;
+      // Pre-unified saves only had lUseTuned; that stale opt-in must never silently inject
+      // NINFER_CONSOLE_TUNED again. An operator has to tick the legacy box explicitly.
+      if (L('lUseTuned')) L('lUseTuned').checked = currentSchema ? !!o.lUseTuned : false;
+      if (L('lRecipeGate')){
+        L('lRecipeGate').value = (currentSchema && (o.lRecipeGate === '0' || o.lRecipeGate === '1'))
+          ? o.lRecipeGate : '';
+        if (L('lUseTuned') && L('lUseTuned').checked) L('lRecipeGate').value = '0';
+      }
+      if (!currentSchema){
+        o.schema = FORM_SCHEMA;
+        o.lUseTuned = false;
+        o.lRecipeGate = L('lRecipeGate') ? L('lRecipeGate').value : '';
+        localStorage.setItem(FORM_KEY, JSON.stringify(o));
+      }
     } catch (e) {}
+  }
+  function syncLegacyRecipe(){
+    const legacy = L('lUseTuned'), gate = L('lRecipeGate');
+    if (!legacy || !gate) return;
+    if (legacy.checked) gate.value = '0';
+    else if (gate.value === '0') gate.value = '';
   }
   const LOPTS = [
     {g:'推测解码', items:[['--spec','推测后端','enum',['none','mtp','dflash','dflash2'],'mtp'],['--draft-tokens','草稿窗口 1..15（默认 7；旧 q4native 262k/C4 调优预设且未显式指定时，DFlash2 自动补 k12）','int',[1,15],7],['--proposal-head','提案头（full=全量/optimized=Q4 草稿头）','enum',['full','optimized'],'full']]},
@@ -3181,8 +3249,17 @@ $('clock').textContent = new Date().toLocaleTimeString();
     showLmcacheCost();
   }
   buildOpts(); restoreHotSetForm();
-  for (const [id] of HS_KEYS){ const el = L(id); if (el) el.addEventListener('change', saveHotSetForm); }
-  if (L('lUseTuned')) L('lUseTuned').addEventListener('change', saveHotSetForm);
+  for (const [id] of HS_KEYS){
+    if (id === 'lRecipeGate') continue;
+    const el = L(id); if (el) el.addEventListener('change', saveHotSetForm);
+  }
+  if (L('lUseTuned')) L('lUseTuned').addEventListener('change', () => {
+    syncLegacyRecipe(); saveHotSetForm();
+  });
+  if (L('lRecipeGate')) L('lRecipeGate').addEventListener('change', () => {
+    if (L('lRecipeGate').value !== '0' && L('lUseTuned')) L('lUseTuned').checked = false;
+    saveHotSetForm();
+  });
   loadDir((()=>{try{return localStorage.getItem('ninfer.dir')||'';}catch(e){return '';}})()); tickLaunch(); tickLc();
   setInterval(tickLaunch, 1000); setInterval(tickLc, 2000);
 })();

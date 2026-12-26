@@ -1,4 +1,5 @@
-// Pure checks for the opt-in controller-owned q4native 262k recipe (docs section 186).
+// Pure checks for the unified controller-owned q4native 262k recipe (docs section 186; the
+// 2026-12-26 default-on merge of the console-tuned preset).
 // No device, model, worker or GPU is needed: the mapping and the live scheduler policy are host
 // logic, and the startup env writer lives in model_instance.cpp's integration path.
 
@@ -60,13 +61,31 @@ int main() {
     using ninfer::ControllerMode;
     using namespace ninfer;
 
-    // Gate: default off, only an explicit non-"0" enables it.
+    // Gate: unset is the unified default (q4native only); explicit "0" is off for every variant;
+    // explicit non-zero is the historical all-recognized-variants path.
     set_env_value("NINFER_CONTROLLER_RECIPE", nullptr);
-    check(!controller_recipe_enabled(), "recipe gate is off when unset");
+    check(controller_recipe_enabled(), "unified recipe is not disabled when the env is unset");
+    check(controller_recipe_gate() == ControllerRecipeGate::Default,
+          "unset env is the default gate");
+    check(std::strcmp(controller_recipe_gate_name(controller_recipe_gate()), "default") == 0,
+          "default gate name");
+    check(controller_recipe_enabled_for_variant(ControllerRecipeVariant::Q4Native),
+          "default gate enables the unified q4native recipe");
+    check(!controller_recipe_enabled_for_variant(ControllerRecipeVariant::Precision) &&
+              !controller_recipe_enabled_for_variant(ControllerRecipeVariant::NativeE2),
+          "default gate does not change precision/e2 defaults");
+    check(!controller_recipe_explicit_requested(), "unset env is not an explicit request");
     set_env_value("NINFER_CONTROLLER_RECIPE", "0");
-    check(!controller_recipe_enabled(), "NINFER_CONTROLLER_RECIPE=0 is off");
+    check(!controller_recipe_enabled(), "NINFER_CONTROLLER_RECIPE=0 disables the recipe");
+    check(controller_recipe_gate() == ControllerRecipeGate::Off, "explicit 0 is the off gate");
+    check(!controller_recipe_enabled_for_variant(ControllerRecipeVariant::Q4Native),
+          "explicit 0 disables the default q4native recipe");
     set_env_value("NINFER_CONTROLLER_RECIPE", "1");
     check(controller_recipe_enabled(), "NINFER_CONTROLLER_RECIPE=1 enables the recipe");
+    check(controller_recipe_gate() == ControllerRecipeGate::On, "explicit 1 is the on gate");
+    check(controller_recipe_enabled_for_variant(ControllerRecipeVariant::Precision),
+          "explicit 1 keeps the historical all-variants path");
+    check(controller_recipe_explicit_requested(), "explicit 1 is an explicit request");
     set_env_value("NINFER_WDDM_GOVERNOR", nullptr);
     check(controller_wddm_governor_enabled(),
           "runtime WDDM governor is on by default under the recipe gate");
@@ -148,6 +167,13 @@ int main() {
           "lane quantum is live-owned, not an env default");
     check(env_value(c1_env, "NINFER_MOE_TOKEN_FAST") == nullptr,
           "C1 has no batch token-fast flags");
+    // Unified recipe absorbs the console-tuned preset's extra q4native flags.
+    check_env(c1_env, "NINFER_UPLOAD_ARENA_LEASE", "1");
+    check_env(c1_env, "NINFER_MTP_RESIDENT_EXPERTS", "2");
+    check(env_value(c1_env, "NINFER_AHEAD_BARRIER") == nullptr &&
+              env_value(c1_env, "NINFER_SKIP_DRAFT_AHEAD") == nullptr &&
+              env_value(c1_env, "NINFER_PUBLISH_FILL_WINDOW") == nullptr,
+          "MTP-only console-tuned envs are not emitted for a non-MTP backend");
 
     const auto c2 = controller_recipe_profile(ControllerMode::Auto, 2);
     check(c2.state_image_slots == 2 && c2.prefill_chunk == 4096 && c2.allow_big_prefill_chunk &&
@@ -174,6 +200,100 @@ int main() {
     check(env_value(c4_env, "NINFER_QSA_HOST_TIER_WINDOW") == nullptr,
           "auto recipe lets qsa_host_tier_policy own the bounded host-tier window");
     check_env(c4_env, "NINFER_MIN_FREE_AFTER_MIB", "600");
+    // MTP backend: the console-tuned MTP-only tuple travels with the q4native recipe.
+    auto c4_mtp = c4;
+    c4_mtp.mtp_backend = true;
+    const auto c4_mtp_env = controller_recipe_env_defaults(c4_mtp);
+    check_env(c4_mtp_env, "NINFER_AHEAD_BARRIER", "1");
+    check_env(c4_mtp_env, "NINFER_SKIP_DRAFT_AHEAD", "1");
+    check_env(c4_mtp_env, "NINFER_PUBLISH_FILL_WINDOW", "1");
+    check_env(c4_mtp_env, "NINFER_SPEC_GRAPH", "1");
+    check_env(c4_mtp_env, "NINFER_CPU_DOORBELL", "1");
+    check_env(c4_mtp_env, "NINFER_CPU_DOORBELL_GRAPH", "1");
+    check_env(c4_mtp_env, "NINFER_POOL_ADMIT", "1");
+    check_env(c4_mtp_env, "NINFER_POOL_SEAT", "1");
+    check_env(c4_mtp_env, "NINFER_POOL_UPLOAD", "1");
+
+    // Unified q4native auto-safe tiers (console-tuned measurements): a 24 GB heavy scene (vision
+    // or DFlash2) at ~23 GiB free must take the near tier, not the EC16000/state4 primary.
+    ControllerRecipeAutoSafeThresholds thresholds;
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Auto, 23000.0, true, thresholds) ==
+              ControllerRecipeAutoSafeTier::Near,
+          "heavy q4native 23 GiB free is the near tier");
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Auto, 23000.0, false, thresholds) ==
+              ControllerRecipeAutoSafeTier::Full,
+          "light q4native 23 GiB free keeps the full geometry");
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Auto, 24300.0, true, thresholds) ==
+              ControllerRecipeAutoSafeTier::Full &&
+              controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                               ControllerMode::Auto, 24299.9, true,
+                                               thresholds) ==
+                  ControllerRecipeAutoSafeTier::Near,
+          "heavy full threshold is 24300 MiB");
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Auto, 22750.0, false, thresholds) ==
+              ControllerRecipeAutoSafeTier::Full &&
+              controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                               ControllerMode::Auto, 22749.9, false,
+                                               thresholds) ==
+                  ControllerRecipeAutoSafeTier::Near,
+          "light full threshold is 22750 MiB");
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Auto, 22000.0, true, thresholds) ==
+              ControllerRecipeAutoSafeTier::Near &&
+              controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                               ControllerMode::Auto, 21999.9, true,
+                                               thresholds) ==
+                  ControllerRecipeAutoSafeTier::Low,
+          "near floor is 22000 MiB; below it is the low tier");
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Stable, 10000.0, true,
+                                           thresholds) == ControllerRecipeAutoSafeTier::Full &&
+              controller_recipe_auto_safe_tier(ControllerRecipeVariant::Precision,
+                                               ControllerMode::Auto, 10000.0, true,
+                                               thresholds) ==
+                  ControllerRecipeAutoSafeTier::Full,
+          "stable and non-q4native keep their own geometry");
+    check(controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                           ControllerMode::Auto, -1.0, true, thresholds) ==
+              ControllerRecipeAutoSafeTier::Full,
+          "a failed VRAM probe does not downgrade");
+    const auto c4_near = controller_recipe_apply_auto_safe(
+        c4, controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                             ControllerMode::Auto, 23000.0, true, thresholds));
+    check(c4_near.auto_safe && c4_near.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
+              c4_near.expert_cache_mb == 14500 && c4_near.qsa_stream_slots == 49152 &&
+              c4_near.state_image_slots == 1 && c4_near.prefill_chunk == 4096 &&
+              c4_near.allow_big_prefill_chunk && c4_near.keep_tail_capture,
+          "C4 near tier is EC14500/slots49152/state1 and keeps chunk4096+ALLOW_BIG");
+    const auto c4_near_env = controller_recipe_env_defaults(c4_near);
+    check_env(c4_near_env, "NINFER_EXPERT_CACHE_MB", "14500");
+    check_env(c4_near_env, "NINFER_QSA_STREAM_SLOTS", "49152");
+    check_env(c4_near_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+    check_env(c4_near_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    const auto c2_near = controller_recipe_apply_auto_safe(
+        c2, controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                             ControllerMode::Auto, 23000.0, true, thresholds));
+    check(c2_near.expert_cache_mb == 14900 && c2_near.qsa_stream_slots == 49152 &&
+              c2_near.state_image_slots == 1,
+          "C1/C2 near tier is EC14900/slots49152/state1");
+    const auto c4_low = controller_recipe_apply_auto_safe(
+        c4, controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
+                                             ControllerMode::Auto, 20000.0, true, thresholds));
+    check(c4_low.auto_safe && c4_low.auto_safe_tier == ControllerRecipeAutoSafeTier::Low &&
+              c4_low.expert_cache_mb == 14000 && c4_low.qsa_stream_slots == 32768 &&
+              c4_low.state_image_slots == 1 && c4_low.prefill_chunk == 4096 &&
+              c4_low.allow_big_prefill_chunk,
+          "C4 low tier is EC14000/slots32768/state1 and keeps chunk4096+ALLOW_BIG");
+    const auto c4_low_env = controller_recipe_env_defaults(c4_low);
+    check_env(c4_low_env, "NINFER_EXPERT_CACHE_MB", "14000");
+    check_env(c4_low_env, "NINFER_QSA_STREAM_SLOTS", "32768");
+    check_env(c4_low_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+    check(!controller_recipe_apply_auto_safe(c4, ControllerRecipeAutoSafeTier::Full).auto_safe,
+          "full tier leaves the pure profile, auto_safe=false");
 
     // Artifact variant recognition and the two non-q4native profiles. Precision (K-quant/GGML
     // host-leg) and native e2 (per-expert streamed) must not inherit q4native memory geometry or
@@ -208,7 +328,10 @@ int main() {
                                   "NINFER_STATE_IMAGE_DEVICE_SLOTS", "NINFER_QSA_HOST_TIER_WINDOW",
                                   "NINFER_ALLOW_BIG_PREFILL_CHUNK", "NINFER_HOST_FULL_PIN",
                                   "NINFER_EXPERT_HOST_ARENA_MB", "NINFER_TIER_PLE",
-                                  "NINFER_MOE_TOKEN_FAST"}) {
+                                  "NINFER_MOE_TOKEN_FAST", "NINFER_UPLOAD_ARENA_LEASE",
+                                  "NINFER_MTP_RESIDENT_EXPERTS", "NINFER_AHEAD_BARRIER",
+                                  "NINFER_SKIP_DRAFT_AHEAD", "NINFER_PUBLISH_FILL_WINDOW",
+                                  "NINFER_SPEC_GRAPH"}) {
         check(env_value(prec4_env, forbidden) == nullptr,
               "precision recipe must not emit q4native-specific env");
     }
@@ -351,30 +474,33 @@ int main() {
 
     // The startup record describes the profile that was actually applied, including the auto-safe
     // free-memory downgrade; /control/state.recipe reads it back instead of the pure profile.
-    auto safe = controller_recipe_profile(ControllerMode::Auto, 4);
-    safe.prefill_chunk = 2048;
-    safe.expert_cache_mb = 14000;
-    safe.qsa_stream_slots = 32768;
-    safe.state_image_slots = 1;
-    safe.allow_big_prefill_chunk = false;
-    safe.auto_safe = true;
+    auto safe = c4_near;
+    safe.auto_safe_heavy = true;
+    safe.auto_safe_free_mib = 23000.0f;
+    safe.mtp_backend = true;
     controller_recipe_mark_applied(ControllerMode::Auto, 4, 262144, &safe);
     const auto recorded = controller_recipe_startup();
-    check(recorded.auto_safe && recorded.prefill_chunk == 2048 &&
-              recorded.expert_cache_mb == 14000 && recorded.qsa_stream_slots == 32768 &&
-              recorded.state_image_slots == 1 && !recorded.allow_big_prefill_chunk,
+    check(recorded.auto_safe && recorded.prefill_chunk == 4096 &&
+              recorded.expert_cache_mb == 14500 && recorded.qsa_stream_slots == 49152 &&
+              recorded.state_image_slots == 1 && recorded.allow_big_prefill_chunk &&
+              recorded.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
+              recorded.auto_safe_heavy && recorded.auto_safe_free_mib == 23000.0f &&
+              recorded.mtp_backend,
           "startup record keeps the auto-safe adjusted values");
     const auto applied = controller_recipe_startup_profile(recorded);
-    check(applied.prefill_chunk == 2048 && applied.expert_cache_mb == 14000 &&
-              applied.qsa_stream_slots == 32768 && applied.state_image_slots == 1 &&
-              !applied.allow_big_prefill_chunk && applied.auto_safe,
+    check(applied.prefill_chunk == 4096 && applied.expert_cache_mb == 14500 &&
+              applied.qsa_stream_slots == 49152 && applied.state_image_slots == 1 &&
+              applied.allow_big_prefill_chunk && applied.auto_safe &&
+              applied.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
+              applied.auto_safe_heavy && applied.auto_safe_free_mib == 23000.0f &&
+              applied.mtp_backend,
           "startup profile reflects the auto-safe downgrade");
     const auto applied_env = controller_recipe_env_defaults(applied);
-    check(env_value(applied_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK") == nullptr,
-          "auto-safe profile drops the big-chunk default");
-    check_env(applied_env, "NINFER_EXPERT_CACHE_MB", "14000");
-    check_env(applied_env, "NINFER_QSA_STREAM_SLOTS", "32768");
+    check_env(applied_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    check_env(applied_env, "NINFER_EXPERT_CACHE_MB", "14500");
+    check_env(applied_env, "NINFER_QSA_STREAM_SLOTS", "49152");
     check_env(applied_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+    check_env(applied_env, "NINFER_AHEAD_BARRIER", "1");
 
     // The startup record must carry the loop-runtime flag so /control/state reports keep-tail=1
     // and same-mode restart_required stays empty for a C8 loop launch.

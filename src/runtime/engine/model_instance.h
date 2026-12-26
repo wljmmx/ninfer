@@ -36,8 +36,9 @@ struct ExpertPoolLeaseBusy : std::runtime_error {
 };
 
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
-// Opt-in controller recipe: set the gated profile's startup env defaults/options exactly once.
-// Idempotent after the first supported scene. See core/controller_recipe.h and docs section 186.
+// Unified controller recipe (default on for q4native; explicit NINFER_CONTROLLER_RECIPE=0 opts
+// out): set the profile's startup env defaults/options exactly once. Idempotent after the first
+// supported scene. See core/controller_recipe.h and docs section 186.
 void apply_controller_recipe_defaults(EngineOptions& options);
 
 struct ModelInstance {

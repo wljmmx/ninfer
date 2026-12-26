@@ -61,6 +61,10 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     using namespace ninfer;
     Json out = Json::object();
     out["hot_set"] = hot_set_json();
+    // True when the engine's default dynamic bootstrap/learning/profiled hot-set state machine
+    // owns placement (no explicit NINFER_EXPERT_PROFILE / POLICY / ADAPTIVE lock). The unified
+    // recipe never sets those envs; the legacy console-tuned preset's fixed profile shows false.
+    out["dynamic"] = expert_profile_selection().adaptive;
     // Task-35 L0/L1: observable LMCache controller auto policy and fallback reason. Present even
     // when the recipe gate is off; LMCache is a serving accelerator, not recipe-gated.
     {
@@ -101,19 +105,30 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
                      {"reason", ple_row_cache_reason(decision.selection)}};
         }
     }
-    const bool enabled = controller_recipe_enabled();
+    // Unified gate (2026-12-26): unset -> q4native default; explicit 0 -> off; explicit non-zero
+    // -> old all-variants path. Report the env source separately from the effective scene gate.
+    const auto gate = controller_recipe_gate();
+    const auto startup = controller_recipe_startup();
+    const bool unified =
+        gate != ControllerRecipeGate::Off && startup.variant == ControllerRecipeVariant::Q4Native;
+    const bool enabled =
+        gate == ControllerRecipeGate::On ||
+        (gate == ControllerRecipeGate::Default &&
+         startup.variant == ControllerRecipeVariant::Q4Native);
+    out["gate"] = controller_recipe_gate_name(gate);
+    out["default_enabled"] = gate == ControllerRecipeGate::Default;
+    out["unified"] = unified;
     out["enabled"] = enabled;
     if (!enabled) { return out; }
 
-    const auto startup = controller_recipe_startup();
     out["applied"] = startup.applied;
     out["recognized"] = startup.recognized;
     out["variant"] = controller_recipe_variant_name(startup.variant);
     if (!startup.applied) {
         out["detail"] =
-            "gate set but no eligible q4native/precision/e2 262k C1/2/4/8 generation engine was "
-            "constructed (short contexts record variant recognition without applying profile "
-            "defaults)";
+            "recipe gate is active but no eligible q4native/precision/e2 262k C1/2/4/8 "
+            "generation engine was constructed (short contexts record variant recognition "
+            "without applying profile defaults)";
         return out;
     }
 
@@ -121,6 +136,15 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     const auto startup_profile = controller_recipe_startup_profile(startup);
     auto active_profile =
         controller_recipe_profile_for(startup.variant, active, startup.concurrency);
+    active_profile.mtp_backend = startup.mtp_backend;
+    // The startup auto-safe geometry is a device-headroom choice, not a mode default. Re-derive
+    // the same q4native tier for the active mode so a mode switch does not report geometry as
+    // restart-required while stable (which already owns the low geometry) is left alone.
+    if (startup.auto_safe && startup.variant == ControllerRecipeVariant::Q4Native &&
+        active != ControllerMode::Stable) {
+        active_profile =
+            controller_recipe_apply_auto_safe(active_profile, startup.auto_safe_tier);
+    }
     active_profile =
         controller_recipe_with_loop_capture(active_profile, startup.loop_runtime_requested);
     const auto residency = controller_residency_policy(active);
@@ -136,6 +160,14 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     out["profile"] = startup_profile.name;
     out["family_policy"] = startup_profile.family_policy;
     out["auto_safe"] = startup.auto_safe;
+    out["auto_safe_tier"] =
+        controller_recipe_auto_safe_tier_name(startup.auto_safe_tier);
+    out["auto_safe_heavy"] = startup.auto_safe_heavy;
+    out["auto_safe_free_mib"] =
+        startup.auto_safe_free_mib >= 0.0f
+            ? Json(startup.auto_safe_free_mib)
+            : Json(nullptr);
+    out["mtp_backend"] = startup.mtp_backend;
     out["loop_runtime_requested"] = startup.loop_runtime_requested;
     out["loop_capture_override"] = startup_profile.loop_capture_override;
     out["prefill_chunk"] = startup_profile.prefill_chunk;

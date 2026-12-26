@@ -12,6 +12,7 @@ Launcher = mod.Launcher
 
 assert Launcher.parse_console_env({}) == {}
 assert Launcher.parse_console_env({"console_env": None}) == {}
+assert Launcher.STARTUP_ENV_SPECS["NINFER_CONTROLLER_RECIPE"] == ("enum", ("0", "1"))
 # Regression: the instance's `console_env` dict must not shadow the validator called by start().
 _instance = object.__new__(Launcher)
 _instance.console_env = {}
@@ -26,6 +27,7 @@ try:
         "NINFER_EXPERT_PROFILE": profile,
         "NINFER_WDDM_GOVERNOR": "0",
         "NINFER_CONSOLE_TUNED": "1",
+        "NINFER_CONTROLLER_RECIPE": "0",
     }
     assert Launcher.parse_console_env({"console_env": good}) == good
     for bad in [
@@ -33,6 +35,7 @@ try:
         {"NINFER_EXPERT_PROFILE_ADAPTIVE": "yes"},
         {"NINFER_EXPERT_PROFILE_BUCKET": "8k"},
         {"NINFER_WDDM_GOVERNOR": "true"},
+        {"NINFER_CONTROLLER_RECIPE": "true"},
         {"NINFER_EXPERT_PROFILE": profile + ".missing"},
         {"NINFER_SOMETHING_NEW": "1"},
         {"NINFER_EXPERT_PROFILE": "x" * 5000},
@@ -57,6 +60,22 @@ assert env["NINFER_EXPERT_PROFILE"] == "new.bin"
 assert env["NINFER_EXPERT_PROFILE_ADAPTIVE"] == "1"
 assert env["NINFER_QSA_STREAM_SLOTS"] == "49152" and env["NINFER_EXPERT_CACHE_MB"] == "16000"
 assert "NINFER_EXPERT_PROFILE" not in applied
+
+# Unified recipe is the engine default (gate unset = default), so the console does not inject
+# NINFER_CONTROLLER_RECIPE. The legacy NINFER_CONSOLE_TUNED=1 path must force gate 0 unless a
+# caller explicitly provided a gate; explicit operator/page choices always win.
+env = {}
+assert mod.apply_console_recipe_compat(env, {}) is False
+assert "NINFER_CONTROLLER_RECIPE" not in env
+env = {"NINFER_CONSOLE_TUNED": "1"}
+assert mod.apply_console_recipe_compat(env, {}) is True
+assert env["NINFER_CONTROLLER_RECIPE"] == "0"
+env = {"NINFER_CONSOLE_TUNED": "1", "NINFER_CONTROLLER_RECIPE": "1"}
+assert mod.apply_console_recipe_compat(env, {}) is False
+assert env["NINFER_CONTROLLER_RECIPE"] == "1"
+env = {"NINFER_CONSOLE_TUNED": "0"}
+assert mod.apply_console_recipe_compat(env, {}) is False
+assert "NINFER_CONTROLLER_RECIPE" not in env
 
 # Task14/04: the tuned preset never pins the QSA host-tier window to the old 524288 literal;
 # qsa_host_tier_policy(mode) owns the bounded window cap (auto/stable 131072, large geometry
@@ -230,6 +249,54 @@ out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens"
 assert out == ["--spec", "dflash2", "--draft-tokens", "4"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "12"], {})
 assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and not notes
+# Unified q4native 262k/DFlash2 without a legacy tuned dict must still get the measured k12
+# default (the only thing that used to trigger it was ``tuned`` being non-empty). Explicit
+# operator draft values and all non-DFlash2 launches stay untouched.
+_saved_env = {key: os.environ.pop(key, None) for key in
+              ("NINFER_CONTROLLER_RECIPE", "NINFER_CONSOLE_TUNED", "NINFER_FAMILY_DEFAULTS")}
+try:
+    assert mod.console_recipe_gate({}) == "default"
+    assert mod.console_recipe_gate({"NINFER_CONTROLLER_RECIPE": "0"}) == "off"
+    assert mod.console_recipe_gate({"NINFER_CONTROLLER_RECIPE": "1"}) == "on"
+    assert mod.unified_recipe_draft_default(qmodel, 262144, 4, {}) is True
+    for conc in (1, 2, 4, 8):
+        assert mod.unified_recipe_draft_default(qmodel, 262144, conc, {})
+    assert not mod.unified_recipe_draft_default(qmodel, 131072, 4, {})
+    assert not mod.unified_recipe_draft_default(qmodel, 262144, 3, {})
+    assert not mod.unified_recipe_draft_default(qmodel, 262144, 16, {})
+    assert not mod.unified_recipe_draft_default(
+        r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer", 262144, 4, {})
+    assert not mod.unified_recipe_draft_default(
+        qmodel, 262144, 4, {"NINFER_CONTROLLER_RECIPE": "0"})
+    assert mod.unified_recipe_draft_default(
+        qmodel, 262144, 4, {"NINFER_CONTROLLER_RECIPE": "1"})
+    assert not mod.unified_recipe_draft_default(
+        qmodel, 262144, 4, {"NINFER_CONSOLE_TUNED": "1"})
+    os.environ["NINFER_FAMILY_DEFAULTS"] = "0"
+    assert not mod.unified_recipe_draft_default(qmodel, 262144, 4, {})
+    os.environ.pop("NINFER_FAMILY_DEFAULTS", None)
+    os.environ["NINFER_CONSOLE_TUNED"] = "1"
+    assert mod.console_recipe_gate({}) == "off"
+    assert not mod.unified_recipe_draft_default(qmodel, 262144, 4, {})
+    os.environ.pop("NINFER_CONSOLE_TUNED", None)
+    out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], {}, unified=True)
+    assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
+    assert "unified controller recipe" in notes[0]
+    out, notes = mod.cap_console_draft_tokens(
+        ["--spec", "dflash2", "--draft-tokens", "7"], {}, unified=True)
+    assert out == ["--spec", "dflash2", "--draft-tokens", "7"] and not notes
+    out, notes = mod.cap_console_draft_tokens(["--spec", "mtp"], {}, unified=True)
+    assert out == ["--spec", "mtp"] and not notes
+    out, notes = mod.cap_console_draft_tokens(
+        ["--spec", "dflash2"], {"NINFER_CONSOLE_TUNED": "1"})
+    assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
+    out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], {})
+    assert out == ["--spec", "dflash2"] and not notes
+    assert "unified_dflash_default" in _source and "unified=unified_dflash_default" in _source
+finally:
+    for _key, _value in _saved_env.items():
+        if _value is not None:
+            os.environ[_key] = _value
 # Long context must not silently rewrite the chosen precision artifact back to q4native.
 precision_model = Path(r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer")
 got, notes = mod.console_long_context_model(precision_model, 262144)

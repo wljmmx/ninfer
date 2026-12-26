@@ -847,10 +847,11 @@ def artifact_has_proposal(path: Path) -> bool:
 # now uses the measured 262k primary geometry (4 StateImages, 49152 stream slots, 16000 MiB expert
 # cache, chunk4096; free 734.4 MiB, prefill 7170, docs 184) plus the c1-decode INCR/batch envs.
 # Only the exact artifact/context/concurrency triple is touched, only env names the caller did not
-# set and only when the learned profile exists. As of the controller hot-set state machine
-# (docs 250/252) this legacy preset is **opt-in**: the default console path leaves the engine's
-# dynamic bootstrap -> learning -> profiled/fallback state machine in charge. Opt in with the
-# page checkbox or NINFER_CONSOLE_TUNED=1; NINFER_CONSOLE_TUNED=0 remains an explicit opt-out.
+# set and only when the learned profile exists. This is now **legacy opt-in only**: the default
+# console path is the unified controller recipe (NINFER_CONTROLLER_RECIPE gate default, engine
+# owned), which keeps the dynamic bootstrap -> learning -> profiled/fallback hot-set state
+# machine. Opt in only with the legacy page checkbox or NINFER_CONSOLE_TUNED=1; selecting the old
+# preset also sets NINFER_CONTROLLER_RECIPE=0 so the two recipe paths never run together.
 _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_CPU_SPLIT_FAST", "1"),
     ("NINFER_HL_PIN_INCREMENTAL", "1"),
@@ -938,16 +939,60 @@ _Q4NATIVE_DFLASH2_PACK_ENV = (
 _Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT = 12
 
 
-def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], list[str]]:
-    """Fill the tuned q4native long-context DFlash2 draft default; never cap an explicit value.
+def console_recipe_gate(console_env: dict) -> str:
+    """Effective NINFER_CONTROLLER_RECIPE gate for a launch with this console_env.
+
+    Mirrors apply_console_recipe_compat: a page/env explicit gate wins; an operator
+    NINFER_CONSOLE_TUNED=1 legacy launch is forced off; otherwise the engine default applies.
+    """
+    if "NINFER_CONTROLLER_RECIPE" in console_env:
+        value = console_env.get("NINFER_CONTROLLER_RECIPE")
+    else:
+        value = os.environ.get("NINFER_CONTROLLER_RECIPE")
+    text = str(value).strip() if value is not None else ""
+    if text == "0":
+        return "off"
+    if text:
+        return "on"
+    legacy = console_env.get("NINFER_CONSOLE_TUNED")
+    if legacy is None:
+        legacy = os.environ.get("NINFER_CONSOLE_TUNED")
+    if str(legacy).strip() == "1":
+        return "off"
+    return "default"
+
+
+def unified_recipe_draft_default(model: str, max_context: int, max_concurrency: int,
+                                 console_env: dict) -> bool:
+    """True when the unified q4native 262k recipe owns this generation launch.
+
+    Mirrors the engine's scene eligibility the console can see: q4native artifact, exactly
+    262144 context, C in 1/2/4/8, family defaults not disabled, gate not off. The unified
+    recipe is the default (gate unset) for this scene; precision/e2/q4x are not included.
+    """
+    name = Path(model).name.lower()
+    family_defaults = os.environ.get("NINFER_FAMILY_DEFAULTS")
+    return (
+        name.endswith("_q4native.ninfer")
+        and max_context == 262144
+        and max_concurrency in (1, 2, 4, 8)
+        and not (family_defaults is not None and family_defaults.strip() == "0")
+        and console_recipe_gate(console_env) != "off"
+    )
+
+
+def cap_console_draft_tokens(extra: list[str], tuned: dict,
+                             unified: bool = False) -> tuple[list[str], list[str]]:
+    """Fill the q4native long-context DFlash2 draft default; never cap an explicit value.
 
     Task50 (262k console context) measured k12 fastest (C4 mean67.2 tok/s, C1 69.1; acceptance
     16.4/16.8); k6 acceptance28.5/26.9 but decode39.7/30.3 was slower. The docs' k6 numbers were
     short-context 4k/64-out, not this scene. k12 is only the default when the draft flag is
     absent: an explicit operator value (the launcher already validates 1..15) is passed through
-    untouched, so 13..15 remain available for experiments.
+    untouched, so 13..15 remain available for experiments. Applies to the legacy tuned preset
+    (``tuned`` non-empty) and to the default unified q4native 262k scene (``unified``).
     """
-    if not tuned:
+    if not tuned and not unified:
         return extra, []
     spec = None
     for i, token in enumerate(extra):
@@ -961,8 +1006,9 @@ def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], 
     draft_index = next((i for i, token in enumerate(out) if token == "--draft-tokens"), None)
     if draft_index is None:
         out.extend(["--draft-tokens", str(_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT)])
+        source = "unified controller recipe" if unified and not tuned else "console tuned"
         notes.append(
-            f"console tuned draft default: DFlash2 q4native long-context draft length -> "
+            f"{source} draft default: DFlash2 q4native long-context draft length -> "
             f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT} (task50 k12 fastest at 262k)")
         return out, notes
     return out, notes
@@ -995,10 +1041,11 @@ def gpu_free_mib() -> float | None:
 def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: int,
                                 enable: bool | None = None,
                                 extra_args: list[str] | None = None) -> dict:
-    """Opt-in env defaults for the measured q4native 262k C4 console scene (empty otherwise).
+    """Legacy opt-in env defaults for the measured q4native 262k C4 scene (empty otherwise).
 
     ``enable=None`` reads the operator env (only ``NINFER_CONSOLE_TUNED=1`` opts in). The page
-    passes True only when its "enable old preset" box is checked, False when it is cleared.
+    passes True only when its legacy "enable old preset" box is checked. The default console
+    path is the unified controller recipe; this preset is the explicit rollback.
     """
     if enable is None:
         enable = os.environ.get("NINFER_CONSOLE_TUNED") == "1"
@@ -1082,6 +1129,21 @@ def apply_console_startup_env(env: dict, tuned: dict, console_env: dict) -> list
     return applied
 
 
+def apply_console_recipe_compat(env: dict, console_env: dict) -> bool:
+    """Keep the legacy NINFER_CONSOLE_TUNED=1 preset on its own path.
+
+    The unified controller recipe is the engine default; selecting the legacy preset must not
+    also enable it. The page sends ``NINFER_CONTROLLER_RECIPE=0`` with the legacy checkbox; this
+    helper covers direct API callers and an operator ``NINFER_CONSOLE_TUNED=1`` in the console
+    process environment, while still letting an explicit 0/1 gate (from either env or page)
+    win. Returns True when it filled the gate.
+    """
+    if env.get("NINFER_CONSOLE_TUNED") == "1" and "NINFER_CONTROLLER_RECIPE" not in env:
+        env["NINFER_CONTROLLER_RECIPE"] = "0"
+        return True
+    return False
+
+
 def console_long_context_model(model: Path, max_context: int) -> tuple[Path, list[str]]:
     """The operator's artifact is authoritative; long contexts never rewrite precision→q4native.
 
@@ -1155,6 +1217,7 @@ class Launcher:
         "NINFER_EXPERT_PROFILE": ("profile",),
         "NINFER_WDDM_GOVERNOR": ("enum", ("0", "1")),
         "NINFER_CONSOLE_TUNED": ("enum", ("0", "1")),
+        "NINFER_CONTROLLER_RECIPE": ("enum", ("0", "1")),
     }
 
     @classmethod
@@ -1505,12 +1568,17 @@ class Launcher:
             # A selected option wins over the value the page also fills in: passing the same flag
             # twice would leave the engine's parser to decide which copy counts.
             overridden = {token for token in extra if token.startswith("--")}
+            # Legacy fallback only: the page no longer sends this unless the operator ticks the
+            # legacy box; with it set, collectConsoleEnv forces NINFER_CONTROLLER_RECIPE=0.
             tuned_opt_in = console_env.get("NINFER_CONSOLE_TUNED")
             tuned = q4native_console_tuned_env(
                 model.name, max_context, concurrency,
                 enable=(tuned_opt_in == "1") if tuned_opt_in is not None else None,
                 extra_args=extra)
-            extra, draft_notes = cap_console_draft_tokens(extra, tuned)
+            unified_dflash_default = unified_recipe_draft_default(
+                model.name, max_context, concurrency, console_env)
+            extra, draft_notes = cap_console_draft_tokens(
+                extra, tuned, unified=unified_dflash_default)
             if draft_notes:
                 notes.extend(draft_notes)
             # The tuned C4 recipe's measured cold-prefill win needs chunk 4096 (the console payload
@@ -1545,11 +1613,15 @@ class Launcher:
                         "NINFER_LMCACHE_CHUNK_TOKENS"):
                 env.pop(key, None)
             applied_tuned = apply_console_startup_env(env, tuned, console_env)
+            if apply_console_recipe_compat(env, console_env):
+                notes.append(
+                    "console: legacy NINFER_CONSOLE_TUNED=1 -> NINFER_CONTROLLER_RECIPE=0 "
+                    "(legacy path exclusive)")
             if applied_tuned:
                 notes.append(
-                    "console: q4native 262k/C4 tuned preset applied ("
+                    "console: LEGACY q4native 262k/C4 tuned preset applied ("
                     + tuned.get("NINFER_TUNED_CONSOLE_PRESET", "tuned")
-                    + f", {len(applied_tuned)} env var(s); explicit opt-in via NINFER_CONSOLE_TUNED=1)")
+                    + f", {len(applied_tuned)} env var(s); legacy opt-in via NINFER_CONSOLE_TUNED=1)")
             if console_env:
                 notes.append("console startup env: " + ", ".join(
                     f"{key}={value}" for key, value in sorted(console_env.items())))

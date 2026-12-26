@@ -2977,8 +2977,7 @@ public:
                              "stable until pressure releases\n",
                              ninfer::controller_mode_name(mode));
             }
-            if (ninfer::controller_recipe_enabled() &&
-                ninfer::controller_recipe_startup().applied) {
+            if (ninfer::controller_recipe_startup().applied) {
                 const auto startup_recipe = ninfer::controller_recipe_startup();
                 const auto recipe = ninfer::controller_recipe_profile_for(
                     startup_recipe.variant, effective, startup_recipe.concurrency);
@@ -5065,8 +5064,8 @@ private:
     }
 
     // ---------------------------------------------------------------------------------------
-    // Runtime WDDM governor (docs section 205; NINFER_CONTROLLER_RECIPE=1, opt-out
-    // NINFER_WDDM_GOVERNOR=0). The startup auto-safe can only inspect free VRAM once, before
+    // Runtime WDDM governor (docs section 205; universal, opt-out NINFER_WDDM_GOVERNOR=0). The
+    // startup auto-safe can only inspect free VRAM once, before
     // pools exist. This governor samples free VRAM at worker scheduling boundaries and applies
     // only controls whose safety contracts already exist:
     //   * effective scheduling mode auto/performance -> stable (saved requested mode restored);
@@ -5115,7 +5114,8 @@ private:
         // The gate only selects the recipe owner; WDDM memory policy belongs to an actually applied
         // recipe scene. A short-context precision/e2/q4native launch records variant recognition
         // but ignores recipe defaults, so it must not enter the governor's resize path either.
-        if (ninfer::controller_recipe_enabled() && !ninfer::controller_recipe_startup().applied) {
+        if (ninfer::controller_recipe_explicit_requested() &&
+            !ninfer::controller_recipe_startup().applied) {
             wddm_governor_enabled_ = false;
             std::fprintf(stderr,
                          "[wddm-governor] disabled: recipe gate is set but no recipe profile was "
