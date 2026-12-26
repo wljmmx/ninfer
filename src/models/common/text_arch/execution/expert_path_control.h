@@ -362,6 +362,17 @@ public:
     // existing safety mechanism. One producer (the worker thread) and one consumer (the dial).
     void observe_device_pressure(bool active, double free_mib, double high_mib = -1.0) {
         signals.device_pressure = active;
+        if (active) {
+            // Pressure (and the post-pressure recovery that owns the geometry until the baseline
+            // is restored) suspends the no-pressure growth/trade state immediately: a stale
+            // trade verdict must not ack or park a QSA target against the restored baseline even
+            // if no layer window ran while the pressure/recovery was active.
+            if (pool_dial.in_flight) {
+                pool_dial.in_flight = false;
+                pool_dial.up_paid = false;
+            }
+            pool_dial.trade_pending = false;
+        }
         signals.device_free_mib = free_mib;
         signals.device_high_mib = high_mib;
     }

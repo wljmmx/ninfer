@@ -567,6 +567,17 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
     // request ("loop: a batched recurrent pass is missing active bindings" while recording the dry
     // run). A later explicit T>=2 loop switch releases these families itself, by design.
     try {
+        // A served request leaves the QSA host tier with its KV blocks pinned in the working
+        // window. The capture dry run pins the representative verify prefixes through that tier;
+        // once the window is full, pinning needs an eviction and that eviction waits on a stream
+        // event / synchronises the stream INSIDE capture, invalidating it
+        // (cudaErrorStreamCaptureInvalidated). At this idle point (device already synchronized)
+        // flush those blocks to the host backing store and drop the window mappings, so capture
+        // sees the same empty window as at startup. The next request re-pins on demand.
+        if (impl_->decoder != nullptr) {
+            auto* qsa = impl_->decoder->text_kv.qsa_stream_runtime();
+            if (qsa != nullptr && qsa->enabled()) { qsa->drop_host_tier_window_mappings(); }
+        }
         // The permanent host-leg partition is installed once by the startup pivot and does not
         // survive the seat churn of a graph dry run, nor every runtime QSA/StateImage resize that
         // released these families. Rebuild it before recording: the captured bodies must take the

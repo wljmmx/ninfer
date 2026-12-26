@@ -18,7 +18,9 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/wddm_pressure_recovery.h"
 #include "models/common/text_arch/execution/shape_class.h"
+#include "models/common/text_arch/execution/host_expert_residency.h"
 #include "models/common/text_arch/program/program.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "text/grammar.h"
@@ -2480,6 +2482,11 @@ public:
             const auto report =
                 instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks);
             if (report.enabled) {
+                // The runtime's last applied geometry is the settled baseline: a later mode
+                // change or pressure target starts from what is actually allocated, not from a
+                // construction value that an alias/state-slot trade has already spent.
+                qsa_baseline_slots_ = report.slots_after;
+                qsa_baseline_window_blocks_ = report.window_blocks_after_min;
                 // Rebuild the whole-step families under the new QSA window/slot pointers. The
                 // recapture also rebuilds the permanent host-leg partition before recording; the
                 // captured bodies still name the released QSA state, so never reuse them.
@@ -2556,14 +2563,38 @@ public:
         const auto mode = models::text_arch::execution::policy_controller().mode;
         const std::uint64_t mode_cap =
             ninfer::qsa_host_tier_window_cap(mode, capacity.n_blocks);
-        std::uint64_t target_window = std::min<std::uint64_t>(qsa_baseline_window_blocks_, mode_cap);
-        std::int32_t target_slots = qsa_baseline_slots_;
+        // The pre-pressure baseline (saved at governor entry) is the restore target; without one
+        // this is the settled runtime geometry. A live mode change may only narrow the saved
+        // window baseline, never widen it.
+        bool saved_baseline = false;
+        if (wddm_recovery_.has_baseline()) {
+            const auto& saved = wddm_recovery_.baseline();
+            saved_baseline = saved.qsa_enabled && saved.qsa_slots > 0 &&
+                             saved.qsa_window_blocks > 0;
+        }
+        if (saved_baseline && !pressure) {
+            wddm_recovery_.clamp_qsa_window(mode_cap);
+        }
+        const std::uint64_t baseline_window = saved_baseline
+                                                  ? wddm_recovery_.baseline().qsa_window_blocks
+                                                  : qsa_baseline_window_blocks_;
+        const std::int32_t baseline_slots =
+            saved_baseline ? wddm_recovery_.baseline().qsa_slots : qsa_baseline_slots_;
+        // The QSA window is pinned host memory and does not enter cudaMemGetInfo: a device-free
+        // WDDM band must not shrink it (the old half-window step freed no device bytes and lost
+        // the direct branch for 8k-16k prefixes). Only the mode cap / a saved mode change can
+        // narrow the window target.
+        std::uint64_t target_window = std::min<std::uint64_t>(baseline_window, mode_cap);
+        std::int32_t target_slots = baseline_slots;
         if (pressure) {
-            target_window = std::min<std::uint64_t>(
-                target_window,
-                ninfer::qsa_host_tier_pressure_window_target(qsa_baseline_window_blocks_,
-                                                              capacity.table_rows));
-            target_slots = qsa_pressure_slots_target_for(qsa_baseline_slots_, capacity.table_rows);
+            // Device slot relief is derived from the construction capacity target (recipe stable
+            // floor included), never by halving an already-traded observed baseline again:
+            // observed 28332 against construction 49152 gives 24576 (not 14166, which would halve
+            // the prefill resolver group 32->16). An observed geometry already below the target
+            // is never shrunk further by this pressure step.
+            const std::int32_t construction_target =
+                qsa_pressure_slots_target_for(qsa_construction_slots_, capacity.table_rows);
+            target_slots = wddm_pressure_qsa_slots_target(construction_target, baseline_slots);
         }
         if (target_window == 0 || target_slots <= 0) return;
         if (capacity.slots_after == target_slots &&
@@ -2867,6 +2898,10 @@ public:
         bool wddm_governor_active = false;
         double wddm_free_mib = -1.0;
         std::uint32_t wddm_pool_shrinks = 0;
+        bool wddm_recovery_pending = false;
+        std::uint32_t wddm_pool_restores = 0;
+        std::uint32_t wddm_qsa_restores = 0;
+        std::uint32_t wddm_graph_restores = 0;
     };
 
     [[nodiscard]] std::uint64_t park_control(ControlRequest request) {
@@ -3003,6 +3038,10 @@ public:
         next.wddm_governor_active   = wddm_governor_active_;
         next.wddm_free_mib          = wddm_free_mib_;
         next.wddm_pool_shrinks      = wddm_pool_shrinks_;
+        next.wddm_recovery_pending  = wddm_recovery_.recovery_pending();
+        next.wddm_pool_restores     = wddm_pool_restores_;
+        next.wddm_qsa_restores      = wddm_qsa_restores_;
+        next.wddm_graph_restores    = wddm_graph_restores_;
         {
             std::lock_guard lock(control_mutex_);
             next.detail    = detail != nullptr ? detail : control_state_.detail;
@@ -3020,6 +3059,11 @@ public:
     // state image slots before admitting, then let the normal scheduler probe admission.
     [[nodiscard]] bool try_resize_state_images_before_admission() {
         if (!instance_.program || !instance_.program->state_image_elastic_enabled()) { return false; }
+        // Memory ownership belongs to the WDDM governor while pressure is active and to the
+        // recovery state machine until the pre-pressure geometry is restored. State-slot growth
+        // releases QSA slots / grows device state; letting it trade during that window would
+        // fight the saved recovery baseline and can keep the restore plan from ever settling.
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
         std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
         if (!execution.try_lock()) { return false; }
@@ -3083,8 +3127,12 @@ public:
                     1, qsa_before.slots_after - static_cast<std::int32_t>(
                                                    std::min<std::uint64_t>(
                                                        reduce, qsa_before.slots_after - 1)));
-                (void)instance_.program->resize_qsa_stream_capacity(
+                const auto report = instance_.program->resize_qsa_stream_capacity(
                     target_slots, qsa_before.window_blocks_after_min);
+                if (report.enabled) {
+                    qsa_baseline_slots_ = report.slots_after;
+                    qsa_baseline_window_blocks_ = report.window_blocks_after_min;
+                }
             }
         }
         if (plan.expert_release_bytes > 0) {
@@ -3131,6 +3179,215 @@ public:
         apply_pending_qsa_resize();
         apply_adaptive_hot_set_at_idle();
         apply_pending_vision_recapture();
+        apply_pending_wddm_recovery();
+    }
+
+    // --- WDDM pressure recovery state machine (worker thread) --------------------------------
+    //
+    // Pressure entry saves the pre-pressure geometry once; pressure release re-enters this at the
+    // worker's idle scheduling points until the pool, QSA host tier, static seat replan and decode
+    // graph state are all back at the saved baseline. Every mutation walks the same idle contract
+    // as the pressure shrink (execution+queue locks, device synchronize, no live request), so a
+    // busy engine simply leaves the step pending. Failed steps back off but the baseline is kept,
+    // which is what makes the recovery retryable instead of a second one-way downgrade.
+    void wddm_note_recovery_failure(const char* step, const std::string& why) {
+        ++wddm_recovery_failures_;
+        const std::uint32_t exponent =
+            std::min<std::uint32_t>(wddm_recovery_failures_, 7U) - 1U;
+        const std::uint64_t delay_ms =
+            std::min<std::uint64_t>(60000, 1000ULL << std::min<std::uint32_t>(exponent, 6U));
+        wddm_recovery_retry_at_ms_ = monotonic_ms() + delay_ms;
+        std::fprintf(stderr,
+                     "[wddm-governor] recovery step '%s' deferred: %s; retry in %.0f s at the "
+                     "next idle window (baseline kept)\n",
+                     step, why.c_str(), static_cast<double>(delay_ms) / 1000.0);
+        std::fflush(stderr);
+        publish_control_state(nullptr, 0);
+    }
+
+    // Recapture whole-step decode graphs under geometry that has already been restored. The idle
+    // contract is entered here because this path is not reached through a resize entry point;
+    // repivot rebuilds the permanent host-leg partition from the current seat plan first, and the
+    // Program owns the capture families. No Program internals are edited from EngineCore.
+    [[nodiscard]] bool wddm_recapture_decode_graphs_checked() {
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock_for(std::chrono::milliseconds(80))) {
+            throw std::logic_error(
+                "WDDM decode graph recovery requires an idle engine (execution round holds it)");
+        }
+        std::unique_lock queue(queue_mutex_);
+        IdleVerdict verdict = idle_state_held();
+        if (!verdict.idle) {
+            throw std::logic_error("WDDM decode graph recovery requires an idle engine: " +
+                                   verdict.why);
+        }
+        device_.synchronize();
+        verdict = idle_state_held();
+        if (!verdict.idle) {
+            throw std::logic_error(
+                "WDDM decode graph recovery lost its idle window: " + verdict.why);
+        }
+        if (instance_.program == nullptr) { return true; }
+        if (instance_.program->decode_graph_recapture_disabled()) {
+            // graph-recovery's static-replan fix removes the only caller that set this flag.
+            // If it is nevertheless still set, keep the baseline and make the stuck reason
+            // explicit rather than silently reporting a recovered eager engine.
+            std::fprintf(stderr,
+                         "[wddm-governor] recovery recapture skipped: decode graph recapture is "
+                         "still disabled by the program (baseline kept; one-way flag)\n");
+            std::fflush(stderr);
+            return false;
+        }
+        models::text_arch::execution::discard_layer_graph_captures();
+        instance_.program->repivot_experts_for_pool_resize();
+        const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+        if (graphed) {
+            instance_.expert_pool_pinned = true;
+        } else if (instance_.program->decode_graphs_released()) {
+            // The families are gone: the captured decode path no longer pins the pool offsets.
+            instance_.expert_pool_pinned = false;
+        }
+        log_resize_verdict("wddm graph recovery", graphed ? "accepted" : "deferred",
+                           graphed ? "whole-step decode graphs recaptured under the restored "
+                                     "pool/QSA geometry"
+                                   : "recapture returned false; decode stays eager, baseline kept");
+        return graphed;
+    }
+
+    // One restore step per idle scheduling point, in the order the geometry depends on:
+    //   pool -> QSA host tier -> decode graphs.
+    // The pool grow goes through resize_expert_pool_checked(..., allow_graph_release=true) so the
+    // static host seats are replanned from the saved profile rows and repivoted (and, with the
+    // recapture fix, the graph families are rebuilt inside the same idle contract). Retention of
+    // the LMCache/prefix context is deliberate: drop_retained_context stays false during recovery.
+    void apply_pending_wddm_recovery() {
+        if (!wddm_recovery_.recovery_pending() || wddm_governor_active_) { return; }
+        if (wddm_recovery_retry_at_ms_ != 0 && monotonic_ms() < wddm_recovery_retry_at_ms_) {
+            return;
+        }
+        const auto now = wddm_pressure_snapshot();
+        const auto plan = wddm_recovery_.plan_restore(now);
+        if (now.graphs_released && instance_.expert_pool_pinned) {
+            instance_.expert_pool_pinned = false;
+        }
+        if (plan.empty()) {
+            const bool had_static = wddm_recovery_.baseline().static_seats;
+            if (!wddm_recovery_.finish_restore(now)) { return; }
+            wddm_recovery_retry_at_ms_ = 0;
+            wddm_recovery_failures_ = 0;
+            std::fprintf(stderr,
+                         "[wddm-governor] pressure recovery complete: pool=%.0f MiB, QSA slots=%d "
+                         "window=%llu, decode graphs=%s%s\n",
+                         static_cast<double>(now.pool_bytes) / 1048576.0, now.qsa_slots,
+                         static_cast<unsigned long long>(now.qsa_window_blocks),
+                         now.graphs_released ? "eager" : "captured",
+                         (had_static && !now.static_seats)
+                             ? " (static host seats stayed on the dynamic fallback: replan did "
+                               "not restore the baseline seat plan)"
+                             : "");
+            std::fflush(stderr);
+            publish_control_state(nullptr, 0);
+            return;
+        }
+        if (plan.restore_pool) {
+            try {
+                const auto before = instance_.expert_pool_capacity();
+                const auto after = resize_expert_pool_checked(
+                    plan.pool_bytes, /*allow_graph_release=*/true,
+                    /*drop_retained_context=*/false);
+                models::text_arch::execution::discard_layer_graph_captures();
+                models::text_arch::execution::param_bus().note_value(
+                    "expert_pool_mb", static_cast<double>(after >> 20));
+                if (after != plan.pool_bytes) {
+                    wddm_note_recovery_failure(
+                        "restore expert pool",
+                        "resize returned " + std::to_string(after >> 20) + " MiB instead of the "
+                        "baseline " + std::to_string(plan.pool_bytes >> 20) + " MiB");
+                    return;
+                }
+                wddm_recovery_retry_at_ms_ = 0;
+                wddm_recovery_failures_ = 0;
+                ++wddm_pool_restores_;
+                const bool static_seats_now = wddm_pressure_snapshot().static_seats;
+                std::fprintf(stderr,
+                             "[wddm-governor] recovery: expert pool %.0f -> %.0f MiB restored to "
+                             "the pre-pressure baseline %.0f MiB (idle contract; %s; retained "
+                             "prefix/context kept)\n",
+                             static_cast<double>(before) / 1048576.0,
+                             static_cast<double>(after) / 1048576.0,
+                             static_cast<double>(plan.pool_bytes) / 1048576.0,
+                             static_seats_now ? "static host seats replanned and repivoted"
+                                              : "static host seats stayed on dynamic fallback");
+                std::fflush(stderr);
+                publish_control_state(nullptr, 0);
+            } catch (const std::exception& error) {
+                wddm_note_recovery_failure("restore expert pool", error.what());
+            }
+            return;
+        }
+        if (plan.restore_qsa) {
+            try {
+                const auto report = resize_qsa_stream_capacity_checked(
+                    plan.qsa_slots, plan.qsa_window_blocks,
+                    /*drop_retained_context=*/false);
+                if (!report.enabled) {
+                    wddm_note_recovery_failure(
+                        "restore QSA host tier",
+                        "the model no longer reports an enabled streamed QSA tensor tier");
+                    return;
+                }
+                if (report.slots_after != plan.qsa_slots ||
+                    report.window_blocks_after_min != plan.qsa_window_blocks) {
+                    wddm_note_recovery_failure(
+                        "restore QSA host tier",
+                        "resize settled at slots=" + std::to_string(report.slots_after) +
+                            " window=" + std::to_string(report.window_blocks_after_min) +
+                            " instead of the baseline slots=" +
+                            std::to_string(plan.qsa_slots) + " window=" +
+                            std::to_string(plan.qsa_window_blocks));
+                    return;
+                }
+                qsa_resize_backoff_until_ms_ = 0;
+                wddm_recovery_retry_at_ms_ = 0;
+                wddm_recovery_failures_ = 0;
+                ++wddm_qsa_restores_;
+                std::fprintf(stderr,
+                             "[wddm-governor] recovery: QSA host tier slots %d -> %d, window "
+                             "%llu -> %llu restored to the pre-pressure baseline (idle contract; "
+                             "retained prefix/context kept)\n",
+                             report.slots_before, report.slots_after,
+                             static_cast<unsigned long long>(report.window_blocks_before_min),
+                             static_cast<unsigned long long>(report.window_blocks_after_min));
+                std::fflush(stderr);
+                publish_control_state(nullptr, 0);
+            } catch (const std::exception& error) {
+                wddm_note_recovery_failure("restore QSA host tier", error.what());
+            }
+            return;
+        }
+        // Geometry is back at the baseline; only the decode graph state remains. Re-enable is
+        // owned by the Program after graph-recovery (the flag is never set any more); the guard in
+        // wddm_recapture_decode_graphs_checked keeps the failure visible if that regresses.
+        try {
+            if (wddm_recapture_decode_graphs_checked()) {
+                wddm_recovery_retry_at_ms_ = 0;
+                wddm_recovery_failures_ = 0;
+                ++wddm_graph_restores_;
+                models::text_arch::execution::param_bus().note_value("graph_on", 1.0);
+                std::fprintf(stderr,
+                             "[wddm-governor] recovery: whole-step decode graphs recaptured under "
+                             "the restored pool/QSA geometry\n");
+                std::fflush(stderr);
+                publish_control_state(nullptr, 0);
+            } else {
+                wddm_note_recovery_failure(
+                    "recapture decode graphs",
+                    "recapture did not complete; decode stays eager and recovery remains pending");
+            }
+        } catch (const std::exception& error) {
+            wddm_note_recovery_failure("recapture decode graphs", error.what());
+        }
     }
 
     void apply_pending_vision_recapture() {
@@ -3309,7 +3566,11 @@ public:
                 }
                 wddm_force_cache_drop_.store(false, std::memory_order_release);
                 ++wddm_pool_shrinks_;
-                models::text_arch::execution::param_bus().note_value("graph_on", 0.0);
+                // The static-replan shrink recaptures the whole-step families under the reduced
+                // geometry when the program supports it; report the actual pinned state instead
+                // of assuming the old one-way eager fallback.
+                models::text_arch::execution::param_bus().note_value(
+                    "graph_on", instance_.expert_pool_pinned ? 1.0 : 0.0);
                 std::size_t free_bytes = 0, total_bytes = 0;
                 if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
                     wddm_free_mib_ = static_cast<double>(free_bytes) / 1048576.0;
@@ -4826,6 +5087,27 @@ private:
         return end != value && parsed > 0.0 ? parsed : fallback;
     }
 
+    // The pre-pressure baseline and every post-release decision are read from this one snapshot;
+    // no restore target is a literal. `static_seats` records whether the host tier owned a static
+    // seat complement (the grow path replans it from the same profile rows and repivots).
+    [[nodiscard]] WddmPressureSnapshot wddm_pressure_snapshot() const noexcept {
+        WddmPressureSnapshot snapshot;
+        snapshot.pool_bytes = instance_.expert_pool_capacity();
+        if (instance_.program != nullptr) {
+            const auto qsa = instance_.program->qsa_stream_capacity();
+            snapshot.qsa_enabled = qsa.enabled;
+            snapshot.qsa_slots = qsa.slots_after;
+            snapshot.qsa_window_blocks = qsa.window_blocks_after_min;
+            snapshot.graphs_released = instance_.program->decode_graphs_released();
+            snapshot.graph_recapture_disabled =
+                instance_.program->decode_graph_recapture_disabled();
+        }
+        if (instance_.expert_host_residency != nullptr) {
+            snapshot.static_seats = instance_.expert_host_residency->static_seats();
+        }
+        return snapshot;
+    }
+
     void init_wddm_governor() noexcept {
         requested_mode_ = models::text_arch::execution::policy_controller().mode;
         wddm_governor_enabled_ = ninfer::controller_wddm_governor_enabled();
@@ -4860,6 +5142,8 @@ private:
                 qsa_resize_available_ = true;
                 qsa_baseline_window_blocks_ = qsa.window_blocks_after_min;
                 qsa_baseline_slots_ = qsa.slots_after;
+                qsa_construction_window_blocks_ = qsa.window_blocks_after_min;
+                qsa_construction_slots_ = qsa.slots_after;
                 std::fprintf(stderr,
                              "[wddm-governor] QSA host-tier runtime resize available: slots=%d "
                              "window=%llu-%llu rows=%llu; pressure target slots=%d window=%llu "
@@ -4868,10 +5152,14 @@ private:
                              static_cast<unsigned long long>(qsa.window_blocks_after_min),
                              static_cast<unsigned long long>(qsa.window_blocks_after_max),
                              static_cast<unsigned long long>(qsa.table_rows),
-                             qsa_pressure_slots_target_for(qsa_baseline_slots_, qsa.table_rows),
+                             std::min(qsa.slots_after,
+                                      qsa_pressure_slots_target_for(qsa_construction_slots_,
+                                                                    qsa.table_rows)),
                              static_cast<unsigned long long>(
-                                 ninfer::qsa_host_tier_pressure_window_target(
-                                     qsa_baseline_window_blocks_, qsa.table_rows)),
+                                 std::min<std::uint64_t>(
+                                     qsa.window_blocks_after_min,
+                                     ninfer::qsa_host_tier_window_cap(
+                                         requested_mode_, qsa.n_blocks))),
                              static_cast<unsigned long long>(ninfer::qsa_host_tier_window_cap(
                                  requested_mode_, qsa.n_blocks)));
             }
@@ -4943,6 +5231,44 @@ private:
         wddm_governor_active_ = true;
         wddm_low_count_ = 0;
         wddm_high_count_ = 0;
+        wddm_recovery_retry_at_ms_ = 0;
+        wddm_recovery_failures_ = 0;
+        // Save the pre-pressure baseline before any governor mutation. The QSA window baseline is
+        // clamped to the restored mode's cap only at release: the active Stable overlay must not
+        // narrow the target restored to a Performance request.
+        const auto baseline_snapshot = wddm_pressure_snapshot();
+        if (wddm_recovery_.on_pressure_enter(baseline_snapshot)) {
+            // The settled pre-pressure QSA geometry becomes the runtime baseline for later mode
+            // changes as well; otherwise a post-recovery mode switch would park a stale
+            // construction-capacity target and could undo the controller's QSA/pool trade.
+            if (baseline_snapshot.qsa_enabled && baseline_snapshot.qsa_slots > 0 &&
+                baseline_snapshot.qsa_window_blocks > 0) {
+                qsa_baseline_slots_ = baseline_snapshot.qsa_slots;
+                qsa_baseline_window_blocks_ = baseline_snapshot.qsa_window_blocks;
+            }
+            std::fprintf(stderr,
+                         "[wddm-governor] pressure baseline saved: pool=%.0f MiB, QSA slots=%d "
+                         "window=%llu (enabled=%d), static_host_seats=%d, graphs_released=%d "
+                         "recapture_disabled=%d\n",
+                         static_cast<double>(baseline_snapshot.pool_bytes) / 1048576.0,
+                         baseline_snapshot.qsa_slots,
+                         static_cast<unsigned long long>(baseline_snapshot.qsa_window_blocks),
+                         baseline_snapshot.qsa_enabled ? 1 : 0,
+                         baseline_snapshot.static_seats ? 1 : 0,
+                         baseline_snapshot.graphs_released ? 1 : 0,
+                         baseline_snapshot.graph_recapture_disabled ? 1 : 0);
+            std::fflush(stderr);
+        } else {
+            std::fprintf(stderr,
+                         "[wddm-governor] pressure re-entered before recovery finished: keeping "
+                         "the original baseline pool=%.0f MiB (current %.0f MiB)\n",
+                         static_cast<double>(wddm_recovery_.baseline().pool_bytes) / 1048576.0,
+                         static_cast<double>(baseline_snapshot.pool_bytes) / 1048576.0);
+            std::fflush(stderr);
+        }
+        // A QSA target parked before/under an earlier pressure decision must not land after the
+        // pressure state changes; the governor recomputes its target from the saved baseline.
+        pending_qsa_resize_.store(0, std::memory_order_release);
         // A growth the dial parked before this sample must not land after the safety decision.
         // The governor owns the pool direction while pressure is active; the dial drops its
         // in-flight verdict and restarts its observation epoch.
@@ -4973,8 +5299,9 @@ private:
                          "(mode/clamp unchanged); safety action: invalidate all retained loop "
                          "prefix/checkpoint/StateImage/sidecar caches at the next idle contract "
                          "(cold recompute) and request a real expert-pool shrink; graph release "
-                         "is one-way if the pool resize applies. Compare T1/T2 against stock at "
-                         "the same shrunk-pool capacity, not the old unshrunk baseline.\n",
+                         "is recaptured after pressure release when the baseline is restored. "
+                         "Compare T1/T2 against stock at the same shrunk-pool capacity, not the "
+                         "old unshrunk baseline.\n",
                          free_mib, wddm_low_mib_, wddm_trigger_samples_,
                          ninfer::controller_mode_name(previous_effective),
                          ninfer::controller_mode_name(requested_mode_),
@@ -5015,14 +5342,54 @@ private:
             models::text_arch::execution::param_bus().note_value(
                 "concurrency", static_cast<double>(wddm_saved_concurrency_));
         }
-        request_qsa_pressure_resize(false);
-        std::fprintf(stderr,
-                     "[wddm-governor] release free=%.1fMiB >= high=%.0fMiB for %u sample(s): "
-                     "effective mode restored->%s, concurrency restored->%u (pool stays %.0fMiB; "
-                     "no automatic regrow)\n",
-                     free_mib, wddm_high_mib_, wddm_release_samples_,
-                     ninfer::controller_mode_name(requested_mode_), wddm_saved_concurrency_,
-                     static_cast<double>(instance_.expert_pool_capacity() >> 20));
+        // The restored mode owns the host-tier window ceiling. Clamp the saved target now so the
+        // recovery state machine converges to the policy of the mode that is actually in force.
+        if (wddm_recovery_.has_baseline() && instance_.program != nullptr) {
+            const auto qsa = instance_.program->qsa_stream_capacity();
+            if (qsa.enabled) {
+                wddm_recovery_.clamp_qsa_window(ninfer::qsa_host_tier_window_cap(
+                    controller.mode, qsa.n_blocks));
+            }
+        }
+        // A resize parked under pressure must not land after release: the recovery state machine
+        // recomputes every target from the saved baseline through the idle contract.
+        pending_qsa_resize_.store(0, std::memory_order_release);
+        qsa_resize_backoff_until_ms_ = 0;
+        wddm_recovery_retry_at_ms_ = 0;
+        wddm_recovery_failures_ = 0;
+        const bool recovering = wddm_recovery_.on_pressure_release();
+        if (recovering) {
+            const auto snapshot = wddm_pressure_snapshot();
+            const auto plan = wddm_recovery_.plan_restore(snapshot);
+            std::fprintf(stderr,
+                         "[wddm-governor] release free=%.1fMiB >= high=%.0fMiB for %u sample(s): "
+                         "effective mode restored->%s, concurrency restored->%u; pressure recovery "
+                         "queued: pool %.0f -> %.0f MiB (restore=%d), QSA slots %d -> %d window "
+                         "%llu -> %llu (restore=%d), decode graphs %s (recapture=%d); idle retry "
+                         "state machine, retained prefix/context kept\n",
+                         free_mib, wddm_high_mib_, wddm_release_samples_,
+                         ninfer::controller_mode_name(requested_mode_), wddm_saved_concurrency_,
+                         static_cast<double>(snapshot.pool_bytes) / 1048576.0,
+                         static_cast<double>(wddm_recovery_.baseline().pool_bytes) / 1048576.0,
+                         plan.restore_pool ? 1 : 0,
+                         snapshot.qsa_slots, wddm_recovery_.baseline().qsa_slots,
+                         static_cast<unsigned long long>(snapshot.qsa_window_blocks),
+                         static_cast<unsigned long long>(
+                             wddm_recovery_.baseline().qsa_window_blocks),
+                         plan.restore_qsa ? 1 : 0,
+                         snapshot.graphs_released ? "eager" : "captured",
+                         plan.recapture_graphs ? 1 : 0);
+        } else {
+            // No saved baseline (governor was not active for a full pressure cycle): keep the
+            // pre-existing construction-capacity QSA restore.
+            request_qsa_pressure_resize(false);
+            std::fprintf(stderr,
+                         "[wddm-governor] release free=%.1fMiB >= high=%.0fMiB for %u sample(s): "
+                         "effective mode restored->%s, concurrency restored->%u (no pressure "
+                         "baseline saved; QSA target uses construction capacity)\n",
+                         free_mib, wddm_high_mib_, wddm_release_samples_,
+                         ninfer::controller_mode_name(requested_mode_), wddm_saved_concurrency_);
+        }
         std::fflush(stderr);
     }
 
@@ -5065,10 +5432,15 @@ private:
             } else {
                 wddm_high_count_ = 0;
             }
-            // The pool dial reads this before it may grow: the governor is the sampler, the
-            // controller owns the growth direction (auto/performance), stable never grows.
+            // The pool dial/alias trade read this before any growth: the governor is the sampler
+            // while pressure is active, and its recovery state machine owns the geometry until
+            // the baseline is restored. Treating recovery_pending as pressure too blocks the
+            // other growth/trade actors (pool dial, alias trade) from parking targets against the
+            // saved baseline while a queued request keeps the engine busy.
+            const bool pressure_owner =
+                wddm_governor_active_ || wddm_recovery_.recovery_pending();
             models::text_arch::execution::policy_controller().observe_device_pressure(
-                wddm_governor_active_, free_mib, wddm_high_mib_);
+                pressure_owner, free_mib, wddm_high_mib_);
             // Refresh the public live view (free_mib / active / effective vs requested mode).
             publish_control_state(nullptr, 0);
         } catch (const std::exception& error) {
@@ -5205,10 +5577,17 @@ private:
                     wddm_force_cache_drop_.load(std::memory_order_acquire);
                 const bool qsa_dial_pending =
                     pending_qsa_resize_.load(std::memory_order_acquire) != 0;
+                // Post-pressure recovery is due for its next restore step (the retry backoff
+                // expired). It must not be parked behind the idle wait: the snapshot below runs
+                // one step per idle scheduling point.
+                const bool wddm_recovery_due =
+                    wddm_recovery_.recovery_pending() && !wddm_governor_active_ &&
+                    (wddm_recovery_retry_at_ms_ == 0 ||
+                     monotonic_ms() >= wddm_recovery_retry_at_ms_);
                 if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction() && !pool_dial_pending &&
                     !kv_dial_pending && !cache_drop_pending && !qsa_dial_pending &&
-                    !control_pending_.load(std::memory_order_acquire)) {
+                    !control_pending_.load(std::memory_order_acquire) && !wddm_recovery_due) {
                     const auto wake = [&] {
                         return stopping_ || !pending_.empty() ||
                                pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
@@ -5254,6 +5633,7 @@ private:
                              pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                              vision_recapture_pending_.load(std::memory_order_acquire) ||
+                             wddm_recovery_due ||
                              ninfer::expert_route_adaptive_enabled() ||
                              ninfer::expert_profile_runtime_pending());
             }
@@ -5936,9 +6316,23 @@ private:
     std::uint32_t wddm_saved_concurrency_ = 1;
     std::uint32_t wddm_pool_shrinks_ = 0;
     bool wddm_sample_error_logged_ = false;
-    // task-18: construction-time QSA host-tier capacity (the baseline runtime resize returns to
-    // after pressure) and the retry backoff for a refused resize.
+    // Post-pressure recovery state machine (worker-thread owned): the pre-pressure baseline
+    // snapshot, one restore step per idle scheduling point, and a bounded retry backoff that
+    // keeps the baseline until pool/QSA/graphs are all back.
+    WddmPressureRecovery wddm_recovery_;
+    std::uint64_t wddm_recovery_retry_at_ms_ = 0;
+    std::uint32_t wddm_recovery_failures_ = 0;
+    std::uint32_t wddm_pool_restores_ = 0;
+    std::uint32_t wddm_qsa_restores_ = 0;
+    std::uint32_t wddm_graph_restores_ = 0;
+    // task-18: QSA host-tier geometry (construction input and last settled runtime target) and
+    // the retry backoff for a refused resize.
     bool qsa_resize_available_ = false;
+    // Construction geometry (fixed for the process) is the input to the pressure target; the
+    // settled baseline below is the last applied runtime geometry and is what a mode change /
+    // pressure release restores. They differ after an alias or state-slot trade.
+    std::uint64_t qsa_construction_window_blocks_ = 0;
+    std::int32_t qsa_construction_slots_ = 0;
     std::uint64_t qsa_baseline_window_blocks_ = 0;
     std::int32_t qsa_baseline_slots_ = 0;
     std::uint64_t qsa_resize_backoff_until_ms_ = 0;

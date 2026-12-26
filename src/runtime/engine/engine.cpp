@@ -958,6 +958,10 @@ template <class CoreState>
     out.wddm_governor_active   = state.wddm_governor_active;
     out.wddm_free_mib          = state.wddm_free_mib;
     out.wddm_pool_shrinks      = state.wddm_pool_shrinks;
+    out.wddm_recovery_pending  = state.wddm_recovery_pending;
+    out.wddm_pool_restores     = state.wddm_pool_restores;
+    out.wddm_qsa_restores      = state.wddm_qsa_restores;
+    out.wddm_graph_restores    = state.wddm_graph_restores;
     return out;
 }
 

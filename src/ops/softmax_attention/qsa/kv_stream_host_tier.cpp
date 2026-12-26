@@ -398,6 +398,17 @@ void KvStreamHostTier::flush_all() {
     }
 }
 
+void KvStreamHostTier::drop_window_mappings() {
+    if (n_blocks_ == 0 || window_blocks_ == 0 || slot_table_host_ == nullptr) { return; }
+    // The pinned window may be the only up-to-date copy of a block: persist it before dropping the
+    // mapping (flush_all copies every mapped slot, not only the marked-dirty ones).
+    flush_all();
+    reset();
+    window_release_pending_ = false;
+    publish_mapping();
+    g_window_epoch.fetch_add(1, std::memory_order_release);
+}
+
 KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_window_blocks) {
     if (n_blocks_ == 0 || block_bytes_ == 0)
         throw std::logic_error("kv stream host tier: resize on a moved-from tier");

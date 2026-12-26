@@ -48,6 +48,11 @@ ninfer_add_test(ninfer_controller_split_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_controller_split_pool.cpp"
   LIBRARIES ninfer_core ninfer_artifact)
 
+# WDDM pressure release recovery: pre-pressure baseline save, pool/QSA restore plan and
+# graph-recapture/re-enable state machine. Pure host, no device/model/worker.
+ninfer_add_test(ninfer_wddm_recovery_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_wddm_recovery.cpp")
+
 # task-39 P1 step 1: model-family-neutral slot-major StateImage descriptor + pure VMM geometry.
 ninfer_add_test(ninfer_state_image_slot_layout_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_state_image_slot_layout.cpp"

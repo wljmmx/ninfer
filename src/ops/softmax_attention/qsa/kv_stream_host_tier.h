@@ -103,6 +103,16 @@ public:
     // Copy the CPU slot table to the device mirror used by future streamed kernels.
     void publish_mapping();
 
+    // Idle graph-recapture helper: flush every mapped window block to its backing store and drop
+    // all window->global slot mappings. A capture dry run pins its representative prefixes through
+    // this tier; with the window full of real request blocks it would have to evict, and eviction
+    // waits on a stream event / synchronises the stream inside capture (both illegal there).
+    // After this call the window is empty (as at startup) and the next resolver/pre-pin re-reads
+    // the blocks from the backing store on demand. The caller must have device-synchronized: no
+    // kernel may still read the window. Bumps qsa_host_tier_window_epoch() so incremental host pin
+    // caches reset.
+    void drop_window_mappings();
+
     // Window-release fence. Record after the last kernel that reads this tier's pinned window;
     // wait before host pinning needs to evict a mapped slot. Both are host-thread calls; the
     // event belongs to one stream and the caller must use that same stream throughout.

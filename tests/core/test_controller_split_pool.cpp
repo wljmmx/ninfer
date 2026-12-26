@@ -170,6 +170,8 @@ int main() {
         t.mode = ninfer::ControllerMode::Auto;
         t.observe_device_pressure(true, 1100.0, 1000.0);
         require(!t.want_prefill_alias_trade(), "pressure must cancel the alias trade");
+        require(!t.pool_dial.trade_pending && !t.pool_dial.in_flight,
+                "pressure observation clears stale alias-trade and growth state immediately");
         t.observe_device_pressure(false, 900.0, 1000.0);
         require(!t.want_prefill_alias_trade(),
                 "free below the governor high mark must not arm the alias trade");

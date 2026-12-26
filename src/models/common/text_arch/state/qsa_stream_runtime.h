@@ -103,6 +103,11 @@ public:
     [[nodiscard]] CapacitySnapshot resize_capacity(std::int32_t new_slots,
                                                     std::uint64_t new_window_blocks);
 
+    // Idle graph-recapture helper: flush and drop every tiered layer's pinned window mappings so a
+    // capture dry run never has to evict/synchronise inside capture. The caller must have
+    // synchronized the device; the host backing stays authoritative and is re-pinned on demand.
+    void drop_host_tier_window_mappings();
+
     // Put every layer's streamed-QSA residency map back to the cold state. The map evolves on the
     // Device with every resolver call and is not part of StateImage; a restored map snapshot would
     // still be unsafe because the skipped body may have overwritten a slot it names. A cold map

@@ -230,7 +230,11 @@ Json controller_control_json(const Engine::ControllerControlState& state) {
                  Json{{"enabled", state.wddm_governor_enabled},
                       {"active", state.wddm_governor_active},
                       {"free_mib", state.wddm_free_mib},
-                      {"pool_shrinks", state.wddm_pool_shrinks}}}};
+                      {"pool_shrinks", state.wddm_pool_shrinks},
+                      {"recovery_pending", state.wddm_recovery_pending},
+                      {"pool_restores", state.wddm_pool_restores},
+                      {"qsa_restores", state.wddm_qsa_restores},
+                      {"graph_restores", state.wddm_graph_restores}}}};
 }
 
 void HttpServer::register_control_routes() {

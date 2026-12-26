@@ -477,6 +477,14 @@ QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_wind
     return after;
 }
 
+void QsaStreamRuntime::drop_host_tier_window_mappings() {
+    for (auto& layer : layers_) {
+        if (layer != nullptr && layer->host_tier != nullptr) {
+            layer->host_tier->drop_window_mappings();
+        }
+    }
+}
+
 
 
 void QsaStreamRuntime::reset_replay_state(cudaStream_t stream) {

@@ -269,6 +269,12 @@ public:
         bool wddm_governor_active = false;
         double wddm_free_mib = -1.0;
         std::uint32_t wddm_pool_shrinks = 0;
+        // Post-pressure recovery: the saved baseline is being restored through the idle retry
+        // state machine, and how many pool/QSA/graph restores have completed in this process.
+        bool wddm_recovery_pending = false;
+        std::uint32_t wddm_pool_restores = 0;
+        std::uint32_t wddm_qsa_restores = 0;
+        std::uint32_t wddm_graph_restores = 0;
     };
     struct ExpertFreezePolicy {
         std::uint32_t freeze_after     = 4;

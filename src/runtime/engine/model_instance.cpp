@@ -2944,7 +2944,8 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     }();
     if (dynamic_static_replan && expert_host_residency && expert_host_residency->static_seats() &&
         (allow_graph_release || !expert_pool_pinned)) {
-        const auto resized = resize_expert_pool_with_static_replan(target_bytes);
+        const auto resized = resize_expert_pool_with_static_replan(
+            target_bytes, /*recapture_decode_graphs=*/allow_graph_release);
         if (resized == 0) {
             // A live host lease is a transient deferral: the engine catches this type and re-parks
             // the target for the next idle cycle (no capacity is noted back, so the dial keeps its
@@ -3008,7 +3009,8 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     return after;
 }
 
-std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t target_bytes) {
+std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(
+    std::uint64_t target_bytes, bool recapture_decode_graphs) {
     if (!expert_cache) { return 0; }
     const auto before = expert_cache->capacity_bytes();
     auto* host = expert_host_residency.get();
@@ -3016,7 +3018,17 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t
         if (target_bytes >= before) { return before; }
         return resize_expert_pool(target_bytes, /*allow_graph_release=*/true);
     }
-    if (target_bytes == before) { return before; }
+    if (target_bytes == before) {
+        // A deferred idle recapture re-enters the resize contract with the current capacity:
+        // the static replan already happened when the graphs were released, so only rebuild the
+        // partition and recapture the families now. The caller proved there are no live lanes
+        // (capture zeroes all active StateImages in its dry run).
+        if (recapture_decode_graphs && program && program->decode_graphs_released()) {
+            program->repivot_experts_for_pool_resize();
+            expert_pool_pinned = program->recapture_decode_graphs_for_memory();
+        }
+        return before;
+    }
     // q4native/Qwen4Exp can own a static host complement sized from the startup pool seats. Any
     // pool resize changes resident_capacity and invalidates that seat plan (the geometry the old
     // adaptive_pool_floor_mib refusal protected). Free the captured graphs, resize the device
@@ -3085,6 +3097,7 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t
         std::fflush(stderr);
         return 0;
     }
+    bool graphs_were_released = false;
     if (program) {
         if (!program->release_decode_graphs_for_memory()) {
             std::fprintf(stderr,
@@ -3093,10 +3106,9 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t
             std::fflush(stderr);
             return 0;
         }
-        // The replanned static host-seat table cannot be recaptured safely: recapture has faulted
-        // (cudaErrorIllegalAddress) in this path even after the eager requests succeeded. Keep
-        // decode eager for this process; the released graphs are already the documented fallback.
-        program->disable_decode_graph_recapture();
+        // use_cuda_graph=false variants (precision/e2) never had whole-step families: release is
+        // a no-op and the flag stays false, so do not attempt/report a recapture for them.
+        graphs_were_released = program->decode_graphs_released();
         expert_pool_pinned = false;
     }
     const auto after = expert_cache->resize(target_bytes);
@@ -3130,19 +3142,28 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(std::uint64_t
             if (stream != nullptr) stream->refresh_host_static_mode();
         }
     }
+    bool graphed = false;
     if (program) {
         program->repivot_experts_for_pool_resize();
+        if (recapture_decode_graphs && graphs_were_released) {
+            // The recapture rebuilds the permanent host-leg partition for the replanned seat table
+            // before recording (and again after the dry run). Its prepared capture is safe here:
+            // the caller holds the idle contract and all live StateImages are quiescent.
+            graphed = program->recapture_decode_graphs_for_memory();
+        }
     }
-    // Recapture is disabled: this runs inside the request-binding path where other lanes can still
-    // be active, and after the static-seat replan recapturing the families has faulted even once
-    // the eager requests succeeded. The released graphs stay eager for this process.
-    expert_pool_pinned = false;
+    expert_pool_pinned = graphed;
     std::fprintf(stderr,
                  "[vision-reclaim] expert pool %.1f -> %.1f MiB, static_host_seats=%s, "
-                 "graphs=eager (recapture disabled after static replan), target=%.1f MiB\n",
+                 "graphs=%s, target=%.1f MiB\n",
                  static_cast<double>(before) / 1048576.0,
                  static_cast<double>(after) / 1048576.0,
                  replanned ? "replanned" : "dynamic-fallback",
+                 !graphs_were_released
+                     ? "none (no whole-step families)"
+                     : recapture_decode_graphs
+                           ? (graphed ? "recaptured" : "eager (recapture failed)")
+                           : "eager (recapture deferred to idle)",
                  static_cast<double>(target_bytes) / 1048576.0);
     std::fflush(stderr);
     return after;

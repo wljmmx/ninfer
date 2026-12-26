@@ -133,6 +133,22 @@ DecodeGraphExecutable& DecodeGraphFamily::install(DecodeGraphProfile& profile) {
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    // A failed runtime recapture is caught by the caller and turned into the eager fallback. The
+    // capture-only PLE window and its preset flags must not stay armed for the next eager request;
+    // abort the open window and restore the entry flag values on unwind. On a normal path the
+    // PLE window is already closed and abort_window() is a no-op.
+    struct CaptureAbortGuard {
+        bool window = window_capture();
+        bool ple_preset = ple_window_preset();
+        PleProgramState* ple_state = nullptr;
+        CudaExecutionView view{};
+        ~CaptureAbortGuard() {
+            if (ple_state != nullptr) { ple_state->abort_window(view); }
+            set_window_capture(window);
+            set_ple_window_preset(ple_preset);
+        }
+    } capture_abort_guard{
+        window_capture(), ple_window_preset(), ple.get(), device.execution_view()};
 
     std::array<StateImageHandle, kMaximumConcurrency> capture_states{};
     // A runtime recapture records inside the live process and may fail; the caller turns that
@@ -180,6 +196,36 @@ void ProgramImpl::prepare_graphs() {
     std::vector<KVAddressSpaceHandle> text_capture_allocations;
     std::vector<KVAddressSpaceHandle> mtp_capture_allocations;
     std::vector<KVAddressSpaceHandle> dflash_capture_allocations;
+    // A runtime recapture may throw mid-capture; the caller catches it and turns it into the eager
+    // fallback. These capture rows hold KV execution-table row leases: a leaked handle makes the
+    // next request's binding fail with "Paged KV execution row is already bound" and takes the
+    // worker down. Return every row and deactivate its address space on that path too.
+    struct CaptureKVGuard {
+        KVAddressSpaceStore* text_addresses = nullptr;
+        KVAddressSpaceStore* backend_addresses = nullptr;
+        std::vector<KVAddressSpaceHandle>* text = nullptr;
+        std::vector<KVAddressSpaceHandle>* mtp = nullptr;
+        std::vector<KVAddressSpaceHandle>* dflash = nullptr;
+        bool dismissed = false;
+        ~CaptureKVGuard() {
+            if (dismissed) { return; }
+            const auto drop = [](KVAddressSpaceStore* addresses,
+                                 std::vector<KVAddressSpaceHandle>* allocations) {
+                if (addresses == nullptr || allocations == nullptr) { return; }
+                for (const KVAddressSpaceHandle allocation : *allocations) {
+                    try { addresses->deactivate(allocation); } catch (...) {}
+                    try { (void)addresses->release(allocation); } catch (...) {}
+                }
+                allocations->clear();
+            };
+            drop(text_addresses, text);
+            drop(backend_addresses, mtp);
+            drop(backend_addresses, dflash);
+        }
+    };
+    CaptureKVGuard capture_kv_guard{text_kv_addresses.get(), backend_kv_addresses.get(),
+                                    &text_capture_allocations, &mtp_capture_allocations,
+                                    &dflash_capture_allocations};
     const auto reserve_capture_rows = [&](text_arch::PagedKVCache& cache,
                                           KVAddressSpaceStore& addresses,
                                           std::vector<KVAddressSpaceHandle>& allocations,
@@ -1069,6 +1115,7 @@ void ProgramImpl::prepare_graphs() {
         release_capture_rows(*backend_kv_addresses, mtp_capture_allocations);
     }
     release_capture_rows(*text_kv_addresses, text_capture_allocations);
+    capture_kv_guard.dismissed = true;
 }
 
 

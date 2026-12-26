@@ -105,12 +105,15 @@ struct ModelInstance {
     // must be at a step boundary; returns the capacity in effect afterwards, or zero when the model
     // has no expert pool. Experts of a dropped window stream in again on their next use.
     // `allow_graph_release` is the WDDM governor's escape hatch: if a captured whole-step graph
-    // pins the pool offsets, release the decode graphs first (eager afterwards, one-way) and then
-    // resize. Ordinary callers keep the strict refusal. Caller must hold the engine idle contract.
+    // pins the pool offsets, release the decode graphs first and then resize. After an idle resize
+    // the whole-step families are recaptured under the new pool/seat plan, so the release is not
+    // permanently one-way. Ordinary callers keep the strict refusal. Caller must hold the engine
+    // idle contract.
     std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false);
     // Task-60: reclaim device VRAM for the first vision-weight upload. Shrinks the expert pool,
-    // replans static host seats when needed, repivots; a static replan leaves decode eager (the
-    // recapture has faulted on this path). Must run on the engine worker at a safe binding point
+    // replans static host seats when needed, repivots. Decode graphs stay released here (the
+    // binding path can hold live lanes whose StateImages a capture dry run zeroes); EngineCore
+    // requests the deferred idle recapture. Must run on the engine worker at a safe binding point
     // (the engine execution lock is already held).
     std::uint64_t reclaim_expert_pool_for_vision(std::uint64_t target_bytes);
     // The shared static-host-seat resize path. When the host tier owns a static seat complement,
@@ -119,7 +122,11 @@ struct ModelInstance {
     // capacities, preloads the complement, refreshes the streams and repivots. It supports both
     // directions (a dial grow after a pressure shrink needs the new seats too). A pool without
     // static seats falls through to resize_expert_pool. Caller holds the engine idle contract.
-    std::uint64_t resize_expert_pool_with_static_replan(std::uint64_t target_bytes);
+    // `recapture_decode_graphs` is true only for a caller that proved the engine idle: the
+    // replanned static partition is repivoted and the whole-step families are recaptured under the
+    // new pool/seat plan (and the pool stays pinned when that succeeds).
+    std::uint64_t resize_expert_pool_with_static_replan(std::uint64_t target_bytes,
+                                                        bool recapture_decode_graphs = false);
     [[nodiscard]] std::uint64_t expert_pool_capacity() const noexcept;
     // The VMM address-space ceiling reserved for the pool at construction (>= the live capacity).
     // The param_bus row's hi bound is this, not the v8 12.3 19456 MiB constant: the dial may only
