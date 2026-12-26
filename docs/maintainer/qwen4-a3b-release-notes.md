@@ -1,5 +1,28 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-26 — final7 task145: WDDM pressure recovery + exception-safe recapture
+
+A 147k-token prefill hit WDDM low (free 635MiB): expert pool shrank 14463→13950,
+static_host_seats=replanned, graphs=eager (recapture disabled) and the pool never regrew; following
+decode dropped to 10 tok/s (host-heavy eager) although short prompts stayed ~80. Root fixes:
+EngineCore saves the pre-pressure baseline (pool, QSA slots/window, static seats, graph state) and
+restores it through the idle contract in pool→QSA→graph order (backoff on busy/failure; no
+permanent one-way disable). Static replan recapture now rebuilds repivot and the QSA host-tier
+window is cleared at idle before capture (`drop_window_mappings`: flush/reset/pending=false/
+publish/epoch++), so the capture dry-run no longer evicts a full window → no
+wait_window_release/captureInvalid. Capture exceptions return KV execution-row leases/address
+spaces and abort PLE/capture flags (prevents worker-death/503). QSA pressure target is
+min(observed baseline, pressure target from construction baseline): console 28332→24576 (not
+14166), window 32768 not halved by WDDM; recovery_pending gates trade/growth.
+GPU: `forced_wddm_2` PASS — shrink and release regrow both `graphs=recaptured`, 5 recaptures, 0
+failures/fatal, after0/after1 HTTP200, decode 60.0 before / 51.6 after0 / 58.8 after1 tok/s,
+53/53 finish rounds graph=1. `wddm_147k` PASS — 146,711 prompt tokens: shrink free635.7→pool
+13950 with `graphs=recaptured`, recovery pool14464 + QSA28332, recovery_pending=false,
+pool_restores1/qsa_restores1, 7 recaptures, 0 failures, no 503, 85/85 finish rounds graph=1,
+decode60.8 before /62.3 after release /67.5 after. (graph_restores counter is dedicated fallback
+only; the successful recaptures occurred inside pool/QSA restore paths.) Long-prompt pre-trade
+remains a follow-up pending measured free traces. See `docs/wddm-pressure-recovery.md`.
+
 ## 2026-12-26 — final7 task144: branch specialization is design; accepted numeric contract; perf-preserving fixes only
 
 Hash-drift investigation concluded: merged-rectangle prefill vs single-lane prefill choose

@@ -1,10 +1,9 @@
 # WDDM pressure recovery (pre-pressure baseline -> idle restore state machine)
 
-Date: 2026-12-26. Status: source ready; unified host build (including graph-recovery's static-replan
-recapture and QSA-window clear fixes) and host tests are green. The first forced-WDDM GPU gate
-(`forced_wddm_1`) failed and its root cause is fixed in this tree; the follow-up gate
-(`forced_wddm_2`) has not been run at the time of writing. No live restart is part of this
-change. Shared tree is **not committed**.
+Date: 2026-12-26. Status: host build and host tests are green, and the GPU gates pass:
+`forced_wddm_2` PASS and the 147k default-threshold stress PASS with the QSA window-clear
+recapture fix (`forced_wddm_1` failed and its root cause is documented in 2.3a). Shared tree is
+**not committed**.
 
 ## 1. Incident this fixes
 
@@ -232,7 +231,12 @@ Changed files (collaborative, uncommitted):
 - `recovery_pending` (bool): a saved baseline exists and restore steps are still pending;
 - `pool_restores` (uint): completed pool grow-back restores in this process;
 - `qsa_restores` (uint): completed QSA baseline restores;
-- `graph_restores` (uint): completed fallback decode-graph recaptures.
+- `graph_restores` (uint): completed recaptures through the dedicated EngineCore fallback
+  (`wddm_recapture_decode_graphs_checked`) only. A recapture that succeeded inside the pool-restore
+  static replan or the QSA-restore checked call is counted by that step's `pool_restores` /
+  `qsa_restores`, not here; in the validated 147k run the field stayed 0 for exactly that reason
+  (recapture succeeded in both steps and `graphs=recaptured` was logged). It is a fallback-path
+  counter, not a total graph-restore counter.
 
 `active` remains the pressure state only; `recovery_pending` can be true after `active` becomes
 false, which is the externally visible difference between "pressure released, still restoring"
@@ -295,14 +299,26 @@ workstream ran no GPU command and did not restart live. The failed `forced_wddm_
 by graph-recovery (artifacts `.temp/graph-recovery/runs/forced_wddm_1/`); live was restored to the
 previous release by the lead. `git diff --check` is clean.
 
+### GPU gate evidence (graph-recovery, 2026-12-26)
+
+- `forced_wddm_2`: PASS. Shrink and release regrow both log `graphs=recaptured`;
+  `recapture_failures=0`, `fatal=0`, no window-release / captureInvalid / IllegalAddress / 503.
+  after0/after1 both HTTP 200; spec Finish rounds 53/53 graph=1.
+  Artifacts: `.temp/graph-recovery/runs/forced_wddm_2/`.
+- `wddm_147k` (146,711 prompt tokens, default thresholds): PASS. free 635.7 MiB -> shrink
+  pool 14463 -> 13950 MiB; recovery pool 13951 -> 14464 and QSA 24576 -> 28332 restored; control
+  after recovery: `recovery_pending=false`, `pool_restores=1`, `qsa_restores=1`,
+  `graph_restores=0` (recaptured inside the pool/QSA restore steps, see section 4).
+  Spec Finish rounds 85/85 graph=1; after0/after1 HTTP 200; no capture/window-release failures.
+  Artifacts: `.temp/graph-recovery/runs/wddm_147k/`.
+
 ## 6. Limits / what this change does NOT do
 
-- **No passing GPU/147k validation yet.** `forced_wddm_1` failed as described in 2.3a and its
-  causes are fixed in the tree; `forced_wddm_2` (same forced LOW/HIGH plus short-request / hash /
-  numeric gate) is still pending. It must confirm: pool returns to baseline, QSA returns to its
-  pre-pressure geometry (or the R1 target), graphs recapture (`graph_restores` / `decode
-  graphs=...`), recovery completes, and short-prompt decode is back to the fast rate. Until then
-  this is source + host evidence only.
+- **GPU validation passed** for `forced_wddm_2` and the 147k default stress (section 5): shrink
+  recapture, release pool/QSA restore and recovery completion were observed with no 503/fatal.
+  `forced_wddm_1` failed first as described in 2.3a; its two causes are fixed and covered by the
+  passing run. This is not a broad soak: the validation is the forced/147k scene exercised by
+  graph-recovery, not a long-duration live soak.
 - **Long-prompt prefill pre-trade/reserve is not implemented.** There is no validated
   prompt-token -> prefill peak byte model in the tree, and prefill is in flight while the idle
   contract refuses pool/QSA shrink. A safe pre-trade needs a measured free trace from the 147k
