@@ -48,6 +48,12 @@ ninfer_add_test(ninfer_controller_split_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_controller_split_pool.cpp"
   LIBRARIES ninfer_core ninfer_artifact)
 
+# Free-headroom expert-pool growth: per-mode bands, hysteresis/band convergence, pressure and
+# WDDM-recovery baseline protection, and QSA floor handling. Host-only.
+ninfer_add_test(ninfer_controller_headroom_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_controller_headroom.cpp"
+  LIBRARIES ninfer_core ninfer_artifact)
+
 # WDDM pressure release recovery: pre-pressure baseline save, pool/QSA restore plan and
 # graph-recapture/re-enable state machine. Pure host, no device/model/worker.
 ninfer_add_test(ninfer_wddm_recovery_test

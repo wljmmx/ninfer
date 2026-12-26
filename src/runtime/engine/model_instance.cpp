@@ -4718,9 +4718,25 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
     // group", HTTP 500 after ~2 min of generation; 13 queries x 512 selected blocks can be
     // up to 6656 > 4096). c4..7 get 8192; c>=8 vision keeps the 4096 profile that was
     // validated for the 1m silhouette (free_after 446 MiB there).
+    // 2026-12-26: the validated q4native C4/262k scene instead takes its measured 16K knee
+    // (16384 in Auto/Performance/Stable) from controller_recipe_qsa_stream_slots_default();
+    // every other tier, context and variant keeps the 8192/4096 caps below.
     if (options.max_concurrency >= 4) {
         const bool vision_large_team = options.enable_vision && options.max_concurrency >= 8;
-        set_env_default("NINFER_QSA_STREAM_SLOTS", vision_large_team ? "4096" : "8192");
+        std::uint32_t qsa_slots = vision_large_team ? 4096U : 8192U;
+        const auto recipe = ninfer::controller_recipe_startup();
+        const std::uint32_t mode_default = ninfer::controller_recipe_qsa_stream_slots_default(
+            recipe.applied ? recipe.variant : ninfer::ControllerRecipeVariant::Unknown,
+            controller_mode(), options.max_concurrency, options.max_context);
+        if (mode_default != 0U) {
+            qsa_slots = mode_default;
+            std::fprintf(stderr,
+                         "[defaults] q4native C4/262k %s: QSA stream slots -> %u (validated "
+                         "long-context knee; NINFER_QSA_STREAM_SLOTS env wins)\n",
+                         controller_mode_name(controller_mode()), qsa_slots);
+            std::fflush(stderr);
+        }
+        set_env_default("NINFER_QSA_STREAM_SLOTS", std::to_string(qsa_slots).c_str());
     }
     // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
     // (borderline: 2 fast runs, 1 slow). Two Device StateImages raise it to ~386 MiB but

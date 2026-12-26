@@ -73,12 +73,13 @@ The device-free WDDM band must not halve an already-traded QSA baseline:
   (The pressure helper in `controller_mode.h` and its unit test remain; EngineCore does not call it
   for WDDM pressure.)
 
-QSA prefill alias trade / pool dial growth / state-slot-major growth are suspended while pressure
-or recovery owns the geometry: `observe_device_pressure(wddm_governor_active_ ||
-wddm_recovery_.recovery_pending(), ...)` treats recovery as pressure for `PolicySignals`, and
-`observe_device_pressure(active)` clears `pool_dial.in_flight`, `up_paid` and `trade_pending`
-immediately so a stale trade cannot ack or park against the restored baseline. The state-slot-major
-admission-pre hook returns false while `wddm_governor_active_ || recovery_pending`.
+Pool dial growth / state-slot-major growth are suspended while pressure or recovery owns the
+geometry: `observe_device_pressure(wddm_governor_active_ || wddm_recovery_.recovery_pending(), ...)`
+treats recovery as pressure for `PolicySignals`, and `observe_device_pressure(active)` clears
+`pool_dial.in_flight`, `up_paid`, `up_by_headroom` and `headroom_applied` immediately so a stale
+growth cannot land against the restored baseline. Non-pressure QSA trading was removed on
+2026-12-26: QSA stays at its startup geometry and only this governor may shrink/restore it. The
+state-slot-major admission-pre hook returns false while `wddm_governor_active_ || recovery_pending`.
 
 ### 2.2 Release starts a retryable recovery
 

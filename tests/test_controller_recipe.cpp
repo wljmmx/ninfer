@@ -140,6 +140,38 @@ int main() {
               qsa_stream_pressure_slots_target(0, 4) == 0,
           "pressure slot target halves the baseline, floored at table rows");
 
+    // 2026-12-26 q4native C4/262k long-context QSA matrix (132k prompt, EC14000): 16K is the knee
+    // for all three modes (24K only +2.9% Perf / +1.2% Stable, no Auto gain, for ~170 MiB). Only
+    // this validated scene gets the startup default; every other tier/context/variant stays auto.
+    check(controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Q4Native,
+                                                     ControllerMode::Auto, 4, 262144) == 16384,
+          "q4native C4/262k auto QSA startup default is 16384");
+    check(controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Q4Native,
+                                                     ControllerMode::Performance, 4, 262144) ==
+              16384,
+          "q4native C4/262k performance QSA startup default is 16384 (same 16K knee)");
+    check(controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Q4Native,
+                                                     ControllerMode::Stable, 4, 262144) == 16384,
+          "q4native C4/262k stable QSA startup default is 16384");
+    check(controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Q4Native,
+                                                     ControllerMode::Auto, 4, 131072) == 0 &&
+              controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Q4Native,
+                                                         ControllerMode::Performance, 4,
+                                                         131072) == 0 &&
+              controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Q4Native,
+                                                         ControllerMode::Auto, 2, 262144) == 0 &&
+              controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Q4Native,
+                                                         ControllerMode::Auto, 8, 262144) == 0,
+          "only q4native C4/262k gets the mode QSA default; other tiers/contexts stay auto");
+    check(controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Precision,
+                                                     ControllerMode::Auto, 4, 262144) == 0 &&
+              controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::NativeE2,
+                                                         ControllerMode::Auto, 4, 262144) == 0 &&
+              controller_recipe_qsa_stream_slots_default(ControllerRecipeVariant::Qwen4ExpPrecision,
+                                                         ControllerMode::Performance, 4,
+                                                         262144) == 0,
+          "other variants keep auto QSA slots");
+
     // Every supported lane count has a profile; arbitrary lane counts are refused.
     for (const std::uint32_t c : {1U, 2U, 4U, 8U}) {
         check(controller_recipe_profile(ControllerMode::Auto, c).supported,
@@ -540,5 +572,3 @@ int main() {
     std::fprintf(stderr, "controller recipe: %d failure(s)\n", failures);
     return 1;
 }
-
-

@@ -112,40 +112,25 @@ int main() {
                 "the pressure gate was not the blocker on the split path");
     }
 
-    // task-23: alias excess -> QSA slot-down request -> ack measures freed bytes -> pool step.
+    // 2026-12-26: the non-pressure prefill-alias QSA trade is retired. Alias evidence and a
+    // starved miss score must not move EC without free headroom; once free is above the band
+    // trigger only the free-headroom policy grows the pool (Performance safe band [1400, 1500]).
     {
-        double trade_pool = 8192.0;
-        param_bus().attach_applier("expert_pool_mb", trade_pool, 1024.0, 10240.0,
-                                   [&trade_pool](double value) {
-                                       trade_pool = value;
+        double alias_pool = 8192.0;
+        param_bus().attach_applier("expert_pool_mb", alias_pool, 1024.0, 10240.0,
+                                   [&alias_pool](double value) {
+                                       alias_pool = value;
                                        return true;
                                    });
-        std::int32_t cap_slots = 100;
-        std::uint64_t cap_slot_bytes = 100ULL * 1024ULL;
-        std::int32_t requested_slots = 0;
         PolicyController t;
-        t.mode = ninfer::ControllerMode::Auto;
+        t.mode = ninfer::ControllerMode::Performance;
         t.clock_now = fake_clock;
         t.signals.decode_tps = 40.0;
-        t.signals.miss_per_layer = 0.0; // no miss benefit: the alias trade is the only growth reason
+        t.signals.miss_per_layer = 0.0; // no miss benefit: free headroom is the only reason
         t.signals.upload_us_per_expert = 500.0;
-        t.observe_device_pressure(false, 1100.0, 1000.0);
+        t.observe_device_pressure(false, 1100.0, 1100.0); // above HIGH, below Perf trigger 1532
         t.observe_host_alias(4, 20);
-        t.observe_host_alias(5, 20); // jump above its own EWMA
-        t.qsa_capacity_reader = [&] {
-            PolicyController::QsaCapacity cap;
-            cap.enabled = true;
-            cap.slots = cap_slots;
-            cap.slot_bytes = cap_slot_bytes;
-            cap.table_rows = 4;
-            return cap;
-        };
-        t.qsa_resize_executor = [&](std::int32_t slots, std::uint64_t) {
-            requested_slots = slots;
-            cap_slots = slots;
-            cap_slot_bytes = static_cast<std::uint64_t>(slots) * 1024ULL;
-            return true;
-        };
+        t.observe_host_alias(5, 20); // jump above its own EWMA: alias evidence is loud
         auto trade_window = [&] {
             for (int i = 0; i < 32; ++i) {
                 t.note_layer();
@@ -153,28 +138,21 @@ int main() {
             }
         };
         trade_window(); // start epoch
-        fake_now += std::chrono::seconds{61};
-        trade_window(); // requests QSA down; must not grow pool yet
-        require(t.pool_dial.trade_pending && requested_slots == 50,
-                "alias trade did not park the QSA slot reduction");
-        require(!t.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8192.0,
-                "the pool stepped before the QSA resize ack");
-        fake_now += std::chrono::seconds{61};
-        trade_window(); // ack reads the lowered capacity, then the +512 pool step
-        require(t.pool_dial.trade_freed_bytes == 51200ULL && t.pool_dial.trade_steps == 1,
-                "the QSA ack did not measure the actual freed slot bytes");
-        require(t.pool_dial.in_flight && param_bus().get("expert_pool_mb") == 8704.0,
-                "the alias trade did not spend the +512 MiB pool step after the ack");
+        fake_now += std::chrono::seconds{31}; // Performance period is 30 s
+        trade_window();
+        require(!t.pool_dial.in_flight && alias_pool == 8192.0,
+                "alias evidence grew EC below the free-headroom trigger (non-pressure QSA trade)");
+        require(t.pool_dial.blocked_headroom > 0,
+                "the headroom gate was not the blocker on the high-alias window");
+        t.observe_device_pressure(false, 1580.0, 1100.0); // free now above the 1532 trigger
+        trade_window();
+        require(t.pool_dial.in_flight && t.pool_dial.up_by_headroom &&
+                    param_bus().get("expert_pool_mb") == 8272.0,
+                "free headroom did not grow EC by the adaptive 80 MiB Performance step");
         t.mode = ninfer::ControllerMode::Stable;
-        require(!t.want_prefill_alias_trade(), "stable must not arm the alias trade");
-        t.mode = ninfer::ControllerMode::Auto;
-        t.observe_device_pressure(true, 1100.0, 1000.0);
-        require(!t.want_prefill_alias_trade(), "pressure must cancel the alias trade");
-        require(!t.pool_dial.trade_pending && !t.pool_dial.in_flight,
-                "pressure observation clears stale alias-trade and growth state immediately");
-        t.observe_device_pressure(false, 900.0, 1000.0);
-        require(!t.want_prefill_alias_trade(),
-                "free below the governor high mark must not arm the alias trade");
+        t.observe_device_pressure(true, 1100.0, 1100.0);
+        require(!t.pool_dial.in_flight,
+                "pressure observation did not clear the in-flight headroom verdict");
     }
 
     // task-39: state-image physical-slot policy is a pure controller signal mapping; no fixed
@@ -206,7 +184,9 @@ int main() {
                 "state target is always clamped to the configured max");
     }
 
-    // task-39 automatic demand -> state grow with ordered memory trade (QSA then expert).
+    // task-39 pure planner: optimistic demand -> state grow may be funded by QSA/expert bytes in
+    // the standalone helper. The engine admission-pre path now passes zero releasable bytes
+    // (2026-12-26): state growth uses free headroom only and defers when free is insufficient.
     {
         StateImageDemand d{.max_slots = 4, .active_slots = 1, .busy_lanes = 3,
                            .waiting_lanes = 1};
@@ -226,6 +206,22 @@ int main() {
         require(covered.feasible && covered.qsa_release_bytes == 0 &&
                     covered.expert_release_bytes == 0,
                 "free device bytes cover the grow without releasing QSA/expert");
+        // 2026-12-26: the admission-pre state-image grow path passes zero QSA/expert releasable
+        // bytes: it may grow only from free headroom, not by shrinking QSA or EC. The same demand
+        // therefore defers when free alone cannot cover it.
+        const auto free_only_deferred = plan_state_image_elastic(
+            d, ninfer::ControllerMode::Auto, 100, 100, /*qsa_releasable_bytes=*/0,
+            /*expert_releasable_bytes=*/0);
+        require(free_only_deferred.grow && !free_only_deferred.feasible &&
+                    free_only_deferred.qsa_release_bytes == 0 &&
+                    free_only_deferred.expert_release_bytes == 0,
+                "state-image growth defers without releasing QSA/EC when free headroom is short");
+        const auto free_only_ok =
+            plan_state_image_elastic(d, ninfer::ControllerMode::Auto, 100, 300, 0, 0);
+        require(free_only_ok.feasible && free_only_ok.bytes_needed == 300 &&
+                    free_only_ok.qsa_release_bytes == 0 &&
+                    free_only_ok.expert_release_bytes == 0,
+                "state-image growth from free headroom alone succeeds when free covers the grow");
         StateImageDemand low{.max_slots = 4, .active_slots = 4, .busy_lanes = 1};
         const auto shrink = plan_state_image_elastic(low, ninfer::ControllerMode::Auto, 100,
                                                      0, 200, 200);

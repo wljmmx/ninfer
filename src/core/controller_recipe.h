@@ -151,7 +151,8 @@ enum class ControllerRecipeGate : std::uint8_t {
 // reserves more. Near keeps chunk4096/ALLOW_BIG (measured with those tiers) and starts with one
 // StateImage: the existing state-slot-major admission path grows it up to max_concurrency when
 // memory allows. Low is the conservative EC14000 / state1 tier. Neither tier pins QSA stream
-// slots (qsa_stream_slots stays 0/auto; the KV/engine auto logic chooses the count).
+// slots (qsa_stream_slots stays 0); the engine picks the validated 16K q4native C4/262k default
+// separately (controller_recipe_qsa_stream_slots_default), leaving other scenes on auto.
 enum class ControllerRecipeAutoSafeTier : std::uint8_t { Full = 0, Near = 1, Low = 2 };
 
 [[nodiscard]] inline const char* controller_recipe_auto_safe_tier_name(
@@ -184,6 +185,23 @@ controller_recipe_auto_safe_tier(ControllerRecipeVariant variant, ControllerMode
     if (free_mib >= full_below) return ControllerRecipeAutoSafeTier::Full;
     return free_mib >= thresholds.near_floor_mib ? ControllerRecipeAutoSafeTier::Near
                                                  : ControllerRecipeAutoSafeTier::Low;
+}
+
+// 2026-12-26 q4native C4/262k long-context QSA matrix (132k-token prompt, EC14000, fixed profile):
+// 16K is the knee for all three modes. 24K adds only +2.9% prefill in Performance and +1.2% in
+// Stable (no Auto gain) while costing ~170 MiB; the Performance-vs-Auto/Stable long-context decode
+// difference is the host-tier window cap, not the slot count. These are startup defaults for the
+// validated q4native C4/262k scene only: every other tier, context or variant returns 0 and keeps
+// the existing auto logic. Explicit NINFER_QSA_STREAM_SLOTS still wins.
+[[nodiscard]] inline constexpr std::uint32_t controller_recipe_qsa_stream_slots_default(
+    ControllerRecipeVariant variant, ControllerMode mode, std::uint32_t concurrency,
+    std::uint32_t max_context) noexcept {
+    (void)mode;
+    if (variant != ControllerRecipeVariant::Q4Native || concurrency != 4U ||
+        max_context != 262144U) {
+        return 0U;
+    }
+    return 16384U;
 }
 
 // The runtime WDDM governor is universal (default on) and has its own explicit opt-out so a
@@ -799,6 +817,3 @@ controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexce
 }
 
 } // namespace ninfer
-
-
-

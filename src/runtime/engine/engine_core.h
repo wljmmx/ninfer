@@ -2523,11 +2523,9 @@ public:
         return target > baseline ? baseline : target;
     }
 
-    // task-18: callable interface for the controller's memory trade (QSA slot release <-> expert
-    // pool growth). Parks an absolute target and returns true when the worker will apply it at
-    // its next idle window. `target_slots == 0` keeps the current device slot count,
-    // `target_window_blocks == 0` keeps the current pinned window. The target is clamped to the
-    // live geometry; a model without an enabled streamed QSA runtime is a false no-op.
+    // Operator-facing parked QSA target (Engine::park_qsa_stream_resize). The controller no longer
+    // calls this: non-pressure QSA trading was removed 2026-12-26. Returns true when the worker
+    // will apply the clamped absolute target at its next idle window.
     [[nodiscard]] bool park_qsa_resize(std::int32_t target_slots,
                                        std::uint64_t target_window_blocks) noexcept {
         if (instance_.program == nullptr) return false;
@@ -3060,8 +3058,8 @@ public:
         if (!instance_.program || !instance_.program->state_image_elastic_enabled()) { return false; }
         // Memory ownership belongs to the WDDM governor while pressure is active and to the
         // recovery state machine until the pre-pressure geometry is restored. State-slot growth
-        // releases QSA slots / grows device state; letting it trade during that window would
-        // fight the saved recovery baseline and can keep the restore plan from ever settling.
+        // grows device state; letting it run during that window would fight the saved recovery
+        // baseline and can keep the restore plan from ever settling.
         if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
         std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
@@ -3083,30 +3081,27 @@ public:
         const auto demand = models::text_arch::execution::admission_pre_state_image_demand(
             max_slots, active, static_cast<std::uint32_t>(pending_.size()),
             wddm_governor_active_);
-        const auto qsa_before = instance_.program->qsa_stream_capacity();
-        const std::size_t qsa_releasable =
-            qsa_before.enabled ? static_cast<std::size_t>(qsa_before.slot_bytes_after) : 0U;
-        constexpr std::uint64_t kExpertFloor = 1024ULL << 20;
-        const auto expert_capacity = instance_.expert_pool_capacity();
-        const std::size_t expert_releasable =
-            expert_capacity > kExpertFloor ? static_cast<std::size_t>(expert_capacity - kExpertFloor)
-                                           : 0U;
         const std::size_t restore_staging_reserve =
             static_cast<std::size_t>(instance_.program->state_image_shard_staging_bytes()) *
             (static_cast<std::size_t>(pending_.size()) +
              static_cast<std::size_t>(max_concurrency_));
+        // 2026-12-26: state-image growth uses free headroom only. It must not shrink QSA or EC to
+        // fund another state slot: QSA/EC stay fixed outside the WDDM emergency and the user asked
+        // for coordinated priorities ("do not rob one to pay the other"). If free after the
+        // reserve cannot cover the grow, defer instead of trading.
         const auto plan = models::text_arch::execution::plan_state_image_elastic(
             demand, static_cast<ninfer::ControllerMode>(
                         models::text_arch::execution::policy_controller().mode),
             instance_.program->state_image_bytes_per_base_slot(), free_bytes,
-            qsa_releasable, expert_releasable,
+            /*qsa_releasable_bytes=*/0U, /*expert_releasable_bytes=*/0U,
             static_cast<std::size_t>((wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0) * 1048576.0) +
                 restore_staging_reserve + (64ULL << 20));
         if (!plan.grow) { return false; }
         if (!plan.feasible) {
             std::fprintf(stderr,
                          "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
-                         "target=%u need=%zu free=%zu (QSA/expert trade not yet wired)\n",
+                         "target=%u need=%zu free=%zu (free headroom insufficient; QSA/EC release "
+                         "is disabled)\n",
                          active, static_cast<unsigned>(pending_.size()), plan.target_slots,
                          plan.bytes_needed, free_bytes);
             std::fflush(stderr);
@@ -3115,36 +3110,9 @@ public:
         device_.synchronize();
         if (!instance_.program->release_decode_graphs_for_memory()) { return false; }
         models::text_arch::execution::discard_layer_graph_captures();
-        if (plan.qsa_release_bytes > 0 && qsa_before.enabled && qsa_before.slots_after > 0 &&
-            qsa_before.slot_bytes_after > 0) {
-            const auto per_slot = static_cast<std::uint64_t>(
-                qsa_before.slot_bytes_after / qsa_before.slots_after);
-            if (per_slot > 0) {
-                const auto reduce =
-                    (plan.qsa_release_bytes + per_slot - 1) / per_slot;
-                const auto target_slots = std::max<std::int32_t>(
-                    1, qsa_before.slots_after - static_cast<std::int32_t>(
-                                                   std::min<std::uint64_t>(
-                                                       reduce, qsa_before.slots_after - 1)));
-                const auto report = instance_.program->resize_qsa_stream_capacity(
-                    target_slots, qsa_before.window_blocks_after_min);
-                if (report.enabled) {
-                    qsa_baseline_slots_ = report.slots_after;
-                    qsa_baseline_window_blocks_ = report.window_blocks_after_min;
-                }
-            }
-        }
-        if (plan.expert_release_bytes > 0) {
-            const auto capacity = instance_.expert_pool_capacity();
-            const auto target = std::max<std::uint64_t>(
-                kExpertFloor, capacity > plan.expert_release_bytes
-                                  ? capacity - plan.expert_release_bytes
-                                  : kExpertFloor);
-            (void)instance_.resize_expert_pool(target, /*allow_graph_release=*/true);
-        }
         const bool resized = instance_.program->resize_state_image_slots(plan.target_slots);
         if (resized) {
-            // The QSA/StateImage resize released the families. Rebuild them under the final layout;
+            // The StateImage resize released the families. Rebuild them under the final layout;
             // the recapture rebuilds the permanent host-leg partition first so the capture warm-up
             // does not enter the dynamic split path's in-capture stream synchronise.
             (void)instance_.program->recapture_decode_graphs_for_memory();
@@ -3540,8 +3508,15 @@ public:
         const double from_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         const auto target    = static_cast<std::uint64_t>(mb) << 20;
         try {
+            // A controller pool step (headroom growth or a miss-score revert) can arrive while
+            // whole-step decode graphs / static host seats still pin the old pool windows. The
+            // idle contract above is already held: release those graphs, resize, replan the
+            // static seats and recapture under the new geometry, exactly like the WDDM recovery
+            // restore path. Without this, captured graphs turned every post-startup grow into a
+            // permanent refusal and free device headroom could never be used. Retained context
+            // is still dropped only by the WDDM pressure path.
             const auto after =
-                resize_expert_pool_checked(target, /*allow_graph_release=*/wddm_governor_active_,
+                resize_expert_pool_checked(target, /*allow_graph_release=*/true,
                                            /*drop_retained_context=*/wddm_governor_active_);
             const double after_mb = static_cast<double>(after >> 20);
             pending_pool_resize_lease_retries_ = 0;
@@ -3550,6 +3525,10 @@ public:
             // describes - so they are dropped here and the next layer captures fresh.
             models::text_arch::execution::discard_layer_graph_captures();
             models::text_arch::execution::param_bus().note_value("expert_pool_mb", after_mb);
+            // Headroom growth waits for this confirmation (not for a score or a free sample that
+            // unrelated allocations can move) before it accepts the step at the next window.
+            models::text_arch::execution::policy_controller().note_pool_resize_applied(from_mb,
+                                                                                      after_mb);
             std::fprintf(stderr,
                          "[ctl] expert pool %.0f -> %.0f MiB (controller slow dial, idle window)\n",
                          from_mb, after_mb);
@@ -5435,11 +5414,11 @@ private:
             } else {
                 wddm_high_count_ = 0;
             }
-            // The pool dial/alias trade read this before any growth: the governor is the sampler
-            // while pressure is active, and its recovery state machine owns the geometry until
-            // the baseline is restored. Treating recovery_pending as pressure too blocks the
-            // other growth/trade actors (pool dial, alias trade) from parking targets against the
-            // saved baseline while a queued request keeps the engine busy.
+            // The free-headroom pool dial reads this before any growth: the governor is the
+            // sampler while pressure is active, and its recovery state machine owns the geometry
+            // until the baseline is restored. Treating recovery_pending as pressure too blocks
+            // the pool dial and state-slot growth from parking targets against the saved baseline
+            // while a queued request keeps the engine busy.
             const bool pressure_owner =
                 wddm_governor_active_ || wddm_recovery_.recovery_pending();
             models::text_arch::execution::policy_controller().observe_device_pressure(
@@ -5512,32 +5491,8 @@ private:
         // froze its offsets against.
         models::text_arch::execution::param_bus().note_value(
             "graph_on", instance_.expert_pool_pinned ? 1.0 : 0.0);
-        // task-18: the controller's callable for the no-pressure QSA slot-down <-> expert-pool
-        // growth trade. It only parks a target; the idle scheduling point above applies it via
-        // the same resize_qsa_stream_capacity_checked contract as the public entry. This is a
-        // direct worker-thread callable, not a ParamBus row (no fake parameter is registered).
-        models::text_arch::execution::policy_controller().qsa_resize_executor =
-            [this](std::int32_t slots, std::uint64_t window_blocks) {
-                return park_qsa_resize(slots, window_blocks);
-            };
-        models::text_arch::execution::policy_controller().qsa_capacity_reader = [this] {
-            models::text_arch::execution::PolicyController::QsaCapacity out;
-            if (instance_.program == nullptr) return out;
-            const auto report = instance_.program->qsa_stream_capacity();
-            out.enabled = report.enabled;
-            out.slots = report.slots_after;
-            // Absolute trade floor: never let the non-pressure alias trade halve the
-            // construction geometry (q4native auto is 8192 at C4/vision) down to 512.
-            out.floor_slots = qsa_construction_slots_;
-            out.window_blocks_min = report.window_blocks_after_min;
-            out.window_blocks_max = report.window_blocks_after_max;
-            out.table_rows = report.table_rows;
-            out.n_blocks = report.n_blocks;
-            out.block_bytes = report.block_bytes;
-            out.layers = report.layers;
-            out.slot_bytes = report.slot_bytes_after;
-            return out;
-        };
+        // The controller has no QSA callable: non-pressure QSA trading was removed 2026-12-26.
+        // QSA stays at its startup geometry; only the WDDM governor may shrink/restore it.
         init_wddm_governor();
         // T131: the control plane's starting view. initial_freeze_* is the policy this process
         // configured (the bus read the environment once, at construction); auto/stable's bundle

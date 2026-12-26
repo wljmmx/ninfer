@@ -112,17 +112,17 @@ struct PolicySignals {
     // is asking for the opposite direction.
     bool device_pressure = false;
     double device_free_mib = -1.0; // last cudaMemGetInfo sample, -1 = not measured
-    // The governor's high/release mark (its existing configurable threshold). The task-19
-    // memory trade only arms when free is at/above this measured mark, not a new literal.
+    // The governor's high/release mark (its existing configurable threshold). The free-headroom
+    // growth band is clamped above this measured mark.
     double device_high_mib = -1.0;
     // task-19 prefill host-alias evidence, fed by the split path once per layer: how many of the
     // last layer's gate-run routes the pinned host tier served, out of that layer's route values.
     // The controller keeps its own slow baseline (the EWMA), so no measured 26.6%/10% literal is
-    // baked in; a future memory trade asks for the excess relative to this history.
+    // baked in. Since 2026-12-26 this is diagnostic only: the controller no longer trades QSA
+    // slots for pool growth on alias evidence.
     double host_alias_pct = -1.0;      // 100 * routes / values, -1 = not measured
     double host_alias_ewma_pct = -1.0; // slow baseline over the split layers
-    double host_alias_peak_pct = -1.0; // max since the last trade; keeps a cold-chunk spike visible
-                                        // after the stream settles to its steady ratio
+    double host_alias_peak_pct = -1.0; // max observed; keeps a cold-chunk spike visible
     std::uint64_t host_alias_routes = 0;
     std::uint64_t host_alias_values = 0;
 };
@@ -223,6 +223,79 @@ struct StateImageElasticPlan {
     return plan;
 }
 
+// v8 12.5 pool direction, part 2: free-headroom growth. The WDDM governor publishes the current
+// device-free sample and its HIGH release mark; these are the per-mode steady free-memory bands:
+//   auto         balanced: stay within [1126, 1229] MiB (the measured 1.1-1.2 GiB recipe band).
+//                Growth is considered only after free exceeds the band by 64 MiB of hysteresis.
+//   performance  throughput first is delivered by its QSA/window policy; the measured 132k-prompt
+//                free dip is larger under that window, so its steady free band is the more
+//                conservative [1400, 1500] MiB (still above the Auto band). Only the small safe
+//                EC growth (112 MiB from the 1612 MiB QSA16K idle sample) is taken, with 32 MiB
+//                of hysteresis and the faster 30 s pool cadence.
+//   stable       no growth at all (the startup pool is the ceiling; WDDM shrink remains shared).
+// The band floor is always clamped to HIGH + 16 MiB: when an operator raises HIGH so that the
+// Auto floor or the Performance floor would otherwise sit too close to pressure, safety wins.
+struct PoolHeadroomPolicy {
+    bool allow_growth = false;
+    double low_mib = -1.0;   // never plan a step that lands below this steady free floor
+    double high_mib = -1.0;  // the step's free target (the "high" edge of the band)
+    double hysteresis_mib = 0.0;
+    [[nodiscard]] double trigger_mib() const noexcept { return high_mib + hysteresis_mib; }
+};
+
+[[nodiscard]] inline PoolHeadroomPolicy pool_headroom_policy_for(
+    ninfer::ControllerMode mode, double wddm_high_mib) noexcept {
+    if (mode == ninfer::ControllerMode::Stable || !(wddm_high_mib > 0.0)) { return {}; }
+    constexpr double kAutoLowMiB = 1126.0; // 1.1 GiB: measured steady free band for 262k/C4
+    constexpr double kAutoHighMiB = 1229.0; // 1.2 GiB
+    constexpr double kPerformanceLowMiB = 1400.0;  // measured Perf16 QSA dip needs this margin
+    constexpr double kPerformanceHighMiB = 1500.0;
+    constexpr double kPressureSafetyMib = 16.0;
+    constexpr double kAutoHysteresisMib = 64.0;
+    constexpr double kPerformanceHysteresisMib = 32.0;
+    const double auto_low = std::max(kAutoLowMiB, wddm_high_mib + kPressureSafetyMib);
+    const double auto_high = auto_low + (kAutoHighMiB - kAutoLowMiB);
+    if (mode == ninfer::ControllerMode::Auto) {
+        return PoolHeadroomPolicy{true, auto_low, auto_high, kAutoHysteresisMib};
+    }
+    const double perf_low = std::max(kPerformanceLowMiB, wddm_high_mib + kPressureSafetyMib);
+    const double perf_high = perf_low + (kPerformanceHighMiB - kPerformanceLowMiB);
+    return PoolHeadroomPolicy{true, perf_low, perf_high, kPerformanceHysteresisMib};
+}
+
+// One bounded free-headroom step. `free_mib` is the governor's latest sample (never a peak),
+// `pool_mb` is the capacity the bus reports and `pool_ceiling_mb` its attached hard upper bound.
+// The step aims at the band's high edge so a linear grow lands inside the band; it can never plan
+// below the band's low edge, is capped at kMaxHeadroomStepMib, and never crosses the pool
+// ceiling. Residuals smaller than kMinHeadroomStepMib are left alone.
+struct PoolHeadroomPlan {
+    bool grow = false;
+    double target_mb = -1.0;
+    double step_mb = 0.0;
+    double trigger_mib = -1.0;
+};
+
+[[nodiscard]] inline PoolHeadroomPlan plan_pool_headroom_growth(
+    const PoolHeadroomPolicy& policy, double free_mib, double pool_mb,
+    double pool_ceiling_mb) noexcept {
+    PoolHeadroomPlan plan;
+    plan.trigger_mib = policy.trigger_mib();
+    if (!policy.allow_growth || !(free_mib >= plan.trigger_mib)) { return plan; }
+    if (!(pool_mb > 0.0) || !(pool_ceiling_mb > pool_mb)) { return plan; }
+    constexpr double kMaxStepMib = 1024.0;
+    constexpr double kMinStepMib = 32.0;
+    double step = std::min(kMaxStepMib, free_mib - policy.high_mib);
+    step = std::min(step, pool_ceiling_mb - pool_mb);
+    // Whole MiB: the engine's resize path truncates the bus value to MiB, and a fractional target
+    // would only round-trip through note_value as a different number on the next window.
+    step = std::floor(step);
+    if (!(step >= kMinStepMib)) { return plan; }
+    plan.grow = true;
+    plan.step_mb = step;
+    plan.target_mb = std::floor(pool_mb) + step;
+    return plan;
+}
+
 struct PolicyActuator {
     bool enabled  = false; // value in force
     bool wired    = false; // false: shadow, the switch does not exist yet
@@ -309,8 +382,8 @@ public:
     void observe_prefill(bool active) { signals.in_prefill = active; }
 
     // task-19 entry point: the split path already computes host_routes_gate (the host-routed
-    // gate-run candidates) and its route-value denominator. Keep both as evidence; the future
-    // memory trade reads host_alias_excess_pct() instead of a frozen percentage.
+    // gate-run candidates) and its route-value denominator. Keep both as split-path diagnostics;
+    // since 2026-12-26 the controller no longer spends QSA slots on a non-pressure alias trade.
     void observe_host_alias(std::uint32_t host_routes, std::uint32_t values) {
         if (values == 0) { return; }
         signals.host_alias_routes = host_routes;
@@ -333,34 +406,11 @@ public:
                    ? -1.0
                    : peak - signals.host_alias_ewma_pct;
     }
-    // The trade gate must use the current window's ratio, not a stale peak. A cold-chunk
-    // spike that has already fallen back to 0% must not keep parking QSA slot reductions.
+    // Current-window excess for diagnostics/tests; never a stale peak.
     [[nodiscard]] double host_alias_current_excess_pct() const {
         return signals.host_alias_pct < 0.0 || signals.host_alias_ewma_pct < 0.0
                    ? -1.0
                    : signals.host_alias_pct - signals.host_alias_ewma_pct;
-    }
-    // task-23: whether the no-pressure prefill-alias memory trade is armed. Stable never grows;
-    // a measured pressure makes the governor the only pool/QSA owner; free must be at/above the
-    // governor's own high mark (an existing configurable threshold, never a hard-coded EC value);
-    // and the alias excess must be measured relative to its own EWMA.
-    [[nodiscard]] bool want_prefill_alias_trade() const {
-        if (mode == ninfer::ControllerMode::Stable) return false;
-        if (signals.device_pressure) return false;
-        // QSA slot reduction is paired with a later expert-pool step. For a static-host-seat tier
-        // that step needs the static replan path, which is the default for every static-seat
-        // model; only an explicit operator opt-out (NINFER_WDDM_STATIC_REPLAN=0) disables both.
-        static const bool static_replan = [] {
-            const char* value = std::getenv("NINFER_WDDM_STATIC_REPLAN");
-            return value == nullptr || value[0] == '\0' || value[0] != '0';
-        }();
-        if (!static_replan) return false;
-        if (signals.device_high_mib <= 0.0 ||
-            signals.device_free_mib < signals.device_high_mib) {
-            return false;
-        }
-        if (signals.host_alias_values == 0) return false;
-        return host_alias_current_excess_pct() > 0.0;
     }
 
     // The engine worker's WDDM governor publishes its hysteretic pressure state and the sample
@@ -371,14 +421,16 @@ public:
         signals.device_pressure = active;
         if (active) {
             // Pressure (and the post-pressure recovery that owns the geometry until the baseline
-            // is restored) suspends the no-pressure growth/trade state immediately: a stale
-            // trade verdict must not ack or park a QSA target against the restored baseline even
-            // if no layer window ran while the pressure/recovery was active.
+            // is restored) suspends the no-pressure growth state immediately: a stale growth
+            // verdict must not land against the restored baseline even if no layer window ran
+            // while the pressure/recovery was active.
             if (pool_dial.in_flight) {
                 pool_dial.in_flight = false;
                 pool_dial.up_paid = false;
             }
-            pool_dial.trade_pending = false;
+            pool_dial.up_by_headroom = false;
+            pool_dial.headroom_step_mb = 0.0;
+            pool_dial.headroom_applied = false;
         }
         signals.device_free_mib = free_mib;
         signals.device_high_mib = high_mib;
@@ -715,6 +767,12 @@ public:
         bool last_up         = false;
         bool up_paid         = false;  // a step up measured a better window (v8 12.5: only a
                                         // direction that measured a payoff moves again)
+        // Free-headroom growth is evaluated against memory, not the decode score: once the
+        // worker confirms the resize changed capacity, the step is accepted and never reverted
+        // by the 3% score guardrail (that would bounce EC between two capacities forever).
+        bool up_by_headroom       = false;
+        double headroom_step_mb       = 0.0;  // requested step for that in-flight headroom grow
+        bool headroom_applied = false; // worker confirmed the resize changed the live capacity
         bool stepped_once    = false;
         std::uint32_t park_windows    = 0;
         std::uint32_t refused_streak  = 0; // consecutive steps the idle contract refused
@@ -733,16 +791,10 @@ public:
         std::uint64_t blocked_period = 0;
         std::uint64_t blocked_pressure = 0; // windows the WDDM signal forbade growth in
         std::uint64_t pressure_shrinks  = 0; // governor shrinks the dial observed and reset for
-        // task-23 prefill-alias trade state: QSA stream slots are parked down first, then the
-        // actual freed slot bytes are measured from the runtime ack before a pool +step.
-        bool trade_pending = false;
-        std::int32_t trade_from_slots = 0;
-        std::int32_t trade_target_slots = 0;
-        std::uint64_t trade_from_bytes = 0;
-        std::uint64_t trade_freed_bytes = 0;
-        std::uint64_t trade_steps = 0;
-        std::uint64_t blocked_alias = 0;
-        std::chrono::steady_clock::time_point trade_requested_at{};
+        std::uint64_t headroom_steps    = 0; // accepted free-headroom growth steps
+        std::uint64_t blocked_headroom  = 0; // windows free was below the band trigger
+        std::uint64_t blocked_ceiling   = 0; // windows the pool ceiling left no useful step
+        std::uint64_t blocked_unconfirmed = 0; // headroom step waiting for the worker apply
     } pool_dial;
 
     // 13.4 - the KV half of the L1 slow dial. Same lifecycle as the pool dial (one step per
@@ -778,29 +830,9 @@ public:
 
     // Test seam: the dial's period is wall-clock, so the no-GPU tests drive it themselves.
     std::chrono::steady_clock::time_point (*clock_now)() = &std::chrono::steady_clock::now;
-    // task-18: the engine worker attaches its idle-parked QSA host-tier resize executor here
-    // (target slots, target window; 0 keeps that axis). It is a direct callable, not a ParamBus
-    // row. The controller's no-pressure memory trade (release QSA device slots, then spend the
-    // freed device bytes on an expert-pool step) and the pressure/restore policy call it; the
-    // target is derived from observed capacity, never a window literal. Null until attached.
-    std::function<bool(std::int32_t, std::uint64_t)> qsa_resize_executor;
-    // task-18: worker-side read of the live QSA host-tier capacity for the same trade
-    // (slots, window bounds, geometry and the device bytes the slot pool currently owns).
-    struct QsaCapacity {
-        bool enabled = false;
-        std::int32_t slots = 0;
-        // Absolute trade floor supplied by the engine's construction geometry. A trade may
-        // never shrink QSA below this value (and never repeatedly halves the observed cap).
-        std::int32_t floor_slots = 0;
-        std::uint64_t window_blocks_min = 0;
-        std::uint64_t window_blocks_max = 0;
-        std::uint64_t table_rows = 0;
-        std::uint64_t n_blocks = 0;
-        std::uint64_t block_bytes = 0;
-        std::uint32_t layers = 0;
-        std::uint64_t slot_bytes = 0;
-    };
-    std::function<QsaCapacity()> qsa_capacity_reader;
+    // Non-pressure QSA trading was removed (2026-12-26): QSA starts at its mode/context default
+    // (16K for q4native C4/262k) and stays there. Only the WDDM governor's emergency shrink and
+    // recovery may move QSA at runtime; the pool dial grows from free headroom alone.
 
     // The pool's per-mode GROWTH policy. The down direction is the WDDM safety shrink and is
     // shared by all three modes (safety is not a throughput setting):
@@ -819,6 +851,12 @@ public:
         }
         return {true, std::chrono::seconds{60}};
     }
+    // The mode's steady free-memory band, derived from the WDDM governor's current HIGH mark and
+    // the shared 1.1-1.2 GiB measured band. Disarmed until the governor has published a HIGH mark;
+    // Stable and a missing/high-invalid mark return allow_growth=false.
+    [[nodiscard]] PoolHeadroomPolicy pool_headroom_policy() const noexcept {
+        return pool_headroom_policy_for(mode, signals.device_high_mib);
+    }
 
     // Called on the engine worker after the governor's WDDM-pressure shrink has been applied
     // through the idle contract. The shrink is safety, not a falsified growth experiment: the
@@ -829,6 +867,9 @@ public:
         auto& dial = pool_dial;
         dial.in_flight   = false;
         dial.up_paid     = false;
+        dial.up_by_headroom = false;
+        dial.headroom_step_mb = 0.0;
+        dial.headroom_applied = false;
         dial.falsified   = 0;
         dial.refused_streak = 0;
         dial.park_windows = 0;
@@ -848,6 +889,9 @@ public:
         auto& dial = pool_dial;
         dial.in_flight = false;
         dial.up_paid   = false;
+        dial.up_by_headroom = false;
+        dial.headroom_step_mb = 0.0;
+        dial.headroom_applied = false;
         dial.started   = false;
         dial.last_step = clock_now();
         ++dial.blocked_pressure;
@@ -860,6 +904,17 @@ public:
     // applied yet: extend the observation epoch and keep the in-flight verdict pending.
     void note_pool_resize_deferred() {
         if (pool_dial.in_flight) { pool_dial.last_step = clock_now(); }
+    }
+
+    // The engine worker applied a parked pool target to a different capacity. This is the
+    // authoritative confirmation for a free-headroom step: it must not be inferred from a score
+    // or from a free sample that unrelated allocations can move. A refused apply notes the old
+    // capacity back through the bus, so the dial's existing refusal path is unchanged.
+    void note_pool_resize_applied(double from_mb, double to_mb) {
+        auto& dial = pool_dial;
+        if (!dial.in_flight || !dial.up_by_headroom) { return; }
+        if (std::abs(from_mb - dial.from_mb) > 1.0) { return; }
+        if (to_mb > from_mb + 0.5) { dial.headroom_applied = true; }
     }
 
     // q4native/precision split path: drive the slow pool window on the same beat the fused path's
@@ -883,7 +938,6 @@ public:
         if (!bus.has_applier("expert_pool_mb")) { return; } // no engine worker on this thread
         const PoolGrowthRule rule = pool_growth_rule();
         if (!rule.allow_growth) {
-            dial.trade_pending = false; // stable never grows and never spends QSA slots
             return; // stable: the dial never grows; the WDDM safety shrink is the only movement
         }
         if (signals.device_pressure) {
@@ -891,7 +945,6 @@ public:
             // compete with it: in loop runtime the effective mode stays auto/performance here,
             // so this gate is the only thing that stops the dial from parking a grow.
             if (dial.in_flight) { dial.in_flight = false; dial.up_paid = false; }
-            dial.trade_pending = false; // pressure cancels the no-pressure trade; governor owns QSA
             ++dial.blocked_pressure;
             return;
         }
@@ -930,139 +983,143 @@ public:
             return;
         }
 
+        const PoolHeadroomPolicy headroom = pool_headroom_policy();
         if (dial.in_flight) {
             // Verdict on the in-flight step. The engine's idle contract may have refused it
             // after the bus accepted it: the worker notes the pre-step capacity back into the
             // bus, which is how the dial sees a refusal without sharing a lock with the engine.
             if (now_mb == dial.from_mb) {
-                dial.in_flight    = false;
+                const double attempted =
+                    dial.up_by_headroom ? dial.headroom_step_mb : SlowPoolDial::kStepMb;
+                dial.in_flight       = false;
+                dial.up_by_headroom  = false;
+                dial.headroom_step_mb = 0.0;
+                dial.headroom_applied = false;
                 ++dial.refused_streak;
                 dial.park_windows = 4U << std::min(dial.refused_streak - 1U, 3U);
                 std::fprintf(stderr,
                              "[ctl] pool dial %.0f MiB refused by the idle contract (streak %u, "
                              "parking %u windows) mode=%s\n",
-                             dial.from_mb + SlowPoolDial::kStepMb, dial.refused_streak,
+                             dial.from_mb + attempted, dial.refused_streak,
                              dial.park_windows, ninfer::controller_mode_name(mode));
                 std::fflush(stderr);
                 return;
             }
-            dial.in_flight     = false;
-            const double score_now = score();
-            const bool worse = score_now < dial.score_before ||
-                               (dial.tps_before > 0.0 &&
-                                signals.decode_tps < dial.tps_before * 0.97);
-            if (worse) {
-                // Undo the step: the same 3% rule drive() uses, judged on the score the plan
-                // names (v8 12.4). The direction measured worse, so it loses its "paid" mark
-                // and the next probe backs off exponentially.
-                const ParamReject reject =
-                    bus.set("expert_pool_mb", dial.from_mb, /*from_controller=*/true);
-                if (reject == ParamReject::Ok) {
-                    bus.record("expert_pool_mb", now_mb, dial.from_mb, signals.decode_tps, -1.0);
+            if (dial.up_by_headroom) {
+                // Free-headroom growth is judged by whether the worker actually changed the
+                // pool capacity, not by the decode score (a score revert would bounce EC
+                // between two capacities) and not by a free sample that unrelated allocations
+                // can move. Until the apply is confirmed the one request stays in flight;
+                // parking another target on the old sample would stack steps and overshoot.
+                if (!dial.headroom_applied) {
+                    ++dial.blocked_unconfirmed;
+                    return;
                 }
-                if (dial.last_up) { dial.up_paid = false; }
-                ++dial.falsified;
-                dial.park_windows = 4U << std::min(dial.falsified - 1U, 3U);
-                dial.last_step    = now;
+                dial.in_flight       = false;
+                dial.up_by_headroom  = false;
+                dial.headroom_step_mb = 0.0;
+                dial.headroom_applied = false;
+                dial.up_paid         = true;
+                dial.falsified       = 0;
+                dial.refused_streak  = 0;
+                ++dial.headroom_steps;
                 std::fprintf(stderr,
-                             "[ctl] pool dial step back %.0f -> %.0f MiB (score %.1f -> %.1f, "
-                             "tps %.1f -> %.1f; park %u windows) mode=%s\n",
-                             now_mb, dial.from_mb, dial.score_before, score_now, dial.tps_before,
-                             signals.decode_tps, dial.park_windows,
+                             "[ctl] pool headroom step accepted %.0f -> %.0f MiB (free %.1f, "
+                             "band [%.0f..%.0f], mode=%s)\n",
+                             dial.from_mb, now_mb, signals.device_free_mib, headroom.low_mib,
+                             headroom.high_mib, ninfer::controller_mode_name(mode));
+                std::fflush(stderr);
+            } else {
+                dial.in_flight     = false;
+                const double score_now = score();
+                const bool worse = score_now < dial.score_before ||
+                                   (dial.tps_before > 0.0 &&
+                                    signals.decode_tps < dial.tps_before * 0.97);
+                if (worse) {
+                    // Undo the step: the same 3% rule drive() uses, judged on the score the plan
+                    // names (v8 12.4). The direction measured worse, so it loses its "paid" mark
+                    // and the next probe backs off exponentially.
+                    const ParamReject reject =
+                        bus.set("expert_pool_mb", dial.from_mb, /*from_controller=*/true);
+                    if (reject == ParamReject::Ok) {
+                        bus.record("expert_pool_mb", now_mb, dial.from_mb, signals.decode_tps,
+                                   -1.0);
+                    }
+                    if (dial.last_up) { dial.up_paid = false; }
+                    ++dial.falsified;
+                    dial.park_windows = 4U << std::min(dial.falsified - 1U, 3U);
+                    dial.last_step    = now;
+                    std::fprintf(stderr,
+                                 "[ctl] pool dial step back %.0f -> %.0f MiB (score %.1f -> %.1f, "
+                                 "tps %.1f -> %.1f; park %u windows) mode=%s\n",
+                                 now_mb, dial.from_mb, dial.score_before, score_now,
+                                 dial.tps_before, signals.decode_tps, dial.park_windows,
+                                 ninfer::controller_mode_name(mode));
+                    std::fflush(stderr);
+                    return;
+                }
+                // The step paid: this direction has now measured a payoff (v8 12.5).
+                dial.up_paid       = dial.up_paid || dial.last_up;
+                dial.falsified     = 0;
+                dial.refused_streak = 0;
+            }
+        }
+
+        // Free memory is the primary pool direction whenever the WDDM governor has published its
+        // HIGH mark and a current sample. The old miss/score rule remains as the fallback when
+        // no governor sample exists (e.g. a CLI/test process with no worker-side governor).
+        if (headroom.allow_growth) {
+            if (signals.device_free_mib < 0.0) {
+                ++dial.blocked_headroom;
+                return;
+            }
+            const double hi = bus.hi_of("expert_pool_mb");
+            const PoolHeadroomPlan plan = plan_pool_headroom_growth(
+                headroom, signals.device_free_mib, now_mb, hi);
+            if (plan.grow) {
+                const ParamReject reject =
+                    bus.set("expert_pool_mb", plan.target_mb, /*from_controller=*/true);
+                if (reject != ParamReject::Ok) {
+                    std::fprintf(stderr, "[ctl] pool headroom step refused by the bus: %s\n",
+                                 param_reject_text(reject));
+                    std::fflush(stderr);
+                    return;
+                }
+                bus.record("expert_pool_mb", now_mb, plan.target_mb, signals.decode_tps, -1.0);
+                dial.from_mb        = now_mb;
+                dial.score_before   = score();
+                dial.tps_before     = signals.decode_tps;
+                dial.in_flight      = true;
+                dial.last_up        = true;
+                dial.up_paid        = true;
+                dial.up_by_headroom = true;
+                dial.headroom_applied = false;
+                dial.headroom_step_mb = plan.step_mb;
+                dial.stepped_once   = true;
+                dial.last_step      = now;
+                std::fprintf(stderr,
+                             "[ctl] pool headroom up %.0f -> %.0f MiB (free %.1f, band "
+                             "[%.0f..%.0f], trigger %.0f, step %.0f, ceiling %.0f) mode=%s\n",
+                             now_mb, plan.target_mb, signals.device_free_mib, headroom.low_mib,
+                             headroom.high_mib, plan.trigger_mib, plan.step_mb, hi,
                              ninfer::controller_mode_name(mode));
                 std::fflush(stderr);
                 return;
             }
-            // The step paid: this direction has now measured a payoff (v8 12.5).
-            dial.up_paid       = dial.up_paid || dial.last_up;
-            dial.falsified     = 0;
-            dial.refused_streak = 0;
+            if (now_mb + 32.0 > hi) {
+                ++dial.blocked_ceiling;
+            } else {
+                ++dial.blocked_headroom;
+            }
+            return;
         }
 
-        // task-23: prefill-alias memory trade. The alias excess is only useful when the host
-        // tier is serving many prefill routes; auto/performance may first park a QSA stream-slot
-        // reduction (derived from the observed slot bytes and the existing +step), wait for the
-        // runtime's ack, and only then spend the pool +step. No EC/QSA literal: the target is
-        // computed from qsa_capacity_reader() and the controller's own kStepMb.
-        bool alias_granted = false;
-        if (dial.trade_pending) {
-            if (!qsa_capacity_reader) {
-                dial.trade_pending = false;
-            } else {
-                const auto cap = qsa_capacity_reader();
-                if (!cap.enabled) {
-                    dial.trade_pending = false;
-                } else if (cap.slots <= dial.trade_target_slots) {
-                    dial.trade_freed_bytes =
-                        dial.trade_from_bytes > cap.slot_bytes
-                            ? dial.trade_from_bytes - cap.slot_bytes
-                            : 0;
-                    dial.trade_pending = false;
-                    ++dial.trade_steps;
-                    alias_granted = dial.trade_freed_bytes != 0 && want_prefill_alias_trade();
-                    signals.host_alias_peak_pct = signals.host_alias_pct;
-                    std::fprintf(stderr,
-                                 "[ctl] prefill alias trade ack: QSA slots %d -> %d, freed %llu B "
-                                 "(%.1f MiB); pool step %s (mode=%s)\n",
-                                 dial.trade_from_slots, cap.slots,
-                                 static_cast<unsigned long long>(dial.trade_freed_bytes),
-                                 static_cast<double>(dial.trade_freed_bytes) / 1048576.0,
-                                 alias_granted ? "eligible" : "withheld",
-                                 ninfer::controller_mode_name(mode));
-                    std::fflush(stderr);
-                } else {
-                    // The QSA executor only parks a target. Its idle-window apply can still be
-                    // deferred (busy request lifecycle) and clear the pending slot; re-park the
-                    // same target after a short cooldown so the trade eventually acks.
-                    if (now - dial.trade_requested_at >= std::chrono::seconds{5} &&
-                        qsa_resize_executor) {
-                        dial.trade_requested_at = now;
-                        (void)qsa_resize_executor(dial.trade_target_slots, 0);
-                    }
-                    ++dial.blocked_alias;
-                    return; // parked QSA resize has not applied yet; wait for its idle-window ack
-                }
-            }
-        }
-        if (!alias_granted && want_prefill_alias_trade() && qsa_capacity_reader &&
-            qsa_resize_executor &&
-            now_mb + SlowPoolDial::kStepMb <= bus.hi_of("expert_pool_mb")) {
-            const auto cap = qsa_capacity_reader();
-            const double bytes_per_slot =
-                cap.slots > 0 ? static_cast<double>(cap.slot_bytes) / cap.slots : 0.0;
-            if (cap.enabled && bytes_per_slot > 0.0) {
-                const double step_bytes = SlowPoolDial::kStepMb * 1048576.0;
-                const auto need_slots =
-                    static_cast<std::int32_t>(std::ceil(step_bytes / bytes_per_slot));
-                const auto policy_target =
-                    ninfer::qsa_stream_pressure_slots_target(cap.slots, cap.table_rows);
-                const auto target = std::max(
-                    std::max(policy_target, cap.slots - need_slots), cap.floor_slots);
-                if (target > 0 && target < cap.slots && qsa_resize_executor(target, 0)) {
-                    dial.trade_pending = true;
-                    dial.trade_from_slots = cap.slots;
-                    dial.trade_target_slots = target;
-                    dial.trade_from_bytes = cap.slot_bytes;
-                    dial.trade_freed_bytes = 0;
-                    dial.trade_requested_at = now;
-                    std::fprintf(stderr,
-                                 "[ctl] prefill alias trade: host_alias=%.1f%% excess=%.1f%% -> "
-                                 "park QSA slots %d -> %d (mode=%s)\n",
-                                 signals.host_alias_pct, host_alias_current_excess_pct(), cap.slots,
-                                 target, ninfer::controller_mode_name(mode));
-                    std::fflush(stderr);
-                    ++dial.blocked_alias;
-                    return; // never spend the pool step before the QSA ack
-                }
-            }
-            ++dial.blocked_alias;
-        }
-        // Direction: the only pool-related cost the score can see is misses (v8 12.4 step 3's
-        // "would moving back be better"), and the dial only moves UP on its own - a step down
-        // exists as the revert above, which is where "both directions" get their measurement.
-        // No miss cost means the pool already answers everything: turning the dial can only
-        // introduce misses, so it holds. The alias trade grant is an explicit exception.
-        if (!alias_granted && miss_cost_ms_per_token() <= 0.0) {
+        // Direction (legacy, no WDDM sample): the only pool-related cost the score can see is
+        // misses (v8 12.4 step 3's "would moving back be better"), and the dial only moves UP on
+        // its own - a step down exists as the revert above, which is where "both directions" get
+        // their measurement. No miss cost means the pool already answers everything: turning the
+        // dial can only introduce misses, so it holds.
+        if (miss_cost_ms_per_token() <= 0.0) {
             ++dial.blocked_miss;
             return;
         }
@@ -1084,7 +1141,8 @@ public:
         dial.score_before = score();
         dial.tps_before   = signals.decode_tps;
         dial.in_flight    = true;
-        dial.last_up     = true;
+        dial.last_up      = true;
+        dial.up_by_headroom = false;
         dial.stepped_once = true;
         dial.last_step    = now;
         std::fprintf(stderr,
@@ -1362,6 +1420,25 @@ public:
                          static_cast<unsigned long long>(dial.blocked_tps),
                          static_cast<unsigned long long>(dial.blocked_period),
                          static_cast<unsigned long long>(dial.blocked_miss));
+            const PoolHeadroomPolicy hp = pool_headroom_policy();
+            const char* headroom_state =
+                !hp.allow_growth
+                    ? (mode == ninfer::ControllerMode::Stable ? "stable:disabled" : "no-high")
+                : signals.device_free_mib < 0.0 ? "waiting:sample"
+                                                : "enabled";
+            std::fprintf(stderr,
+                         "[ctl] pool headroom: state=%s band=[%.0f..%.0f] trigger=%.0f free=%.1f "
+                         "high=%.1f steps=%llu blocked=%llu ceiling=%llu unconfirmed=%llu "
+                         "phase=%s\n",
+                         headroom_state, hp.low_mib, hp.high_mib, hp.trigger_mib(),
+                         signals.device_free_mib, signals.device_high_mib,
+                         static_cast<unsigned long long>(dial.headroom_steps),
+                         static_cast<unsigned long long>(dial.blocked_headroom),
+                         static_cast<unsigned long long>(dial.blocked_ceiling),
+                         static_cast<unsigned long long>(dial.blocked_unconfirmed),
+                         dial.in_flight
+                             ? (dial.up_by_headroom ? "headroom-verdict" : "score-verdict")
+                             : "idle");
         }
         // 13.4: the KV dial's own line, same discipline: what the edge is, what the dial is
         // waiting for, and every window that did not step names its blocker.
