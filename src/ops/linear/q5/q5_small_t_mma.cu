@@ -80,11 +80,11 @@ void launch_residual_exact(const Tensor& x, const Weight& weight, Tensor& out,
 }
 
 // Deterministic residual: KSplits=1 (one block per output location) with the
-// non-atomic Q5SmallTMmaResidualEpilogue (__hadd read-modify-write). The atomic
+// non-atomic Q5SmallTMmaResidualEpilogue (single-writer, FP32 add then one BF16
+// round, matching the T=1 GEMV and all other Q5 linear_add routes). The atomic
 // version (KSplits=2) is faster but its bf16x2 atomicAdd ordering varies run to
 // run, making spec acc non-deterministic. KSplits=1 trades K-dimension
-// parallelism for determinism — each block processes all groups, so the
-// residual add is a single-writer __hadd.
+// parallelism for determinism — each block processes all groups.
 template <class Geometry, int TileTokens, int ActiveTokens>
 void launch_residual_deterministic(const Tensor& x, const Weight& weight, Tensor& out,
                                     cudaStream_t stream) {

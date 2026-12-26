@@ -11,12 +11,11 @@
 //
 // Full-attention reference. The `full_*` columns are the analytic cost of a dense causal attention
 // over the same visible set, not a second measurement. The dense public causal contract registers
-// only [D256,Hq24,Hkv4] and [D256,Hq16,Hkv2], and QSA admits only [256,24,2] and [256,12,1], so no
-// dense public profile shares the QSA geometry; re-running a different head pair would compare two
-// different work models instead of two implementations. The reference is therefore derived from the
-// same (shape, T, L, B) and printed next to the measured QSA row.
+// [D256,Hq24,Hkv4] and [D256,Hq16,Hkv2]; QSA admits [256,24,2], [256,16,2] (q4native's width) and
+// [256,12,1]. The analytic reference keeps every QSA geometry comparable to the same work model
+// instead of re-running a different head pair, and is printed next to the measured QSA row.
 // TODO(v10-10): replace `full_bytes`/`full_flops` with a measured dense column once a public dense
-// entry registers [256,24,2]; today ops::causal_softmax_attention rejects that query/KV head pair.
+// entry registers a matching QSA geometry; today ops::causal_softmax_attention rejects [256,24,2].
 //
 // Logical traffic model behind the printed GB/s:
 //   indexer   : the four-head index queries it reads (128 BF16 words each), one 128-word index key
@@ -74,7 +73,7 @@ enum class Entry : std::uint8_t { Indexer, Sparse, Chain, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
-enum class GeometryChoice : std::uint8_t { H24Kv2, H12Kv1, All };
+enum class GeometryChoice : std::uint8_t { H24Kv2, H16Kv2, H12Kv1, All };
 
 struct Geometry {
     const char* shape;
@@ -83,6 +82,7 @@ struct Geometry {
 };
 
 constexpr Geometry kH24Kv2{"d256-h24-kv2", 24, 2};
+constexpr Geometry kH16Kv2{"d256-h16-kv2", 16, 2};
 constexpr Geometry kH12Kv1{"d256-h12-kv1", 12, 1};
 
 struct Options {
@@ -131,7 +131,7 @@ struct Result {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: ninfer_qsa_bench [--entry indexer|sparse|chain|all] "
-                 "[--geometry d256-h24-kv2|d256-h12-kv1|all] "
+                 "[--geometry d256-h24-kv2|d256-h16-kv2|d256-h12-kv1|all] "
                  "[--tokens 1,...] [--kv 2048,8192,32768] [--selected-blocks S] [--batch B] "
                  "[--execution eager|graph|both] [--cache cold|warm|both] "
                  "[--warmup N] [--repeat N] [--profile] [--csv-out PATH]\n",
@@ -192,12 +192,14 @@ Options parse_options(int argc, char** argv) {
             const std::string_view value(next("--geometry requires a value"));
             if (value == "d256-h24-kv2")
                 options.geometry = GeometryChoice::H24Kv2;
+            else if (value == "d256-h16-kv2")
+                options.geometry = GeometryChoice::H16Kv2;
             else if (value == "d256-h12-kv1")
                 options.geometry = GeometryChoice::H12Kv1;
             else if (value == "all")
                 options.geometry = GeometryChoice::All;
             else
-                usage("--geometry expects d256-h24-kv2, d256-h12-kv1, or all");
+                usage("--geometry expects d256-h24-kv2, d256-h16-kv2, d256-h12-kv1, or all");
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 262144, "--tokens");
         } else if (argument == "--kv") {
@@ -558,8 +560,9 @@ const char* cache_name(CacheState cache) { return cache == CacheState::Cold ? "c
 
 std::vector<Geometry> selected_geometries(GeometryChoice choice) {
     if (choice == GeometryChoice::H24Kv2) { return {kH24Kv2}; }
+    if (choice == GeometryChoice::H16Kv2) { return {kH16Kv2}; }
     if (choice == GeometryChoice::H12Kv1) { return {kH12Kv1}; }
-    return {kH24Kv2, kH12Kv1};
+    return {kH24Kv2, kH16Kv2, kH12Kv1};
 }
 
 std::vector<Entry> selected_entries(Entry choice) {

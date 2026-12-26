@@ -25,6 +25,15 @@ void q4_q5_gdn_input_conv_snapshot_launch(const Tensor& x, const Weight& qk_weig
                                           cudaStream_t stream,
                                           std::int64_t state_slot_stride = 0);
 
+// Width-1 multi-row decode: the independent Q4/Q5 projection with a conv epilogue that consumes
+// the FP32 projection accumulators and selects one state slot / conv history per column, matching
+// the T==1 fused snapshot's numerics for every batch size.
+void q4_q5_gdn_input_conv_batched_snapshot_launch(
+    const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+    const Tensor& conv_weight, Tensor& conv_states, const Tensor& valid_columns,
+    const Tensor& initial_slot, const Tensor& snapshot_base_slot, Tensor& query, Tensor& key,
+    Tensor& value, Tensor& z, cudaStream_t stream, std::int64_t state_slot_stride = 0);
+
 void q4_q5_gdn_input_conv_record_launch(const Tensor& x, const Weight& qk_weight,
                                         const Weight& value_z_weight, const Tensor& conv_weight,
                                         const Tensor& conv_states, const Tensor& valid_columns,

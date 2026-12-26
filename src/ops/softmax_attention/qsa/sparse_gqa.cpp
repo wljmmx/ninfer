@@ -43,8 +43,9 @@ std::size_t qsa_sparse_gqa_workspace_capacity_bytes(KvCacheStorage storage,
                                                     DeviceExecutionView execution) {
     profile(storage, query_heads, kv_heads, lo, hi, batch, envelope, execution);
     std::size_t maximum = 0;
-    // Above this bound every extent uses direct output. Below it, allocation is not monotonic
-    // because the split count decreases with query parallelism.
+    // Above this bound every extent uses direct output. Below it the canonical decode window keeps
+    // its fixed split arity and the wider partial widths shrink with query parallelism, so the
+    // maximum is taken over the whole interval instead of assuming it sits at one end.
     const int end =
         std::min(hi, (detail::qsa::sparse_gqa_direct_queries(kv_heads) - 1) / batch);
     for (int t = lo; t <= end; ++t) {

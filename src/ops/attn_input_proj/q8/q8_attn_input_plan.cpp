@@ -19,9 +19,11 @@ struct RouteSpec {
     Q8AttnInputScheduleId schedule;
 };
 
-constexpr std::array<RouteSpec, 4> kTargetRoutes{{
-    {1, 1, Q8AttnInputScheduleId::DecodeR8Direct},
-    {2, 64, Q8AttnInputScheduleId::SplitKMmaDirect},
+// T=1 is the first column of the same canonical split-K MMA that serves T=2..48; a separate
+// GEMV route would reduce K in a different order and make one fixed token's BF16 output depend
+// on how many tokens share its decode step.
+constexpr std::array<RouteSpec, 3> kTargetRoutes{{
+    {1, 64, Q8AttnInputScheduleId::SplitKMmaDirect},
     {65, 128, Q8AttnInputScheduleId::MmaR32C128},
     {129, kAnyCols, Q8AttnInputScheduleId::MmaR64C128},
 }};

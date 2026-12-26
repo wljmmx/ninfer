@@ -16,8 +16,9 @@ namespace ninfer::ops::detail {
 namespace {
 
 
-// This Op keeps its vectorized collective finish and its BF16 projection
-// materialization. The contraction only lends scratch and fully reduced fragments.
+// This Op keeps its vectorized collective finish. The contraction only lends scratch and fully
+// reduced fragments; scratch stages the FP32 projection (not a rounded BF16 copy) so the residual
+// add matches the canonical round_bf16(float(acc) + float(residual)) formula of every other route.
 struct Q5LinearAddTileEpilogue {
     template <class Schedule, bool Full>
     __device__ __forceinline__ void
@@ -27,6 +28,11 @@ struct Q5LinearAddTileEpilogue {
         constexpr int R = Schedule::kBlockRows;
         constexpr int T = Schedule::kBlockTokens;
         static_assert(R <= Schedule::kBlockK && R % 8 == 0);
+        static_assert(static_cast<int>(sizeof(float)) * T * R <=
+                          static_cast<int>(sizeof(__nv_bfloat16)) * Schedule::kActivationStages *
+                              Schedule::kBlockTokens * Schedule::kBlockK,
+                      "Q5 FP32 linear_add tile staging must fit the activation buffer");
+        float* projected_shared = reinterpret_cast<float*>(scratch);
         const int tid        = int(threadIdx.x);
         const int warp       = tid >> 5;
         const int lane       = tid & 31;
@@ -38,10 +44,10 @@ struct Q5LinearAddTileEpilogue {
 #pragma unroll
             for (int ni = 0; ni < Schedule::kMmaTokens; ++ni) {
                 const int token = warp_token * Schedule::kWarpTokens + ni * 8 + 2 * (lane & 3);
-                scratch[token * R + row]           = __float2bfloat16_rn(acc[mi][ni][0]);
-                scratch[(token + 1) * R + row]     = __float2bfloat16_rn(acc[mi][ni][1]);
-                scratch[token * R + row + 8]       = __float2bfloat16_rn(acc[mi][ni][2]);
-                scratch[(token + 1) * R + row + 8] = __float2bfloat16_rn(acc[mi][ni][3]);
+                projected_shared[token * R + row]           = acc[mi][ni][0];
+                projected_shared[(token + 1) * R + row]     = acc[mi][ni][1];
+                projected_shared[token * R + row + 8]       = acc[mi][ni][2];
+                projected_shared[(token + 1) * R + row + 8] = acc[mi][ni][3];
             }
         }
         __syncthreads();
@@ -59,25 +65,31 @@ struct Q5LinearAddTileEpilogue {
             if (Full || (row < rows && token < token_end)) {
                 auto* dst =
                     output.data + std::int64_t(token) * output.leading_dim + output.row_begin + row;
-                const auto* projected = scratch + local_token * R + local_row;
+                const float* projected = projected_shared + local_token * R + local_row;
                 if (Full || row + 8 <= rows) {
-                    Pack value, residual;
-                    value.raw    = load_vec<int4>(projected);
+                    const float4 projected_lo = load_vec<float4>(projected);
+                    const float4 projected_hi = load_vec<float4>(projected + 4);
+                    const float projected_values[8] = {projected_lo.x, projected_lo.y,
+                                                       projected_lo.z, projected_lo.w,
+                                                       projected_hi.x, projected_hi.y,
+                                                       projected_hi.z, projected_hi.w};
+                    Pack residual;
                     residual.raw = load_vec<int4>(dst);
 #pragma unroll
-                    for (int pair = 0; pair < 4; ++pair)
+                    for (int pair = 0; pair < 4; ++pair) {
+                        const float2 residual_pair =
+                            __bfloat1622float2(residual.values.pair[pair]);
                         residual.values.pair[pair] =
-                            __floats2bfloat162_rn(__low2float(residual.values.pair[pair]) +
-                                                      __low2float(value.values.pair[pair]),
-                                                  __high2float(residual.values.pair[pair]) +
-                                                      __high2float(value.values.pair[pair]));
+                            __floats2bfloat162_rn(residual_pair.x + projected_values[pair * 2],
+                                                  residual_pair.y + projected_values[pair * 2 + 1]);
+                    }
                     store_vec(dst, residual.raw);
                 } else {
 #pragma unroll
                     for (int i = 0; i < 8; ++i)
                         if (row + i < rows)
                             dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) +
-                                                         __bfloat162float(projected[i]));
+                                                         projected[i]);
                 }
             }
         }

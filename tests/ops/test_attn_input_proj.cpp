@@ -5,6 +5,7 @@
 
 #include "core/device.h"
 #include "core/decode_graph.h"
+#include "ops/attn_input_proj/q8/q8_attn_input_kernels.h"
 #include "ops/direct_bf16_weight.h"
 #include "ops/input_projection_test_common.h"
 
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <iostream>
@@ -24,6 +26,10 @@ using namespace ninfer;
 using namespace ninfer::test;
 using namespace ninfer::test::direct_bf16_weight;
 using namespace ninfer::test::input_projection;
+
+// The test executable links ninfer_ops/ninfer_core without the text-architecture library that owns
+// this diagnostic probe; provide the core-only link stub so unrelated decode_graph symbols resolve.
+extern "C" void ninfer_layer_gpu_report() {}
 
 namespace {
 
@@ -524,14 +530,304 @@ int run_q8_target_case(DevicePackedWeight& parent, std::int32_t tokens) {
     return failures;
 }
 
+// T-route invariance (bitwise): the projection of one fixed activation column must be
+// bit-identical whether that column is evaluated alone (T=1) or beside other token columns.
+// Two routes that only agree within the numerical oracle tolerance still fail this check.
+struct Q8TargetRouteMismatch {
+    std::array<std::int64_t, 4> count{}; // q, k, gate, v
+    std::int32_t first_slot  = -1;
+    std::int32_t first_row = -1;
+    std::int32_t first_token = -1;
+    std::uint16_t actual = 0;
+    std::uint16_t expected = 0;
+};
+
+Q8TargetRouteMismatch q8_target_route_mismatch(
+    DevicePackedWeight& parent, const std::vector<std::uint16_t>& column_bits,
+    const std::array<std::vector<std::uint16_t>, 4>& reference, std::int32_t tokens) {
+    constexpr std::int32_t kHidden = 2048, kQRows = 4096, kKvRows = 512;
+    std::vector<std::uint16_t> activation_bits(static_cast<std::size_t>(tokens) * kHidden);
+    for (std::int32_t token = 0; token < tokens; ++token)
+        std::copy(column_bits.begin(), column_bits.end(),
+                  activation_bits.begin() + static_cast<std::size_t>(token) * kHidden);
+    DeviceBuffer device_activation = to_device(activation_bits);
+    GuardedBf16Tensor query(kQRows, tokens), gate(kQRows, tokens), key(kKvRows, tokens),
+        value(kKvRows, tokens);
+    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+    Tensor q = query.tensor(), g = gate.tensor(), k = key.tensor(), v = value.tensor();
+    ops::attn_input_proj(x, parent.view(), q, g, k, v, nullptr);
+    cuda_synchronize();
+
+    const std::vector<std::uint16_t> q_bits = query.bits(), gate_bits = gate.bits(),
+                                     k_bits = key.bits(), value_bits = value.bits();
+    Q8TargetRouteMismatch result;
+    const auto note = [&](int slot, std::int32_t row, std::int32_t token, std::uint16_t actual,
+                          std::uint16_t expected) {
+        ++result.count[slot];
+        if (result.first_slot < 0) {
+            result.first_slot  = slot;
+            result.first_row   = row;
+            result.first_token = token;
+            result.actual      = actual;
+            result.expected    = expected;
+        }
+    };
+    for (std::int32_t token = 0; token < tokens; ++token) {
+        for (std::int32_t row = 0; row < kQRows; ++row) {
+            const std::size_t index = static_cast<std::size_t>(token) * kQRows + row;
+            if (q_bits[index] != reference[0][row])
+                note(0, row, token, q_bits[index], reference[0][row]);
+            if (gate_bits[index] != reference[2][row])
+                note(2, row, token, gate_bits[index], reference[2][row]);
+        }
+        for (std::int32_t row = 0; row < kKvRows; ++row) {
+            const std::size_t index = static_cast<std::size_t>(token) * kKvRows + row;
+            if (k_bits[index] != reference[1][row])
+                note(1, row, token, k_bits[index], reference[1][row]);
+            if (value_bits[index] != reference[3][row])
+                note(3, row, token, value_bits[index], reference[3][row]);
+        }
+    }
+    return result;
+}
+
+// Runs the fixed-column route sweep. Only the P0 band T=1..64 is a failure; the wider T
+// buckets are reported so a later unification can see its remaining starting point.
+std::vector<std::uint16_t> q8_route_stress_column_bits() {
+    constexpr std::int32_t kHidden = 2048;
+    std::vector<float> values(kHidden);
+    fill_uniform(values, 977U, -1.0F, 1.0F);
+    // BF16 values whose exponents span 12 binary decades make the FP32 partial-sum rounding of
+    // the GEMV and split-K reduction orders differ. With the default tiny activation the two
+    // orders round to identical BF16 on the patterned fixture, which hides the route difference.
+    for (std::int32_t i = 0; i < kHidden; ++i) values[i] = std::ldexp(values[i], -((i * 7) % 13));
+    round_to_bf16(values);
+    return bf16_bits(values);
+}
+
+std::array<std::vector<std::uint16_t>, 4> q8_gemv_decode_bits(DevicePackedWeight& parent,
+                                                              const std::vector<std::uint16_t>& column_bits) {
+    constexpr std::int32_t kHidden = 2048;
+    DeviceBuffer activation = to_device(column_bits);
+    GuardedBf16Tensor query(4096, 1), gate(4096, 1), key(512, 1), value(512, 1);
+    Tensor x(activation.p, DType::BF16, {kHidden, 1});
+    Tensor q = query.tensor(), g = gate.tensor(), k = key.tensor(), v = value.tensor();
+    ninfer::ops::detail::q8_attn_input_decode_launch(x, parent.view(), q, g, k, v, nullptr);
+    cuda_synchronize();
+    return {query.bits(), key.bits(), gate.bits(), value.bits()};
+}
+
+int run_q8_target_t_route_sweep(const std::vector<std::int32_t>& tokens, bool verbose,
+                                bool stress = false, std::uint32_t column_seed = 40U) {
+    constexpr std::int32_t kHidden = 2048, kRows = 9216;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, kRows, kHidden, 211U));
+    // Seed 40 is one activation column that separates the legacy T=1 GEMV route from the
+    // canonical sliced-K MMA in BF16 (found by --q8-route-seed-search); the default op fixture
+    // seed 201 rounds identically under both reduction orders and cannot catch the route switch.
+    const std::vector<float> column = make_bf16_activation(kHidden, 1, column_seed);
+    const std::vector<std::uint16_t> column_bits =
+        stress ? q8_route_stress_column_bits() : bf16_bits(column);
+    std::array<std::vector<std::uint16_t>, 4> reference;
+    int failures = 0;
+    for (const std::int32_t tokens : tokens) {
+        if (tokens == 1) {
+            GuardedBf16Tensor query(4096, 1), gate(4096, 1), key(512, 1), value(512, 1);
+            DeviceBuffer device_activation = to_device(column_bits);
+            Tensor x(device_activation.p, DType::BF16, {kHidden, 1});
+            Tensor q = query.tensor(), g = gate.tensor(), k = key.tensor(), v = value.tensor();
+            ops::attn_input_proj(x, parent.view(), q, g, k, v, nullptr);
+            cuda_synchronize();
+            reference = {query.bits(), key.bits(), gate.bits(), value.bits()};
+            if (verbose) std::cout << "Q8 route T=  1 reference (P0)\n";
+            continue;
+        }
+        const Q8TargetRouteMismatch mismatch =
+            q8_target_route_mismatch(parent, column_bits, reference, tokens);
+        const bool differs = mismatch.count[0] + mismatch.count[1] + mismatch.count[2] +
+                                 mismatch.count[3] !=
+                             0;
+        const bool p0 = tokens >= 1 && tokens <= 64;
+        if (differs && p0) ++failures;
+        if (verbose || differs) {
+            static const char* const kSlotNames[4] = {"q", "k", "gate", "v"};
+            std::cout << "Q8 route T=" << (tokens < 10 ? "  " : tokens < 100 ? " " : "")
+                      << tokens << " q=" << mismatch.count[0] << " k=" << mismatch.count[1]
+                      << " gate=" << mismatch.count[2] << " v=" << mismatch.count[3]
+                      << (differs ? " DIFF" : " same") << (p0 ? " P0" : " P1")
+                      << (mismatch.first_slot >= 0
+                              ? " first=" + std::string(kSlotNames[mismatch.first_slot]) +
+                                    " row=" + std::to_string(mismatch.first_row) +
+                                    " token=" + std::to_string(mismatch.first_token) +
+                                    " actual=" + std::to_string(mismatch.actual) +
+                                    " expected=" + std::to_string(mismatch.expected)
+                              : std::string())
+                      << "\n";
+        }
+    }
+    return failures;
+}
+
+// Direct route A/B: launch the legacy T=1 GEMV (DecodeR8Direct) for one column and compare it
+// with the default dispatch for the same column repeated T times (canonical sliced-K MMA).
+int run_q8_route_ab(bool stress) {
+    constexpr std::int32_t kHidden = 2048, kRows = 9216;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, kRows, kHidden, 211U));
+    const std::vector<std::uint16_t> column_bits =
+        stress ? q8_route_stress_column_bits()
+               : bf16_bits(make_bf16_activation(kHidden, 1, 201U));
+    const std::array<std::vector<std::uint16_t>, 4> gemv =
+        q8_gemv_decode_bits(parent, column_bits);
+    for (const std::int32_t tokens : {1, 2, 4, 8, 16, 32, 48}) {
+        const Q8TargetRouteMismatch mismatch =
+            q8_target_route_mismatch(parent, column_bits, gemv, tokens);
+        std::cout << "Q8 GEMV-vs-default " << (stress ? "stress" : "fixture") << " T=" << tokens
+                  << " q=" << mismatch.count[0] << " k=" << mismatch.count[1]
+                  << " gate=" << mismatch.count[2] << " v=" << mismatch.count[3]
+                  << (mismatch.count[0] + mismatch.count[1] + mismatch.count[2] +
+                              mismatch.count[3] !=
+                          0
+                          ? " DIFF"
+                          : " same")
+                  << "\n";
+    }
+    return 0;
+}
+
+// Searches activation seeds for one where the legacy T=1 GEMV differs from the canonical
+// sliced-K MMA on the very same column. The fixture's first seed happens to round identically.
+int run_q8_route_seed_search() {
+    constexpr std::int32_t kHidden = 2048, kRows = 9216;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, kRows, kHidden, 211U));
+    for (std::uint32_t seed = 1; seed <= 200; ++seed) {
+        const std::vector<float> column = make_bf16_activation(kHidden, 1, seed);
+        const std::vector<std::uint16_t> column_bits = bf16_bits(column);
+        const std::array<std::vector<std::uint16_t>, 4> gemv =
+            q8_gemv_decode_bits(parent, column_bits);
+        const Q8TargetRouteMismatch mismatch =
+            q8_target_route_mismatch(parent, column_bits, gemv, 2);
+        const std::int64_t count = mismatch.count[0] + mismatch.count[1] + mismatch.count[2] +
+                                   mismatch.count[3];
+        if (count != 0) {
+            std::cout << "Q8 route seed " << seed << " GEMV-vs-splitK diff q=" << mismatch.count[0]
+                      << " k=" << mismatch.count[1] << " gate=" << mismatch.count[2]
+                      << " v=" << mismatch.count[3] << " first=" << mismatch.first_slot
+                      << " row=" << mismatch.first_row << " actual=" << mismatch.actual
+                      << " expected=" << mismatch.expected << "\n";
+            return 0;
+        }
+    }
+    std::cout << "Q8 route seed search: no differing seed in 1..200\n";
+    return 1;
+}
+
+// Op-level timing of the route unification: legacy decode GEMV vs canonical sliced-K MMA at T=1,
+// the unchanged T=2/T=4 batched split-K widths, and the T=52/T=64 verify widths that used to
+// take the grouped kernel.
+int run_q8_route_timing() {
+    constexpr std::int32_t kHidden = 2048, kRows = 9216;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, kRows, kHidden, 211U));
+    const std::vector<std::uint16_t> column = bf16_bits(make_bf16_activation(kHidden, 1, 40U));
+    std::vector<std::uint16_t> act_bits(static_cast<std::size_t>(kHidden) * 128);
+    for (int t = 0; t < 128; ++t)
+        std::copy(column.begin(), column.end(), act_bits.begin() + t * kHidden);
+    DeviceBuffer activation = to_device(act_bits);
+    GuardedBf16Tensor q1(4096, 1), g1(4096, 1), k1(512, 1), v1(512, 1);
+    GuardedBf16Tensor q2(4096, 2), g2(4096, 2), k2(512, 2), v2(512, 2);
+    GuardedBf16Tensor q4(4096, 4), g4(4096, 4), k4(512, 4), v4(512, 4);
+    GuardedBf16Tensor q52(4096, 52), g52(4096, 52), k52(512, 52), v52(512, 52);
+    GuardedBf16Tensor q64(4096, 64), g64(4096, 64), k64(512, 64), v64(512, 64);
+    GuardedBf16Tensor q65(4096, 65), g65(4096, 65), k65(512, 65), v65(512, 65);
+    GuardedBf16Tensor q96(4096, 96), g96(4096, 96), k96(512, 96), v96(512, 96);
+    GuardedBf16Tensor q104(4096, 104), g104(4096, 104), k104(512, 104), v104(512, 104);
+    GuardedBf16Tensor q128(4096, 128), g128(4096, 128), k128(512, 128), v128(512, 128);
+    Tensor x1(activation.p, DType::BF16, {kHidden, 1}), x2(activation.p, DType::BF16, {kHidden, 2}),
+        x4(activation.p, DType::BF16, {kHidden, 4}), x52(activation.p, DType::BF16, {kHidden, 52}),
+        x64(activation.p, DType::BF16, {kHidden, 64}), x65(activation.p, DType::BF16, {kHidden, 65}),
+        x96(activation.p, DType::BF16, {kHidden, 96}), x104(activation.p, DType::BF16, {kHidden, 104}),
+        x128(activation.p, DType::BF16, {kHidden, 128});
+    Tensor tq1 = q1.tensor(), tg1 = g1.tensor(), tk1 = k1.tensor(), tv1 = v1.tensor();
+    Tensor tq2 = q2.tensor(), tg2 = g2.tensor(), tk2 = k2.tensor(), tv2 = v2.tensor();
+    Tensor tq4 = q4.tensor(), tg4 = g4.tensor(), tk4 = k4.tensor(), tv4 = v4.tensor();
+    Tensor tq52 = q52.tensor(), tg52 = g52.tensor(), tk52 = k52.tensor(), tv52 = v52.tensor();
+    Tensor tq64 = q64.tensor(), tg64 = g64.tensor(), tk64 = k64.tensor(), tv64 = v64.tensor();
+    Tensor tq65 = q65.tensor(), tg65 = g65.tensor(), tk65 = k65.tensor(), tv65 = v65.tensor();
+    Tensor tq96 = q96.tensor(), tg96 = g96.tensor(), tk96 = k96.tensor(), tv96 = v96.tensor();
+    Tensor tq104 = q104.tensor(), tg104 = g104.tensor(), tk104 = k104.tensor(), tv104 = v104.tensor();
+    Tensor tq128 = q128.tensor(), tg128 = g128.tensor(), tk128 = k128.tensor(), tv128 = v128.tensor();
+    const auto bench = [&](const char* label, auto&& launch) {
+        launch();
+        cuda_synchronize();
+        constexpr int kIters = 500;
+        cudaEvent_t begin, end;
+        cuda_check(cudaEventCreate(&begin), "timing begin event");
+        cuda_check(cudaEventCreate(&end), "timing end event");
+        cuda_check(cudaEventRecord(begin), "timing begin record");
+        for (int i = 0; i < kIters; ++i) launch();
+        cuda_check(cudaEventRecord(end), "timing end record");
+        cuda_check(cudaEventSynchronize(end), "timing end sync");
+        float ms = 0.0F;
+        cuda_check(cudaEventElapsedTime(&ms, begin, end), "timing elapsed");
+        std::cout << "Q8 timing " << label << " us/call=" << (ms * 1000.0F / kIters) << "\n";
+        cuda_check(cudaEventDestroy(begin), "timing begin destroy");
+        cuda_check(cudaEventDestroy(end), "timing end destroy");
+    };
+    bench("legacy_gemv_T1", [&] {
+        ninfer::ops::detail::q8_attn_input_decode_launch(x1, parent.view(), tq1, tg1, tk1, tv1,
+                                                         nullptr);
+    });
+    bench("default_T1", [&] { ops::attn_input_proj(x1, parent.view(), tq1, tg1, tk1, tv1, nullptr); });
+    bench("default_T2", [&] { ops::attn_input_proj(x2, parent.view(), tq2, tg2, tk2, tv2, nullptr); });
+    bench("default_T4", [&] { ops::attn_input_proj(x4, parent.view(), tq4, tg4, tk4, tv4, nullptr); });
+    bench("default_T52", [&] { ops::attn_input_proj(x52, parent.view(), tq52, tg52, tk52, tv52, nullptr); });
+    bench("default_T64", [&] { ops::attn_input_proj(x64, parent.view(), tq64, tg64, tk64, tv64, nullptr); });
+    bench("default_T65", [&] { ops::attn_input_proj(x65, parent.view(), tq65, tg65, tk65, tv65, nullptr); });
+    bench("default_T96", [&] { ops::attn_input_proj(x96, parent.view(), tq96, tg96, tk96, tv96, nullptr); });
+    bench("default_T104", [&] { ops::attn_input_proj(x104, parent.view(), tq104, tg104, tk104, tv104, nullptr); });
+    bench("default_T128", [&] { ops::attn_input_proj(x128, parent.view(), tq128, tg128, tk128, tv128, nullptr); });
+    // Legacy non-split MmaR32C128 launches for the same inputs: same-process comparison so GPU
+    // clock drift cannot favour either route.
+    bench("legacy_r32c128_T65", [&] {
+        ninfer::ops::detail::q8_attn_input_mma_r32_c128_launch(x65, parent.view(), tq65, tg65, tk65,
+                                                               tv65, nullptr);
+    });
+    bench("legacy_r32c128_T96", [&] {
+        ninfer::ops::detail::q8_attn_input_mma_r32_c128_launch(x96, parent.view(), tq96, tg96, tk96,
+                                                               tv96, nullptr);
+    });
+    bench("legacy_r32c128_T104", [&] {
+        ninfer::ops::detail::q8_attn_input_mma_r32_c128_launch(x104, parent.view(), tq104, tg104,
+                                                               tk104, tv104, nullptr);
+    });
+    bench("legacy_r32c128_T128", [&] {
+        ninfer::ops::detail::q8_attn_input_mma_r32_c128_launch(x128, parent.view(), tq128, tg128,
+                                                               tk128, tv128, nullptr);
+    });
+    // Interleave the two routes once more to catch order/clock bias.
+    bench("default_T104_again", [&] {
+        ops::attn_input_proj(x104, parent.view(), tq104, tg104, tk104, tv104, nullptr);
+    });
+    bench("legacy_r32c128_T104_again", [&] {
+        ninfer::ops::detail::q8_attn_input_mma_r32_c128_launch(x104, parent.view(), tq104, tg104,
+                                                               tk104, tv104, nullptr);
+    });
+    return 0;
+}
+
 int run_q8_target() {
     constexpr std::int32_t kHidden = 2048;
     DevicePackedWeight parent(
         quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 9216, kHidden, 211U));
     int failures = 0;
-    for (const std::int32_t tokens : {1, 2, 17, 48, 64, 65, 129}) {
+    for (const std::int32_t tokens : {1, 2, 17, 48, 49, 52, 63, 64, 65, 129}) {
         failures += run_q8_target_case(parent, tokens);
     }
+    // The decode/verify band T=1..64 must project a fixed column to the same BF16 bits.
+    failures += run_q8_target_t_route_sweep(
+        {1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 48, 49, 52, 63, 64}, false);
     return failures;
 }
 
@@ -652,8 +948,17 @@ int run_weight_inputs() {
 int main(int argc, char** argv) {
     const bool dflash2_only = argc == 2 && std::string(argv[1]) == "--dflash2-only";
     const bool inputs_only  = argc == 2 && std::string(argv[1]) == "--weight-inputs-only";
-    if (argc != 1 && !dflash2_only && !inputs_only) {
-        std::cerr << "usage: ninfer_attn_input_proj_test [--dflash2-only|--weight-inputs-only]\n";
+    const bool q8_t_sweep   = argc == 2 && std::string(argv[1]) == "--q8-t-sweep";
+    const bool q8_t_stress  = argc == 2 && std::string(argv[1]) == "--q8-t-sweep-stress";
+    const bool q8_route_ab  = argc == 2 && std::string(argv[1]) == "--q8-route-ab";
+    const bool q8_seed_search = argc == 2 && std::string(argv[1]) == "--q8-route-seed-search";
+    const bool q8_route_timing = argc == 2 && std::string(argv[1]) == "--q8-route-timing";
+    if (argc != 1 && !dflash2_only && !inputs_only && !q8_t_sweep && !q8_t_stress &&
+        !q8_route_ab && !q8_seed_search && !q8_route_timing) {
+        std::cerr << "usage: ninfer_attn_input_proj_test "
+                     "[--dflash2-only|--weight-inputs-only|--q8-t-sweep|"
+                     "--q8-t-sweep-stress|--q8-route-ab|--q8-route-seed-search|"
+                     "--q8-route-timing]\n";
         return 2;
     }
     if (cuda_unavailable()) {
@@ -662,6 +967,28 @@ int main(int argc, char** argv) {
     }
 
     int failures = 0;
+    if (q8_t_sweep) {
+        std::vector<std::int32_t> tokens;
+        for (std::int32_t t = 1; t <= 64; ++t) tokens.push_back(t);
+        for (const std::int32_t t : {65, 96, 128, 129, 192, 256}) tokens.push_back(t);
+        failures += run_q8_target_t_route_sweep(tokens, true);
+        std::cout << (failures == 0 ? "OK" : "FAIL") << " q8 target T route sweep\n";
+        return failures == 0 ? 0 : 1;
+    }
+    if (q8_t_stress) {
+        std::vector<std::int32_t> tokens;
+        for (std::int32_t t = 1; t <= 48; ++t) tokens.push_back(t);
+        failures += run_q8_target_t_route_sweep(tokens, true, true);
+        std::cout << (failures == 0 ? "OK" : "FAIL") << " q8 target stress T route sweep\n";
+        return failures == 0 ? 0 : 1;
+    }
+    if (q8_route_ab) {
+        failures += run_q8_route_ab(false);
+        failures += run_q8_route_ab(true);
+        return failures == 0 ? 0 : 1;
+    }
+    if (q8_seed_search) { return run_q8_route_seed_search(); }
+    if (q8_route_timing) { return run_q8_route_timing(); }
     if (inputs_only) { return run_weight_inputs() == 0 ? 0 : 1; }
     if (!dflash2_only) {
         failures += run_q4_q5();

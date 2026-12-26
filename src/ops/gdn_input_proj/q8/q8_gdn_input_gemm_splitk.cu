@@ -120,6 +120,78 @@ void launch_active_cols_conv_snapshot(const Tensor& x, const Weight& weight,
         stream, state_slot_stride);
 }
 
+// Width-1 batched decode (one independent sequence per column). Unlike the single-sequence
+// snapshot above, each column selects its own state slot / conv history, and the conv consumes
+// the FP32 projection accumulators just as the T==1 fused decode epilogue does.
+template <class Publish>
+struct Q8GdnBatchedDecodeConvEpilogue {
+    GdnConvEpilogue<Publish> conv;
+    __nv_bfloat16* z;
+
+    template <class Output, int ActiveCols>
+    __device__ __forceinline__ void apply_row(const Output&, int row, int,
+                                              const float (&projected)[ActiveCols],
+                                              int active) const {
+#pragma unroll
+        for (int token = 0; token < ActiveCols; ++token) {
+            if (token >= active) { continue; }
+            if (row < 8192) {
+                GdnConvEpilogue<Publish> single = conv;
+                single.batch_row               = token;
+                single.width                   = 1;
+                float one[1]                   = {projected[token]};
+                single.store(row, one);
+            } else {
+                z[static_cast<std::int64_t>(token) * 4096 + row - 8192] =
+                    __float2bfloat16_rn(projected[token]);
+            }
+        }
+    }
+};
+
+template <int ActiveCols>
+void launch_active_cols_batched_snapshot(const Tensor& x, const Weight& weight,
+                                         const Tensor& conv_weight, Tensor& conv_states,
+                                         const Tensor& valid_columns, const Tensor& initial_slot,
+                                         const Tensor& snapshot_base_slot, Tensor& query,
+                                         Tensor& key, Tensor& value, Tensor& z,
+                                         cudaStream_t stream, std::int64_t state_slot_stride) {
+    static_assert(ActiveCols >= 2 && ActiveCols <= 8);
+    constexpr int TileCols = 8;
+    using Geometry         = Q8LinearGeometry<kRows, kHidden>;
+    using Schedule         = Q8SlicedKDefault<TileCols, ActiveCols>;
+    const Output ignored_output{static_cast<__nv_bfloat16*>(query.data),
+                                static_cast<__nv_bfloat16*>(z.data)};
+    const Q8GdnBatchedDecodeConvEpilogue<SnapshotHistoryPublish> epilogue{
+        {
+            static_cast<const __nv_bfloat16*>(conv_weight.data),
+            static_cast<const __nv_bfloat16*>(conv_states.data),
+            static_cast<const std::int32_t*>(initial_slot.data),
+            valid_columns.data == nullptr
+                ? nullptr
+                : static_cast<const std::int32_t*>(valid_columns.data),
+            static_cast<__nv_bfloat16*>(query.data),
+            static_cast<__nv_bfloat16*>(key.data),
+            static_cast<__nv_bfloat16*>(value.data),
+            8192,
+            2048,
+            2048,
+            4096,
+            0,
+            1,
+            0,
+            SnapshotHistoryPublish{static_cast<__nv_bfloat16*>(conv_states.data),
+                                   static_cast<const std::int32_t*>(snapshot_base_slot.data), 8192,
+                                   state_slot_stride},
+            state_slot_stride,
+        },
+        static_cast<__nv_bfloat16*>(z.data),
+    };
+    launch_q8_a16_sliced_k_mma<
+        typename Schedule::template with_problem<Geometry::kInputRows, ActiveCols, true>>(
+        q8_linear_operands(x, weight), ignored_output, epilogue, stream);
+}
+
 template <int ActiveCols>
 void launch_active_cols_conv_record(const Tensor& x, const Weight& weight,
                                     const Tensor& conv_weight, const Tensor& conv_states,
@@ -170,10 +242,22 @@ constexpr auto make_record_launchers(std::index_sequence<Offsets...>) {
         &launch_active_cols_conv_record<kFirstExactCols + static_cast<int>(Offsets)>...};
 }
 
+using BatchedSnapshotLauncher = void (*)(const Tensor&, const Weight&, const Tensor&, Tensor&,
+                                         const Tensor&, const Tensor&, const Tensor&, Tensor&,
+                                         Tensor&, Tensor&, Tensor&, cudaStream_t,
+                                         std::int64_t);
+template <std::size_t... Offsets>
+constexpr auto make_batched_snapshot_launchers(std::index_sequence<Offsets...>) {
+    return std::array<BatchedSnapshotLauncher, sizeof...(Offsets)>{
+        &launch_active_cols_batched_snapshot<kFirstExactCols + static_cast<int>(Offsets)>...};
+}
+
 constexpr auto kProjectionLaunchers = make_projection_launchers(
     std::make_index_sequence<kLastProjectionExactCols - kFirstExactCols + 1>{});
 constexpr auto kSnapshotLaunchers = make_snapshot_launchers(
     std::make_index_sequence<kLastSnapshotExactCols - kFirstExactCols + 1>{});
+constexpr auto kBatchedSnapshotLaunchers =
+    make_batched_snapshot_launchers(std::make_index_sequence<8 - kFirstExactCols + 1>{});
 constexpr auto kRecordLaunchers =
     make_record_launchers(std::make_index_sequence<kLastSnapshotExactCols - kFirstExactCols + 1>{});
 
@@ -209,6 +293,26 @@ void q8_gdn_input_splitk_conv_snapshot_launch(
     kSnapshotLaunchers[cols - kFirstExactCols](x, weight, conv_weight, conv_states, valid_columns,
                                                initial_slot, snapshot_base_slot, query, key, value,
                                                z, stream, state_slot_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void q8_gdn_input_splitk_batched_snapshot_launch(
+    const Tensor& x, const Weight& weight, const Tensor& conv_weight, Tensor& conv_states,
+    const Tensor& valid_columns, const Tensor& initial_slot, const Tensor& snapshot_base_slot,
+    Tensor& query, Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream,
+    std::int64_t state_slot_stride) {
+    if (x.ne[1] != 1) {
+        throw std::invalid_argument("Q8 batched GDN input snapshot requires width 1");
+    }
+    const std::int32_t cols = x.ne[2];
+    if (cols < kFirstExactCols || cols > 8) {
+        throw std::invalid_argument("Q8 batched GDN input snapshot requires width-1 rows T=2..8");
+    }
+    const Tensor x_flat(x.data, x.dtype, {x.ne[0], cols});
+    kBatchedSnapshotLaunchers[cols - kFirstExactCols](
+        x_flat, weight, conv_weight, conv_states, valid_columns, initial_slot,
+        snapshot_base_slot,
+        query, key, value, z, stream, state_slot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

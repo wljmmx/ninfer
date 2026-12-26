@@ -1,6 +1,9 @@
 #include "mix/oracle.h"
 #include "core/decode_graph.h"
 
+// The test links ninfer_ops/ninfer_core without the text-architecture owner of this diagnostic.
+extern "C" void ninfer_layer_gpu_report() {}
+
 namespace {
 using namespace ninfer;
 using namespace ninfer::test::hc::mix;

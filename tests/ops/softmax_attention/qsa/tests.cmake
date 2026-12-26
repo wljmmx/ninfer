@@ -20,6 +20,12 @@ ninfer_add_op_test(ninfer_qsa_indexer_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_indexer.cpp"
   LIBRARIES ninfer_ops)
 
+# Host-only: the canonical decode split window (splits independent of tokens*batch) and the
+# partial workspace peak it prices. GPU equivalence is covered by the Op tests below.
+ninfer_add_op_test(ninfer_qsa_sparse_gqa_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_sparse_gqa_plan.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_qsa_sparse_gqa_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_gqa.cpp"
   LIBRARIES ninfer_ops)

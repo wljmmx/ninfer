@@ -1,5 +1,21 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-26 — final7 task144: branch specialization is design; accepted numeric contract; perf-preserving fixes only
+
+Hash-drift investigation concluded: merged-rectangle prefill vs single-lane prefill choose
+different optimized kernels and differ in low bits at pos0 (margin median1.25, min1 BF16 ulp),
+flipping greedy near-ties and cascading through DFlash; 24id/PPL exact, no arithmetic error.
+Merged prefill is 20.7% faster prefill (TTFT 1.263 vs1.527s), so it stays. Cross-round token-hash
+gates must pin the prefill decomposition (merge on/off); branch-specialized numeric differences
+are an accepted contract. Kept performance-positive/true fixes: GDN C per-column FP32 conv
+epilogue (C4 aggregate +2.2%), GDN record compose A (C1 spec decode +25.7%, total −19.5%),
+QSA D=64 splits (Q52 −16.7%, Q13 −12.9%; mid-width small cost), attention input T49..64
+(T52 −10.7%, T64 −6.4%), Q5 linear_add FP32 residual rounding (26-boundary oracle). Reverted
+performance-losing branch flattening: GDN U (24id changed), attention T65..128 (T104 +19.5%),
+router T1 (restored Vector; 24id old baseline restored) and T33..64, HC mix T1..32 (−15% C1 graph).
+routed_swiglu plan and Q5 route tables untouched. Final 24id old baseline and PPL
+`1441 0.161607 1.175399`. See `docs/task144-numeric-contract-and-performance.md`.
+
 ## 2026-12-26 — final7 task143: short v1 fallback, meaningful prefill merge, drift boundary
 
 Default-on additions: short prompt now skips waiting for a slow v1 299MB fallback and cold

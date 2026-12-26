@@ -148,8 +148,9 @@ void topk_softmax_route(const Tensor& x, const RouteProfile& profile, const Weig
 
 // Two-phase routing (loop adapter kMoeGate hook): the logits plane is exposed so a LoRA delta can be
 // added to its first E rows before top-k. logits is a contiguous FP32 [roundup(E,4), T] plane,
-// token t at logits[t * roundup(E,4) + e]. Vector and Mma router plans only (the Qwen4Exp h2560
-// shape); no workspace is needed. Same math as topk_softmax_route when no delta is added.
+// token t at logits[t * roundup(E,4) + e]. The Qwen4Exp h2560 shape uses Vector/Mma; the h2048
+// shape's TokenTile plan has the same form at T=1. No workspace is needed. Same math as
+// topk_softmax_route when no delta is added.
 void moe_router_logits(const Tensor& x, const RouteProfile& profile, const Weight& control,
                        Tensor& logits, CudaExecutionView execution);
 void moe_route_select_from_logits(const Tensor& logits, const RouteProfile& profile,

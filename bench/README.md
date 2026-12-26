@@ -801,7 +801,8 @@ instruction utilization require a profiler capture of the complete public call.
 
 `ninfer_qsa_bench` measures the QSA family: the block indexer/selector, the sparse grouped-query
 attention that consumes its selection, and the chain of the two calls one model layer runs.
-`--geometry` selects the registered `[256,24,2]` query/KV head pair (default) or `[256,12,1]`;
+`--geometry` selects the registered `[256,24,2]` query/KV head pair (default), the q4native
+`[256,16,2]` pair, or `[256,12,1]`;
 `--tokens 1,8,64,2048` and `--kv 2048,8192,32768` sweep decode through long prefill,
 `--selected-blocks S` sets the model's indexer budget, and `--batch 1..8` covers batched rows. One
 row is one public `qsa_indexer` call (`--entry indexer`), one public `qsa_sparse_gqa` call
@@ -812,8 +813,9 @@ four-token blocks plus its incomplete tail, so both the selected prefix and the 
 exercised.
 
 The `full_ref` columns are an analytic dense causal cost over the same visible set, not a second
-measurement: the dense public causal contract registers only `[256,24,4]` and `[256,16,2]`, and QSA
-admits only `[256,24,2]` and `[256,12,1]`, so no dense profile shares the QSA geometry. `kv_share`
+measurement: the dense public causal contract registers `[256,24,4]` and `[256,16,2]`, while QSA
+admits `[256,24,2]`, `[256,16,2]` and `[256,12,1]`; the reference keeps the same work model for
+every registered QSA geometry instead of re-running a different head pair. `kv_share`
 divides the cache bytes a row actually touches by the dense KV bytes of its visible set; for the
 selector it mixes 128-wide index keys with 256-wide attention vectors.
 

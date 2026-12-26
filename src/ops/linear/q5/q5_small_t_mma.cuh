@@ -34,7 +34,10 @@ struct Q5SmallTMmaResidualEpilogue {
     __device__ __forceinline__ void store(__nv_bfloat16* out, int out_ld, int row, int col,
                                           float acc) const {
         auto* dst = &out[static_cast<std::int64_t>(col) * out_ld + row];
-        *dst      = __hadd(*dst, __float2bfloat16_rn(acc));
+        // Canonical Q5 linear_add residual: add the FP32 accumulator to the BF16 residual
+        // (widened to FP32) and round once. This is the T=1 GEMV epilogue's formula and the
+        // T>=17 pointwise epilogues' formula; rounding the projection before the add is not.
+        *dst = __float2bfloat16_rn(__bfloat162float(*dst) + acc);
     }
 };
 

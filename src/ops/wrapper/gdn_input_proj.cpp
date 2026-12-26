@@ -536,6 +536,15 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                         "gdn_input_proj_conv_snapshot", "value");
     require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
                         "z");
+    if (geometry.width == 1 && geometry.batch > 1) {
+        // Width-1 multi-row decode: one sequence per column. The fused split-K MMA conv epilogue
+        // keeps the FP32 projection accumulators and indexes each column's own state slot, so a
+        // row's numbers match the T==1 decode and do not depend on batch size.
+        detail::q8_gdn_input_splitk_batched_snapshot_launch(
+            x, weight, conv_weight, conv_states, valid_columns, initial_state_slots,
+            snapshot_base_slots, query, key, value, z, stream, state_slot_stride);
+        return;
+    }
     if (geometry.batch > 1) {
         compose_batched_snapshot(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                                  snapshot_base_slots, query, key, value, z, kQueryRows, kKeyRows,
@@ -699,7 +708,12 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
 
-    if (geometry.batch > 1) {
+    // DFlash target verify binds RecordForReplay with a width>1 rectangle (C1 T=13, C2 T=26,
+    // C4 T=52 for k12). A batch==1 fused split-K record epilogue consumes FP32 projection
+    // accumulators, while batch>1 goes through compose_record (BF16 materialize + generic conv
+    // record), so the same row changed numbers with batch size. Keep every record rectangle on
+    // the composed BF16 contract.
+    {
         compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                        query, key, value, z, geometry, workspace, stream,
                        [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
@@ -707,13 +721,6 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                        }, state_slot_stride);
         return;
     }
-    const detail::Q8GdnInputConvPlan plan = resolve_q8_conv_plan(geometry.width, geometry.batch);
-    if (plan.schedule != detail::Q8GdnInputConvScheduleId::SplitKMmaFused) {
-        throw std::logic_error("Q8 ReplaySSM record domain selected a non-record schedule");
-    }
-    detail::q8_gdn_input_splitk_conv_record_launch(x, weight, conv_weight, conv_states,
-                                                   valid_columns, initial_state_slots, conv_record,
-                                                   query, key, value, z, stream, state_slot_stride);
 }
 
 } // namespace
@@ -1073,6 +1080,16 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
     require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
                         "z");
 
+    if (geometry.width == 1 && geometry.batch > 1 && geometry.batch <= 8) {
+        // Width-1 multi-row decode: one sequence per column. The independent Q4/Q5 projection
+        // feeds the same FP32-accumulator conv epilogue the T==1 fused snapshot uses, with a
+        // per-column state slot / conv history, so the row is invariant to its batch size.
+        detail::q4_q5_gdn_input_conv_batched_snapshot_launch(
+            x, qk_weight, value_z_weight, conv_weight, conv_states, valid_columns,
+            initial_state_slots, snapshot_base_slots, query, key, value, z, stream,
+            state_slot_stride);
+        return;
+    }
     if (geometry.batch > 1) {
         compose_batched_snapshot(
             x, conv_weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots,

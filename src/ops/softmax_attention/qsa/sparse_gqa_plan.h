@@ -54,18 +54,31 @@ inline SparseGqaPlan sparse_gqa_plan(int tokens, int batch, int kv_heads,
         }
         return SparseGqaPlan{32, 1, SparseGqaInstance::Mma, false};
     }
-    // Budget parallel partitions independently of history. The envelope only bounds the
-    // selected support and admits a short-context arithmetic schedule.
-    const auto target =
-        std::max<std::int64_t>(1, (std::int64_t(sms) * 3 / (2 * kv_heads) + queries - 1) / queries);
-    int splits = 1;
-    while (splits < target && splits < 32) splits *= 2;
+    // The split count is the online-softmax merge arity: each split keeps its own running maximum,
+    // sum and numerator, and the merge folds the partials in split order, so two split counts
+    // cannot produce the same bits for one query. Decode-width passes - the same rows alone, in
+    // C2 or in C4, or a draft/verify rectangle - must therefore not derive it from tokens*batch.
+    // Up to this query bound they share the canonical maximum arity instead; 64 covers T=1 at
+    // B=1..8 and the live DFlash k12 C4 verify rectangle (13*4=52). Wider partial passes keep the
+    // occupancy heuristic below. `NINFER_QSA_DECODE_SPLITS` still overrides both, for measurement.
+    constexpr std::int64_t canonical_decode_queries = 64;
+    constexpr int canonical_decode_splits = 32;
     const bool simt = visible <= 64;
-    if (simt) splits = std::max(1, splits / 12);
     const int tiles = std::max(1, (int(std::min(visible, 2051u)) + 31) / 32);
-    // NINFER_QSA_DECODE_SPLITS forces the split count of the short (decode) path. The split count
-    // changes the online-softmax merge order, so this is a numeric-contract arm (allowed since the
-    // 2026-12-11 decision), used to measure how much parallelism the 1-query geometry is missing.
+    int splits = 1;
+    if (queries <= canonical_decode_queries) {
+        splits = canonical_decode_splits;
+    } else {
+        // Budget parallel partitions independently of history. The envelope only bounds the
+        // selected support and admits a short-context arithmetic schedule.
+        const auto target = std::max<std::int64_t>(
+            1, (std::int64_t(sms) * 3 / (2 * kv_heads) + queries - 1) / queries);
+        while (splits < target && splits < canonical_decode_splits) splits *= 2;
+    }
+    if (simt) splits = std::max(1, splits / 12);
+    // NINFER_QSA_DECODE_SPLITS forces the split count of the short (decode) path, including the
+    // canonical window. The split count changes the online-softmax merge order, so this is a
+    // numeric-contract arm (allowed since the 2026-12-11 decision), used to measure parallelism.
     static const int split_override = [] {
         const char* v = std::getenv("NINFER_QSA_DECODE_SPLITS");
         if (v == nullptr || *v == '\0') { return 0; }

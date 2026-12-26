@@ -12,6 +12,7 @@
 #include "ops/linear/q5/q5_simt_launch.cuh"
 #include "ops/linear/q5/q5_gemv_launch.cuh"
 #include "ops/linear/q5/q5_small_t_mma.cuh"
+#include "ops/gdn_input_proj/gdn_conv.cuh"
 
 #include <cuda_bf16.h>
 
@@ -292,6 +293,124 @@ void launch_t4_pdl(const Tensor& x, const Weight& qk_weight, const Weight& value
         LinearIdentityEpilogue{}, stream);
 }
 
+template <class Publish>
+struct Q4GdnBatchedDecodeConvEpilogue {
+    GdnConvEpilogue<Publish> conv;
+
+    template <class Output, int Tokens>
+    __device__ __forceinline__ void apply_row(const Output&, int row, int token_begin,
+                                              const float (&values)[Tokens], int active) const {
+#pragma unroll
+        for (int token = 0; token < Tokens; ++token) {
+            if (token >= active) { continue; }
+            GdnConvEpilogue<Publish> single = conv;
+            single.batch_row                = token_begin + token;
+            single.width                    = 1;
+            float one[1]                    = {values[token]};
+            single.store(row, one);
+        }
+    }
+};
+
+template <class Publish>
+struct Q5GdnBatchedDecodeConvEpilogue {
+    GdnConvEpilogue<Publish> conv;
+    __nv_bfloat16* z;
+
+    template <class Output, int Tokens>
+    __device__ __forceinline__ void apply_row(const Output&, int row, int token_begin,
+                                              const float (&values)[Tokens], int active) const {
+#pragma unroll
+        for (int token = 0; token < Tokens; ++token) {
+            if (token >= active) { continue; }
+            const int column = token_begin + token;
+            if (row < kValueRows) {
+                GdnConvEpilogue<Publish> single = conv;
+                single.batch_row                = column;
+                single.width                    = 1;
+                float one[1]                    = {values[token]};
+                single.store(row, one);
+            } else {
+                z[static_cast<std::int64_t>(column) * kValueRows + row - kValueRows] =
+                    __float2bfloat16_rn(values[token]);
+            }
+        }
+    }
+};
+
+template <class Publish>
+GdnConvEpilogue<Publish> make_batched_conv_epilogue(
+    const Tensor& conv_weight, const Tensor& conv_states, const Tensor& valid_columns,
+    const Tensor& initial_slot, Tensor& query, Tensor& key, Tensor& value, int global_row_offset,
+    Publish publish, std::int64_t state_slot_stride) {
+    return {
+        static_cast<const __nv_bfloat16*>(conv_weight.data),
+        static_cast<const __nv_bfloat16*>(conv_states.data),
+        static_cast<const std::int32_t*>(initial_slot.data),
+        valid_columns.data == nullptr ? nullptr
+                                      : static_cast<const std::int32_t*>(valid_columns.data),
+        static_cast<__nv_bfloat16*>(query.data),
+        static_cast<__nv_bfloat16*>(key.data),
+        static_cast<__nv_bfloat16*>(value.data),
+        10240,
+        2048,
+        2048,
+        6144,
+        global_row_offset,
+        1,
+        0,
+        publish,
+        state_slot_stride,
+    };
+}
+
+template <class Publish>
+void launch_q4_batched_decode_conv(const Tensor& x, const Weight& weight, Tensor& qk,
+                                   const GdnConvEpilogue<Publish>& epilogue,
+                                   cudaStream_t stream) {
+    const auto output = LinearBf16StridedOutput{
+        static_cast<__nv_bfloat16*>(qk.data),
+        static_cast<std::int64_t>(qk.nb[1] / sizeof(__nv_bfloat16)), 0};
+    if (x.ne[1] <= 4) {
+        launch_q4_a16_simt<Q4GdnSimtR8T4Schedule>(
+            q4_linear_operands(x, weight), output,
+            Q4GdnBatchedDecodeConvEpilogue<Publish>{epilogue}, stream);
+    } else {
+        launch_q4_a16_simt<Q4GdnSimtR8T8Schedule>(
+            q4_linear_operands(x, weight), output,
+            Q4GdnBatchedDecodeConvEpilogue<Publish>{epilogue}, stream);
+    }
+}
+
+template <class Publish>
+void launch_q5_batched_decode_conv(const Tensor& x, const Weight& weight, Tensor& value, Tensor& z,
+                                   const GdnConvEpilogue<Publish>& epilogue,
+                                   cudaStream_t stream) {
+    const auto output = q5_projection_output(value, z);
+#define NINFER_GDN_Q5_BATCHED_CONV_COLS(COLS)                                                     \
+    case COLS: {                                                                                  \
+        using Schedule = Q5A16DirectSimtSchedule<1, COLS, 4, 4, 10, kHidden, true>;               \
+        launch_q5_a16_direct_simt<Schedule>(                                                      \
+            q5_linear_operands(x, weight), output,                                                \
+            Q5GdnBatchedDecodeConvEpilogue<Publish>{epilogue,                                   \
+                                                    static_cast<__nv_bfloat16*>(z.data)},      \
+            stream);                                                                              \
+        return;                                                                                   \
+    }
+    switch (x.ne[1]) {
+        NINFER_GDN_Q5_BATCHED_CONV_COLS(2)
+        NINFER_GDN_Q5_BATCHED_CONV_COLS(3)
+        NINFER_GDN_Q5_BATCHED_CONV_COLS(4)
+        NINFER_GDN_Q5_BATCHED_CONV_COLS(5)
+        NINFER_GDN_Q5_BATCHED_CONV_COLS(6)
+        NINFER_GDN_Q5_BATCHED_CONV_COLS(7)
+        NINFER_GDN_Q5_BATCHED_CONV_COLS(8)
+    default:
+        throw std::invalid_argument("Q4/Q5 batched GDN decode conv covers T=2..8");
+    }
+#undef NINFER_GDN_Q5_BATCHED_CONV_COLS
+}
+
 } // namespace
 
 void q4_q5_gdn_input_independent_launch(const Tensor& x, const Weight& qk_weight,
@@ -303,6 +422,50 @@ void q4_q5_gdn_input_independent_launch(const Tensor& x, const Weight& qk_weight
     }
     launch_q4(x, qk_weight, qk, stream);
     launch_q5(x, value_z_weight, value, z, stream);
+}
+
+void q4_q5_gdn_input_conv_batched_snapshot_launch(
+    const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
+    const Tensor& conv_weight, Tensor& conv_states, const Tensor& valid_columns,
+    const Tensor& initial_slot, const Tensor& snapshot_base_slot, Tensor& query, Tensor& key,
+    Tensor& value, Tensor& z, cudaStream_t stream, std::int64_t state_slot_stride) {
+    if (x.ne[1] != 1) {
+        throw std::invalid_argument("Q4/Q5 batched GDN decode conv requires width 1");
+    }
+    const std::int32_t cols = x.ne[2];
+    if (cols < 2 || cols > 8) {
+        throw std::invalid_argument("Q4/Q5 batched GDN decode conv covers T=2..8");
+    }
+    const Tensor x_flat(x.data, x.dtype, {x.ne[0], cols});
+    const SnapshotHistoryPublish publish{static_cast<__nv_bfloat16*>(conv_states.data),
+                                         static_cast<const std::int32_t*>(snapshot_base_slot.data),
+                                         10240, state_slot_stride};
+    const auto qk_epilogue = make_batched_conv_epilogue(
+        conv_weight, conv_states, valid_columns, initial_slot, query, key, value, 0, publish,
+        state_slot_stride);
+    const auto value_epilogue = make_batched_conv_epilogue(
+        conv_weight, conv_states, valid_columns, initial_slot, query, key, value, kValueRows,
+        publish, state_slot_stride);
+    if (cols == 4) {
+        using Q4Schedule = Q4GdnSimtR8T4Schedule;
+        using Q5Schedule = Q5A16DirectSimtSchedule<1, 4, 4, 4, 10, kHidden, true>;
+        launch_q5_a16_direct_simt<Q5Schedule, true>(
+            q5_linear_operands(x_flat, value_z_weight), q5_projection_output(value, z),
+            Q5GdnBatchedDecodeConvEpilogue<SnapshotHistoryPublish>{
+                value_epilogue, static_cast<__nv_bfloat16*>(z.data)},
+            stream);
+        launch_q4_a16_simt<Q4Schedule, false, true, true>(
+            q4_linear_operands(x_flat, qk_weight),
+            LinearBf16StridedOutput{
+                static_cast<__nv_bfloat16*>(query.data),
+                static_cast<std::int64_t>(query.nb[1] / sizeof(__nv_bfloat16)), 0},
+            Q4GdnBatchedDecodeConvEpilogue<SnapshotHistoryPublish>{qk_epilogue}, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    launch_q4_batched_decode_conv(x_flat, qk_weight, query, qk_epilogue, stream);
+    launch_q5_batched_decode_conv(x_flat, value_z_weight, value, z, value_epilogue, stream);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail

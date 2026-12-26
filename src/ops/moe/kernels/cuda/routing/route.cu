@@ -28,6 +28,18 @@ __device__ __forceinline__ float dot_eight(const __nv_bfloat16* a, const __nv_bf
     return fmaf(a3.y, b3.y, sum);
 }
 
+// The TokenTile router's four-element product order. Shared by router_token_tile and its
+// single-token two-phase form so both build the same per-thread sums; the weight is preloaded so
+// the multi-token tile still reads each weight once and reuses it over its tokens.
+__device__ __forceinline__ float dot_four(float2 w0, float2 w1, const __nv_bfloat16* input) {
+    const auto v    = load_vec<uint2>(input);
+    const float2 x0 = bf16x2_bits_to_float2(v.x), x1 = bf16x2_bits_to_float2(v.y);
+    float sum       = fmaf(w0.x, x0.x, 0.0F);
+    sum             = fmaf(w0.y, x0.y, sum);
+    sum             = fmaf(w1.x, x1.x, sum);
+    return fmaf(w1.y, x1.y, sum);
+}
+
 template <class Shape>
 __global__ void router_vector(const __nv_bfloat16* x, const __nv_bfloat16* weights, float* scores,
                               MoeExecutionHints hints) {
@@ -104,18 +116,14 @@ __global__ void router_token_tile(const __nv_bfloat16* x, const __nv_bfloat16* w
     if (!threadIdx.x && programmatic) { pdl::trigger_dependents(); }
     const int row = blockIdx.x / Partitions, partition = blockIdx.x % Partitions;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int k       = partition * (Shape::hidden / Partitions) + threadIdx.x * 4;
+    const int k = partition * (Shape::hidden / Partitions) + threadIdx.x * 4;
     const auto weight = load_vec<uint2>(weights + std::int64_t(row) * Shape::hidden + k);
-    const auto w0 = bf16x2_bits_to_float2(weight.x), w1 = bf16x2_bits_to_float2(weight.y);
+    const float2 w0 = bf16x2_bits_to_float2(weight.x), w1 = bf16x2_bits_to_float2(weight.y);
     float accumulator[Tokens];
 #pragma unroll
     for (int token = 0; token < Tokens; ++token) {
-        const auto input = load_vec<uint2>(x + std::int64_t(token) * Shape::hidden + k);
-        const auto x0 = bf16x2_bits_to_float2(input.x), x1 = bf16x2_bits_to_float2(input.y);
-        float sum          = fmaf(w0.x, x0.x, 0.0F);
-        sum                = fmaf(w0.y, x0.y, sum);
-        sum                = fmaf(w1.x, x1.x, sum);
-        accumulator[token] = fmaf(w1.y, x1.y, sum);
+        accumulator[token] =
+            dot_four(w0, w1, x + std::int64_t(token) * Shape::hidden + k);
     }
 #pragma unroll
     for (int token = 0; token < Tokens; ++token) {
@@ -131,6 +139,57 @@ __global__ void router_token_tile(const __nv_bfloat16* x, const __nv_bfloat16* w
             scores[(std::int64_t(token) * Shape::control_rows + row) * Partitions + partition] =
                 sum;
         }
+    }
+}
+
+// Single-token form of router_token_tile for H=2048. It reproduces the four-block kernel's
+// four-element dot order, four warp partials per partition, and sequential partition sum bit for
+// bit, but packs the 16 warp groups of 32 lane sums into 8 warps: warp w reduces TokenTile group w
+// and group w+8. This keeps the Vector path's 256 threads and 257 blocks (the four-block TokenTile
+// launch was ~4 us slower at T=1) without changing a single FP32 operation of its score order.
+// It is used by the two-phase logits path and by the fused route at T=1.
+template <class Shape>
+__global__ __launch_bounds__(256)
+void router_token_tile_single(const __nv_bfloat16* x, const __nv_bfloat16* weights,
+                              float* scores) {
+    static_assert(Shape::hidden == 2048, "single-token TokenTile is the H=2048 layout");
+    constexpr int Partitions = 4;
+    constexpr int kWarps     = 8;
+    constexpr int kGroups    = 16; // Partitions * 4 warp groups of 32 lane sums
+    __shared__ float partial[kGroups];
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row  = static_cast<int>(blockIdx.x);
+    const auto* weight_row = weights + std::int64_t(row) * Shape::hidden;
+    const int k0           = warp * 128 + lane * 4;
+    const int k1           = (warp + kWarps) * 128 + lane * 4;
+    const auto weight0     = load_vec<uint2>(weight_row + k0);
+    const auto weight1     = load_vec<uint2>(weight_row + k1);
+    const float2 w00       = bf16x2_bits_to_float2(weight0.x);
+    const float2 w01       = bf16x2_bits_to_float2(weight0.y);
+    const float2 w10       = bf16x2_bits_to_float2(weight1.x);
+    const float2 w11       = bf16x2_bits_to_float2(weight1.y);
+    float sum0             = warp_reduce_sum(dot_four(w00, w01, x + k0));
+    float sum1             = warp_reduce_sum(dot_four(w10, w11, x + k1));
+    if (lane == 0) {
+        partial[warp] = sum0;
+        partial[warp + kWarps] = sum1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0F;
+#pragma unroll
+        for (int partition = 0; partition < Partitions; ++partition) {
+            float partition_sum = 0.0F;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                partition_sum += partial[partition * 4 + w];
+            }
+            total += partition_sum;
+        }
+        scores[row] = total;
     }
 }
 
@@ -303,6 +362,17 @@ void launch_router_projection_shape(const Tensor& x, const Weight& control, floa
     if (plan.algorithm == RouterAlgorithm::Vector) {
         router_vector<S><<<S::control_rows, 256, 0, stream>>>(input, weights, scores,
                                                                MoeExecutionHints{});
+    } else if (plan.algorithm == RouterAlgorithm::TokenTile) {
+        if constexpr (S::hidden == 2048) {
+            if (tokens != 1) {
+                throw std::logic_error(
+                    "router logits: the token-tile two-phase form is single-token only");
+            }
+            router_token_tile_single<S>
+                <<<S::control_rows, 256, 0, stream>>>(input, weights, scores);
+        } else {
+            throw std::logic_error("router token tile is unsupported for this shape");
+        }
     } else if (plan.algorithm == RouterAlgorithm::Mma) {
         router_mma_kernel<S>
             <<<dim3((S::control_rows + 15) / 16, (tokens + 63) / 64), 256, 0, stream>>>(
@@ -317,7 +387,8 @@ template <class S>
 void launch_select_from_scores_shape(const float* scores, const ExpertRoutes& routes,
                                      const Tensor& shared, const RouterPlan& plan, int tokens,
                                      CudaExecutionView execution) {
-    if (plan.algorithm == RouterAlgorithm::TokenTile || plan.count_assignments) {
+    if (plan.count_assignments ||
+        (plan.algorithm == RouterAlgorithm::TokenTile && tokens != 1)) {
         throw std::logic_error("route select: a token-tile or count-assignment plan needs the fused route");
     }
     auto* ids   = static_cast<int*>(routes.ids.data);

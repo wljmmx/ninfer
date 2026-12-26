@@ -49,8 +49,8 @@ constexpr std::array<SupportSpec, 4> kSupports{{
 }};
 
 constexpr std::array<RouteSpec, 13> kK6144Routes{{
-    // sm_89 decode: deterministic GEMV at T==1, small-T MMA with non-atomic
-    // __hadd residual at T==2..13, r64/c16 tile at 14..16. The atomic epilogue
+    // sm_89 decode: deterministic GEMV at T==1, small-T MMA with the canonical single-round
+    // FP32-add-then-round residual at T==2..13, r64/c16 tile at 14..16. The atomic epilogue
     // was replaced by KSplits=1 + Q5SmallTMmaResidualEpilogue (deterministic).
     {{1, 1}, Q5LinearAddScheduleId::GemvResidualSm89},
     {{2, 13}, Q5LinearAddScheduleId::Split2ExactResidualSm89},

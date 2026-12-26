@@ -34,6 +34,12 @@ ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
   LIBRARIES ninfer_ops)
 
+# Router batch-shape determinism: T=1..32 share TokenTile bitwise and the T=1 two-phase logits
+# path reproduces the TokenTile score values and selection.
+ninfer_add_op_test(ninfer_topk_softmax_route_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_topk_softmax_route.cpp"
+  LIBRARIES ninfer_ops)
+
 # The Device GGML block decoders against the Host reference (itself pinned to gguf-py on the same
 # real blocks), so the two written-out implementations have to agree.
 ninfer_add_op_test(ninfer_ggml_block_decode_test
@@ -182,6 +188,12 @@ ninfer_add_op_test(ninfer_speculative_round_test
 
 ninfer_add_op_test(ninfer_attn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj.cpp"
+  LIBRARIES ninfer_ops)
+
+## Host-only Q8 attention-input route contract: the target decode/verify band T=1..48 must
+# share the canonical split-K MMA route instead of giving T=1 a private GEMV reduction.
+ninfer_add_op_test(ninfer_attn_input_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_plan.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_gdn_input_proj_test
