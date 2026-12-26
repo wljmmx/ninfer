@@ -836,8 +836,9 @@ public:
     // Returns true when graphs are installed again. On failure decode stays eager (one-way fallback
     // logged) until restart.
     [[nodiscard]] bool recapture_decode_graphs_for_memory() noexcept;
-    // A vision-triggered static-seat replan cannot safely recapture the whole-step families:
-    // keep decode eager for the rest of this process. Idempotent and one-way.
+    // Legacy one-way guard kept for callers that explicitly refuse recapture. The static-seat
+    // replan no longer calls it: after the QSA host-tier window flush and the partition rebuild the
+    // idle recapture is safe. Idempotent.
     void disable_decode_graph_recapture() noexcept;
     [[nodiscard]] bool decode_graph_recapture_disabled() const noexcept;
     // The expert pool just moved (WDDM idle shrink): rebuild/materialise the static seat and
