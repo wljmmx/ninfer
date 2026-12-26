@@ -199,6 +199,11 @@ public:
     // task-39 manual-target state image slot resize: only the opt-in slot-major path is elastic;
     // requires an idle engine and returns true when the requested base slot count is in effect.
     [[nodiscard]] bool resize_state_image_slots(std::uint32_t target_base_slots);
+    // Live elastic state-image base-slot view for the control plane: the count the Program is
+    // serving with now and the startup ceiling of its slot-major arena. Both are zero when the
+    // running Program has no elastic slot-major state-image arena (or no Program at all).
+    [[nodiscard]] std::uint32_t state_image_active_base_slots() const;
+    [[nodiscard]] std::uint32_t state_image_max_base_slots() const;
 
     // task-18: runtime QSA streamed host-tier capacity. The pinned window can now be rebuilt
     // (background blocks flushed to the pageable backing authority, retained slots copied into

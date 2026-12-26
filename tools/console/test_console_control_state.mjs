@@ -65,7 +65,7 @@ assert.doesNotMatch(html, /带 = 采样 min–max/);
 assert.match(html, /带 = 1s min–max · 30s wall avg 主口径/);
 assert.match(html, /engine\.cuda_graph/);
 assert.doesNotMatch(html, /image-span checkpoint 复用当前/);
-assert.match(html, /media-span checkpoint 复用默认开启/);
+assert.match(html, /视觉前缀复用默认开启/);
 assert.match(html, /NINFER_VISION_PREFIX_REUSE=0/);
 assert.match(html, /DFlash2 自动补 k12/);
 
@@ -78,8 +78,30 @@ assert.ok(fleetStart > 0 && instStart > fleetStart && footerStart > instStart, '
 const fleetHtml = html.slice(fleetStart, instStart);
 const instHtml = html.slice(instStart, footerStart);
 for (const id of ['ctrlStateCard', 's-recipe-state', 's-loop-active', 'hsProfileSelect',
-  's-hs-phase', 'p-mode', 'p-graph', 'i-static', 'i-fail', 'i-last-req'])
+  's-hs-phase', 'p-mode', 'p-graph', 'i-last-req', 'iRuntimeCard', 'cacheKvCard'])
   assert.match(instHtml, new RegExp(`id="${id}"`), `model-owned element ${id} missing from model pane`);
+// Runtime / concurrency panel (top row, beside TTFT/KV) and the reworked KV card: real runtime
+// values + a single N/A line for the retired ExpertStream metrics.
+for (const id of ['instTopGrid', 'i-rt-stamp', 'i-rt-slots', 'i-rt-slots-bar', 'i-rt-state-active',
+  'i-rt-state-max', 'i-rt-conc', 'i-rt-requests', 'i-rt-wait', 'i-rt-ec', 'i-rt-qsa', 'i-rt-wddm',
+  'i-kv-qsa', 'i-kv-state', 'i-kv-ec', 'i-legacy-na'])
+  assert.match(instHtml, new RegExp(`id="${id}"`), `runtime element ${id} missing`);
+for (const id of ['c-cover', 'c-cover-bar', 'c-miss', 'c-pub', 'c-spill', 'c-pfu',
+  'i-static', 'i-nomiss', 'i-cap', 'i-fail'])
+  assert.doesNotMatch(html, new RegExp(`id="${id}"`), `retired empty metric id ${id} must be gone`);
+assert.match(instHtml, /<div class="grid g5" id="instTopGrid">/);
+assert.match(html, /\.g5\{grid-template-columns:repeat\(5,minmax\(0,1fr\)\)\}/);
+const rtCardAt = instHtml.indexOf('id="iRuntimeCard"');
+assert.ok(rtCardAt > instHtml.indexOf('id="i-ttft"') &&
+  rtCardAt < instHtml.indexOf('id="iLastCompletedCard"'),
+  'dynamic resource card must sit beside TTFT/KV in the same top row');
+assert.match(instHtml, /动态资源 \/ 并发槽位/);
+assert.match(instHtml, /可用并发槽位/);
+assert.match(instHtml, /state base slots/);
+assert.match(instHtml, /旧 ExpertStream 指标/);
+assert.match(html, /ENGINE\.runtime = \(j\.runtime && typeof j\.runtime === 'object'\) \? j\.runtime : null;/);
+assert.match(html, /if \(typeof renderRuntimePanel === 'function'\) renderRuntimePanel\(ENGINE\.runtime\);/);
+assert.match(html, /renderRuntimePanel\(ENGINE\.runtime \|\| null\);/);
 for (const id of ['ctrlStateCard', 's-recipe-state', 'c-mode', 'c-feed', 'f-static', 'f-fail',
   'f-spill', 'f-miss', 'f-last-req'])
   assert.doesNotMatch(fleetHtml, new RegExp(`id="${id}"`), `model-owned element ${id} still on fleet pane`);
@@ -187,6 +209,13 @@ const state = {
       env_locked: false, env_lock_reason: '',
     },
   },
+  runtime: {
+    configured_concurrency: 4, running_requests: 2, prefilling_requests: 1,
+    decode_ready_requests: 1, waiting_requests: 1, available_concurrency_slots: 2,
+    state_image_active_base_slots: 2, state_image_max_base_slots: 4,
+    expert_pool_mib: 14000.0, qsa_stream_enabled: true, qsa_stream_slots: 49152,
+    qsa_stream_window_blocks: 32, free_mib: 1234.5, wddm_active: true,
+  },
   loop: { loaded: true, bypass: false, passes: 2, active_passes: 2, default_passes: 2,
           max_passes: 3, mode: 'auto', available_passes: [2, 3] },
 };
@@ -207,6 +236,8 @@ const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct, postH
 await refreshLoopState();
 assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
 assert.ok(syncCalls >= 1);
+assert.equal(globalThis.ENGINE.runtime.available_concurrency_slots, 2, 'control-state poll binds runtime');
+assert.equal(globalThis.ENGINE.runtime.state_image_max_base_slots, 4);
 assert.equal(el('s-recipe-gate').textContent, 'gate=on');
 assert.equal(el('s-recipe-state').textContent, 'enabled · applied');
 assert.equal(el('s-recipe-unified').textContent, 'on');
@@ -510,5 +541,68 @@ const savedModern = JSON.parse(formStorage.getItem('ninfer.hotset.launch'));
 assert.equal(savedModern.schema, 2);
 assert.equal(savedModern.lUseTuned, false);
 assert.equal(savedModern.lRecipeGate, '1');
+
+// Dynamic resource / concurrency-slot panel: exact /control/state.runtime schema, with safe
+// fallback when the runtime object is absent (old engine) or partially populated.
+const rtStart = html.indexOf('function runtimeHasData(');
+const rtEnd = html.indexOf('function renderInstanceLive(', rtStart);
+assert.ok(rtStart > 0 && rtEnd > rtStart, 'runtime panel render block must exist');
+const runtimeBlock = html.slice(rtStart, rtEnd);
+const rtEls = new Map();
+const rtEl = id => {
+  let e = rtEls.get(id);
+  if (!e) { e = { id, textContent: '', style: {}, innerHTML: '' }; rtEls.set(id, e); }
+  return e;
+};
+const rtFmtInt = v => (v == null || !isFinite(v)) ? '—' : Math.round(v).toLocaleString('en-US');
+const rtControlBool = v => v ? 'on' : 'off';
+const rtEngine = { controlStateAt: Date.now() };
+const rtPanel = new Function('$', 'fmtInt', 'controlBool', 'ENGINE',
+  runtimeBlock + '; return { renderRuntimePanel, runtimeWddmView, runtimeQsaText };'
+)(rtEl, rtFmtInt, rtControlBool, rtEngine);
+const runtimeSample = {
+  configured_concurrency: 4, running_requests: 2, prefilling_requests: 1,
+  decode_ready_requests: 1, waiting_requests: 3, available_concurrency_slots: 2,
+  state_image_active_base_slots: 3, state_image_max_base_slots: 4,
+  expert_pool_mib: 14000.0, qsa_stream_enabled: true, qsa_stream_slots: 49152,
+  qsa_stream_window_blocks: 32, free_mib: 1234.5, wddm_active: true,
+};
+rtPanel.renderRuntimePanel(runtimeSample);
+assert.match(rtEl('i-rt-stamp').textContent, /^runtime · /);
+assert.equal(rtEl('i-rt-slots').textContent, '2 / 4');
+assert.equal(rtEl('i-rt-slots-bar').style.width, '50%');
+assert.equal(rtEl('i-rt-state-active').textContent, '3');
+assert.equal(rtEl('i-rt-state-max').textContent, '4');
+assert.equal(rtEl('i-rt-conc').textContent, '4');
+assert.equal(rtEl('i-rt-requests').textContent, '2 / 1 / 1');
+assert.equal(rtEl('i-rt-wait').textContent, '3');
+assert.equal(rtEl('i-rt-ec').textContent, '14,000 MiB');
+assert.equal(rtEl('i-rt-qsa').textContent, 'on · 49,152 / 32');
+assert.equal(rtEl('i-rt-wddm').textContent, 'active=on · free 1234.5 MiB');
+assert.equal(rtEl('i-kv-qsa').textContent, 'on · 49,152 / 32');
+assert.equal(rtEl('i-kv-state').textContent, '3 / 4');
+assert.equal(rtEl('i-kv-ec').textContent, '14,000 MiB');
+// qsa_stream_enabled=false still shows the raw zero counters with an off marker; free_mib=-1
+// is treated as "no sample" rather than negative MiB.
+rtPanel.renderRuntimePanel({ ...runtimeSample, qsa_stream_enabled: false, qsa_stream_slots: 0,
+  qsa_stream_window_blocks: 0, free_mib: -1, wddm_active: false });
+assert.equal(rtEl('i-rt-qsa').textContent, 'off · 0 / 0');
+assert.equal(rtEl('i-rt-wddm').textContent, 'active=off · free —');
+// Missing runtime (old engine / failed state fetch) is a safe, complete fallback.
+rtPanel.renderRuntimePanel(null);
+assert.equal(rtEl('i-rt-stamp').textContent, 'runtime 未发布');
+for (const id of ['i-rt-slots', 'i-rt-state-active', 'i-rt-state-max', 'i-rt-conc',
+  'i-rt-requests', 'i-rt-wait', 'i-rt-ec', 'i-rt-qsa', 'i-rt-wddm',
+  'i-kv-qsa', 'i-kv-state', 'i-kv-ec'])
+  assert.equal(rtEl(id).textContent, '—', `runtime fallback ${id}`);
+assert.equal(rtEl('i-rt-slots-bar').style.width, '0%');
+rtPanel.renderRuntimePanel({});
+assert.equal(rtEl('i-rt-stamp').textContent, 'runtime 未发布');
+// Partial runtime keeps missing fields as — instead of throwing / inventing numbers.
+rtPanel.renderRuntimePanel({ configured_concurrency: 4, available_concurrency_slots: 4 });
+assert.equal(rtEl('i-rt-slots').textContent, '4 / 4');
+assert.equal(rtEl('i-rt-requests').textContent, '—');
+assert.equal(rtEl('i-rt-ec').textContent, '—');
+assert.equal(rtEl('i-rt-qsa').textContent, '—');
 
 console.log('console recipe/hot_set state: ok');

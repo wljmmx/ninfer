@@ -148,6 +148,20 @@ public:
     }
 
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
+    // Read-only live resource gauges for /control/state.runtime: the control plane reports the
+    // engine's own slot/pool arithmetic instead of inferring it from startup flags.
+    [[nodiscard]] std::uint64_t expert_pool_capacity_bytes() const {
+        return engine_->expert_pool_capacity_bytes();
+    }
+    [[nodiscard]] std::uint32_t state_image_active_base_slots() const {
+        return engine_->state_image_active_base_slots();
+    }
+    [[nodiscard]] std::uint32_t state_image_max_base_slots() const {
+        return engine_->state_image_max_base_slots();
+    }
+    [[nodiscard]] ninfer::Engine::QsaStreamResizeState qsa_stream_capacity() const {
+        return engine_->qsa_stream_capacity();
+    }
 
     // The engine's per-request projection, for the monitor. See RequestSnapshot: state, identity,
     // restoration route/frontiers and last progress, copied under the engine lock.

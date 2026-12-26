@@ -269,6 +269,32 @@ Json controller_control_json(const Engine::ControllerControlState& state) {
                       {"graph_restores", state.wddm_graph_restores}}}};
 }
 
+Json runtime_control_json(const RuntimeControlObservation& observation) {
+    // Admission availability is the configured lane budget minus the requests that actually
+    // occupy a running lane (running includes prefilling and decode-ready). Waiting requests are
+    // queued separately and do not consume a slot; over-subscription clamps to zero.
+    const std::uint32_t available_concurrency_slots =
+        observation.running_requests < observation.configured_concurrency
+            ? observation.configured_concurrency - observation.running_requests
+            : 0U;
+    return Json{
+        {"configured_concurrency", observation.configured_concurrency},
+        {"running_requests", observation.running_requests},
+        {"prefilling_requests", observation.prefilling_requests},
+        {"decode_ready_requests", observation.decode_ready_requests},
+        {"waiting_requests", observation.waiting_requests},
+        {"available_concurrency_slots", available_concurrency_slots},
+        {"state_image_active_base_slots", observation.state_image_active_base_slots},
+        {"state_image_max_base_slots", observation.state_image_max_base_slots},
+        {"expert_pool_mib",
+         static_cast<double>(observation.expert_pool_capacity_bytes) / 1048576.0},
+        {"qsa_stream_enabled", observation.qsa_stream_enabled},
+        {"qsa_stream_slots", observation.qsa_stream_slots},
+        {"qsa_stream_window_blocks", observation.qsa_stream_window_blocks},
+        {"free_mib", observation.wddm_free_mib},
+        {"wddm_active", observation.wddm_active}};
+}
+
 void HttpServer::register_control_routes() {
     server_.Get("/control/state", [this](const httplib::Request&, httplib::Response& res) {
         if (service_ == nullptr) {
@@ -283,6 +309,25 @@ void HttpServer::register_control_routes() {
             out["recipe"]     = recipe_control_json(control);
             const auto loop_state = service_->loop_control_state();
             out["loop"] = loop_control_json(loop_state);
+            // The configured lane budget (not the WDDM governor's temporary effective clamp;
+            // wddm_active/free_mib report that pressure state next to it).
+            RuntimeControlObservation runtime;
+            const auto stats = service_->runtime_stats();
+            runtime.configured_concurrency        = service_->engine_options().max_concurrency;
+            runtime.running_requests              = stats.running_requests;
+            runtime.prefilling_requests           = stats.prefilling_requests;
+            runtime.decode_ready_requests         = stats.decode_ready_requests;
+            runtime.waiting_requests              = stats.waiting_requests;
+            runtime.state_image_active_base_slots = service_->state_image_active_base_slots();
+            runtime.state_image_max_base_slots    = service_->state_image_max_base_slots();
+            runtime.expert_pool_capacity_bytes    = service_->expert_pool_capacity_bytes();
+            const auto qsa                        = service_->qsa_stream_capacity();
+            runtime.qsa_stream_enabled            = qsa.enabled;
+            runtime.qsa_stream_slots              = qsa.slots_after;
+            runtime.qsa_stream_window_blocks      = qsa.window_blocks_after_min;
+            runtime.wddm_free_mib                 = control.wddm_free_mib;
+            runtime.wddm_active                   = control.wddm_governor_active;
+            out["runtime"]                        = runtime_control_json(runtime);
             res.set_header("Cache-Control", "no-store");
             res.set_content(out.dump(), "application/json");
         } catch (const std::exception& error) {

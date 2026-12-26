@@ -62,6 +62,10 @@ ninfer_add_test(ninfer_monitor_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_monitor.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_runtime_control_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_runtime_control.cpp"
+  LIBRARIES ninfer_serve)
+
 ninfer_add_test(ninfer_http_error_handler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"
   LIBRARIES ninfer_serve)

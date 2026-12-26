@@ -1086,7 +1086,7 @@ so bind a non-loopback address only behind your own access control.
 
 | Path | Body | Effect |
 |---|---|---|
-| `GET /control/state` | — | The worker's in-force state: `mode`, `mode_live`, `sequence`, `detail`, and `freeze` (`after`, `reselect_after`, `thaw_on_request`, `armed`, `frozen`, `banks`) |
+| `GET /control/state` | — | The worker's in-force state: `mode`, `mode_live`, `sequence`, `detail`, `freeze` (`after`, `reselect_after`, `thaw_on_request`, `armed`, `frozen`, `banks`), and `runtime` (live concurrency/slot gauges, see below) |
 | `POST /control/mode` | `{"mode":"auto"\|"stable"\|"performance"}` (or `?mode=`) | Sets the controller mode and that mode's freeze bundle: auto/stable keep the configured freeze criterion, performance disables the freeze placement (`freeze_after=0`). `400` on any other name |
 | `POST /control/freeze` | `{"freeze_after":N,"reselect_after":M,"thaw_on_request":bool}`; omitted fields keep their current value | Writes the expert freeze policy to every routed bank. `400` outside `0..32` / `0..256` |
 
@@ -1095,6 +1095,20 @@ curl -s http://127.0.0.1:8080/control/state | jq .controller
 curl -s -X POST -H 'Content-Type: application/json' \
      -d '{"mode":"stable"}' http://127.0.0.1:8080/control/mode
 ```
+
+`GET /control/state.runtime` is the live resource view (the console model card reads it).
+`configured_concurrency` is the configured maximum C (`--max-concurrency`);
+`running_requests` counts resident lane occupants and is the sum of `prefilling_requests` and
+`decode_ready_requests`; `waiting_requests` is the separate queue and consumes no running slot.
+`available_concurrency_slots` is `max(0, configured_concurrency - running_requests)`: admission
+slots not occupied by running requests, not a promise that the next request starts immediately.
+`state_image_active_base_slots` / `state_image_max_base_slots` are the running Program's own
+active and maximum elastic base slots (both 0 when it has no slot-major state-image arena);
+`expert_pool_mib` is the expert pool capacity in MiB; `qsa_stream_enabled`, `qsa_stream_slots`,
+`qsa_stream_window_blocks` are the live QSA streamed-host-tier state (`window_blocks` is the
+runtime minimum). `free_mib` and `wddm_active` mirror
+`controller.wddm_governor.free_mib` / `.active`; while the WDDM governor is active it can hold
+the effective lane limit below the configured maximum.
 
 The write is park-and-apply: the request is handed to the engine worker - the only thread that
 may touch the controller or an expert stream - and the response carries what the worker actually

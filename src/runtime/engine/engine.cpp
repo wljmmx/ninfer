@@ -871,6 +871,36 @@ bool Engine::resize_state_image_slots(std::uint32_t target_base_slots) {
         impl_->core);
 }
 
+std::uint32_t Engine::state_image_active_base_slots() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> std::uint32_t {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                return 0;
+            } else {
+                const auto& instance = core->instance();
+                return instance.program ? instance.program->state_image_active_base_slots() : 0U;
+            }
+        },
+        impl_->core);
+}
+
+std::uint32_t Engine::state_image_max_base_slots() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> std::uint32_t {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                return 0;
+            } else {
+                const auto& instance = core->instance();
+                return instance.program ? instance.program->state_image_max_base_slots() : 0U;
+            }
+        },
+        impl_->core);
+}
+
 Engine::QsaStreamResizeState Engine::qsa_stream_capacity() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(
