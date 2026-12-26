@@ -18,7 +18,7 @@ policy. Admission separately enforces the hard feasibility clamp
 `effective <= max_context - prompt_tokens`; that clamp is **not** the default value and does not
 make the default vary with prompt length. `max_tokens` does not preallocate memory: generated
 tokens occupy KV/QSA sequence slots incrementally up to the shared max_context; the output text
-buffer is small and separate. Thinking/reasoning tokens count inside `completion_tokens`, `max_tokens` and the same context window: 32K can be consumed entirely by thinking (observed live requests hit output limit at32000), Official Qwen4 defaults: reasoning_effort=high, thinking_budget=131072 (range1–262144; 1–4096 low,4097–131072 high,131073–262144 xhigh; effort alone retains131072; effort and budget cannot be combined). The presets therefore use default_max_tokens=262144 (official thinking-mode output max) and suggested_thinking_budget=131072; the combined completion is still limited by max_tokens. Local engine: generation.thinking_budget defaults unset; per-request OpenAI Chat top-level thinking_budget and Anthropic thinking.budget_tokens are both supported and override the global --default-thinking-budget; thinking_budget and reasoning_effort are mutually exclusive.
+buffer is small and separate. Thinking/reasoning tokens count inside `completion_tokens`, `max_tokens` and the same context window: 32K can be consumed entirely by thinking (observed live requests hit output limit at32000), Official Qwen4 defaults: reasoning_effort=high, thinking_budget=131072 (range1–262144; 1–4096 low,4097–131072 high,131073–262144 xhigh; effort alone retains131072; effort and budget cannot be combined). The presets leave thinking_budget unset by default (model-driven; no forced cap); explicit request/global thinking_budget overrides are supported. default_max_tokens=262144 (official thinking-mode output max); the combined completion is still limited by max_tokens. Local engine: generation.thinking_budget defaults unset; per-request OpenAI Chat top-level thinking_budget and Anthropic thinking.budget_tokens are both supported and override the global --default-thinking-budget; thinking_budget and reasoning_effort are mutually exclusive.
 
 Common memory/engine policy in these files:
 
@@ -27,7 +27,7 @@ Common memory/engine policy in these files:
 - `qsa_visible_tokens` is the context ceiling (512k/1m auto-raise path).
 - `expert_host_arena_mb=19000`, `kv_dtype=rk4v4`, `kv_capacity=auto`.
 - `state_image_device_slots=1` (dynamic grow), fixed `q4_expert_profile.bin` baseline via console.
-- WDDM target band `target_free_mib` [1126,1229] with LOW=900 / HIGH=1100 MiB; HIGH is deliberately
+- WDDM target band `target_free_mib` [1126,1229] with LOW=850 / HIGH=1100 MiB; HIGH is deliberately
   below the target band so a pressure entry can release again.
 - EC values are estimated to hold the same ~1.1-1.2GiB free target for longer contexts by
   subtracting the per-concurrency QSA index growth from the 262k measured profile. 512k/1m
@@ -35,4 +35,6 @@ Common memory/engine policy in these files:
 
 These files are configuration documents / presets. A launcher can map them to
 `/api/launch` fields and env knobs; they do not alter engine behavior unless passed.
+
+
 

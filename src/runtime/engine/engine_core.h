@@ -5123,8 +5123,11 @@ private:
             std::fflush(stderr);
             return;
         }
-        wddm_low_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 700.0);
-        wddm_high_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_HIGH_MIB", 1000.0);
+        // Measured stable-EC target on the unified 262k layout: idle free ~1.1-1.2 GiB,
+        // 132k prompt min free ~931 MiB without WDDM. Keep LOW below that transient floor
+        // and HIGH below the target band so a pressure entry can release again.
+        wddm_low_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 850.0);
+        wddm_high_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_HIGH_MIB", 1100.0);
         if (wddm_high_mib_ <= wddm_low_mib_) wddm_high_mib_ = wddm_low_mib_ + 300.0;
         wddm_sample_ms_ = static_cast<std::uint64_t>(
             std::max(10.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_SAMPLE_MS", 200.0)));
@@ -6301,8 +6304,8 @@ private:
     // a copy for GET /control/state. Disabled by default outside the controller recipe gate.
     bool wddm_governor_enabled_ = false;
     bool wddm_governor_active_ = false;
-    double wddm_low_mib_ = 700.0;
-    double wddm_high_mib_ = 1000.0;
+    double wddm_low_mib_ = 850.0;
+    double wddm_high_mib_ = 1100.0;
     std::uint64_t wddm_sample_ms_ = 200;
     std::uint32_t wddm_trigger_samples_ = 3;
     std::uint32_t wddm_release_samples_ = 10;

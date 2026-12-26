@@ -112,3 +112,17 @@ kept only as an explicit opt-in fallback.
 - Dynamic hot-set starts in learning (5120/65536 route samples at launch) and may change
   placement after collection; benchmark with identical hot-set phase when comparing.
 - Recipe eligibility remains max_context==262144 generation for q4native (not widened to 131072).
+
+
+## Final measured tuning (task147, 2026-12-26)
+
+Final 262k C4: **EC14000 + QSA auto (8192 at C4/vision) + state1 dynamic grow + fixed
+q4_expert_profile + chunk4096**. Fresh launch startup free_after 2823.0 MiB; settled idle free
+~1106–1156 MiB (target 1.1–1.2 GiB); 132,037-token prompt min free 928 MiB; WDDM enter=0,
+recapture failures=0. WDDM defaults now **LOW=850 / HIGH=1100 MiB** (sample200ms, trigger3,
+release10, step512, pool_floor1024): LOW is ~78MiB below measured long-prompt transient, HIGH
+below the target band so release is reachable. EC14500 and EC14700 with QSA auto failed at
+startup because state-slot-major traded QSA slots 8192→6372→436 (EC14700: →7229→289→1) and
+the resolver overflowed at a single-query group; EC14000 is the stable-EC point. QSA auto is
+not a fixed 49152, and default q4native context files also stay model-driven for thinking budget
+(unset by default; request/global overrides only).

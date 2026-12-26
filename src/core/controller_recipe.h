@@ -417,13 +417,13 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     profile.auto_safe = true;
     profile.auto_safe_tier = tier;
     if (tier == ControllerRecipeAutoSafeTier::Near) {
-        // Fresh-launch final tuning (2026-12-26): C4 near uses EC14800. EC14000 + QSA auto left
+        // Fresh-launch final tuning (2026-12-26): C4 near uses EC14000. EC14000 + QSA auto left
         // warm idle free ~1979.8 MiB against the long-term 1.1-1.2 GiB target; +800 MiB of
         // expert cache (pool ~14759) targets idle ~1.18 GiB. C8 keeps EC14000, C1/C2 keep the
         // measured EC14900 near ceiling. state1/chunk4096/ALLOW_BIG stay unchanged; QSA stream
         // slots remain unset (KV/engine auto), not a fixed 49152.
         profile.expert_cache_mb = profile.concurrency == 4
-                                      ? 14800U
+                                      ? 14000U
                                       : (profile.concurrency >= 8 ? 14000U : 14900U);
         profile.state_image_slots = 1;
         return profile;
@@ -799,3 +799,6 @@ controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexce
 }
 
 } // namespace ninfer
+
+
+

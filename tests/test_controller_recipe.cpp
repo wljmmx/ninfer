@@ -273,12 +273,12 @@ int main() {
         c4, controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
                                              ControllerMode::Auto, 23000.0, true, thresholds));
     check(c4_near.auto_safe && c4_near.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
-              c4_near.expert_cache_mb == 14800 && c4_near.qsa_stream_slots == 0 &&
+              c4_near.expert_cache_mb == 14000 && c4_near.qsa_stream_slots == 0 &&
               c4_near.state_image_slots == 1 && c4_near.prefill_chunk == 4096 &&
               c4_near.allow_big_prefill_chunk && c4_near.keep_tail_capture,
-          "C4 near stable-EC tier is EC14800/state1 with QSA auto and keeps chunk4096+ALLOW_BIG");
+          "C4 near stable-EC tier is EC14000/state1 with QSA auto and keeps chunk4096+ALLOW_BIG");
     const auto c4_near_env = controller_recipe_env_defaults(c4_near);
-    check_env(c4_near_env, "NINFER_EXPERT_CACHE_MB", "14800");
+    check_env(c4_near_env, "NINFER_EXPERT_CACHE_MB", "14000");
     check(env_value(c4_near_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
           "C4 near no longer pins NINFER_QSA_STREAM_SLOTS=49152");
     check_env(c4_near_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
@@ -289,7 +289,7 @@ int main() {
     check(c8_near.expert_cache_mb == 14000 && c8_near.qsa_stream_slots == 0 &&
               c8_near.state_image_slots == 1 && c8_near.prefill_chunk == 4096 &&
               c8_near.auto_safe_tier == ControllerRecipeAutoSafeTier::Near,
-          "C8 near stays EC14000/state1 with QSA auto (C4-only EC14800 tuning)");
+          "C8 near stays EC14000/state1 with QSA auto (C4-only EC14000 tuning)");
     const auto c2_near = controller_recipe_apply_auto_safe(
         c2, controller_recipe_auto_safe_tier(ControllerRecipeVariant::Q4Native,
                                              ControllerMode::Auto, 23000.0, true, thresholds));
@@ -499,14 +499,14 @@ int main() {
     controller_recipe_mark_applied(ControllerMode::Auto, 4, 262144, &safe);
     const auto recorded = controller_recipe_startup();
     check(recorded.auto_safe && recorded.prefill_chunk == 4096 &&
-              recorded.expert_cache_mb == 14800 && recorded.qsa_stream_slots == 0 &&
+              recorded.expert_cache_mb == 14000 && recorded.qsa_stream_slots == 0 &&
               recorded.state_image_slots == 1 && recorded.allow_big_prefill_chunk &&
               recorded.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
               recorded.auto_safe_heavy && recorded.auto_safe_free_mib == 23000.0f &&
               recorded.mtp_backend,
           "startup record keeps the auto-safe adjusted values");
     const auto applied = controller_recipe_startup_profile(recorded);
-    check(applied.prefill_chunk == 4096 && applied.expert_cache_mb == 14800 &&
+    check(applied.prefill_chunk == 4096 && applied.expert_cache_mb == 14000 &&
               applied.qsa_stream_slots == 0 && applied.state_image_slots == 1 &&
               applied.allow_big_prefill_chunk && applied.auto_safe &&
               applied.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
@@ -515,7 +515,7 @@ int main() {
           "startup profile reflects the auto-safe downgrade");
     const auto applied_env = controller_recipe_env_defaults(applied);
     check_env(applied_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
-    check_env(applied_env, "NINFER_EXPERT_CACHE_MB", "14800");
+    check_env(applied_env, "NINFER_EXPERT_CACHE_MB", "14000");
     check(env_value(applied_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
           "startup profile keeps QSA stream slots auto after auto-safe");
     check_env(applied_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
@@ -540,3 +540,5 @@ int main() {
     std::fprintf(stderr, "controller recipe: %d failure(s)\n", failures);
     return 1;
 }
+
+

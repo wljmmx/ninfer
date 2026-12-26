@@ -1,5 +1,9 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-26 — final7 task147: EC/QSA-auto/WDDM final tuning (measured)
+
+Unified q4native 262k C4 final layout: EC14000, QSA auto (8192 at C4/vision), state1 dynamic grow, fixed q4_expert_profile, chunk4096. Fresh launch: startup free_after2823MiB, settled idle free ~1106–1156MiB (target1.1–1.2GiB), after 132,037-token prompt min free 928MiB; WDDM enter count0, no recapture failures. Final WDDM defaults: LOW=850MiB, HIGH=1100MiB, sample200ms, trigger3, release10, step512, pool_floor1024. (850 gives ~78MiB below measured132k transient floor; 1100 is below target band so release is reachable.) EC14500/14700 + QSA auto failed at startup: state-slot-major traded QSA 8192→6372→436 (or →289→1) causing QSA demand resolver overflow at single-query group; reverted to EC14000. EC14000 + QSA auto is the stable-EC point meeting the1.1–1.2GiB target. Default output: model-driven thinking_budget unset; OpenAI Chat top-level thinking_budget documented/supported; global --default-thinking-budget range0..262144; default_max_tokens config files262144 with hard context clamp separate. See unified-controller-recipe.md and presets.
+
 ## 2026-12-26 — final7 task146 follow-up 3: C4 near EC14800 after fresh-launch free measurement
 
 Fresh launch with EC14000 + QSAauto=8192 + fixed console profile (C4 unified) measured startup

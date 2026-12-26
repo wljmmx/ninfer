@@ -20,7 +20,7 @@
     "state_image_device_slots": 1,
     "expert_host_arena_mb": 19000,
     "kv_auto_lane_tokens": 1048576,
-    "wddm_low_mib": 900,
+    "wddm_low_mib": 850,
     "wddm_high_mib": 1100,
     "target_free_mib": [
       1126,
@@ -34,19 +34,18 @@
     "default_max_tokens_scope": "output cap only; does not create a separate memory budget",
     "thinking_tokens": "count toward completion_tokens/max_tokens and max_context; no separate memory/context budget",
     "output_token_budget": "completion_tokens = content_tokens + reasoning/thinking_tokens (+ tool-call tokens); max_tokens caps the sum",
-    "suggested_thinking_budget": 131072,
     "thinking_budget_override": true,
-    "thinking_budget_note": "Official Qwen4 default reasoning_effort=high and thinking_budget=131072 (max262144); setting effort alone retains131072; effort and thinking_budget are mutually exclusive in official API. Local engine generation.thinking_budget defaults unset/unbounded; per-request override now supported in both Anthropic thinking.budget_tokens and OpenAI Chat top-level thinking_budget; global --default-thinking-budget supported (console range0..262144).",
+    "thinking_budget_note": "When unconfigured, thinking behavior follows the model template (Qwen4 template defaults effort high); budget stays unset. thinking_budget is optional: official Qwen4 range1-262144 and default131072 only when explicitly applying the official default; local per-request OpenAI Chat/Anthropic budget and global --default-thinking-budget are supported. reasoning_effort and thinking_budget are mutually exclusive per official API.",
     "thinking_budget_min": 1,
     "thinking_budget_max": 262144,
     "thinking_budget_tiers": "1-4096 low; 4097-131072 high; 131073-262144 xhigh",
     "reasoning_effort_default_official": "high",
-    "thinking_budget_default_official": 131072,
     "official_source": [
       "https://help.aliyun.cn/zh/model-studio/qwen-api-via-openai-chat-completions#4",
       "https://docs.qwencloud.com/developer-guides/text-generation/thinking",
       "https://docs.qwencloud.com/models/qwen4-35b-a3b"
-    ]
+    ],
+    "thinking_budget_default": "unset (model-driven, no forced cap); explicit request thinking_budget or global --default-thinking-budget overrides"
   },
   "tiers": {
     "c1": {
@@ -64,7 +63,7 @@
     "c4": {
       "enabled": false,
       "max_concurrency": 4,
-      "expert_cache_mb": 12820,
+      "expert_cache_mb": 12020,
       "prefill_chunk": 2048,
       "disabled_reason": "1m C4 QSA host mapping ~43.5GiB + 19GiB expert arena leaves insufficient 65GB-RAM margin; requires vision/spec/arena reduction and dedicated validation."
     },
