@@ -939,6 +939,18 @@ _Q4NATIVE_DFLASH2_PACK_ENV = (
 _Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT = 12
 
 
+def console_expert_profile_path() -> Path | None:
+    """Measured q4native fixed expert profile in the source checkout or a packaged release."""
+    here = Path(__file__).resolve()
+    # Source checkout: <repo>/.temp/qsa_stream/q4_expert_profile.bin.
+    # Packaged release: <release>/profiles/q4_expert_profile.bin (the release manifest copies it
+    # there; the old source-tree-only lookup silently disabled the whole tuned preset).
+    return next((p for p in (
+        here.parents[2] / ".temp" / "qsa_stream" / "q4_expert_profile.bin",
+        here.parents[1] / "profiles" / "q4_expert_profile.bin",
+    ) if p.is_file()), None)
+
+
 def console_recipe_gate(console_env: dict) -> str:
     """Effective NINFER_CONTROLLER_RECIPE gate for a launch with this console_env.
 
@@ -962,8 +974,8 @@ def console_recipe_gate(console_env: dict) -> str:
     return "default"
 
 
-def unified_recipe_draft_default(model: str, max_context: int, max_concurrency: int,
-                                 console_env: dict) -> bool:
+def unified_q4native_console_scene(model: str, max_context: int, max_concurrency: int,
+                                   console_env: dict) -> bool:
     """True when the unified q4native 262k recipe owns this generation launch.
 
     Mirrors the engine's scene eligibility the console can see: q4native artifact, exactly
@@ -971,14 +983,48 @@ def unified_recipe_draft_default(model: str, max_context: int, max_concurrency: 
     recipe is the default (gate unset) for this scene; precision/e2/q4x are not included.
     """
     name = Path(model).name.lower()
+    q4native_artifact = "qwen4_35b_a3b" in name and "q4native" in name
     family_defaults = os.environ.get("NINFER_FAMILY_DEFAULTS")
     return (
-        name.endswith("_q4native.ninfer")
+        q4native_artifact
         and max_context == 262144
         and max_concurrency in (1, 2, 4, 8)
         and not (family_defaults is not None and family_defaults.strip() == "0")
         and console_recipe_gate(console_env) != "off"
     )
+
+
+def unified_recipe_draft_default(model: str, max_context: int, max_concurrency: int,
+                                 console_env: dict) -> bool:
+    """Compatibility name for the DFlash2 draft-token default caller."""
+    return unified_q4native_console_scene(model, max_context, max_concurrency, console_env)
+
+
+def default_console_expert_profile(model: str, max_context: int, max_concurrency: int,
+                                   console_env: dict, tuned: dict | None = None) -> dict:
+    """Default the unified q4native 262k console scene to the measured fixed expert profile.
+
+    The unified default dynamic hot-set learns on the host CPU and the EC can drift near the
+    WDDM band; the existing q4_expert_profile.bin keeps the profile fixed and host cost low.
+    Only the unified default q4native 262k scene is affected. Any explicit
+    NINFER_EXPERT_PROFILE / NINFER_EXPERT_PROFILE_POLICY / NINFER_EXPERT_PROFILE_ADAPTIVE
+    (page console_env or operator env) opts out; e.g. policy=auto or adaptive=1 still learns.
+    The legacy tuned preset carries its own profile and is left untouched.
+    """
+    if tuned:
+        return {}
+    if not unified_q4native_console_scene(model, max_context, max_concurrency, console_env):
+        return {}
+    for name in ("NINFER_EXPERT_PROFILE", "NINFER_EXPERT_PROFILE_POLICY",
+                 "NINFER_EXPERT_PROFILE_ADAPTIVE"):
+        if console_env.get(name):
+            return {}
+        if (os.environ.get(name) or "").strip():
+            return {}
+    profile = console_expert_profile_path()
+    if profile is None:
+        return {}
+    return {"NINFER_EXPERT_PROFILE": str(profile)}
 
 
 def cap_console_draft_tokens(extra: list[str], tuned: dict,
@@ -1061,14 +1107,7 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
     # therefore more headroom); C>4 is not a measured scene and is left to the controller.
     if max_context < 131072 or max_concurrency < 2 or max_concurrency > 4:
         return {}
-    here = Path(__file__).resolve()
-    # Source checkout: <repo>/.temp/qsa_stream/q4_expert_profile.bin.
-    # Packaged release: <release>/profiles/q4_expert_profile.bin (the release manifest copies it
-    # there; the old source-tree-only lookup silently disabled the whole tuned preset).
-    profile = next((p for p in (
-        here.parents[2] / ".temp" / "qsa_stream" / "q4_expert_profile.bin",
-        here.parents[1] / "profiles" / "q4_expert_profile.bin",
-    ) if p.is_file()), None)
+    profile = console_expert_profile_path()
     if profile is None:
         return {}
     env = {"NINFER_EXPERT_PROFILE": str(profile)}
@@ -1617,6 +1656,14 @@ class Launcher:
                 notes.append(
                     "console: legacy NINFER_CONSOLE_TUNED=1 -> NINFER_CONTROLLER_RECIPE=0 "
                     "(legacy path exclusive)")
+            default_profile_env = default_console_expert_profile(
+                model.name, max_context, concurrency, console_env, tuned=tuned)
+            if default_profile_env:
+                for key, value in default_profile_env.items():
+                    env[key] = value
+                notes.append(
+                    "console: unified q4native 262k default fixed expert profile -> "
+                    + default_profile_env["NINFER_EXPERT_PROFILE"])
             if applied_tuned:
                 notes.append(
                     "console: LEGACY q4native 262k/C4 tuned preset applied ("

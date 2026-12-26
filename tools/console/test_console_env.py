@@ -253,7 +253,9 @@ assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and not notes
 # default (the only thing that used to trigger it was ``tuned`` being non-empty). Explicit
 # operator draft values and all non-DFlash2 launches stay untouched.
 _saved_env = {key: os.environ.pop(key, None) for key in
-              ("NINFER_CONTROLLER_RECIPE", "NINFER_CONSOLE_TUNED", "NINFER_FAMILY_DEFAULTS")}
+              ("NINFER_CONTROLLER_RECIPE", "NINFER_CONSOLE_TUNED", "NINFER_FAMILY_DEFAULTS",
+               "NINFER_EXPERT_PROFILE", "NINFER_EXPERT_PROFILE_POLICY",
+               "NINFER_EXPERT_PROFILE_ADAPTIVE")}
 try:
     assert mod.console_recipe_gate({}) == "default"
     assert mod.console_recipe_gate({"NINFER_CONTROLLER_RECIPE": "0"}) == "off"
@@ -292,7 +294,47 @@ try:
     assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
     out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], {})
     assert out == ["--spec", "dflash2"] and not notes
+    # Unified default q4native 262k also gets the measured fixed expert profile (default live
+    # target: fixed profile + stable EC). Explicit profile/policy/adaptive settings opt out.
+    if optin_profile.is_file():
+        assert mod.console_expert_profile_path() == optin_profile
+        for conc in (1, 2, 4, 8):
+            assert mod.default_console_expert_profile(qmodel, 262144, conc, {}) == {
+                "NINFER_EXPERT_PROFILE": str(optin_profile)}
+        for explicit in (
+            {"NINFER_EXPERT_PROFILE": str(optin_profile)},
+            {"NINFER_EXPERT_PROFILE_POLICY": "auto"},
+            {"NINFER_EXPERT_PROFILE_POLICY": "off"},
+            {"NINFER_EXPERT_PROFILE_ADAPTIVE": "1"},
+            {"NINFER_EXPERT_PROFILE_ADAPTIVE": "0"},
+        ):
+            assert mod.default_console_expert_profile(qmodel, 262144, 4, explicit) == {}
+        assert mod.default_console_expert_profile(
+            qmodel, 131072, 4, {}) == {}
+        assert mod.default_console_expert_profile(
+            qmodel, 262144, 3, {}) == {}
+        assert mod.default_console_expert_profile(
+            r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer", 262144, 4, {}) == {}
+        assert mod.default_console_expert_profile(
+            qmodel, 262144, 4, {"NINFER_CONTROLLER_RECIPE": "0"}) == {}
+        assert mod.default_console_expert_profile(
+            qmodel, 262144, 4, {}, tuned={"NINFER_TUNED_CONSOLE_PRESET": "q4native-262k-c4"}) == {}
+        # Explicit operator env also opts out (policy=auto / adaptive=1 keep dynamic learning).
+        os.environ["NINFER_EXPERT_PROFILE_POLICY"] = "auto"
+        assert mod.default_console_expert_profile(qmodel, 262144, 4, {}) == {}
+        os.environ.pop("NINFER_EXPERT_PROFILE_POLICY", None)
+        os.environ["NINFER_EXPERT_PROFILE_ADAPTIVE"] = "1"
+        assert mod.default_console_expert_profile(qmodel, 262144, 4, {}) == {}
+        os.environ.pop("NINFER_EXPERT_PROFILE_ADAPTIVE", None)
+        # Missing profile file -> no implicit profile.
+        _saved_lookup = mod.console_expert_profile_path
+        mod.console_expert_profile_path = lambda: None
+        try:
+            assert mod.default_console_expert_profile(qmodel, 262144, 4, {}) == {}
+        finally:
+            mod.console_expert_profile_path = _saved_lookup
     assert "unified_dflash_default" in _source and "unified=unified_dflash_default" in _source
+    assert "default_profile_env = default_console_expert_profile(" in _source
 finally:
     for _key, _value in _saved_env.items():
         if _value is not None:

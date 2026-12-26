@@ -1,0 +1,30 @@
+# Qwen4-35B-A3B q4native context defaults
+
+Three context presets, one per KV/context class:
+
+- `qwen4-35b-a3b-q4native-262k.json` — **measured** current 262k profile
+- `qwen4-35b-a3b-q4native-512k.json` — memory-model candidate (not yet live A/B)
+- `qwen4-35b-a3b-q4native-1m.json` — memory-model candidate (C1/C2 only; C4/C8 disabled by default)
+
+Each file contains `tiers.c1`, `tiers.c2`, `tiers.c4`, `tiers.c8`. A tier carries its own
+`max_concurrency`, `expert_cache_mb` (stable EC), `prefill_chunk`, and **recommended**
+`default_max_tokens`. `default_max_tokens` is a soft recommendation: a request's explicit
+`max_tokens` wins and the remaining context caps it; it is never an unlimited hard default.
+Tiers with `enabled: false` document the reason (RAM/headroom infeasible on this 24GB/65GB box
+under the default 19GiB expert arena) and must not be advertised as supported defaults.
+
+Common memory/engine policy in these files:
+
+- QSA slots are **auto** (no fixed 49152): engine derives them from max_context / KV geometry,
+  with state-slot-major trade and WDDM recovery.
+- `qsa_visible_tokens` is the context ceiling (512k/1m auto-raise path).
+- `expert_host_arena_mb=19000`, `kv_dtype=rk4v4`, `kv_capacity=auto`.
+- `state_image_device_slots=1` (dynamic grow), fixed `q4_expert_profile.bin` baseline via console.
+- WDDM target band `target_free_mib` [1126,1229] with LOW=900 / HIGH=1100 MiB; HIGH is deliberately
+  below the target band so a pressure entry can release again.
+- EC values are estimated to hold the same ~1.1-1.2GiB free target for longer contexts by
+  subtracting the per-concurrency QSA index growth from the 262k measured profile. 512k/1m
+  require a fresh-launch/soak validation before being promoted from candidate to measured.
+
+These files are configuration documents / presets. A launcher can map them to
+`/api/launch` fields and env knobs; they do not alter engine behavior unless passed.

@@ -1,0 +1,66 @@
+{
+  "schema": "ninfer.default-profile/v1",
+  "id": "qwen4-35b-a3b-q4native-1m",
+  "model": "R:\\model\\qwen4_35b_a3b_abliterated_q4native\\qwen4_35b_a3b_abliterated_q4native.ninfer",
+  "max_context": 1048576,
+  "validation": "memory-model-candidate; C1/C2 unmeasured; C4/C8 disabled by default",
+  "common": {
+    "kv_dtype": "rk4v4",
+    "kv_capacity": "auto",
+    "kv_residency_slack_mib": "auto",
+    "kv_evict": "auto",
+    "controller_mode": "auto",
+    "vision": true,
+    "spec": "dflash2",
+    "draft_tokens": 12,
+    "preserve_thinking": true,
+    "prefill_chunk": 2048,
+    "qsa_stream_slots": "auto",
+    "qsa_visible_tokens": 1048576,
+    "state_image_device_slots": 1,
+    "expert_host_arena_mb": 19000,
+    "kv_auto_lane_tokens": 1048576,
+    "wddm_low_mib": 900,
+    "wddm_high_mib": 1100,
+    "target_free_mib": [1126, 1229],
+    "default_max_tokens_policy": "soft default; request max_tokens overrides; remaining context caps it"
+  },
+  "tiers": {
+    "c1": {
+      "enabled": true,
+      "max_concurrency": 1,
+      "expert_cache_mb": 14400,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 65536
+    },
+    "c2": {
+      "enabled": true,
+      "max_concurrency": 2,
+      "expert_cache_mb": 13900,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 32768
+    },
+    "c4": {
+      "enabled": false,
+      "max_concurrency": 4,
+      "expert_cache_mb": 12820,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 16384,
+      "disabled_reason": "1m C4 QSA host mapping ~43.5GiB + 19GiB expert arena leaves insufficient 65GB-RAM margin; requires vision/spec/arena reduction and dedicated validation."
+    },
+    "c8": {
+      "enabled": false,
+      "max_concurrency": 8,
+      "expert_cache_mb": 10040,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 8192,
+      "disabled_reason": "1m C8 QSA host mapping ~87GiB exceeds 65GB system RAM; not feasible on this machine with the default host arena."
+    }
+  },
+  "notes": [
+    "1m candidate: QSA visible auto raises to 1,048,576; QSA index/n_blocks scale 4x vs 262k.",
+    "Default enablement is conservative: only C1/C2 are candidates; C4/C8 are disabled pending a measured profile (possibly lower host arena / vision off).",
+    "EC estimates subtract the per-concurrency QSA index delta from the 262k profile; these are memory-model values, not yet live measured.",
+    "default_max_tokens is a per-tier recommendation; request override allowed; never an unlimited default."
+  ]
+}

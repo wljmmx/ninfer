@@ -1,0 +1,65 @@
+{
+  "schema": "ninfer.default-profile/v1",
+  "id": "qwen4-35b-a3b-q4native-512k",
+  "model": "R:\\model\\qwen4_35b_a3b_abliterated_q4native\\qwen4_35b_a3b_abliterated_q4native.ninfer",
+  "max_context": 524288,
+  "validation": "memory-model-candidate; not yet live A/B validated",
+  "common": {
+    "kv_dtype": "rk4v4",
+    "kv_capacity": "auto",
+    "kv_residency_slack_mib": "auto",
+    "kv_evict": "auto",
+    "controller_mode": "auto",
+    "vision": true,
+    "spec": "dflash2",
+    "draft_tokens": 12,
+    "preserve_thinking": true,
+    "prefill_chunk": 2048,
+    "qsa_stream_slots": "auto",
+    "qsa_visible_tokens": 524288,
+    "state_image_device_slots": 1,
+    "expert_host_arena_mb": 19000,
+    "kv_auto_lane_tokens": 524288,
+    "wddm_low_mib": 900,
+    "wddm_high_mib": 1100,
+    "target_free_mib": [1126, 1229],
+    "default_max_tokens_policy": "soft default; request max_tokens overrides; remaining context caps it"
+  },
+  "tiers": {
+    "c1": {
+      "enabled": true,
+      "max_concurrency": 1,
+      "expert_cache_mb": 14750,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 65536
+    },
+    "c2": {
+      "enabled": true,
+      "max_concurrency": 2,
+      "expert_cache_mb": 14550,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 49152
+    },
+    "c4": {
+      "enabled": true,
+      "max_concurrency": 4,
+      "expert_cache_mb": 14140,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 32768
+    },
+    "c8": {
+      "enabled": false,
+      "max_concurrency": 8,
+      "expert_cache_mb": 12680,
+      "prefill_chunk": 2048,
+      "default_max_tokens": 16384,
+      "disabled_reason": "512k QSA host mapping scales to ~43.5GiB with 19GiB expert arena on 65GB RAM; requires a dedicated lower-arena/vision-off validation before enabling C8."
+    }
+  },
+  "notes": [
+    "512k is a candidate profile, not a measured default: QSA auto visible=524288, index/n_blocks double vs 262k.",
+    "EC estimates subtract the per-concurrency QSA index delta from the 262k profile to hold the same 1.1-1.2GiB free target; prefill_chunk reduced to 2048 for headroom.",
+    "C8 512k is disabled by default (host RAM/OOM risk); do not present it as supported until measured.",
+    "default_max_tokens is a per-tier recommendation; request override is allowed."
+  ]
+}
