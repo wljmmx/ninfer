@@ -373,6 +373,90 @@ int main() {
                 "free headroom did not grow EC by the adaptive 80 MiB Performance step");
     }
 
+    // ---- graph-captured decode: worker-side headroom step with no FFN tick and no decode_tps ----
+    {
+        fake_now = {};
+        double pool = 14000.0;
+        attach_pool(pool, 15999.0);
+        PolicyController c;
+        configure(c, ControllerMode::Auto);
+        c.signals.decode_tps = -1.0; // graph decode never updates the score/tps
+        c.signals.miss_per_layer = 0.0;
+        c.signals.upload_us_per_expert = 0.0;
+        c.signals.in_prefill = true; // even a stale prefill flag must not block the worker path
+        c.observe_device_pressure(false, 1641.0, 1100.0);
+
+        // No note_layer(), no split_path_window(), no bus.tick(), no decode_tps: the worker loop
+        // calls only the headroom entry.
+        c.slow_pool_headroom_step(); // first worker pass starts the observation epoch
+        require(!c.pool_dial.in_flight && pool == 14000.0,
+                "graph worker stepped before its observation window");
+        for (int i = 0; i < 60; ++i) { c.slow_pool_headroom_step(); }
+        require(!c.pool_dial.in_flight && pool == 14000.0,
+                "graph worker stepped inside the 60s window");
+        fake_now += std::chrono::seconds{61};
+        c.slow_pool_headroom_step();
+        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14412.0 &&
+                    c.pool_dial.headroom_step_mb == 412.0,
+                "graph worker did not grow EC by the adaptive 412 MiB Auto headroom step");
+
+        c.observe_device_pressure(false, 1229.0, 1100.0);
+        c.note_pool_resize_applied(14000.0, 14412.0);
+        c.slow_pool_headroom_step();
+        require(c.pool_dial.in_flight && pool == 14412.0,
+                "graph worker accepted a step inside its wall-clock window");
+        fake_now += std::chrono::seconds{61};
+        c.slow_pool_headroom_step();
+        require(!c.pool_dial.in_flight && pool == 14412.0 && c.pool_dial.headroom_steps == 1,
+                "graph worker did not accept the applied step after its wall-clock window");
+
+        // A later window must still work although no host FFN layer tick ever advanced the bus
+        // cooldown (the headroom dial's own wall-clock period is the cooldown).
+        c.observe_device_pressure(false, 1641.0, 1100.0);
+        fake_now += std::chrono::seconds{61};
+        c.slow_pool_headroom_step();
+        require(c.pool_dial.in_flight && pool == 14824.0,
+                "graph worker could not grow again without layer ticks (bus cooldown stuck)");
+        c.observe_device_pressure(false, 1229.0, 1100.0);
+        c.note_pool_resize_applied(14412.0, 14824.0);
+        fake_now += std::chrono::seconds{61};
+        c.slow_pool_headroom_step();
+        require(!c.pool_dial.in_flight && pool == 14824.0 && c.pool_dial.headroom_steps == 2,
+                "graph worker second window did not settle");
+
+        c.mode = ControllerMode::Stable;
+        c.signals.in_prefill = false;
+        c.observe_device_pressure(false, 5000.0, 1100.0);
+        fake_now += std::chrono::seconds{61};
+        c.slow_pool_headroom_step();
+        require(pool == 14824.0 && !c.pool_dial.in_flight,
+                "stable graph worker grew EC");
+    }
+
+    // ---- graph-captured Performance: same worker entry, safe [1400,1500] band ----
+    {
+        fake_now = {};
+        double pool = 14000.0;
+        attach_pool(pool, 15999.0);
+        PolicyController p;
+        configure(p, ControllerMode::Performance);
+        p.signals.decode_tps = -1.0;
+        p.signals.in_prefill = true;
+        p.observe_device_pressure(false, 1612.0, 1100.0);
+        p.slow_pool_headroom_step();
+        fake_now += std::chrono::seconds{31}; // Performance worker window is 30 s
+        p.slow_pool_headroom_step();
+        require(p.pool_dial.in_flight && p.pool_dial.up_by_headroom && pool == 14112.0 &&
+                    p.pool_dial.headroom_step_mb == 112.0,
+                "graph Performance worker did not grow the small safe 112 MiB step");
+        p.observe_device_pressure(false, 1500.0, 1100.0);
+        p.note_pool_resize_applied(14000.0, 14112.0);
+        fake_now += std::chrono::seconds{31};
+        p.slow_pool_headroom_step();
+        require(!p.pool_dial.in_flight && pool == 14112.0 && p.pool_dial.headroom_steps == 1,
+                "graph Performance worker did not settle after the applied step");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

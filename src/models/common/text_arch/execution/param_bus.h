@@ -152,7 +152,11 @@ public:
 
     // The one write path. `from_controller` is the authority v8 12.1 gives the controller over
     // L2/L3; anyone else asking is refused with TierLocked rather than silently trusted.
-    ParamReject set(const char* name, double value, bool from_controller = false) {
+    // `ignore_cooldown` is only for the free-headroom pool dial: its own wall-clock observation
+    // period (60 s auto / 30 s performance) already exceeds the 32-layer cooldown, and under
+    // whole-step CUDA graph decode no host FFN layer tick advances the layer cooldown at all.
+    ParamReject set(const char* name, double value, bool from_controller = false,
+                    bool ignore_cooldown = false) {
         const int index = find(name);
         if (index < 0) { return ParamReject::Unknown; }
         ParamSpec& spec = specs_[static_cast<std::size_t>(index)];
@@ -170,7 +174,9 @@ public:
             return ParamReject::Range;
         }
         if (values_[static_cast<std::size_t>(index)] == value) { return ParamReject::Ok; }
-        if (cooldowns_[static_cast<std::size_t>(index)] > 0) { return ParamReject::Cooldown; }
+        if (!ignore_cooldown && cooldowns_[static_cast<std::size_t>(index)] > 0) {
+            return ParamReject::Cooldown;
+        }
         auto& applier = appliers_[static_cast<std::size_t>(index)];
         if (!applier) { return ParamReject::NoExecutor; }
         if (!applier(value)) { return ParamReject::ApplyFailed; }

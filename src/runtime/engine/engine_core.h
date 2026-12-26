@@ -5513,6 +5513,12 @@ private:
         }
         for (;;) {
             wddm_governor_tick();
+            // Whole-step CUDA graph decode never enters the host FFN split path, so the
+            // split_path_window()/slow_pool_step() callback does not run there. Drive the
+            // free-headroom dial from the worker's scheduling point instead: it uses the fresh
+            // WDDM free sample, its own wall-clock window, and never needs decode_tps or a host
+            // layer tick. QSA and state images are untouched (Stable is a no-op).
+            models::text_arch::execution::policy_controller().slow_pool_headroom_step();
             // Heartbeat for the hang watchdog: stamped once per loop turn, so a turn that never
             // returns shows up as "no pass for N s" instead of an 85-minute silence.
             last_pass_ms_.store(monotonic_ms(), std::memory_order_relaxed);

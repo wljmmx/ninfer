@@ -997,6 +997,7 @@ public:
                 dial.headroom_applied = false;
                 ++dial.refused_streak;
                 dial.park_windows = 4U << std::min(dial.refused_streak - 1U, 3U);
+                dial.last_step    = now; // time-based worker path also respects the backoff
                 std::fprintf(stderr,
                              "[ctl] pool dial %.0f MiB refused by the idle contract (streak %u, "
                              "parking %u windows) mode=%s\n",
@@ -1078,11 +1079,13 @@ public:
                 headroom, signals.device_free_mib, now_mb, hi);
             if (plan.grow) {
                 const ParamReject reject =
-                    bus.set("expert_pool_mb", plan.target_mb, /*from_controller=*/true);
+                    bus.set("expert_pool_mb", plan.target_mb, /*from_controller=*/true,
+                            /*ignore_cooldown=*/true);
                 if (reject != ParamReject::Ok) {
                     std::fprintf(stderr, "[ctl] pool headroom step refused by the bus: %s\n",
                                  param_reject_text(reject));
                     std::fflush(stderr);
+                    dial.last_step = now; // retry after the next wall-clock window, not next loop
                     return;
                 }
                 bus.record("expert_pool_mb", now_mb, plan.target_mb, signals.decode_tps, -1.0);
@@ -1150,6 +1153,112 @@ public:
                      "miss_cost %.3f ms/tok) mode=%s\n",
                      now_mb, target, dial.score_before, signals.miss_per_layer,
                      miss_cost_ms_per_token(), ninfer::controller_mode_name(mode));
+        std::fflush(stderr);
+    }
+
+    // Graph-safe free-headroom dial. Whole-step CUDA graph decode never enters the host FFN split
+    // path, so split_path_window() / slow_pool_step() (which need a decode layer tick and
+    // decode_tps) cannot drive the pool there. EngineCore's worker loop calls this once per
+    // scheduling pass, after the WDDM governor sample. It shares the dial's period, in-flight
+    // verdict and apply confirmation with slow_pool_step(), needs no decode_tps and no prefill
+    // state, and never touches QSA or state images: Stable is a no-op, growth uses only the
+    // mode's free-headroom band, and pressure/refusal/hysteresis gates are shared.
+    void slow_pool_headroom_step() {
+        auto& bus = param_bus();
+        auto& dial = pool_dial;
+        if (!bus.has_applier("expert_pool_mb")) { return; }
+        const PoolGrowthRule rule = pool_growth_rule();
+        if (!rule.allow_growth) { return; } // stable
+        const PoolHeadroomPolicy headroom = pool_headroom_policy();
+        if (!headroom.allow_growth) { return; } // governor has not published HIGH/free yet
+        if (signals.device_pressure || signals.device_free_mib < 0.0) { return; }
+
+        const double now_mb = bus.get("expert_pool_mb");
+        if (!(now_mb > 0.0)) { return; }
+        const auto now = clock_now();
+        if (!dial.started) {
+            dial.started = true;
+            dial.started_at = now;
+            dial.last_step = now;
+            dial.stepped_once = true;
+            return;
+        }
+        if (now - dial.last_step < rule.period) { return; }
+        // The host path's park_windows is a count of 32-layer FFN windows. Under graph decode no
+        // such window runs, so the worker's wall-clock period is the backoff; clearing the stale
+        // count keeps a later host window from stalling on an already-expired backoff.
+        if (dial.park_windows > 0) { dial.park_windows = 0; }
+
+        if (dial.in_flight) {
+            if (!dial.up_by_headroom) { return; } // legacy score verdict belongs to the host path
+            if (now_mb == dial.from_mb) {
+                const double attempted = dial.headroom_step_mb;
+                dial.in_flight = false;
+                dial.up_by_headroom = false;
+                dial.headroom_step_mb = 0.0;
+                dial.headroom_applied = false;
+                ++dial.refused_streak;
+                dial.park_windows = 4U << std::min(dial.refused_streak - 1U, 3U);
+                dial.last_step = now;
+                std::fprintf(stderr,
+                             "[ctl] pool dial %.0f MiB refused by the idle contract (streak %u, "
+                             "parking %u windows) mode=%s\n",
+                             dial.from_mb + attempted, dial.refused_streak, dial.park_windows,
+                             ninfer::controller_mode_name(mode));
+                std::fflush(stderr);
+                return;
+            }
+            if (!dial.headroom_applied) { return; }
+            dial.in_flight = false;
+            dial.up_by_headroom = false;
+            dial.headroom_step_mb = 0.0;
+            dial.headroom_applied = false;
+            dial.up_paid = true;
+            dial.falsified = 0;
+            dial.refused_streak = 0;
+            ++dial.headroom_steps;
+            std::fprintf(stderr,
+                         "[ctl] pool headroom step accepted %.0f -> %.0f MiB (free %.1f, band "
+                         "[%.0f..%.0f], worker, mode=%s)\n",
+                         dial.from_mb, now_mb, signals.device_free_mib, headroom.low_mib,
+                         headroom.high_mib, ninfer::controller_mode_name(mode));
+            std::fflush(stderr);
+            dial.last_step = now; // one new step per wall-clock window even when no layer ticks
+            return;
+        }
+
+        const double hi = bus.hi_of("expert_pool_mb");
+        const PoolHeadroomPlan plan =
+            plan_pool_headroom_growth(headroom, signals.device_free_mib, now_mb, hi);
+        if (!plan.grow) { return; }
+        const ParamReject reject = bus.set("expert_pool_mb", plan.target_mb,
+                                           /*from_controller=*/true,
+                                           /*ignore_cooldown=*/true);
+        if (reject != ParamReject::Ok) {
+            dial.last_step = now; // one log/retry per wall-clock window, not per loop pass
+            std::fprintf(stderr, "[ctl] pool headroom step refused by the bus: %s\n",
+                         param_reject_text(reject));
+            std::fflush(stderr);
+            return;
+        }
+        bus.record("expert_pool_mb", now_mb, plan.target_mb, signals.decode_tps, -1.0);
+        dial.from_mb = now_mb;
+        dial.score_before = score();
+        dial.tps_before = signals.decode_tps;
+        dial.in_flight = true;
+        dial.last_up = true;
+        dial.up_paid = true;
+        dial.up_by_headroom = true;
+        dial.headroom_applied = false;
+        dial.headroom_step_mb = plan.step_mb;
+        dial.stepped_once = true;
+        dial.last_step = now;
+        std::fprintf(stderr,
+                     "[ctl] pool headroom up %.0f -> %.0f MiB (free %.1f, band [%.0f..%.0f], "
+                     "trigger %.0f, step %.0f, ceiling %.0f) mode=%s worker\n",
+                     now_mb, plan.target_mb, signals.device_free_mib, headroom.low_mib,
+                     headroom.high_mib, plan.trigger_mib, plan.step_mb, hi,
+                     ninfer::controller_mode_name(mode));
         std::fflush(stderr);
     }
 
