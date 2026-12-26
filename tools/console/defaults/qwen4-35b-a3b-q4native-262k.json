@@ -22,42 +22,61 @@
     "kv_auto_lane_tokens": 262144,
     "wddm_low_mib": 900,
     "wddm_high_mib": 1100,
-    "target_free_mib": [1126, 1229],
-    "default_max_tokens_policy": "soft default; request max_tokens overrides; remaining context caps it"
+    "target_free_mib": [
+      1126,
+      1229
+    ],
+    "default_max_tokens_policy": "request max_tokens wins; else config default_max_tokens (262144; official thinking-mode max); config may override; admission separately clamps effective limit to max_context - prompt_tokens; set null for remaining-context policy; reasoning/thinking tokens count inside the limit",
+    "default_max_tokens": 262144,
+    "default_max_tokens_override": true,
+    "hard_context_cap": "max_context - prompt_tokens (request admission hard limit; not a default)",
+    "max_context_semantics": "total single-request window = prompt_tokens + generated_tokens (engine position/KV/QSA limit; not a prompt-only budget)",
+    "default_max_tokens_scope": "output cap only; does not create a separate memory budget",
+    "thinking_tokens": "count toward completion_tokens/max_tokens and max_context; no separate memory/context budget",
+    "output_token_budget": "completion_tokens = content_tokens + reasoning/thinking_tokens (+ tool-call tokens); max_tokens caps the sum",
+    "suggested_thinking_budget": 131072,
+    "thinking_budget_override": true,
+    "thinking_budget_note": "Official Qwen4 default reasoning_effort=high and thinking_budget=131072 (max262144); setting effort alone retains131072; effort and thinking_budget are mutually exclusive in official API. Local engine generation.thinking_budget defaults unset/unbounded; per-request override now supported in both Anthropic thinking.budget_tokens and OpenAI Chat top-level thinking_budget; global --default-thinking-budget supported (console range0..262144).",
+    "thinking_budget_min": 1,
+    "thinking_budget_max": 262144,
+    "thinking_budget_tiers": "1-4096 low; 4097-131072 high; 131073-262144 xhigh",
+    "reasoning_effort_default_official": "high",
+    "thinking_budget_default_official": 131072,
+    "official_source": [
+      "https://help.aliyun.cn/zh/model-studio/qwen-api-via-openai-chat-completions#4",
+      "https://docs.qwencloud.com/developer-guides/text-generation/thinking",
+      "https://docs.qwencloud.com/models/qwen4-35b-a3b"
+    ]
   },
   "tiers": {
     "c1": {
       "enabled": true,
       "max_concurrency": 1,
       "expert_cache_mb": 14900,
-      "prefill_chunk": 4096,
-      "default_max_tokens": 65536
+      "prefill_chunk": 4096
     },
     "c2": {
       "enabled": true,
       "max_concurrency": 2,
       "expert_cache_mb": 14900,
-      "prefill_chunk": 4096,
-      "default_max_tokens": 65536
+      "prefill_chunk": 4096
     },
     "c4": {
       "enabled": true,
       "max_concurrency": 4,
       "expert_cache_mb": 14800,
-      "prefill_chunk": 4096,
-      "default_max_tokens": 32768
+      "prefill_chunk": 4096
     },
     "c8": {
       "enabled": true,
       "max_concurrency": 8,
       "expert_cache_mb": 14000,
-      "prefill_chunk": 4096,
-      "default_max_tokens": 16384
+      "prefill_chunk": 4096
     }
   },
   "notes": [
     "262k C4 is the measured live profile: EC14800 + QSA auto (8192 slots at C4/vision) targets idle free 1.1-1.2 GiB.",
     "C1/C2/C8 use the controller recipe near profiles; QSA slots follow engine auto (C1/C2 32768 default, C8 vision 4096).",
-    "default_max_tokens is a per-tier recommendation only; clients may override it per request up to remaining context."
+    "default_max_tokens is a standalone config default (32768), same for C1/C2/C4/C8. The remaining-context calculation is only a hard admission clamp, not part of the default value."
   ]
 }

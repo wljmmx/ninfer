@@ -677,6 +677,32 @@ int test_messages_and_media() {
 int test_reasoning_and_extensions() {
     int failures = 0;
     Json body    = base_request();
+    {
+        Json budget = base_request();
+        budget["thinking_budget"] = 131072;
+        const OpenAIChatRequest with_budget = parse(budget);
+        failures += check(with_budget.generation.thinking_budget &&
+                              *with_budget.generation.thinking_budget == 131072,
+                          "OpenAI chat thinking_budget parses as a request override");
+        const ninfer::RequestOptions budget_options = options(with_budget.generation);
+        failures +=
+            check(budget_options.execution.thinking.budget &&
+                      *budget_options.execution.thinking.budget == 131072,
+                  "OpenAI chat thinking_budget reaches engine request options");
+        budget["reasoning_effort"] = "high";
+        failures += check(api_error([&] { (void)parse(budget); }).param == "thinking_budget",
+                          "thinking_budget and reasoning_effort are mutually exclusive");
+        budget = base_request();
+        budget["thinking_budget"] = 0;
+        failures += check(api_error([&] { (void)parse(budget); }).param == "thinking_budget",
+                          "thinking_budget=0 is rejected");
+        budget["thinking_budget"] = 262145;
+        failures += check(api_error([&] { (void)parse(budget); }).param == "thinking_budget",
+                          "thinking_budget above 262144 is rejected");
+        budget["thinking_budget"] = nullptr;
+        failures += check(!parse(budget).generation.thinking_budget,
+                          "null thinking_budget is neutral");
+    }
     body["messages"].push_back(Json{{"role", "assistant"},
                                     {"content", "answer"},
                                     {"reasoning_content", "thought"},

@@ -1235,7 +1235,7 @@ class Launcher:
         "--kv-idle-reclaim-ms": ("int", 0, 86400000),
         "--no-thinking": ("flag",),
         "--preserve-thinking": ("flag",),
-        "--default-thinking-budget": ("int", 0, 65536),
+        "--default-thinking-budget": ("int", 0, 262144),
         "--default-max-tokens": ("int", 1, 1 << 20),
         "--temperature": ("float_or_model", 0.0, 2.0),
         "--top-p": ("float_or_model", 0.0, 1.0),

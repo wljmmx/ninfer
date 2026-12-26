@@ -2595,11 +2595,14 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     // measured profile). The console-tuned q4native preset's free-VRAM tiers are now owned here
     // instead of tools/console's NVML check. The q4native decision uses the real cudaMemGetInfo
     // reading and the scene's heavy axes (vision or DFlash2 keep extra resident media/draft
-    // buffers, raising the full-geometry threshold): below that, near (>=22000) is the measured
-    // console C4 tier EC14500 / C1-C2 EC14900 / slots49152 / state1; below 22000 is the low tier
-    // EC14000 / slots32768 / state1. chunk4096 + ALLOW_BIG stay (the console tuned tiers were
-    // measured with them) and the one StateImage grows through the existing state-slot-major
-    // admission path when memory allows. Stable already owns the low geometry and is unchanged;
+    // buffers, raising the full-geometry threshold): below that, near (>=22000) is the final
+    // stable-EC C4 tier EC14800, C8 EC14000, C1-C2 EC14900, state1; below 22000 is the low tier
+    // EC14000 / state1. NINFER_QSA_STREAM_SLOTS is not emitted for q4native: QSA stays on the
+    // KV/engine auto logic (QsaStreamRuntime min(n_blocks,32768) for C1/C2, family auto 8192
+    // for C>=4 and 4096 for vision C>=8) and the state-slot-major dynamic trade uses that real
+    // capacity. chunk4096 + ALLOW_BIG stay (the console tuned tiers were measured with them) and
+    // the one StateImage grows through the existing state-slot-major admission path when memory
+    // allows. Stable already owns the low geometry and is unchanged;
     // other variants keep the earlier chunk2048 / EC14000 thresholds. Thresholds are overridable
     // for A/B with NINFER_RECIPE_AUTO_SAFE_FULL_BELOW_MIB / _HEAVY_FULL_BELOW_MIB /
     // _NEAR_FLOOR_MIB (the older _CHUNK_BELOW_MIB / _GEOMETRY_BELOW_MIB names remain fallbacks).
@@ -2639,15 +2642,19 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
                 const auto tier = ninfer::controller_recipe_auto_safe_tier(
                     variant, mode, free_mib, heavy, thresholds);
                 profile = ninfer::controller_recipe_apply_auto_safe(profile, tier);
+                const std::string qsa_text =
+                    profile.qsa_stream_slots == 0
+                        ? std::string("auto")
+                        : std::to_string(profile.qsa_stream_slots);
                 std::fprintf(stderr,
                              "[recipe] auto-safe: free_gpu_mib=%.1f heavy=%d thresholds "
                              "full<%.0f (light %.0f heavy %.0f) near_floor=%.0f -> %s "
-                             "(EC=%u slots=%u state=%u chunk=%u)\n",
+                             "(EC=%u qsa=%s state=%u chunk=%u)\n",
                              free_mib, heavy ? 1 : 0,
                              heavy ? heavy_full_below : light_full_below, light_full_below,
                              heavy_full_below, near_floor,
                              ninfer::controller_recipe_auto_safe_tier_name(tier),
-                             profile.expert_cache_mb, profile.qsa_stream_slots,
+                             profile.expert_cache_mb, qsa_text.c_str(),
                              profile.state_image_slots, profile.prefill_chunk);
             } else {
                 const double chunk_below =
@@ -2711,16 +2718,19 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     ninfer::controller_recipe_mark_applied(mode, options.max_concurrency, options.max_context,
                                            &profile);
 
+    const std::string qsa_text =
+        profile.qsa_stream_slots == 0 ? std::string("auto")
+                                      : std::to_string(profile.qsa_stream_slots);
     std::fprintf(stderr,
                  "[recipe] gate=%s variant=%s family_policy=%s mode=%s C=%u context=%u profile=%s: %zu "
-                 "env defaults (explicit env wins) chunk=%u EC=%uMiB slots=%u state_images=%u "
+                 "env defaults (explicit env wins) chunk=%u EC=%uMiB qsa=%s state_images=%u "
                  "allow_big=%d keep_tail=%d live_quantum=%u auto_safe=%s heavy=%d "
                  "free_gpu_mib=%.1f mtp=%d\n",
                  ninfer::controller_recipe_gate_name(gate),
                  ninfer::controller_recipe_variant_name(variant), profile.family_policy,
                  ninfer::controller_mode_name(mode), options.max_concurrency, options.max_context,
                  profile.name, env_defaults.size(), options.prefill_chunk,
-                 profile.expert_cache_mb, profile.qsa_stream_slots, profile.state_image_slots,
+                 profile.expert_cache_mb, qsa_text.c_str(), profile.state_image_slots,
                  profile.allow_big_prefill_chunk ? 1 : 0, profile.keep_tail_capture ? 1 : 0,
                  profile.lane_quantum,
                  ninfer::controller_recipe_auto_safe_tier_name(profile.auto_safe_tier),

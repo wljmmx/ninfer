@@ -7,11 +7,18 @@ Three context presets, one per KV/context class:
 - `qwen4-35b-a3b-q4native-1m.json` — memory-model candidate (C1/C2 only; C4/C8 disabled by default)
 
 Each file contains `tiers.c1`, `tiers.c2`, `tiers.c4`, `tiers.c8`. A tier carries its own
-`max_concurrency`, `expert_cache_mb` (stable EC), `prefill_chunk`, and **recommended**
-`default_max_tokens`. `default_max_tokens` is a soft recommendation: a request's explicit
-`max_tokens` wins and the remaining context caps it; it is never an unlimited hard default.
-Tiers with `enabled: false` document the reason (RAM/headroom infeasible on this 24GB/65GB box
-under the default 19GiB expert arena) and must not be advertised as supported defaults.
+`max_concurrency`, `expert_cache_mb` (stable EC), and `prefill_chunk`. Tiers with
+`enabled: false` document the reason (RAM/headroom infeasible on this 24GB/65GB box under the
+default 19GiB expert arena) and must not be advertised as supported defaults.
+
+Output length is **not a per-concurrency setting**. `common.default_max_tokens` is a standalone
+config default (262144, official thinking-mode max, same for C1/C2/C4/C8): an explicit request `max_tokens` wins; otherwise
+the config default applies; config may override it, and `null` can mean a remaining-context
+policy. Admission separately enforces the hard feasibility clamp
+`effective <= max_context - prompt_tokens`; that clamp is **not** the default value and does not
+make the default vary with prompt length. `max_tokens` does not preallocate memory: generated
+tokens occupy KV/QSA sequence slots incrementally up to the shared max_context; the output text
+buffer is small and separate. Thinking/reasoning tokens count inside `completion_tokens`, `max_tokens` and the same context window: 32K can be consumed entirely by thinking (observed live requests hit output limit at32000), Official Qwen4 defaults: reasoning_effort=high, thinking_budget=131072 (range1–262144; 1–4096 low,4097–131072 high,131073–262144 xhigh; effort alone retains131072; effort and budget cannot be combined). The presets therefore use default_max_tokens=262144 (official thinking-mode output max) and suggested_thinking_budget=131072; the combined completion is still limited by max_tokens. Local engine: generation.thinking_budget defaults unset; per-request OpenAI Chat top-level thinking_budget and Anthropic thinking.budget_tokens are both supported and override the global --default-thinking-budget; thinking_budget and reasoning_effort are mutually exclusive.
 
 Common memory/engine policy in these files:
 
@@ -28,3 +35,4 @@ Common memory/engine policy in these files:
 
 These files are configuration documents / presets. A launcher can map them to
 `/api/launch` fields and env knobs; they do not alter engine behavior unless passed.
+

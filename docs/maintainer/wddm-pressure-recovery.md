@@ -55,6 +55,12 @@ release update it from the report, and pressure entry refreshes it from the snap
 
 The device-free WDDM band must not halve an already-traded QSA baseline:
 
+> Follow-up (2026-12-26 later): the unified q4native recipe no longer emits
+> `NINFER_QSA_STREAM_SLOTS` (profile value 0 = auto). C4 therefore constructs via the engine
+> family auto count (8192; C1/C2 runtime auto min(n_blocks,32768); vision C>=8 4096), and the
+> recipe stable floor (32768) below no longer applies to q4native. The generic half-of-observed-
+> baseline target still applies; the examples below document the pre-follow-up geometry.
+
 - **slots**: `pressure_target = min(observed_baseline_slots,
   qsa_pressure_slots_target_for(construction_slots, rows))` via
   `wddm_pressure_qsa_slots_target()`. Console-tuned (no recipe) construction 49152 -> 24576:

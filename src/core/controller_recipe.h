@@ -150,7 +150,8 @@ enum class ControllerRecipeGate : std::uint8_t {
 // VRAM; a heavy scene (vision or DFlash2) keeps extra resident media/draft buffers and therefore
 // reserves more. Near keeps chunk4096/ALLOW_BIG (measured with those tiers) and starts with one
 // StateImage: the existing state-slot-major admission path grows it up to max_concurrency when
-// memory allows. Low is the conservative EC14000 / slots32768 / state1 tier.
+// memory allows. Low is the conservative EC14000 / state1 tier. Neither tier pins QSA stream
+// slots (qsa_stream_slots stays 0/auto; the KV/engine auto logic chooses the count).
 enum class ControllerRecipeAutoSafeTier : std::uint8_t { Full = 0, Near = 1, Low = 2 };
 
 [[nodiscard]] inline const char* controller_recipe_auto_safe_tier_name(
@@ -282,15 +283,17 @@ struct ControllerRecipeProfile {
 }
 
 // Profiles (measured evidence: docs section 163/166/176/182/183/184/187 and .temp/c1-decode/REPORT.md):
-//   auto        the current tuned recipe for the lane count. C1/C2: slots65536 / EC16000 / state1|2;
-//               C4: slots49152 / EC16000 / state4 (free 734.4 MiB, prefill 7170 in section 184);
-//               C8: state8 / slots49152 / EC15300 / chunk4096 + ALLOW_BIG (section 187: free 844.2,
-//               324.4 s, -6.9% wall; chunk4096 at EC15700 collapses into WDDM slow state).
-//               C1/C2/C4 keep the capture point for chat prefix reuse; C8 uses the merge fold.
+//   auto        the current tuned recipe for the lane count. C1/C2: EC16000 / state1|2;
+//               C4: EC16000 / state4; C8: state8 / EC15300 / chunk4096 + ALLOW_BIG (section 187:
+//               chunk4096 at EC15700 collapses into WDDM slow state).
+//               QSA stream slots are NOT owned by the q4native recipe (qsa_stream_slots=0 /
+//               NINFER_QSA_STREAM_SLOTS unset): QsaStreamRuntime defaults to min(n_blocks,32768)
+//               for C1/C2 and the engine family QSA auto picks 8192 for C>=4 (4096 for vision
+//               C>=8). C1/C2/C4 keep the capture point for chat prefix reuse; C8 uses the merge fold.
 //   performance same measured memory placement as auto (no unmeasured pool growth) but gives up
 //               prefix reuse for merged-prefill throughput (KEEP_TAIL_CAPTURE=0) and uses the
 //               existing aggressive scheduling/freeze/concurrency mode bundle.
-//   stable      memory headroom first: EC14000, slots32768, one StateImage, chunk2048 (no
+//   stable      memory headroom first: EC14000, one StateImage, chunk2048 (no
 //               ALLOW_BIG), bounded host-tier window via the stable qsa_host_tier policy, and
 //               Q=1 fairness. These values are conservative, not a separately benchmarked recipe.
 [[nodiscard]] inline ControllerRecipeProfile
@@ -375,7 +378,6 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     profile.token_fast = concurrency >= 2;
     switch (mode) {
     case ControllerMode::Stable:
-        profile.qsa_stream_slots = 32768;
         profile.expert_cache_mb = 14000;
         profile.state_image_slots = 1;
         profile.prefill_chunk = 2048;
@@ -384,8 +386,6 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
         profile.keep_tail_capture = true;
         break;
     case ControllerMode::Performance:
-        profile.qsa_stream_slots =
-            (concurrency == 4 || concurrency == 8) ? 49152 : 65536;
         profile.expert_cache_mb = concurrency == 8 ? 15300 : 16000;
         profile.state_image_slots = concurrency;
         profile.prefill_chunk = 4096;
@@ -394,8 +394,6 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
         profile.keep_tail_capture = false;
         break;
     case ControllerMode::Auto:
-        profile.qsa_stream_slots =
-            (concurrency == 4 || concurrency == 8) ? 49152 : 65536;
         profile.expert_cache_mb = concurrency == 8 ? 15300 : 16000;
         profile.state_image_slots = concurrency;
         profile.prefill_chunk = 4096;
@@ -419,15 +417,18 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     profile.auto_safe = true;
     profile.auto_safe_tier = tier;
     if (tier == ControllerRecipeAutoSafeTier::Near) {
-        // console-tuned task51: C4 EC14500 (4x2k warm burst stays above the WDDM low mark), C1/C2
-        // keep the measured EC14900 ceiling; both reduce the resident StateImages to one slot.
-        profile.expert_cache_mb = profile.concurrency >= 4 ? 14500U : 14900U;
-        profile.qsa_stream_slots = 49152;
+        // Fresh-launch final tuning (2026-12-26): C4 near uses EC14800. EC14000 + QSA auto left
+        // warm idle free ~1979.8 MiB against the long-term 1.1-1.2 GiB target; +800 MiB of
+        // expert cache (pool ~14759) targets idle ~1.18 GiB. C8 keeps EC14000, C1/C2 keep the
+        // measured EC14900 near ceiling. state1/chunk4096/ALLOW_BIG stay unchanged; QSA stream
+        // slots remain unset (KV/engine auto), not a fixed 49152.
+        profile.expert_cache_mb = profile.concurrency == 4
+                                      ? 14800U
+                                      : (profile.concurrency >= 8 ? 14000U : 14900U);
         profile.state_image_slots = 1;
         return profile;
     }
     profile.expert_cache_mb = 14000;
-    profile.qsa_stream_slots = 32768;
     profile.state_image_slots = 1;
     return profile;
 }
@@ -494,9 +495,14 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
         return out;
     }
 
-    // Memory / layout choices (startup-scoped).
+    // Memory / layout choices (startup-scoped). NINFER_QSA_STREAM_SLOTS is only emitted when a
+    // profile explicitly owns a fixed count (non-q4native q4x auto-safe); the unified q4native
+    // recipe leaves it unset so the KV/engine auto logic owns it (QsaStreamRuntime default
+    // min(n_blocks,32768), family auto 8192 for C>=4 / 4096 for vision C>=8).
     add("NINFER_EXPERT_CACHE_MB", std::to_string(profile.expert_cache_mb));
-    add("NINFER_QSA_STREAM_SLOTS", std::to_string(profile.qsa_stream_slots));
+    if (profile.qsa_stream_slots != 0) {
+        add("NINFER_QSA_STREAM_SLOTS", std::to_string(profile.qsa_stream_slots));
+    }
     add("NINFER_STATE_IMAGE_DEVICE_SLOTS", std::to_string(profile.state_image_slots));
     add("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", c);
     add("NINFER_KV_AUTO_LANE_TOKENS", "262144");

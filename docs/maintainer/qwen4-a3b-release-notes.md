@@ -1,5 +1,42 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-26 — final7 task146 follow-up 3: C4 near EC14800 after fresh-launch free measurement
+
+Fresh launch with EC14000 + QSAauto=8192 + fixed console profile (C4 unified) measured startup
+`free_after=2823.0 MiB`, warm idle NVML free≈1979.8 MiB, pool 13959 MiB, QSA 8192,
+hot_set fixed/env_locked. Against the long-term idle target 1.1–1.2 GiB, C4 near EC is raised
+by ~800 MiB to **EC14800** (pool≈14759, expected idle≈1.18 GiB). This is C4-only: C8 near stays
+EC14000, C1/C2 near EC14900, low EC14000/state1, QSA auto/state1/chunk4096/ALLOW_BIG unchanged.
+WDDM LOW/HIGH defaults remain 700/1000; retuning waits for the new layout's 147k min-free.
+Verified here by build + unit tests; fresh launch is run by the lead.
+
+## 2026-12-26 — final7 task146 follow-up 2: q4native recipe stops pinning QSA stream slots (KV auto)
+
+QSA49152 must not be hard-coded: the unified q4native recipe no longer emits
+`NINFER_QSA_STREAM_SLOTS` for any mode/tier (full, near, low, stable; profile field
+`qsa_stream_slots=0`). QSA stream capacity now follows the KV/engine auto logic:
+`QsaStreamRuntime` defaults to `min(n_blocks,32768)` for C1/C2, and
+`apply_qsa_streamed_profile_defaults` sets 8192 for C>=4 (4096 for vision C>=8); an explicit
+operator `NINFER_QSA_STREAM_SLOTS` still wins. State-slot-major dynamic grow/trade and WDDM
+pressure/recovery use the actual allocated capacity; the old recipe stable QSA floor no longer
+applies. At this step EC14000 stable-EC near (C4/C8) is retained; C1/C2 near EC14900, low EC14000/state1,
+chunk4096/ALLOW_BIG unchanged; QSA49152/QSA32768 fixed literals removed from the recipe.
+Verified by build + `ninfer_controller_recipe_test`/ctest only; no live restart or GPU run.
+See `docs/unified-controller-recipe.md`.
+
+## 2026-12-26 — final7 task146 follow-up: q4native C4 near EC14000 (stable-EC)
+
+Long requests on the unified default near tier (C4 EC14500/QSA49152/state1) triggered WDDM
+enter six times (recovery succeeded each time). At this step the q4native C4/C8 near tier used
+EC14000 (**stable-EC**; C4 later raised to EC14800, see follow-up 3 above) with
+state1/chunk4096/ALLOW_BIG unchanged (QSA stream now auto, see follow-up 2
+above); C1/C2 near EC14900 is unchanged and the low tier remains EC14000/state1. `auto_safe_tier` stays `near`.
+Console default also now loads the measured `q4_expert_profile.bin` (console-side
+`NINFER_EXPERT_PROFILE`; fixed-env, `dynamic=false`) for the unified q4native 262k scene; an
+explicit page/operator profile/policy/adaptive env opts out. The engine recipe itself does not
+set NINFER_EXPERT_PROFILE. This follow-up is code/unit-test verified only: no live restart and
+no fresh GPU long-context stress was run here. See `docs/unified-controller-recipe.md`.
+
 ## 2026-12-26 — final7 task146: unified controller recipe default-enabled; console-tuned absorbed
 
 Controller recipe and the legacy console-tuned preset are now one default path for q4native
@@ -9,18 +46,24 @@ console-tuned extra flags (UPLOAD_ARENA_LEASE=1, MTP_RESIDENT_EXPERTS=2, MTP gra
 mtp, PREFILL_KEEP_TAIL_CAPTURE=1, HOST_LEG_GRAPH_BATCH=C, active concurrency=C, token-fast for
 C>=2, TIER_PLE=1, DFLASH2_PACK_GRAPH=1), plus its own measured profile (C1/2/4/8 ×
 auto/performance/stable). Auto-safe ports the console NVML tiers to cudaMemGetInfo:
-heavy=vision|DFlash2 → full<24300, light<22750; near>=22000 → C4 EC14500/C1-C2 EC14900,
-QSA49152, state1; low → EC14000/QSA32768/state1; chunk4096+ALLOW_BIG kept; state1 grows
-dynamically. Hot-set is not env-locked: unified default is dynamic bootstrap→learning→profiled
-(`dynamic=true`, phase=learning); legacy fixed profile remains only via
-NINFER_CONSOLE_TUNED=1 (console forces recipe=0). `/control/state.recipe` now exposes gate,
+heavy=vision|DFlash2 → full<24300, light<22750; near>=22000 → C4 EC14800 final stable-EC
+(initial EC14500 → intermediate EC14000; see follow-ups above)/C1-C2 EC14900,
+state1; low → EC14000/state1; chunk4096+ALLOW_BIG kept; QSA stream slots are auto/unset (see
+follow-up 2 above); state1 grows
+dynamically. The unified recipe itself does not set NINFER_EXPERT_PROFILE: without a profile env
+the hot-set is dynamic bootstrap→learning→profiled (`dynamic=true`, phase=learning); console
+default later loads q4_expert_profile (fixed-env, `dynamic=false`, see follow-up above) and
+legacy fixed profile remains via NINFER_CONSOLE_TUNED=1 (console forces recipe=0).
+`/control/state.recipe` now exposes gate,
 default_enabled, unified, auto_safe(_tier/_heavy/_free_mib), dynamic, mtp_backend.
 Console HTML: default recipe gate auto (no env), optional on/off select; old tuned checkbox is
 legacy opt-in default off; old localStorage forced-tuned migrates off; recipe auto-safe/dynamic
 status shown. Unified default also restores DFlash2 k12 draft default for q4native 262k when
 `--draft-tokens` is not explicit. Verified: fresh live default launch gate=default, enabled/
-applied unified, auto_safe=near (free23036, EC14500/QSA49152/state1, 39 env defaults),
-dynamic=true phase=learning (no env lock); short 737-token prompt decode 61.8-64.6 tok/s,
+applied unified, auto_safe=near (free23036, initial EC14500 with then-pinned QSA49152/state1,
+39 env defaults; QSA is auto since follow-up 2),
+dynamic=true phase=learning (no env lock; before the console fixed-profile default change);
+short 737-token prompt decode 61.8-64.6 tok/s,
 PPL `1441 0.161607 1.175399`, q4native 24id baseline exact. See
 `docs/unified-controller-recipe.md`.
 

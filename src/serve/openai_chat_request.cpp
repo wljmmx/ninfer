@@ -789,6 +789,20 @@ void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     output.reasoning_effort = *parsed;
 }
 
+void parse_thinking_budget(const Json& body, GenerationRequest& output) {
+    if (!body.contains("thinking_budget") || body.at("thinking_budget").is_null()) { return; }
+    if (body.contains("reasoning_effort") && !body.at("reasoning_effort").is_null()) {
+        bad_request("thinking_budget cannot be combined with reasoning_effort",
+                    "thinking_budget");
+    }
+    const std::optional<int> parsed = optional_int(body, "thinking_budget");
+    if (!parsed) { return; }
+    if (*parsed < 1 || *parsed > 262144) {
+        bad_request("thinking_budget must be an integer in [1, 262144]", "thinking_budget");
+    }
+    output.thinking_budget = static_cast<std::uint32_t>(*parsed);
+}
+
 void parse_stream_options(const Json& body, OpenAIChatRequest& output) {
     output.stream = get_bool(body, "stream", false);
     if (!body.contains("stream_options") || body.at("stream_options").is_null()) { return; }
@@ -848,6 +862,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_response_observations(body, output);
     parse_output_limit(body, limits, output);
     parse_reasoning_effort(body, output.generation);
+    parse_thinking_budget(body, output.generation);
     parse_loop_controls(body, output.generation);
     const TemplateOptions template_options      = parse_template_options(body);
     output.generation.enable_thinking           = template_options.enable_thinking;

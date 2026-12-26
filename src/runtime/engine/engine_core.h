@@ -2504,9 +2504,9 @@ public:
     // clamped to qsa_host_tier_window_cap(current mode, n_blocks) so a live mode change to a
     // narrower policy takes effect without hardcoding a window literal here.
     // task-18: the WDDM pressure slot target. The generic rule is half the construction
-    // baseline; when a controller recipe is applied its measured stable tier is the floor (the
-    // same mode-owned number the recipe would have started stable with), so the pressure step
-    // lands on 49152 -> 32768 in the tuned C4 scene instead of overshooting. No window/slot
+    // baseline; a controller profile that explicitly owns a stable qsa_stream_slots value uses
+    // it as the floor. The unified q4native recipe leaves QSA stream slots auto (field 0), so
+    // the generic half-of-baseline target applies without a fixed recipe floor. No window/slot
     // literal lives here: both inputs are the observed baseline/rows and the mode policy table.
     [[nodiscard]] std::int32_t qsa_pressure_slots_target_for(std::int32_t baseline,
                                                              std::uint64_t rows) const noexcept {
