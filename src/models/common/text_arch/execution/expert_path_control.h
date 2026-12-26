@@ -225,7 +225,9 @@ struct StateImageElasticPlan {
 
 // v8 12.5 pool direction, part 2: free-headroom growth. The WDDM governor publishes the current
 // device-free sample and its HIGH release mark; these are the per-mode steady free-memory bands:
-//   auto         balanced: stay within [1126, 1229] MiB (the measured 1.1-1.2 GiB recipe band).
+//   auto         balanced: stay within [1200, 1300] MiB. The Auto band was raised from the
+//                original [1126,1229] after measured multi-request troughs on QSA16K/EC14679
+//                fell to 825-830 MiB (below LOW850) while the old idle target was 1.1-1.2 GiB.
 //                Growth is considered only after free exceeds the band by 64 MiB of hysteresis.
 //   performance  throughput first is delivered by its QSA/window policy; the measured 132k-prompt
 //                free dip is larger under that window, so its steady free band is the more
@@ -246,8 +248,8 @@ struct PoolHeadroomPolicy {
 [[nodiscard]] inline PoolHeadroomPolicy pool_headroom_policy_for(
     ninfer::ControllerMode mode, double wddm_high_mib) noexcept {
     if (mode == ninfer::ControllerMode::Stable || !(wddm_high_mib > 0.0)) { return {}; }
-    constexpr double kAutoLowMiB = 1126.0; // 1.1 GiB: measured steady free band for 262k/C4
-    constexpr double kAutoHighMiB = 1229.0; // 1.2 GiB
+    constexpr double kAutoLowMiB = 1200.0; // measured multi-request trough near LOW850 at 1229
+    constexpr double kAutoHighMiB = 1300.0; // keeps the concurrent-run trough around 900 MiB
     constexpr double kPerformanceLowMiB = 1400.0;  // measured Perf16 QSA dip needs this margin
     constexpr double kPerformanceHighMiB = 1500.0;
     constexpr double kPressureSafetyMib = 16.0;

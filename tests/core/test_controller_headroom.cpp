@@ -72,10 +72,10 @@ int main() {
     // ---- mode bands and the pure one-step planner ----
     {
         const auto auto_band = pool_headroom_policy_for(ControllerMode::Auto, 1100.0);
-        require(auto_band.allow_growth && auto_band.low_mib == 1126.0 &&
-                    auto_band.high_mib == 1229.0 && auto_band.hysteresis_mib == 64.0 &&
-                    auto_band.trigger_mib() == 1293.0,
-                "auto headroom band is not the shared [1126, 1229] MiB / 64 MiB hysteresis band");
+        require(auto_band.allow_growth && auto_band.low_mib == 1200.0 &&
+                    auto_band.high_mib == 1300.0 && auto_band.hysteresis_mib == 64.0 &&
+                    auto_band.trigger_mib() == 1364.0,
+                "auto headroom band is not the measured [1200, 1300] MiB / 64 MiB hysteresis band");
         const auto perf_band = pool_headroom_policy_for(ControllerMode::Performance, 1100.0);
         require(perf_band.allow_growth && perf_band.low_mib == 1400.0 &&
                     perf_band.high_mib == 1500.0 && perf_band.hysteresis_mib == 32.0 &&
@@ -91,7 +91,7 @@ int main() {
         // A raised HIGH pushes every band above HIGH + 16 MiB; safety wins for both modes.
         const auto raised_auto = pool_headroom_policy_for(ControllerMode::Auto, 1200.0);
         const auto raised_perf = pool_headroom_policy_for(ControllerMode::Performance, 1200.0);
-        require(raised_auto.low_mib == 1216.0 && raised_auto.high_mib == 1319.0 &&
+        require(raised_auto.low_mib == 1216.0 && raised_auto.high_mib == 1316.0 &&
                     raised_perf.low_mib == 1400.0 && raised_perf.low_mib > 1200.0 &&
                     raised_perf.high_mib == 1500.0,
                 "raised WDDM HIGH let a headroom band violate the pressure safety margin");
@@ -100,15 +100,15 @@ int main() {
                 "a WDDM HIGH inside the performance band was not clamped above HIGH + 16 MiB");
 
         const auto auto_step = plan_pool_headroom_growth(auto_band, 1641.0, 14000.0, 15999.0);
-        require(auto_step.grow && auto_step.step_mb == 412.0 &&
-                    auto_step.target_mb == 14412.0,
-                "auto planner did not aim the live 1641 MiB free sample at the 1229 MiB band edge");
-        require(!plan_pool_headroom_growth(auto_band, 1229.0, 14412.0, 15999.0).grow &&
-                    !plan_pool_headroom_growth(auto_band, 1292.0, 14412.0, 15999.0).grow,
+        require(auto_step.grow && auto_step.step_mb == 341.0 &&
+                    auto_step.target_mb == 14341.0,
+                "auto planner did not aim the live 1641 MiB free sample at the 1300 MiB band edge");
+        require(!plan_pool_headroom_growth(auto_band, 1300.0, 14341.0, 15999.0).grow &&
+                    !plan_pool_headroom_growth(auto_band, 1363.0, 14341.0, 15999.0).grow,
                 "auto planner grew at/inside the target band or inside the hysteresis margin");
-        const auto auto_hyst = plan_pool_headroom_growth(auto_band, 1293.0, 14412.0, 15999.0);
+        const auto auto_hyst = plan_pool_headroom_growth(auto_band, 1364.0, 14341.0, 15999.0);
         require(auto_hyst.grow && auto_hyst.step_mb == 64.0 &&
-                    auto_hyst.target_mb == 14476.0,
+                    auto_hyst.target_mb == 14405.0,
                 "auto planner did not take the bounded step once free cleared hysteresis");
         const auto capped = plan_pool_headroom_growth(auto_band, 1641.0, 14000.0, 14159.0);
         require(capped.grow && capped.step_mb == 159.0 && capped.target_mb == 14159.0,
@@ -135,7 +135,7 @@ int main() {
                 "stable planner allowed a headroom step");
     }
 
-    // ---- auto: adaptive 412 MiB step (QSA16K/EC14000 baseline), score-independent landing ----
+    // ---- auto: adaptive 341 MiB step (QSA16K/EC14000 baseline), score-independent landing ----
     {
         fake_now = {};
         double pool = 14000.0;
@@ -149,22 +149,22 @@ int main() {
                 "auto stepped before its observation period ran out");
         fake_now += std::chrono::seconds{61};
         window(c);
-        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14412.0 &&
-                    c.pool_dial.headroom_step_mb == 412.0,
-                "auto did not grow EC by the adaptive 412 MiB headroom step (14000 -> 14412)");
+        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14341.0 &&
+                    c.pool_dial.headroom_step_mb == 341.0,
+                "auto did not grow EC by the adaptive 341 MiB headroom step (14000 -> 14341)");
 
         // The score collapses after the step. A score revert here would oscillate EC between the
         // band and the mode's ceiling; the landing is judged by the worker's apply confirmation.
         c.signals.decode_tps = 20.0;
         fake_now += std::chrono::seconds{61};
         window(c);
-        require(c.pool_dial.in_flight && pool == 14412.0 &&
+        require(c.pool_dial.in_flight && pool == 14341.0 &&
                     c.pool_dial.blocked_unconfirmed > 0,
                 "auto accepted or stacked a headroom step before the worker confirmed apply");
-        c.observe_device_pressure(false, 1229.0, 1100.0);
-        c.note_pool_resize_applied(14000.0, 14412.0);
+        c.observe_device_pressure(false, 1300.0, 1100.0);
+        c.note_pool_resize_applied(14000.0, 14341.0);
         window(c);
-        require(!c.pool_dial.in_flight && pool == 14412.0 &&
+        require(!c.pool_dial.in_flight && pool == 14341.0 &&
                     c.pool_dial.headroom_steps == 1 && c.pool_dial.up_paid,
                 "auto reverted a landed headroom step on the score drop");
 
@@ -172,30 +172,30 @@ int main() {
             fake_now += std::chrono::seconds{61};
             c.observe_device_pressure(false, 1200.0 + (i % 3) * 20.0, 1100.0);
             window(c);
-            require(pool == 14412.0 && !c.pool_dial.in_flight,
+            require(pool == 14341.0 && !c.pool_dial.in_flight,
                     "auto pool moved after the steady band was reached");
         }
         require(c.pool_dial.headroom_steps == 1, "auto headroom count changed while settled");
 
-        c.observe_device_pressure(false, 1292.0, 1100.0);
+        c.observe_device_pressure(false, 1363.0, 1100.0);
         window(c);
-        require(pool == 14412.0 && !c.pool_dial.in_flight,
+        require(pool == 14341.0 && !c.pool_dial.in_flight,
                 "auto grew inside the hysteresis band");
-        c.observe_device_pressure(false, 1293.0, 1100.0);
+        c.observe_device_pressure(false, 1364.0, 1100.0);
         window(c);
-        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14476.0,
+        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14405.0,
                 "auto did not take the small hysteresis step once free cleared the trigger");
-        c.observe_device_pressure(false, 1229.0, 1100.0);
-        c.note_pool_resize_applied(14412.0, 14476.0);
+        c.observe_device_pressure(false, 1300.0, 1100.0);
+        c.note_pool_resize_applied(14341.0, 14405.0);
         fake_now += std::chrono::seconds{61};
         window(c);
-        require(!c.pool_dial.in_flight && pool == 14476.0 && c.pool_dial.headroom_steps == 2,
+        require(!c.pool_dial.in_flight && pool == 14405.0 && c.pool_dial.headroom_steps == 2,
                 "auto second headroom step did not settle back in the band");
         for (int i = 0; i < 3; ++i) {
             fake_now += std::chrono::seconds{61};
             window(c);
         }
-        require(pool == 14476.0 && c.pool_dial.headroom_steps == 2,
+        require(pool == 14405.0 && c.pool_dial.headroom_steps == 2,
                 "auto converged pool kept growing");
     }
 
@@ -273,18 +273,18 @@ int main() {
         window(c);
         fake_now += std::chrono::seconds{61};
         window(c);
-        require(c.pool_dial.in_flight && pool == 14412.0, "pressure setup did not grow");
-        c.observe_device_pressure(false, 1229.0, 1100.0);
-        c.note_pool_resize_applied(14000.0, 14412.0);
+        require(c.pool_dial.in_flight && pool == 14341.0, "pressure setup did not grow");
+        c.observe_device_pressure(false, 1300.0, 1100.0);
+        c.note_pool_resize_applied(14000.0, 14341.0);
         fake_now += std::chrono::seconds{61};
         window(c);
-        require(!c.pool_dial.in_flight && pool == 14412.0 &&
+        require(!c.pool_dial.in_flight && pool == 14341.0 &&
                     c.pool_dial.headroom_steps == 1,
                 "pressure setup did not accept the first headroom step");
 
         ninfer::runtime::WddmPressureRecovery recovery;
         ninfer::runtime::WddmPressureSnapshot baseline;
-        baseline.pool_bytes = 14412ULL * kMiB;
+        baseline.pool_bytes = 14341ULL * kMiB;
         baseline.qsa_enabled = true;
         baseline.qsa_slots = 16384;
         baseline.qsa_window_blocks = 32768;
@@ -299,11 +299,11 @@ int main() {
         c.observe_device_pressure(true, 5000.0, 1100.0);
         fake_now += std::chrono::seconds{61};
         window(c);
-        require(pool == 14412.0 && !c.pool_dial.in_flight &&
+        require(pool == 14341.0 && !c.pool_dial.in_flight &&
                     c.pool_dial.blocked_pressure > 0,
                 "device pressure did not block free-headroom growth");
 
-        c.note_pool_pressure_shrink(14412.0, 14200.0);
+        c.note_pool_pressure_shrink(14341.0, 14200.0);
         param_bus().note_value("expert_pool_mb", 14200.0);
         pool = 14200.0;
         require(recovery.on_pressure_release(), "pressure release did not start recovery");
@@ -329,24 +329,24 @@ int main() {
                 "headroom growth overwrote the WDDM recovery baseline");
 
         // Simulate the engine's idle restore of the baseline geometry, then finish recovery.
-        param_bus().note_value("expert_pool_mb", 14412.0);
-        pool = 14412.0;
+        param_bus().note_value("expert_pool_mb", 14341.0);
+        pool = 14341.0;
         require(recovery.plan_restore(baseline).empty(),
                 "restored geometry still plans a recovery action");
         require(recovery.finish_restore(baseline), "restored recovery did not finish");
         require(!recovery.has_baseline() && !recovery.recovery_pending(),
                 "finished recovery kept a baseline or pending state");
-        require(pool == 14412.0, "restored pool does not match the saved baseline");
+        require(pool == 14341.0, "restored pool does not match the saved baseline");
 
         // A shrink resets the observation epoch. The first window after recovery only starts a
         // fresh epoch; the next one uses the restored capacity and its new free sample.
         c.observe_device_pressure(false, 1641.0, 1100.0);
         window(c);
-        require(!c.pool_dial.in_flight && pool == 14412.0,
+        require(!c.pool_dial.in_flight && pool == 14341.0,
                 "controller grew in the first window after recovery (epoch not reset)");
         fake_now += std::chrono::seconds{61};
         window(c);
-        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14824.0,
+        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14682.0,
                 "controller did not resume headroom growth from the restored capacity");
     }
 
@@ -396,18 +396,18 @@ int main() {
                 "graph worker stepped inside the 60s window");
         fake_now += std::chrono::seconds{61};
         c.slow_pool_headroom_step();
-        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14412.0 &&
-                    c.pool_dial.headroom_step_mb == 412.0,
-                "graph worker did not grow EC by the adaptive 412 MiB Auto headroom step");
+        require(c.pool_dial.in_flight && c.pool_dial.up_by_headroom && pool == 14341.0 &&
+                    c.pool_dial.headroom_step_mb == 341.0,
+                "graph worker did not grow EC by the adaptive 341 MiB Auto headroom step");
 
-        c.observe_device_pressure(false, 1229.0, 1100.0);
-        c.note_pool_resize_applied(14000.0, 14412.0);
+        c.observe_device_pressure(false, 1300.0, 1100.0);
+        c.note_pool_resize_applied(14000.0, 14341.0);
         c.slow_pool_headroom_step();
-        require(c.pool_dial.in_flight && pool == 14412.0,
+        require(c.pool_dial.in_flight && pool == 14341.0,
                 "graph worker accepted a step inside its wall-clock window");
         fake_now += std::chrono::seconds{61};
         c.slow_pool_headroom_step();
-        require(!c.pool_dial.in_flight && pool == 14412.0 && c.pool_dial.headroom_steps == 1,
+        require(!c.pool_dial.in_flight && pool == 14341.0 && c.pool_dial.headroom_steps == 1,
                 "graph worker did not accept the applied step after its wall-clock window");
 
         // A later window must still work although no host FFN layer tick ever advanced the bus
@@ -415,13 +415,13 @@ int main() {
         c.observe_device_pressure(false, 1641.0, 1100.0);
         fake_now += std::chrono::seconds{61};
         c.slow_pool_headroom_step();
-        require(c.pool_dial.in_flight && pool == 14824.0,
+        require(c.pool_dial.in_flight && pool == 14682.0,
                 "graph worker could not grow again without layer ticks (bus cooldown stuck)");
-        c.observe_device_pressure(false, 1229.0, 1100.0);
-        c.note_pool_resize_applied(14412.0, 14824.0);
+        c.observe_device_pressure(false, 1300.0, 1100.0);
+        c.note_pool_resize_applied(14341.0, 14682.0);
         fake_now += std::chrono::seconds{61};
         c.slow_pool_headroom_step();
-        require(!c.pool_dial.in_flight && pool == 14824.0 && c.pool_dial.headroom_steps == 2,
+        require(!c.pool_dial.in_flight && pool == 14682.0 && c.pool_dial.headroom_steps == 2,
                 "graph worker second window did not settle");
 
         c.mode = ControllerMode::Stable;
@@ -429,7 +429,7 @@ int main() {
         c.observe_device_pressure(false, 5000.0, 1100.0);
         fake_now += std::chrono::seconds{61};
         c.slow_pool_headroom_step();
-        require(pool == 14824.0 && !c.pool_dial.in_flight,
+        require(pool == 14682.0 && !c.pool_dial.in_flight,
                 "stable graph worker grew EC");
     }
 
