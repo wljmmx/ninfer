@@ -316,42 +316,54 @@ std::uint32_t ProgramImpl::prefill_merged_row_cap() const {
     return dflash_merged ? 1024U : std::numeric_limits<std::uint32_t>::max();
 }
 
-std::size_t ProgramImpl::prefill_merge_candidate_counts(std::span<std::uint32_t> out) const {
-    if (out.size() < max_concurrency) {
-        throw std::invalid_argument("merged prefill candidate span is too small");
-    }
-    const std::uint32_t row_cap = prefill_merged_row_cap();
-    if (row_cap == 0U) { return 0; }
-    std::size_t count = 0;
+std::size_t ProgramImpl::prefill_merge_candidates(
+    std::span<execution::PrefillMergeCandidate> out, bool& single_lane_turn_needed) const {
+    std::array<execution::PrefillMergeLane, kMaximumConcurrency> lanes{};
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         const std::uint32_t remaining = prefill_remaining(lane);
         if (remaining == 0) { continue; }
         const RequestControl& request = requests[lane];
-        // The executor refuses the whole rectangle for any of these; mirror that here so the fit
-        // never advertises a merge the executor will reject (the old report did the opposite).
-        if (request.capture_pending || !request.prefill) { return 0; }
-        const RequestControl::Prefill& staged = *request.prefill;
-        if (staged.prepare_mtp || staged.vision || staged.mtp_bridge != MtpBridgeMode::None) {
-            return 0;
-        }
-        if (!sequences[lane].kv) { return 0; }
-        std::uint32_t tokens = std::min<std::uint32_t>(prefill_chunk, remaining);
-        tokens = std::min(tokens, row_cap);
+        // prefill_remaining() already requires a staged prefill; keep the guard explicit so a
+        // corrupt lane is skipped rather than dereferenced.
+        const RequestControl::Prefill* staged = request.prefill ? &*request.prefill : nullptr;
+        if (staged == nullptr) { continue; }
+        execution::PrefillMergeLane& input = lanes[lane];
+        input.lane            = lane;
+        input.cursor          = staged->cursor;
+        input.prompt_tokens   = staged->prompt_tokens;
+        input.capture_pending = request.capture_pending;
+        input.narrow_path = staged->prepare_mtp || staged->vision ||
+                            staged->mtp_bridge != MtpBridgeMode::None;
+        input.kv          = sequences[lane].kv != nullptr;
         if (request.next_capture < request.capture_groups.size()) {
-            const std::uint32_t frontier = request.capture_groups[request.next_capture].frontier;
-            if (frontier < staged.prompt_tokens) {
-                if (frontier <= staged.cursor) { return 0; }
-                const std::uint32_t before_frontier = frontier - staged.cursor - 1U;
-                if (before_frontier == 0) { return 0; }
-                tokens = std::min(tokens, before_frontier);
-            } else if (frontier != staged.prompt_tokens) {
-                return 0;
-            }
+            input.capture_frontier = request.capture_groups[request.next_capture].frontier;
         }
-        if (tokens == 0) { return 0; }
-        out[count++] = tokens;
     }
+    const auto scan = execution::prefill_merge_scan(
+        std::span<const execution::PrefillMergeLane>(lanes.data(), max_concurrency), out,
+        prefill_chunk, prefill_merged_row_cap());
+    single_lane_turn_needed = scan.single_lane_turn_needed;
+    return scan.count;
+}
+
+std::size_t ProgramImpl::prefill_merge_candidate_counts(std::span<std::uint32_t> out) const {
+    if (out.size() < max_concurrency) {
+        throw std::invalid_argument("merged prefill candidate span is too small");
+    }
+    std::array<execution::PrefillMergeCandidate, kMaximumConcurrency> candidates{};
+    bool single_lane_turn_needed = false;
+    std::size_t count = prefill_merge_candidates(candidates, single_lane_turn_needed);
+    execution::prefill_merge_priority_order(std::span<execution::PrefillMergeCandidate>(
+        candidates.data(), count));
+    for (std::size_t i = 0; i < count; ++i) { out[i] = candidates[i].tokens; }
     return count;
+}
+
+bool ProgramImpl::prefill_merge_needs_single_lane_turn() const {
+    std::array<execution::PrefillMergeCandidate, kMaximumConcurrency> candidates{};
+    bool single_lane_turn_needed = false;
+    (void)prefill_merge_candidates(candidates, single_lane_turn_needed);
+    return single_lane_turn_needed;
 }
 
 namespace {
@@ -435,27 +447,6 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         std::fflush(stderr);
     };
 
-    std::array<std::uint32_t, kMaximumConcurrency> lanes{};
-    std::size_t lane_count = 0;
-    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-        if (prefill_remaining(lane) == 0) { continue; }
-        lanes[lane_count++] = lane;
-    }
-    if (lane_count < 2) {
-        if (std::getenv("NINFER_MERGE_PROBE") != nullptr) {
-            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-                const RequestControl& r = requests[lane];
-                std::fprintf(stderr,
-                             "[merge-state] lane=%u lifecycle=%d prefill=%d cursor=%u prompt=%u\n",
-                             lane, static_cast<int>(r.lifecycle), r.prefill ? 1 : 0,
-                             r.prefill ? r.prefill->cursor : 0U,
-                             r.prefill ? r.prefill->prompt_tokens : 0U);
-            }
-            std::fflush(stderr);
-        }
-        reject("lane_count", lane_count, 0);
-        return std::nullopt;
-    }
     // The pack-native DFlash2 drafter can consume a merged pass through its compact batch feature
     // sink. DFlash v1 (non pack-native) and other masked backends still have no merged-pass sink.
     const auto& draft_config = parameters.model.config().draft;
@@ -467,68 +458,56 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         return std::nullopt;
     }
 
-    std::array<execution::PrefillRow, kMaximumConcurrency> rows{};
-    const std::size_t built =
-        prefill_batch_rows(std::span<const std::uint32_t>(lanes.data(), lane_count), rows);
-    if (built < 2) {
-        reject("built", built, lane_count);
+    // task40: the candidate set is the executor's own scan, shared with
+    // prefill_merge_candidate_counts() - the engine prices exactly these rows. A lane that cannot
+    // be a merged row is skipped rather than zeroing the rest of the set: a capture transaction in
+    // flight, a Vision session, an MTP bridge/head. Only the latter two need a single-lane turn
+    // (the capture finishes on its own), and while one is pending the rectangle is declined below
+    // so the engine's single-lane dispatch gets its turn; otherwise a fit among the remaining
+    // lanes stays good on every pass and that lane would starve.
+    std::array<execution::PrefillMergeCandidate, kMaximumConcurrency> candidates{};
+    bool single_lane_turn_needed = false;
+    const std::size_t candidate_count =
+        prefill_merge_candidates(candidates, single_lane_turn_needed);
+    if (candidate_count < 2) {
+        if (std::getenv("NINFER_MERGE_PROBE") != nullptr) {
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const RequestControl& r = requests[lane];
+                std::fprintf(stderr,
+                             "[merge-state] lane=%u lifecycle=%d prefill=%d cursor=%u prompt=%u\n",
+                             lane, static_cast<int>(r.lifecycle), r.prefill ? 1 : 0,
+                             r.prefill ? r.prefill->cursor : 0U,
+                             r.prefill ? r.prefill->prompt_tokens : 0U);
+            }
+            std::fflush(stderr);
+        }
+        reject("lane_count", candidate_count, 0);
         return std::nullopt;
     }
-    if (dflash_merged) {
-        // The DFlash batch tap plane is sized for this short rectangle. Capping the per-row chunk
-        // keeps the transient [feature,width,batch] buffer in the existing work arena and leaves
-        // the general prefill workspace budget untouched.
-        for (std::size_t i = 0; i < built; ++i) {
-            rows[i].count = std::min<std::uint32_t>(rows[i].count, 1024U);
-        }
+    if (single_lane_turn_needed) {
+        reject("single_lane_turn", candidate_count, 0);
+        return std::nullopt;
     }
+    // task40: C8 rotation. DFlash2 caps a row at 1024 columns, so only four rows fit the 4096-column
+    // workspace and a fixed lane-order prefix would serve lanes 0..3 on every pass. Order by the
+    // remaining prompt work: after a pass the selected lanes' counts drop and the next pass carries
+    // the lanes that were left out.
+    execution::prefill_merge_priority_order(
+        std::span<execution::PrefillMergeCandidate>(candidates.data(), candidate_count));
 
-    // Narrow path only: no capture group on the horizon, no MTP bridge, no vision. Each of those has
-    // its own single-lane bookkeeping and is not part of a merged pass yet.
+    std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+    for (std::size_t i = 0; i < candidate_count; ++i) { lanes[i] = candidates[i].lane; }
+    std::array<execution::PrefillRow, kMaximumConcurrency> rows{};
+    const std::size_t built = prefill_batch_rows(
+        std::span<const std::uint32_t>(lanes.data(), candidate_count), rows);
+    if (built != candidate_count) {
+        reject("built", built, candidate_count);
+        return std::nullopt;
+    }
     for (std::size_t i = 0; i < built; ++i) {
-        const RequestControl& candidate = requests[rows[i].lane];
-        if (candidate.capture_pending) {
-            reject("capture_pending", i, 0);
-            return std::nullopt;
-        }
-        // A capture that sits at the prompt frontier is expressible in a merged pass: the row ends the
-        // pass exactly there, the commit marks the carrier and the capture runs afterwards row by row.
-        // A capture inside the prompt is a boundary the single-lane path stops at to checkpoint and
-        // resume. The merged pass cannot run the capture bookkeeping, but it still covers every chunk
-        // that ends strictly before that boundary: keep one token in front of the frontier so the
-        // next single-lane turn reaches it and captures exactly as it did before. Previously any
-        // mid-prompt capture refused the whole rectangle, so the tuned KEEP_TAIL_CAPTURE=1 (frontier
-        // = prompt-7 for chat templates) blocked every bulk merge. This clamp preserves that capture
-        // and the repeat-prefix TTFT while letting the merged rectangle carry the bulk of the prompt.
-        if (candidate.next_capture < candidate.capture_groups.size()) {
-            const std::uint32_t frontier = candidate.capture_groups[candidate.next_capture].frontier;
-            if (frontier < candidate.prefill->prompt_tokens) {
-                if (frontier <= rows[i].base) {
-                    reject("mid_capture", frontier, candidate.prefill->prompt_tokens);
-                    return std::nullopt;
-                }
-                const std::uint32_t before_frontier = frontier - rows[i].base - 1U;
-                if (before_frontier == 0) {
-                    reject("mid_capture", frontier, candidate.prefill->prompt_tokens);
-                    return std::nullopt;
-                }
-                rows[i].count = std::min(rows[i].count, before_frontier);
-            } else if (frontier != candidate.prefill->prompt_tokens) {
-                reject("mid_capture", frontier, candidate.prefill->prompt_tokens);
-                return std::nullopt;
-            }
-        }
-        const RequestControl::Prefill& staged = *candidate.prefill;
-        if (staged.prepare_mtp || staged.vision || staged.mtp_bridge != MtpBridgeMode::None) {
-            reject("narrow_path", staged.prepare_mtp ? 1 : 0, staged.vision ? 1 : 0);
-            return std::nullopt;
-        }
-        // No coverage check here any more: the pass reserves its own execution units below, so a
-        // selected row's permit is created for exactly the columns the pass executes, whether or
-        // not the row's previous interior unit has settled. The old guard (admit only rows already
-        // covered by a unit permit or bind growth) refused every multi-chunk prompt's tail chunk
-        // for good reason - mapping a settled row demanded pages nobody reserved - and the
-        // reservation is the fix, not a wider guard.
+        // The scan applied the DFlash per-row cap and the capture-frontier clamp; prefill_batch_rows
+        // only knows the raw chunk. Keep the two on one count (and one arithmetic).
+        rows[i].count = candidates[i].tokens;
     }
 
     // Rows may end their prompt here: a finishing row's token comes straight out of the pass, so

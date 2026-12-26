@@ -59,3 +59,10 @@ ninfer_add_op_test(ninfer_qsa_stream_host_tier_test
 ninfer_add_op_test(ninfer_qsa_kv_stream_host_upload_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_host_upload.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: the host-tier demand query-window planner (task-41) - the guaranteed-fit window
+# from the slot count and the per-query selection cap, and the cross-layer / C1..C8 window state
+# machine that qsa_layer.cpp drives. Pure arithmetic, no GPU needed.
+ninfer_add_op_test(ninfer_qsa_demand_group_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_demand_group_plan.cpp"
+  LIBRARIES ninfer_ops)

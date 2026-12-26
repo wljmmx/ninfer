@@ -35,6 +35,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -260,6 +261,21 @@ public:
         // arm) exactly as they were.
         prefill_merge_enabled_.store(prefill_merge_from_env_, std::memory_order_relaxed);
         prefill_admit_first_.store(prefill_admit_from_env_, std::memory_order_relaxed);
+        // task-42: QSA host-tier long-prefill serial fallback. Default on; the operator env is
+        // only an explicit opt-out for an A/B arm (the rule itself is dynamic: it reads the live
+        // host-tier window, the lanes' remaining prompts and whether a merged pass can form).
+        if (const char* text = std::getenv("NINFER_PREFILL_HOST_TIER_SERIAL");
+            text != nullptr && *text != '\0' &&
+            (std::strcmp(text, "0") == 0 || std::strcmp(text, "off") == 0 ||
+             std::strcmp(text, "false") == 0)) {
+            host_tier_prefill_serial_enabled_ = false;
+        }
+        std::fprintf(stderr,
+                     "[prefill-admission] QSA host-tier long-prefill serial fallback: %s "
+                     "(owner keeps its prefill turn while another long prompt waits and merge "
+                     "cannot form; short/medium prefills and decode are untouched)\n",
+                     host_tier_prefill_serial_enabled_ ? "auto" : "off (operator)");
+        std::fflush(stderr);
         // One line, once: the queue budget the engine will judge waiting requests by. It is derived
         // from the context when the caller left it unset, and that has to be visible at startup - the
         // only other way to see it was to wait for a 503.
@@ -4576,10 +4592,137 @@ private:
         }
     }
 
+    // task-42: QSA host-tier long-prefill serial fallback. Runs at the scheduling point before
+    // reserve_resident_units() chooses the single-lane prefill turn, so the lane handed the pass's
+    // prefill unit is a lane the policy allows; the same hold mask is applied again at dispatch.
+    // The pure decision (plan_host_tier_prefill_serial) holds only lanes whose remaining prompt
+    // exceeds the host-tier window, and only while a merged pass cannot form. Decode/control
+    // membership is built independently from slots_, so those lanes never see the mask.
+    void update_host_tier_prefill_fallback() {
+        host_tier_prefill_hold_mask_  = 0;
+        host_tier_prefill_long_lanes_ = 0;
+        host_tier_prefill_held_lanes_ = 0;
+        if (!host_tier_prefill_serial_enabled_ || instance_.program == nullptr) {
+            host_tier_prefill_window_tokens_ = 0;
+            clear_host_tier_prefill_fallback(host_tier_prefill_serial_enabled_
+                                                 ? "no program"
+                                                 : "operator disabled");
+            return;
+        }
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        const std::uint64_t window_blocks =
+            !capacity.enabled ? 0U
+            : capacity.window_blocks_after_min > 0 ? capacity.window_blocks_after_min
+                                                   : capacity.window_blocks_after_max;
+        const std::uint64_t window_tokens =
+            models::text_arch::execution::qsa_host_tier_window_tokens(window_blocks);
+        host_tier_prefill_window_tokens_ = window_tokens;
+        if (window_tokens == 0) {
+            clear_host_tier_prefill_fallback("no QSA host tier");
+            return;
+        }
+        std::array<models::text_arch::execution::HostTierPrefillLane, kMaximumConcurrency> lanes{};
+        std::size_t count = 0;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& request = slots_[lane];
+            if (request == nullptr || !request->is_prefilling()) { continue; }
+            const std::uint32_t remaining = instance_.program->prefill_remaining(lane);
+            if (remaining == 0) { continue; }
+            lanes[count++] = models::text_arch::execution::HostTierPrefillLane{
+                .lane = lane,
+                .remaining = remaining,
+                .order = request->id,
+                .prefilling = true,
+                .dispatchable = !request->cancelled.load(std::memory_order_acquire) &&
+                                !request->capture_pending,
+            };
+        }
+        // "Merge can form this pass" mirrors the actual merged dispatch gate: merge enabled, no
+        // capacity-progress owner (the merged attempt is skipped for it), and a rectangle of at
+        // least two lanes priced by the same Program arithmetic the executor and fit block use.
+        bool merge_can_form = false;
+        if (prefill_merge_active() && !scheduler_.progress_owner()) {
+            std::array<std::uint32_t, kMaximumConcurrency> priced{};
+            const std::size_t queued = instance_.program->prefill_merge_candidate_counts(
+                std::span<std::uint32_t>(priced.data(), priced.size()));
+            const auto fit = models::text_arch::execution::prefill_batch_fit(
+                std::span<const std::uint32_t>(priced.data(), queued));
+            // task-40: candidate counts now skip ineligible lanes (capture-pending, vision/MTP
+            // narrow, capture-frontier steps) and are priority-ordered. A priced rectangle can
+            // therefore exist while the executor still declines this pass to give one lane its
+            // single-lane turn; mirror that yield so the serial fallback does not hold the lane
+            // the executor is about to dispatch.
+            merge_can_form = fit.lanes >= 2 && fit.width > 0 &&
+                             !instance_.program->prefill_merge_needs_single_lane_turn();
+        }
+        // A scheduler progress owner is a liveness turn (capacity handoff). It must never be
+        // held, so while it is a dispatchable prefill lane it becomes the serial owner.
+        std::uint32_t current_owner = host_tier_prefill_owner_;
+        if (const auto progress = scheduler_.progress_owner(); progress.has_value()) {
+            for (std::size_t i = 0; i < count; ++i) {
+                if (slots_[lanes[i].lane]->id == *progress && lanes[i].dispatchable) {
+                    current_owner = lanes[i].lane;
+                    break;
+                }
+            }
+        }
+        const auto plan = models::text_arch::execution::plan_host_tier_prefill_serial(
+            std::span<const models::text_arch::execution::HostTierPrefillLane>(lanes.data(),
+                                                                                count),
+            window_tokens, current_owner, merge_can_form, host_tier_prefill_serial_enabled_);
+        host_tier_prefill_long_lanes_ = plan.long_lanes;
+        host_tier_prefill_held_lanes_ = plan.held_lanes;
+        host_tier_prefill_hold_mask_  = plan.hold_mask;
+        const bool was_active         = host_tier_prefill_serial_active_;
+        const std::uint32_t previous_owner = host_tier_prefill_owner_;
+        host_tier_prefill_owner_ =
+            plan.active ? plan.owner_lane : models::text_arch::execution::kHostTierPrefillNoLane;
+        host_tier_prefill_serial_active_ = plan.active;
+        if (plan.active != was_active ||
+            (plan.active && previous_owner != plan.owner_lane)) {
+            if (plan.active) {
+                const auto& owner = slots_[plan.owner_lane];
+                std::fprintf(stderr,
+                             "[prefill-admission] host-tier long-prefill serial: ON owner=lane%u "
+                             "id=%llu remaining=%u window=%llu tokens (%llu blocks) long=%u "
+                             "held=%u mask=0x%x merge=unavailable\n",
+                             plan.owner_lane, static_cast<unsigned long long>(owner->id),
+                             instance_.program->prefill_remaining(plan.owner_lane),
+                             static_cast<unsigned long long>(window_tokens),
+                             static_cast<unsigned long long>(window_blocks), plan.long_lanes,
+                             plan.held_lanes, plan.hold_mask);
+            } else {
+                std::fprintf(stderr,
+                             "[prefill-admission] host-tier long-prefill serial: OFF long=%u "
+                             "held=%u window=%llu tokens (%llu blocks)\n",
+                             plan.long_lanes, plan.held_lanes,
+                             static_cast<unsigned long long>(window_tokens),
+                             static_cast<unsigned long long>(window_blocks));
+            }
+            std::fflush(stderr);
+        }
+    }
+
+    void clear_host_tier_prefill_fallback(const char* reason) {
+        if (host_tier_prefill_serial_active_) {
+            std::fprintf(stderr,
+                         "[prefill-admission] host-tier long-prefill serial: OFF (%s)\n", reason);
+            std::fflush(stderr);
+        }
+        host_tier_prefill_serial_active_ = false;
+        host_tier_prefill_owner_ = models::text_arch::execution::kHostTierPrefillNoLane;
+        host_tier_prefill_hold_mask_  = 0;
+        host_tier_prefill_long_lanes_ = 0;
+        host_tier_prefill_held_lanes_ = 0;
+    }
+
     enum class ReservationScope { Round, Prefill };
 
     void reserve_resident_units(ReservationScope scope = ReservationScope::Round) {
         runnable_units_.fill(false);
+        // task-42: recompute the host-tier long-prefill fallback for this pass before choosing
+        // the single-lane prefill candidate below.
+        update_host_tier_prefill_fallback();
         // upstream a754fcf3: the service turn owns the next capacity handoff. Capacity released
         // for a suspended owner cannot be borrowed by resident growth, and non-owners may not
         // change capacity ownership while the turn is active.
@@ -4603,8 +4746,16 @@ private:
                                                    slots_[*priority]->is_replaying())
                                           ? priority
                                           : std::nullopt;
+        // task-42: a held long prefill lane must not be handed this pass's single-lane prefill
+        // turn, or the pass would reserve a unit for the lane and then leave it undispatched.
+        // The short/medium lanes and the selected owner stay in the candidate view.
+        std::array<std::shared_ptr<Request>, kMaximumConcurrency> prefill_candidates = slots_;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (host_tier_prefill_hold_mask_ & (1U << lane)) { prefill_candidates[lane].reset(); }
+        }
         const auto prefill = priority_prefill ? priority_prefill
-                                              : scheduler_.next_prefill(slots_, max_concurrency_);
+                                              : scheduler_.next_prefill(prefill_candidates,
+                                                                        max_concurrency_);
         std::vector<std::uint32_t> candidates;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
@@ -5864,7 +6015,10 @@ private:
                 for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                     if (!runnable_units_[lane] ||
                         (prefill_slots[lane] &&
-                         prefill_slots[lane]->cancelled.load(std::memory_order_acquire))) {
+                         prefill_slots[lane]->cancelled.load(std::memory_order_acquire)) ||
+                        (host_tier_prefill_hold_mask_ & (1U << lane)) != 0) {
+                        // task-42: held long prefill lanes wait here; decode/control lanes are
+                        // not part of this view and keep their independent memberships.
                         prefill_slots[lane].reset();
                     }
                 }
@@ -5955,10 +6109,21 @@ private:
                         prefill_batch_reports_ % 32 == 0) {
                         std::fprintf(stderr,
                                      "[prefill-batch] queued=%zu pick=%d lanes=%zu "
-                                     "merged=%.0fms separate=%.0fms | merge=%d waiting=%u |",
+                                     "merged=%.0fms separate=%.0fms | merge=%d waiting=%u | "
+                                     "host_tier_serial=%d owner=%d window=%llutok long=%u "
+                                     "held=%u mask=0x%x |",
                                      queued, fit.width, fit.lanes, fit.merged_ms,
                                      fit.separate_ms, prefill_merge_active() ? 1 : 0,
-                                     static_cast<unsigned>(prefill_merge_waiting_));
+                                     static_cast<unsigned>(prefill_merge_waiting_),
+                                     host_tier_prefill_serial_active_ ? 1 : 0,
+                                     host_tier_prefill_serial_active_
+                                         ? static_cast<int>(host_tier_prefill_owner_)
+                                         : -1,
+                                     static_cast<unsigned long long>(
+                                         host_tier_prefill_window_tokens_),
+                                     static_cast<unsigned>(host_tier_prefill_long_lanes_),
+                                     static_cast<unsigned>(host_tier_prefill_held_lanes_),
+                                     static_cast<unsigned>(host_tier_prefill_hold_mask_));
                         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                             const auto& resident = slots_[lane];
                             std::fprintf(stderr, " l%u[%d/%d/rem%u/%d]", lane,
@@ -6374,6 +6539,18 @@ private:
     // Consecutive passes that asked for the same flip; two is enough because the state it reacts to
     // lasts only a few passes per request burst.
     std::uint32_t prefill_merge_agree_ = 0;
+    // task-42: QSA host-tier long-prefill serial fallback, owned by the worker thread. The default
+    // is auto (enabled): the rule only acts while two or more lanes have remaining prompts larger
+    // than the live host-tier window and a merged pass cannot form. NINFER_PREFILL_HOST_TIER_SERIAL
+    // (0/off/false) is an explicit opt-out for an A/B arm; no env is needed to turn it on.
+    bool host_tier_prefill_serial_enabled_ = true;
+    bool host_tier_prefill_serial_active_  = false;
+    std::uint32_t host_tier_prefill_owner_ =
+        models::text_arch::execution::kHostTierPrefillNoLane;
+    std::uint32_t host_tier_prefill_hold_mask_  = 0;
+    std::uint32_t host_tier_prefill_long_lanes_ = 0;
+    std::uint32_t host_tier_prefill_held_lanes_ = 0;
+    std::uint64_t host_tier_prefill_window_tokens_ = 0;
     // P0-7: passes since the last prefill turn, while decode is ready. A pass always runs its decode
     // round; only every `decode_turns_per_prefill`-th pass also runs a prefill turn, so a long chunk
     // stops owning every pass and starving the decode lane (measured 7.8 tok/s against 104 alone).

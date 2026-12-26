@@ -154,6 +154,16 @@ void kv_stream_upload_missed_window_range(const KvStreamDeviceMap& map, std::int
 void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier& host,
                                    cudaStream_t stream);
 
+// task-41: `kv_stream_upload_missed_batch` with the overflow check folded into its one stream
+// synchronisation. Returns false when the last resolver call overflowed (the residency map is
+// unchanged and nothing is uploaded) instead of throwing; returns true after the misses have
+// been pinned and their upload queued on `stream`. Hard errors (geometry mismatch, a bad miss
+// entry, a synchronize failure) still throw. Lets the qsa_layer demand loop pay one host sync per
+// accepted query group rather than one for the overflow check and one for the upload.
+[[nodiscard]] bool kv_stream_upload_missed_batch_or_overflow(KvStreamDeviceState& state,
+                                                             KvStreamHostTier& host,
+                                                             cudaStream_t stream);
+
 // Synchronizes `stream` and returns whether the last resolver call overflowed the slot list.
 // The residency map is left unchanged on overflow, so the caller may retry the same queries in
 // smaller query groups.

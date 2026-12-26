@@ -215,6 +215,10 @@ std::size_t Program::prefill_merge_candidate_counts(std::span<std::uint32_t> out
     return impl_->prefill_merge_candidate_counts(out);
 }
 
+bool Program::prefill_merge_needs_single_lane_turn() const {
+    return impl_->prefill_merge_needs_single_lane_turn();
+}
+
 std::uint32_t Program::kv_residency_token_limit() const noexcept {
     return impl_->kv_residency_token_limit();
 }

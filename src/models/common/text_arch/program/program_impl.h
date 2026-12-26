@@ -22,6 +22,7 @@
 #include "models/common/text_arch/state/state_image_slot_layout.h"
 #include "models/common/text_arch/program/prefix_identity.h"
 #include "core/host_context_arena.h"
+#include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/text.h"
 #include "models/common/text_arch/execution/vision.h"
 #include "models/common/text_arch/program/vision_prefill.h"
@@ -1095,10 +1096,17 @@ public:
     // active backend). The engine uses this for the fit/report candidate set, so the cost model
     // prices the rows advance_prefill_batch() can actually select.
     [[nodiscard]] std::uint32_t prefill_merged_row_cap() const;
-    // Row counts advance_prefill_batch() would price this pass: lane order, DFlash row cap,
-    // narrow-path checks and the capture-boundary clamp. Returns 0 when any built row is not
-    // mergeable (the executor refuses the whole rectangle in that case).
+    // task40: the lanes a merged pass can carry this turn, in priority order. Lanes that cannot be
+    // a row (a capture in flight, a Vision/MTP-only lane, a capture-frontier step) are skipped
+    // instead of zeroing the whole candidate set; `single_lane_turn_needed` says one of them must
+    // be served by the single-lane path first, so the merged executor declines this pass.
+    [[nodiscard]] std::size_t prefill_merge_candidates(
+        std::span<execution::PrefillMergeCandidate> out, bool& single_lane_turn_needed) const;
+    // Row counts advance_prefill_batch() would price this pass: priority order, DFlash row cap,
+    // narrow-path checks and the capture-boundary clamp. Lanes that cannot be a row are skipped;
+    // only a backend with no merged sink at all returns 0.
     [[nodiscard]] std::size_t prefill_merge_candidate_counts(std::span<std::uint32_t> out) const;
+    [[nodiscard]] bool prefill_merge_needs_single_lane_turn() const;
     // port (sm_89): the live KV residency bound (0 = every logical page is resident) and how far a
     // lane's KV has actually grown. ensure_sequence_kv_mapped() refuses against the first of these;
     // the Runtime asks the pair before it grants a unit, so a request that can never fit under the

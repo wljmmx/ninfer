@@ -33,6 +33,12 @@ ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../t
 
 ninfer_add_test(ninfer_shape_class_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_shape_class.cpp")
 
+# task-42: QSA host-tier long-prefill serial fallback: pure policy + simulated C8 scheduling
+# passes over the real Scheduler cursor. Host-only, no device or model needed.
+ninfer_add_test(ninfer_prefill_host_tier_serial_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_prefill_host_tier_serial.cpp"
+  LIBRARIES ninfer_core ninfer_artifact ninfer_runtime_support)
+
 # Opt-in controller-owned q4native 262k recipe (docs section 186): pure host mapping and the live
 # scheduler policy, no device or model needed.
 ninfer_add_test(ninfer_controller_recipe_test

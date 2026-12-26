@@ -1,5 +1,6 @@
 // This family's indexed mixer: the same Q/K/V/gate projection the dense mixer runs plus the two
 #include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_demand_plan.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include <algorithm>
@@ -785,10 +786,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                             static_cast<const std::int32_t*>(batch_view.valid_columns.data),
                             static_cast<const std::int32_t*>(batch_view.table_rows.data), width,
                             batch, stream_runtime->blocks_per_row(), selection_blocks, s);
-                        if (!ops::detail::qsa::kv_stream_resolver_overflow(*stream_layer->state,
-                                                                            s)) {
-                            ops::detail::qsa::kv_stream_upload_missed_batch(
-                                *stream_layer->state, *stream_layer->host_tier, s);
+                        // task-41: the overflow check and the miss upload share one stream
+                        // synchronisation (kv_stream_upload_missed_batch_or_overflow returns false
+                        // on overflow and uploads otherwise). The full-rectangle attempt itself is
+                        // unchanged; only its accepted branch loses the second host sync.
+                        if (ops::detail::qsa::kv_stream_upload_missed_batch_or_overflow(
+                                *stream_layer->state, *stream_layer->host_tier, s)) {
                             qsa_tier_event(
                                 stream_layer, fidx,
                                 tier_event_row,
@@ -834,10 +837,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                 return static_cast<int>(split_ev.size()) - 1;
                             };
                             // NINFER_QSA_TIER_GROUP0 (env-gated, default 256 = the historical start):
-                            // the overflow loop starts at this query-group size and halves on a
-                            // resolver overflow. A larger device slot pool (NINFER_QSA_STREAM_SLOTS)
-                            // can hold a whole larger group's selection union; starting at 256 then
-                            // never grows back up, so a bigger start is the only way to exploit it.
+                            // operator ceiling for the first pass of a geometry; the search halves
+                            // on a resolver overflow and (task-41) remembers the window it settled
+                            // on for the following layers. A larger device slot pool
+                            // (NINFER_QSA_STREAM_SLOTS) can hold a whole larger group's selection
+                            // union; the search never grows back up, so a bigger start is the only
+                            // way to exploit it.
                             static const std::int32_t tier_group0 = [] {
                                 const char* v = std::getenv("NINFER_QSA_TIER_GROUP0");
                                 if (v == nullptr || *v == '\0') return std::int32_t(256);
@@ -845,7 +850,25 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                 if (parsed <= 0) return std::int32_t(256);
                                 return static_cast<std::int32_t>(std::min<long>(parsed, 1L << 20));
                             }();
-                            std::int32_t group = tier_group0;
+                            // task-41: seed the query-window search from the last window that fit
+                            // this (slots, selection cap) geometry instead of restarting from
+                            // tier_group0 in every indexed layer. The slot pool is per layer and
+                            // shared by all table rows, so the window is per-lane: the lane loop
+                            // below stays, and a merged C2..C8 pass does not resolve or upload a
+                            // lane's window more than once per layer. See kv_stream_demand_plan.h.
+                            static thread_local ops::detail::qsa::KvStreamDemandGroupSizer
+                                demand_group_sizer;
+                            const ops::detail::qsa::KvStreamDemandGroupConfig demand_group_config{
+                                stream_layer->state->n_slots(), selection_blocks, tier_group0};
+                            std::int32_t group = demand_group_sizer.begin(demand_group_config, width);
+                            if (std::getenv("NINFER_QSA_TIER_EVENTS") != nullptr) {
+                                std::fprintf(stderr,
+                                             "[qsa-demand-group] layer=%d width=%d batch=%d "
+                                             "slots=%d start_group=%d hint=%d\n",
+                                             fidx, width, batch, stream_layer->state->n_slots(),
+                                             group, demand_group_sizer.hint());
+                                std::fflush(stderr);
+                            }
                             for (int sb = 0; sb < batch; ++sb) {
                                 for (std::int32_t t0 = 0; t0 < width;) {
                                     const std::int32_t len = std::min(group, width - t0);
@@ -881,8 +904,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                     if (tier_split_timing)
                                         split_pairs.push_back({0, ev_r0, split_record()});
                                     const auto h_o0 = split_host_now();
-                                    const bool split_overflow = ops::detail::qsa::kv_stream_resolver_overflow(
-                                        *stream_layer->state, s);
+                                    // One host synchronisation both reads the resolver's overflow
+                                    // bit and bounds the miss upload that follows. Returns false
+                                    // (nothing uploaded, map untouched) when the call overflowed.
+                                    const bool split_overflow =
+                                        !ops::detail::qsa::kv_stream_upload_missed_batch_or_overflow(
+                                            *stream_layer->state, *stream_layer->host_tier, s);
                                     split_h[1] += split_host_ms(h_o0, split_host_now());
                                     if (split_overflow) {
                                         qsa_tier_event(
@@ -903,13 +930,18 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                             throw std::runtime_error(
                                                 "QSA demand resolver overflow at a single-query "
                                                 "group");
-                                        group = std::max<std::int32_t>(1, len / 2);
+                                        // Only a full window proves the remembered size is
+                                        // wrong; a short tail that overflows retries smaller for
+                                        // this pass but must not cap the next layer's window.
+                                        group = demand_group_sizer.overflow(len, len == group);
                                         continue;
                                     }
+                                    // A full-group window proves `group` fits; a short tail window
+                                    // says nothing about the full size and must not shrink the
+                                    // remembered window.
+                                    if (len == group) demand_group_sizer.accepted(group);
                                     const int ev_u0 = tier_split_timing ? split_record() : -1;
                                     const auto h_u0 = split_host_now();
-                                    ops::detail::qsa::kv_stream_upload_missed_batch(
-                                        *stream_layer->state, *stream_layer->host_tier, s);
                                     qsa_tier_event(
                                         stream_layer, fidx,
                                         tier_event_row,

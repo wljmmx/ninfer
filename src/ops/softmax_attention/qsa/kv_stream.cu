@@ -598,15 +598,13 @@ void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& 
         throw std::runtime_error("kv stream host upload: copy synchronize failed");
 }
 
-void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier& host,
-                                   cudaStream_t stream) {
-    if (host.block_bytes() != state.block_bytes())
-        throw std::invalid_argument(
-            "kv stream batch upload: host block_bytes differs from device state");
-    if (host.n_blocks() < static_cast<std::uint64_t>(state.map().n_blocks))
-        throw std::invalid_argument("kv stream batch upload: host tier has fewer blocks than map");
-    if (cudaStreamSynchronize(stream) != cudaSuccess)
-        throw std::runtime_error("kv stream batch upload: resolver synchronize failed");
+namespace {
+
+// task-41: shared tail of the demand upload. The caller has already synchronised `stream` (so
+// the mapped-pinned ctl[2]/miss arrays are readable on the host) and checked ctl[3]. Both the
+// throwing and the overflow-reporting entry points below upload through this one body.
+void kv_stream_upload_missed_batch_after_sync(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                              cudaStream_t stream) {
     const KvStreamDeviceMap map = state.map();
     const std::int32_t* ctl = state.host_ctl();
     if (ctl[3] != 0)
@@ -659,6 +657,36 @@ void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier&
                      static_cast<unsigned long long>(misses) * host.block_bytes());
         std::fflush(stderr);
     }
+}
+
+void kv_stream_upload_missed_batch_check_host(const KvStreamDeviceState& state,
+                                              const KvStreamHostTier& host) {
+    if (host.block_bytes() != state.block_bytes())
+        throw std::invalid_argument(
+            "kv stream batch upload: host block_bytes differs from device state");
+    if (host.n_blocks() < static_cast<std::uint64_t>(state.map().n_blocks))
+        throw std::invalid_argument("kv stream batch upload: host tier has fewer blocks than map");
+}
+
+} // namespace
+
+void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                   cudaStream_t stream) {
+    kv_stream_upload_missed_batch_check_host(state, host);
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("kv stream batch upload: resolver synchronize failed");
+    kv_stream_upload_missed_batch_after_sync(state, host, stream);
+}
+
+bool kv_stream_upload_missed_batch_or_overflow(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                               cudaStream_t stream) {
+    kv_stream_upload_missed_batch_check_host(state, host);
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("kv stream batch upload: resolver synchronize failed");
+    // Mapped-pinned ctl: the single synchronisation above publishes the resolver's writes.
+    if (state.host_ctl()[3] != 0) return false;
+    kv_stream_upload_missed_batch_after_sync(state, host, stream);
+    return true;
 }
 
 bool kv_stream_resolver_overflow(KvStreamDeviceState& state, cudaStream_t stream) {

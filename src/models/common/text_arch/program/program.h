@@ -689,10 +689,18 @@ public:
     // capped at 1024 columns per row). 0 means a merged pass is not available for this backend.
     // The engine's fit/report candidate set has to price the same rows the executor can select.
     [[nodiscard]] std::uint32_t prefill_merged_row_cap() const;
-    // Counts of the rows the merged executor would actually price on this scheduling pass: lane
-    // order, DFlash row cap, narrow-path eligibility and the capture-boundary clamp applied. The
-    // engine calls prefill_batch_fit() on exactly these counts, so its gate and the executor agree.
+    // Counts of the rows the merged executor would actually price on this scheduling pass, in the
+    // executor's priority order, with the DFlash row cap, narrow-path eligibility and the
+    // capture-boundary clamp applied. Lanes that cannot be a row (a capture transaction in flight,
+    // a Vision/MTP-only lane, the one-token capture-frontier step) are skipped - they do not zero
+    // the rest of the set. The engine calls prefill_batch_fit() on exactly these counts, so its
+    // gate and the executor agree.
     [[nodiscard]] std::size_t prefill_merge_candidate_counts(std::span<std::uint32_t> out) const;
+    // task40: this pass's merge scan found a prefilling lane that only the single-lane path can
+    // advance (the one-token capture-frontier step, a Vision session, an MTP bridge/head). The
+    // merged executor declines the rectangle while it is set, so an engine-side "can a merge form"
+    // mirror must price that as no merge this pass.
+    [[nodiscard]] bool prefill_merge_needs_single_lane_turn() const;
     // port (sm_89): the live edge of the KV residency contract, and how far one lane's KV has grown.
     // Under residency the Device pool deliberately holds only a subset of the logical pages (the
     // Host tier carries the rest), and the full-attention layers read the whole history every step,

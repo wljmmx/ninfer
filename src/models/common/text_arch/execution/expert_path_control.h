@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <span>
 #include <vector>
 
 #include "core/transfer.h"
@@ -307,6 +308,106 @@ struct PolicyActuator {
     std::uint32_t settle_layers = 0; // concurrency: layers until the post-change check may run
     const char* reason = "n/a";
 };
+
+// task-42: QSA host-tier long-prefill serial fallback.
+//
+// The streamed QSA host tier owns one pinned block window per layer shared by every resident row
+// (QsaStreamRuntime::window_blocks). A prefill whose remaining prompt is larger than that window
+// cannot finish from the pinned tier: it keeps paging/uploading blocks from the pageable backing
+// store. When two or more such prefills are in service together, the engine's one-pass round robin
+// interleaves their chunks, their read sets compete for the same window, and host CPU/upload
+// saturates (measured 95-167% host alongside two long no-cache prefills).
+//
+// A merged prefill pass is the throughput answer to multiple queued prefills. When a merged pass
+// cannot form (merge off, no priced rectangle, DFlash2/vision/capture paths excluded by the merge
+// candidates), the fallback is one long prefill lane at a time:
+//   * only lanes whose remaining prompt exceeds the host window ("long") can be held; short and
+//     medium prefills and every decode/control lane are never in the mask;
+//   * the owner keeps its prefill turn until its prompt is finished (or it stops being
+//     dispatchable); the other long lanes wait in their existing lanes. The next owner is the
+//     oldest long waiter (request id order), so the serialisation cannot starve a lane;
+//   * nothing is pinned permanently: merge able to form, fewer than two long lanes, or a window
+//     that now covers the remaining prompt all make the plan inactive again. The window itself is
+//     controller-owned (mode policy + WDDM runtime resize), so pressure shrinks it and the rule
+//     follows without another switch.
+//
+// The four-token block is the QSA stream layout's unit (blocks_per_row = ceil(visible_cap / 4) in
+// qsa_stream_runtime.cpp); the caller turns the Program's window_blocks into tokens with the
+// helper below.
+inline constexpr std::uint32_t kHostTierPrefillNoLane = 0xFFFFFFFFU;
+
+struct HostTierPrefillLane {
+    std::uint32_t lane      = 0;
+    std::uint32_t remaining = 0; // prefill tokens still owed by this lane
+    std::uint64_t order     = 0; // service age key; smaller = older
+    bool prefilling         = false; // bound and currently in the Prefilling state
+    bool dispatchable       = false; // may be handed a prefill turn (not cancelled/capture-pending)
+};
+
+struct HostTierPrefillSerialPlan {
+    bool active                 = false;
+    std::uint32_t owner_lane    = kHostTierPrefillNoLane; // the one long prefill lane allowed this pass
+    std::uint32_t long_lanes    = 0; // prefilling lanes whose remaining exceeds the window
+    std::uint32_t held_lanes    = 0; // dispatchable long lanes the mask holds this pass
+    std::uint32_t hold_mask     = 0; // bit per lane index; caller clears these prefill candidates
+    std::uint64_t window_tokens = 0;
+};
+
+[[nodiscard]] inline constexpr std::uint64_t
+qsa_host_tier_window_tokens(std::uint64_t window_blocks) noexcept {
+    return window_blocks * 4U;
+}
+
+// Pure host decision; the engine calls this at its scheduling point before reserving the pass's
+// single-lane prefill unit, feeds the previous owner back, and applies hold_mask to the prefill
+// candidate slots only. `current_owner_lane == 0xFFFFFFFFU` means "no owner yet". The owner is
+// sticky while it still has prefill work and at least one other long lane is waiting, even after
+// its remaining count has fallen under the window; this is what makes the long prompts serial
+// instead of letting the next one start at the first window-sized tail. With no long waiter the
+// plan releases, so a lone long prompt is never treated specially.
+[[nodiscard]] inline HostTierPrefillSerialPlan plan_host_tier_prefill_serial(
+    std::span<const HostTierPrefillLane> lanes, std::uint64_t window_tokens,
+    std::uint32_t current_owner_lane, bool merge_can_form, bool enabled) noexcept {
+    HostTierPrefillSerialPlan plan;
+    plan.window_tokens = window_tokens;
+    if (!enabled || window_tokens == 0 || merge_can_form) { return plan; }
+
+    std::uint32_t long_dispatchable = 0;
+    const HostTierPrefillLane* current = nullptr;
+    const HostTierPrefillLane* oldest  = nullptr;
+    for (const auto& lane : lanes) {
+        if (!lane.prefilling || lane.remaining == 0) { continue; }
+        if (lane.remaining > window_tokens) { ++plan.long_lanes; }
+        if (lane.lane == current_owner_lane && lane.dispatchable) { current = &lane; }
+        if (!lane.dispatchable || lane.remaining <= window_tokens) { continue; }
+        ++long_dispatchable;
+        if (oldest == nullptr || lane.order < oldest->order ||
+            (lane.order == oldest->order && lane.lane < oldest->lane)) {
+            oldest = &lane;
+        }
+    }
+    if (current != nullptr) {
+        const bool current_is_long    = current->remaining > window_tokens;
+        const std::uint32_t waiting_long =
+            long_dispatchable - (current_is_long ? 1U : 0U);
+        if (waiting_long == 0) { return plan; } // no long waiter: release the owner
+        plan.active     = true;
+        plan.owner_lane = current->lane;
+    } else {
+        if (long_dispatchable < 2) { return plan; }
+        plan.active     = true;
+        plan.owner_lane = oldest->lane;
+    }
+    for (const auto& lane : lanes) {
+        if (!lane.prefilling || !lane.dispatchable || lane.remaining <= window_tokens ||
+            lane.lane == plan.owner_lane) {
+            continue;
+        }
+        plan.hold_mask |= 1U << lane.lane;
+        ++plan.held_lanes;
+    }
+    return plan;
+}
 
 class PolicyController {
 public:

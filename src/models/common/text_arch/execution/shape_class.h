@@ -15,6 +15,7 @@
 // Nothing here decides memory: the per-class workspace cap is measured at startup and printed as
 // "[shape] class width=... bytes=..." (286f6eae). This header only fixes which widths those are.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -146,6 +147,125 @@ constexpr PrefillBatchFit prefill_batch_fit(std::span<const std::uint32_t> remai
         best.separate_ms = separate;
     }
     return best;
+}
+
+// task40: one lane's claim on a merged prefill rectangle. `tokens` is the row width actually
+// executed (after the prefill chunk, the DFlash2 per-row cap and the capture-frontier clamp);
+// `remaining` is the prompt work the lane still owes and is only the fairness key below.
+struct PrefillMergeCandidate {
+    std::uint32_t lane      = 0;
+    std::uint32_t tokens    = 0;
+    std::uint32_t remaining = 0;
+};
+
+// task40: the facts about one prefilling lane the merge scan reads. `capture_frontier` is the
+// next capture group's frontier, 0 when no capture sits ahead. `capture_pending` is a capture
+// transaction in flight (the lane is paused, not refused); `narrow_path` is a single-lane-only
+// prefill (a Vision session, an MTP bridge or the MTP proposal head).
+struct PrefillMergeLane {
+    std::uint32_t lane             = 0;
+    std::uint32_t cursor           = 0;
+    std::uint32_t prompt_tokens    = 0;
+    std::uint32_t capture_frontier = 0;
+    bool capture_pending           = false;
+    bool narrow_path               = false;
+    bool kv                        = true;
+};
+
+struct PrefillMergeScan {
+    std::size_t count                   = 0;
+    bool single_lane_turn_needed        = false;
+};
+
+// task40: order merge candidates for the next rectangle. The largest remaining prompt goes first
+// (longest-remaining-first is the usual LPT order for the makespan of a queued batch), and the
+// lane id breaks ties deterministically. Because a selected lane's remaining count drops by the
+// row it just ran, the next pass prefers the lanes that were left out: with the DFlash2 row cap
+// of 1024 only four rows fit a 4096-column rectangle, so lanes 4..7 of an 8-lane burst are served
+// on the following pass instead of starving behind lanes 0..3.
+constexpr void prefill_merge_priority_order(std::span<PrefillMergeCandidate> candidates) {
+    for (std::size_t i = 1; i < candidates.size(); ++i) {
+        const PrefillMergeCandidate value = candidates[i];
+        std::size_t at = i;
+        while (at > 0 &&
+               (candidates[at - 1].remaining < value.remaining ||
+                (candidates[at - 1].remaining == value.remaining &&
+                 candidates[at - 1].lane > value.lane))) {
+            candidates[at] = candidates[at - 1];
+            --at;
+        }
+        candidates[at] = value;
+    }
+}
+
+// task40: the row a lane can offer a merged pass this turn, or 0 when it cannot join one.
+// A capture frontier inside the prompt cannot be expressed by the rectangle - the capture
+// bookkeeping (reservation, start_capture, the carrier at commit) is a single-lane handoff - so
+// the row ends one token in front of the frontier and the normal single-lane turn takes exactly
+// that one step into the capture. A frontier exactly at the prompt end is fine: the merged commit
+// already marks the prompt-frontier capture carrier. A frontier that is already behind the cursor
+// or beyond the prompt is not a merge candidate either.
+constexpr std::uint32_t prefill_merge_row_tokens(std::uint32_t remaining, std::uint32_t cursor,
+                                                 std::uint32_t prompt_tokens,
+                                                 std::uint32_t capture_frontier,
+                                                 std::uint32_t prefill_chunk,
+                                                 std::uint32_t row_cap) {
+    if (remaining == 0 || prefill_chunk == 0 || row_cap == 0) { return 0; }
+    std::uint32_t tokens = std::min(prefill_chunk, std::min(remaining, row_cap));
+    if (capture_frontier != 0) {
+        if (capture_frontier < prompt_tokens) {
+            if (capture_frontier <= cursor) { return 0; }
+            const std::uint32_t before = capture_frontier - cursor - 1U;
+            if (before == 0) { return 0; }
+            tokens = std::min(tokens, before);
+        } else if (capture_frontier != prompt_tokens) {
+            return 0;
+        }
+    }
+    return tokens;
+}
+
+// task40: one pass over every lane with prefill work. A lane that cannot be a merged row is
+// skipped, never a reason to drop the other lanes' rows: the old scan returned 0 for the whole
+// set on the first capture_pending / Vision / MTP-bridge lane, which turned the controller's
+// merge off (queued = 0) while every lane still prefilled single-lane.
+//
+// `single_lane_turn_needed` records that some lane can only advance on the single-lane path
+// (a capture-frontier step, a Vision session, an MTP bridge/head). The merged executor declines
+// the rectangle while it is set so the engine's single-lane dispatch runs; without that, a good
+// fit among the remaining lanes would keep the merged path selected on every pass and the
+// single-lane-only lane would starve.
+constexpr PrefillMergeScan prefill_merge_scan(std::span<const PrefillMergeLane> lanes,
+                                              std::span<PrefillMergeCandidate> out,
+                                              std::uint32_t prefill_chunk,
+                                              std::uint32_t row_cap) {
+    PrefillMergeScan result{};
+    if (row_cap == 0) { return result; }
+    for (const auto& lane : lanes) {
+        const std::uint32_t remaining =
+            lane.prompt_tokens > lane.cursor ? lane.prompt_tokens - lane.cursor : 0U;
+        if (remaining == 0) { continue; }
+        // A capture transaction owns the lane's state and KV for its duration. It finishes on
+        // its own; the lane is not a row, but it is not a reason to refuse the other lanes.
+        if (lane.capture_pending) { continue; }
+        if (lane.narrow_path) {
+            result.single_lane_turn_needed = true;
+            continue;
+        }
+        if (!lane.kv) { continue; }
+        const std::uint32_t tokens = prefill_merge_row_tokens(
+            remaining, lane.cursor, lane.prompt_tokens, lane.capture_frontier, prefill_chunk,
+            row_cap);
+        if (tokens == 0) {
+            if (lane.capture_frontier != 0) { result.single_lane_turn_needed = true; }
+            continue;
+        }
+        if (result.count < out.size()) {
+            out[result.count] = PrefillMergeCandidate{lane.lane, tokens, remaining};
+        }
+        ++result.count;
+    }
+    return result;
 }
 
 } // namespace ninfer::models::text_arch::execution
