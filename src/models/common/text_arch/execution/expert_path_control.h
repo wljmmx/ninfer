@@ -333,6 +333,13 @@ public:
                    ? -1.0
                    : peak - signals.host_alias_ewma_pct;
     }
+    // The trade gate must use the current window's ratio, not a stale peak. A cold-chunk
+    // spike that has already fallen back to 0% must not keep parking QSA slot reductions.
+    [[nodiscard]] double host_alias_current_excess_pct() const {
+        return signals.host_alias_pct < 0.0 || signals.host_alias_ewma_pct < 0.0
+                   ? -1.0
+                   : signals.host_alias_pct - signals.host_alias_ewma_pct;
+    }
     // task-23: whether the no-pressure prefill-alias memory trade is armed. Stable never grows;
     // a measured pressure makes the governor the only pool/QSA owner; free must be at/above the
     // governor's own high mark (an existing configurable threshold, never a hard-coded EC value);
@@ -353,7 +360,7 @@ public:
             return false;
         }
         if (signals.host_alias_values == 0) return false;
-        return host_alias_excess_pct() > 0.0;
+        return host_alias_current_excess_pct() > 0.0;
     }
 
     // The engine worker's WDDM governor publishes its hysteretic pressure state and the sample
@@ -782,6 +789,9 @@ public:
     struct QsaCapacity {
         bool enabled = false;
         std::int32_t slots = 0;
+        // Absolute trade floor supplied by the engine's construction geometry. A trade may
+        // never shrink QSA below this value (and never repeatedly halves the observed cap).
+        std::int32_t floor_slots = 0;
         std::uint64_t window_blocks_min = 0;
         std::uint64_t window_blocks_max = 0;
         std::uint64_t table_rows = 0;
@@ -1026,7 +1036,8 @@ public:
                     static_cast<std::int32_t>(std::ceil(step_bytes / bytes_per_slot));
                 const auto policy_target =
                     ninfer::qsa_stream_pressure_slots_target(cap.slots, cap.table_rows);
-                const auto target = std::max(policy_target, cap.slots - need_slots);
+                const auto target = std::max(
+                    std::max(policy_target, cap.slots - need_slots), cap.floor_slots);
                 if (target > 0 && target < cap.slots && qsa_resize_executor(target, 0)) {
                     dial.trade_pending = true;
                     dial.trade_from_slots = cap.slots;
@@ -1037,7 +1048,7 @@ public:
                     std::fprintf(stderr,
                                  "[ctl] prefill alias trade: host_alias=%.1f%% excess=%.1f%% -> "
                                  "park QSA slots %d -> %d (mode=%s)\n",
-                                 signals.host_alias_pct, host_alias_excess_pct(), cap.slots,
+                                 signals.host_alias_pct, host_alias_current_excess_pct(), cap.slots,
                                  target, ninfer::controller_mode_name(mode));
                     std::fflush(stderr);
                     ++dial.blocked_alias;

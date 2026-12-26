@@ -5526,6 +5526,9 @@ private:
             const auto report = instance_.program->qsa_stream_capacity();
             out.enabled = report.enabled;
             out.slots = report.slots_after;
+            // Absolute trade floor: never let the non-pressure alias trade halve the
+            // construction geometry (q4native auto is 8192 at C4/vision) down to 512.
+            out.floor_slots = qsa_construction_slots_;
             out.window_blocks_min = report.window_blocks_after_min;
             out.window_blocks_max = report.window_blocks_after_max;
             out.table_rows = report.table_rows;
