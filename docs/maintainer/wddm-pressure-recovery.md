@@ -2,8 +2,9 @@
 
 Date: 2026-12-26. Status: host build and host tests are green, and the GPU gates pass:
 `forced_wddm_2` PASS and the 147k default-threshold stress PASS with the QSA window-clear
-recapture fix (`forced_wddm_1` failed and its root cause is documented in 2.3a). Shared tree is
-**not committed**.
+recapture fix (`forced_wddm_1` failed and its root cause is documented in 2.3a). The subsequent
+headroom-growth + repeated-WDDM gate (`task148_default2`) also passes after the capture-safety
+fixes in 2.3b. Shared tree is **not committed**.
 
 ## 1. Incident this fixes
 
@@ -174,6 +175,38 @@ flags restored, so a failure stays safe eager and the worker stays alive for the
 (and 503 is no longer expected after a failed recapture). Host pin caches/window state from the
 served request are intentionally dropped; the host backing is authoritative and re-pinned on demand.
 
+### 2.3b Headroom-growth recapture after a static seat replan
+
+A second capture hazard appeared after the controller's graph-safe free-headroom pool growth was
+enabled (`apply_pending_expert_pool_resize` now always passes `allow_graph_release=true`, so
+ordinary controller grow steps also static-replan + repivot + recapture). Current live log
+(`.temp/task119/task147-ec14000-qsaauto.log` lines ~763-775) showed the failure during a
+**headroom growth** (14473 -> 14621), not during the preceding successful WDDM recovery:
+`text/layers/0 verify columns=13: host-to-device copy synchronization failed:
+cudaErrorStreamCaptureUnsupported`.
+
+Root cause (confirmed by graph-recovery): a static seat replan bumps
+`HostExpertResidency::layout_generation_` on every disable/enable even when the per-bank seat
+counts (and therefore a split run's placement) are unchanged. `publish_split_run` only lazily
+refreshes `ExpertStream::host_slot_offset_table()` when the placement `changed`; a stale stream
+then first called it inside the verify capture dry run. `DeviceBuffer::copy_from_host` is a
+synchronous H2D copy (`cudaMemcpy` + `cudaStreamSynchronize(nullptr)`), and that synchronise is
+illegal while the stream is capturing -> `cudaErrorStreamCaptureUnsupported`, followed by the
+stale-error cascade (`cudaErrorStreamCaptureInvalidated`, `prepare_ragged_prefix.cu:25`).
+
+Fix (graph-recovery): public `ExpertStream::prepare_host_slot_offsets()` forces the upload for
+the current host-tier layout generation; `ProgramImpl::prepare_graphs()` calls it for every
+`text.layers` and `mtp->ffn` split stream before any capture starts. This covers every
+recapture entry point, including the EngineCore fallback. Two related crash-cascade guards came
+with it:
+
+- `StateImageStore::drop_checkpoint_device_replicas(1)` when retained prefix checkpoints occupy
+  every Device StateImage slot (their Host replica stays authoritative), avoiding a `bad_alloc`
+  in the capture dry run without discarding the retained checkpoint;
+- `Program::recapture_decode_graphs_for_memory()` clears `cudaGetLastError()` on its exception
+  path so the stale `cudaErrorStreamCaptureUnsupported/Invalidated` does not get consumed by the
+  next eager request's `CUDA_CHECK` (the `prepare_ragged_prefix` collapse / worker exit).
+
 ### 2.4 Retry/backoff, not one-way
 
 Any refused/failed step (busy idle window, host upload lease still in flight, static replan
@@ -223,6 +256,10 @@ Changed files (collaborative, uncommitted):
   safety change used by the recovery path; not authored by the WDDM recovery state-machine work.
 - `src/models/common/text_arch/program/program.cpp`, `program/graphs.cpp`: graph-recovery's
   QSA window clear before recapture and failed-capture RAII cleanup.
+- `src/models/common/text_arch/execution/expert_stream.{h,cpp}`,
+  `src/models/common/text_arch/program/storage/state_store.h`: forced host slot-offset table
+  refresh before capture, checkpoint Device-replica relief for capture, and recapture
+  last-error clearing (2.3b).
 - `src/ops/softmax_attention/qsa/kv_stream_host_tier.{h,cpp}`,
   `src/models/common/text_arch/state/qsa_stream_runtime.{h,cpp}`: idle-only
   `drop_window_mappings()` / `drop_host_tier_window_mappings()`.
@@ -318,14 +355,23 @@ previous release by the lead. `git diff --check` is clean.
   `graph_restores=0` (recaptured inside the pool/QSA restore steps, see section 4).
   Spec Finish rounds 85/85 graph=1; after0/after1 HTTP 200; no capture/window-release failures.
   Artifacts: `.temp/graph-recovery/runs/wddm_147k/`.
+- `task148_default2` (QSA 16384 / EC 14000 auto-headroom, unified default profile; needs
+  `NINFER_EXPERT_PROFILE` so seats are static and graphs captured): PASS. Two WDDM
+  enter/release cycles (`pool_shrinks=2`, `pool_restores=2`, `qsa_restores=2`), then two
+  headroom growths after retained checkpoints (13959 -> 14198 -> 14307); every static-replan
+  logs `graphs=recaptured`; 26 recaptures, 0 failures, 0 fatal, no host-to-device /
+  captureInvalid / bad allocation / 503; 205/205 Finish rounds graph=1; decode 45.2 -> 50.3/45.1
+  after recoveries -> 45.7 tok/s after headroom. Artifacts:
+  `.temp/graph-recovery/runs/task148_default2/`.
 
 ## 6. Limits / what this change does NOT do
 
-- **GPU validation passed** for `forced_wddm_2` and the 147k default stress (section 5): shrink
-  recapture, release pool/QSA restore and recovery completion were observed with no 503/fatal.
-  `forced_wddm_1` failed first as described in 2.3a; its two causes are fixed and covered by the
-  passing run. This is not a broad soak: the validation is the forced/147k scene exercised by
-  graph-recovery, not a long-duration live soak.
+- **GPU validation passed** for `forced_wddm_2`, the 147k default stress, and
+  `task148_default2` (repeated WDDM cycles + headroom growth, section 5): shrink/release
+  recapture, pool/QSA restore, recovery completion and post-recovery headroom growth were
+  observed with no 503/fatal/capture errors. `forced_wddm_1` and the first headroom-growth
+  failure are documented in 2.3a/2.3b and covered by the passing runs. This is not a broad soak:
+  the validation scenes were exercised by graph-recovery, not a long-duration live soak.
 - **Long-prompt prefill pre-trade/reserve is not implemented.** There is no validated
   prompt-token -> prefill peak byte model in the tree, and prefill is in flight while the idle
   contract refuses pool/QSA shrink. A safe pre-trade needs a measured free trace from the 147k
