@@ -869,6 +869,13 @@ public:
     [[nodiscard]] std::uint32_t state_image_max_base_slots() const noexcept;
     [[nodiscard]] std::uint64_t state_image_bytes_per_base_slot() const noexcept;
     [[nodiscard]] std::uint64_t state_image_shard_staging_bytes() const noexcept;
+    // task-62: see ProgramImpl; used by EngineCore's idle C8 state-tail shrink under its full
+    // idle contract. Dropping a checkpoint Device replica never discards its Host replica.
+    [[nodiscard]] bool state_image_slots_shrinkable(std::uint32_t target_base_slots) const noexcept;
+    [[nodiscard]] std::uint32_t
+    drop_checkpoint_state_image_device_replicas(std::uint32_t wanted) noexcept;
+    [[nodiscard]] std::uint32_t
+    state_image_droppable_checkpoint_device_replicas() const noexcept;
     [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;

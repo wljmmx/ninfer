@@ -286,6 +286,69 @@ int main() {
                 "task-60 dynamic reserve stopped guarding against genuinely insufficient free");
     }
 
+    // task-62: idle tail cleanup ladder and a simulated repeat 8->4->8->4 cycle. After a burst,
+    // retained checkpoints can hold tail StateImage device slots; the first cleanup drops
+    // host-backed checkpoint Device replicas (Host replicas stay), and only if that is not
+    // enough releases retained context checkpoint handles (device-only checkpoints).
+    {
+        using Step = execution::StateEcTailCleanupStep;
+        require(execution::state_ec_tail_cleanup_step(true, 2, true) == Step::None,
+                "task-62 shrinkable tail must not run cleanup");
+        require(execution::state_ec_tail_cleanup_step(false, 2, true) ==
+                    Step::DropHostBackedDeviceReplicas,
+                "task-62 pinned tail must first drop host-backed checkpoint Device replicas");
+        require(execution::state_ec_tail_cleanup_step(false, 0, true) ==
+                    Step::ReleaseRetainedContextHandles,
+                "task-62 no droppable replicas must then release retained context handles");
+        require(execution::state_ec_tail_cleanup_step(false, 0, false) == Step::Blocked,
+                "task-62 no cleanup left must defer, not touch live/resident state");
+
+        struct FakeTail {
+            std::uint32_t active = 8;
+            bool tail_occupied = false; // retained checkpoint Device slot(s) in tail
+            std::uint32_t host_backed_device_replicas = 0;
+            bool retained_context_handles = false;
+            std::uint32_t host_replicas_kept = 0;
+        } tail;
+        const auto cleanup_step = [&] {
+            return execution::state_ec_tail_cleanup_step(
+                !tail.tail_occupied, tail.host_backed_device_replicas,
+                tail.retained_context_handles);
+        };
+        // Cycle 1: a host-backed retained checkpoint occupies the tail. Drop only its Device
+        // replica; the Host replica remains authoritative and the 8->4 shrink succeeds.
+        tail.tail_occupied = true;
+        tail.host_backed_device_replicas = 2;
+        tail.retained_context_handles = true;
+        tail.host_replicas_kept = 2;
+        require(cleanup_step() == Step::DropHostBackedDeviceReplicas,
+                "task-62 cycle1 did not choose Device-replica drop");
+        tail.host_backed_device_replicas = 0;
+        tail.tail_occupied = false;
+        require(cleanup_step() == Step::None && tail.host_replicas_kept == 2,
+                "task-62 cycle1 drop did not free the tail while retaining Host replicas");
+        require(execution::state_ec_idle_shrink_target(true, tail.active, 8, 0, 20000, 60000) == 4,
+                "task-62 cycle1 idle target is not state4");
+        tail.active = 4;
+        // Grow back to 8 (the burst), then leave a device-only retained checkpoint in the tail.
+        tail.active = 8;
+        tail.tail_occupied = true;
+        tail.retained_context_handles = true;
+        require(cleanup_step() == Step::ReleaseRetainedContextHandles,
+                "task-62 cycle2 did not choose retained-context release");
+        tail.retained_context_handles = false;
+        tail.tail_occupied = false;
+        require(cleanup_step() == Step::None,
+                "task-62 cycle2 retained-context release did not free the tail");
+        require(execution::state_ec_idle_shrink_target(true, tail.active, 8, 0, 20000, 60000) == 4,
+                "task-62 repeated cycle did not target state4 again");
+        tail.active = 4;
+        // Grow back once more: the repeat shrink state machine is reusable, not one-shot.
+        tail.active = 8;
+        require(execution::state_ec_idle_shrink_target(true, tail.active, 8, 0, 20000, 60000) == 4,
+                "task-62 third-cycle shrink target is not reusable");
+    }
+
     // task-58: retuning the expert_pool_mb ceiling must keep the live value and applier; the
     // controller's headroom dial reads hi_of() on its next window.
     {

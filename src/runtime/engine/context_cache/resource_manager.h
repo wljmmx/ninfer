@@ -1933,6 +1933,14 @@ public:
         }
     }
 
+    // task-62: idle state-tail cleanup needs to know whether retained context checkpoint handles
+    // exist (owners/shared prefixes or waiting leases). release_all() drops exactly these
+    // handles; the caller holds the full idle contract and has already tried dropping host-backed
+    // Device replicas first so Host replicas remain reusable when that is enough.
+    [[nodiscard]] bool has_retained_checkpoints() const noexcept {
+        return !owners_.empty() || !shared_.empty() || !waiting_.empty();
+    }
+
 private:
     struct WaitingSource {
         std::uint64_t request;

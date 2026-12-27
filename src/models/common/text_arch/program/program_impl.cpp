@@ -1672,4 +1672,17 @@ std::uint64_t ProgramImpl::state_image_shard_staging_bytes() const noexcept {
     return static_cast<std::uint64_t>(state_slot_major_arena->layout().slot_bytes);
 }
 
+bool ProgramImpl::state_image_slots_shrinkable(std::uint32_t target_base_slots) const noexcept {
+    return state_store && state_store->can_shrink_device_slots(target_base_slots);
+}
+
+std::uint32_t ProgramImpl::drop_checkpoint_state_image_device_replicas(
+    std::uint32_t wanted) noexcept {
+    return state_store ? state_store->drop_checkpoint_device_replicas(wanted) : 0U;
+}
+
+std::uint32_t ProgramImpl::state_image_droppable_checkpoint_device_replicas() const noexcept {
+    return state_store ? state_store->droppable_checkpoint_device_replicas() : 0U;
+}
+
 } // namespace ninfer::models::text_arch::detail

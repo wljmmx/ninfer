@@ -426,6 +426,22 @@ public:
         return freed;
     }
 
+    // task-62: how many Device replicas of host-backed checkpoints can be dropped while their
+    // Host replica remains authoritative. Same predicate as drop_checkpoint_device_replicas, so
+    // the idle state-tail cleanup can choose its next step without mutating first.
+    [[nodiscard]] std::uint32_t
+    droppable_checkpoint_device_replicas() const noexcept {
+        std::uint32_t count = 0;
+        for (const auto& object : objects_) {
+            if (object.role == StateImageRole::CheckpointImmutable && object.device_slot &&
+                object.host_slot && object.source_pins == 0 && !object.destination_pinned &&
+                !has_pending_replica(object)) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
     [[nodiscard]] bool drop_host_replica(StateImageHandle handle) noexcept {
         if (!valid(handle)) { return false; }
         Object& object = objects_[handle.index_];

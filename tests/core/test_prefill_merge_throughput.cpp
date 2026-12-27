@@ -548,6 +548,79 @@ void test_gate_disable_hook() {
     check(c.want_prefill_merge(), "disabled measured gate keeps the model-fit want");
 }
 
+// task-62: a C8 state-image / EC geometry transition must discard old-geometry merge evidence.
+// Task-61 grew state4->8 and the next fresh 4x1024 burst was blocked at ratio0.81 (then probes
+// 0.52/0.66/0.61) because the merged EWMA and separate baseline came from the previous state/EC
+// geometry. reset_prefill_merge_epoch() clears both arms, any old block/probe and re-arms warmup
+// while leaving the static fit untouched.
+void test_state_geometry_reset_discards_old_evidence() {
+    PolicyController c;
+    block_at(c, /*lanes=*/4, /*width=*/1024, /*queued=*/8); // old-geometry block
+    check(c.prefill_merge_throughput.blocked, "old-geometry merge block established");
+    check(c.prefill_merge_throughput.merged_samples == 2 &&
+              c.prefill_merge_throughput.separate_samples == 2,
+          "old-geometry evidence exists before geometry reset");
+
+    c.reset_prefill_merge_epoch("state grow 4->8");
+    const auto& after_reset = c.prefill_merge_throughput;
+    check(!after_reset.blocked && !after_reset.probing,
+          "geometry reset clears the old block/probe verdict");
+    check(after_reset.merged_tps < 0.0 && after_reset.separate_tps < 0.0,
+          "geometry reset discards both EWMAs");
+    check(after_reset.merged_samples == 0 && after_reset.separate_samples == 0,
+          "geometry reset discards both sample arms");
+    check(after_reset.merged_warmup_remaining == execution::kPrefillMergeWarmupSamples,
+          "geometry reset re-arms the merged warmup");
+    check(after_reset.shape_passes == 0 && after_reset.blocked_lanes == 0 &&
+              after_reset.blocked_width == 0 && !after_reset.shape_probe_used,
+          "geometry reset clears the shape stability/probe state");
+    check(after_reset.epoch_resets == 1, "geometry reset counted once");
+
+    // Static fit is NOT reset: a model-fit refusal still vetoes even with no measurements.
+    c.observe_prefill_fit(8, 3000.0, 2100.0);
+    check(!c.want_prefill_merge(), "geometry reset must keep the static fit refusal");
+    c.observe_prefill_fit(8, 1600.0, 2100.0);
+    check(c.want_prefill_merge(), "geometry reset leaves the static fit decision in charge");
+
+    // After reset there is no separate baseline: two low merged samples after the 3-sample
+    // warmup cannot block (old separate evidence is gone).
+    warm_merged(c, 700.0);
+    feed_merged(c, 800.0);
+    feed_merged(c, 800.0);
+    check(c.prefill_merge_throughput.merged_samples == 2 &&
+              c.prefill_merge_throughput.separate_samples == 0,
+          "post-reset merged samples collected without old separate baseline");
+    check(!c.prefill_merge_throughput.blocked,
+          "post-reset merged samples cannot block against discarded old separate evidence");
+
+    // A second geometry reset clears those measured samples; fresh (new-geometry) evidence can
+    // then keep merge healthy without reusing anything.
+    c.reset_prefill_merge_epoch("second geometry change");
+    check(c.prefill_merge_throughput.merged_samples == 0 &&
+              c.prefill_merge_throughput.separate_samples == 0 &&
+              c.prefill_merge_throughput.epoch_resets == 2,
+          "second geometry reset discards fresh-but-old-geometry samples");
+    feed_separate(c, 3200.0);
+    feed_separate(c, 3200.0);
+    warm_merged(c, 3000.0);
+    feed_merged(c, 3000.0);
+    feed_merged(c, 3000.0);
+    check(!c.prefill_merge_throughput.blocked,
+          "fresh geometry epoch with a fresh baseline stays allowed");
+
+    // The measured gate still works after a reset: fresh slow merged samples block.
+    c.reset_prefill_merge_epoch("third geometry change");
+    const auto blocks_before = c.prefill_merge_throughput.blocks;
+    feed_separate(c, 1600.0);
+    feed_separate(c, 1600.0);
+    warm_merged(c, 1600.0);
+    feed_merged(c, 1200.0);
+    feed_merged(c, 1200.0);
+    check(c.prefill_merge_throughput.blocked &&
+              c.prefill_merge_throughput.blocks == blocks_before + 1,
+          "fresh-geometry slow merge still blocks after reset");
+}
+
 } // namespace
 
 int main() {
@@ -564,6 +637,7 @@ int main() {
     test_probe_respects_fit_refusal();
     test_invalid_samples_and_min_samples();
     test_gate_disable_hook();
+    test_state_geometry_reset_discards_old_evidence();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -328,6 +328,33 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     return high + shard_staging_bytes * (pending_lanes + max_concurrency) + kSafetyMargin;
 }
 
+// task-62: idle state-image tail cleanup ladder for repeat C8 shrink cycles. After a burst,
+// retained prefix checkpoints can hold the tail Device StateImage slots. The safe idle window
+// may first drop host-backed checkpoint Device replicas (the Host replica stays authoritative;
+// a later restore re-uploads it), then — only if the tail is still occupied — release retained
+// context checkpoint handles (the same idle-only scope as the WDDM retained-context drop).
+// With no cleanup left, the shrink defers to a later idle window; active lanes are never
+// involved because the caller already holds the full idle contract.
+enum class StateEcTailCleanupStep : std::uint8_t {
+    None,
+    DropHostBackedDeviceReplicas,
+    ReleaseRetainedContextHandles,
+    Blocked,
+};
+
+[[nodiscard]] inline StateEcTailCleanupStep state_ec_tail_cleanup_step(
+    bool shrinkable, std::uint32_t droppable_host_backed_replicas,
+    bool retained_context_handles_present) noexcept {
+    if (shrinkable) { return StateEcTailCleanupStep::None; }
+    if (droppable_host_backed_replicas != 0) {
+        return StateEcTailCleanupStep::DropHostBackedDeviceReplicas;
+    }
+    if (retained_context_handles_present) {
+        return StateEcTailCleanupStep::ReleaseRetainedContextHandles;
+    }
+    return StateEcTailCleanupStep::Blocked;
+}
+
 // v8 12.5 pool direction, part 2: free-headroom growth. The WDDM governor publishes the current
 // device-free sample and its HIGH release mark; these are the per-mode steady free-memory bands:
 //   auto         balanced: stay within [1200, 1300] MiB. The Auto band was raised from the
@@ -591,6 +618,7 @@ struct PrefillMergeThroughput {
     std::uint64_t probes         = 0;
     std::uint64_t probe_successes = 0;
     std::uint64_t shape_changes  = 0;
+    std::uint64_t epoch_resets   = 0; // task-62: state/EC geometry transitions
 };
 
 // task-52: dynamic P0-7 turn quota for a long single-lane prefill beside a ready decode lane.
@@ -805,6 +833,47 @@ public:
         } else if (lanes >= 2 && width > 0) {
             ++state.shape_passes;
         }
+    }
+
+    // task-62: a state-image or expert-pool geometry transition (C8 idle 8->4, admission-pre
+    // 4->8, the EC reclaim/credit pool resize, WDDM pool resize) invalidates the measured merge
+    // evidence: the separate baseline and merged EWMA were taken under another state/EC
+    // geometry, and reusing them blocked a fresh 4x1024 burst on its first two post-grow
+    // samples (task-61 ratio 0.81, then 0.52/0.66/0.61 probe failures). Start a fresh epoch:
+    // discard BOTH arms' samples and EWMAs, clear any old block/probe verdict, and re-arm the
+    // 3-merged-pass warmup. The static prefill_batch_fit decision is untouched; fresh evidence
+    // (2 merged + 2 separate after warmup) is required before the gate can block again.
+    void reset_prefill_merge_epoch(const char* why = "geometry") noexcept {
+        auto& state = prefill_merge_throughput;
+        const bool had_measurement =
+            state.merged_samples != 0 || state.separate_samples != 0 || state.blocked ||
+            state.probing || state.merged_tps >= 0.0 || state.separate_tps >= 0.0;
+        if (had_measurement) {
+            std::fprintf(stderr,
+                         "[ctl] prefill merge throughput: epoch reset (%s) merged_samples=%llu "
+                         "separate_samples=%llu blocked=%d probing=%d -> re-warmup (%u merged)\n",
+                         why != nullptr ? why : "geometry",
+                         static_cast<unsigned long long>(state.merged_samples),
+                         static_cast<unsigned long long>(state.separate_samples),
+                         state.blocked ? 1 : 0, state.probing ? 1 : 0,
+                         kPrefillMergeWarmupSamples);
+            std::fflush(stderr);
+        }
+        state.merged_tps              = -1.0;
+        state.separate_tps            = -1.0;
+        state.merged_samples          = 0;
+        state.separate_samples        = 0;
+        state.merged_warmup_remaining = kPrefillMergeWarmupSamples;
+        state.blocked                 = false;
+        state.probing                 = false;
+        state.probe_failures          = 0;
+        state.shape_probe_used        = false;
+        state.blocked_lanes           = 0;
+        state.blocked_width           = 0;
+        state.blocked_at              = {};
+        state.probe_after             = {};
+        state.shape_passes            = 0;
+        ++state.epoch_resets;
     }
 
     // task-47: one committed merged pass: tokens it processed and its wall-clock seconds (the

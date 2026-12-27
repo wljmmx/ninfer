@@ -710,6 +710,19 @@ std::uint64_t Program::state_image_shard_staging_bytes() const noexcept {
     return impl_ ? impl_->state_image_shard_staging_bytes() : 0U;
 }
 
+bool Program::state_image_slots_shrinkable(std::uint32_t target_base_slots) const noexcept {
+    return impl_ && impl_->state_image_slots_shrinkable(target_base_slots);
+}
+
+std::uint32_t Program::drop_checkpoint_state_image_device_replicas(
+    std::uint32_t wanted) noexcept {
+    return impl_ ? impl_->drop_checkpoint_state_image_device_replicas(wanted) : 0U;
+}
+
+std::uint32_t Program::state_image_droppable_checkpoint_device_replicas() const noexcept {
+    return impl_ ? impl_->state_image_droppable_checkpoint_device_replicas() : 0U;
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {
     return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));

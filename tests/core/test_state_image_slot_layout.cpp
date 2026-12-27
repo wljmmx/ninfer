@@ -205,6 +205,17 @@ int main() {
                 "free tail slot can be returned without moving active slots");
         elastic_pool.set_active_slots(1);
         require(elastic_pool.slot_count() == 1, "pool active slots shrink back to the mapped tail");
+        // task-62: the 1->2->1 grow/shrink cycle is repeatable, and an empty checkpoint set has no
+        // droppable device replicas (the worker's tail-pin cleanup ladder starts from this state).
+        require(store.droppable_checkpoint_device_replicas() == 0,
+                "empty host-less state store reports droppable checkpoint replicas");
+        elastic_pool.set_active_slots(2);
+        require(store.grow_device_slots(2) && store.can_shrink_device_slots(1) &&
+                    store.shrink_device_slots(1),
+                "state store repeat grow/shrink cycle did not succeed");
+        elastic_pool.set_active_slots(1);
+        require(store.droppable_checkpoint_device_replicas() == 0,
+                "repeated cycle left unexpected droppable checkpoint replicas");
     }
 
     // 2) GDN + DFlash local (Qwen4-like family, arbitrary geometry): K/V components per layer.

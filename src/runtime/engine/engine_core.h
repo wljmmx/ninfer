@@ -2481,7 +2481,14 @@ public:
 
     // task-39 manual-target state image seam: resize the opt-in slot-major state image tail through
     // the same idle contract (no request live, device synchronized, graphs released/recaptured).
-    [[nodiscard]] bool resize_state_image_slots_checked(std::uint32_t target_base_slots) {
+    // task-62: the C8 idle-shrink caller asks for tail-reference cleanup first. Only fully idle
+    // checkpoint objects are touched: host-backed checkpoint Device replicas are dropped while
+    // their Host replica stays authoritative; if tail slots are still occupied, retained context
+    // checkpoint handles are released (same idle-only action as the WDDM retained-context drop).
+    // Active/resident lanes and pinned transfers are forbidden by the idle verdict and are never
+    // touched.
+    [[nodiscard]] bool resize_state_image_slots_checked(
+        std::uint32_t target_base_slots, bool release_tail_references = false) {
         std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
         if (!execution.try_lock_for(std::chrono::milliseconds(80))) {
@@ -2504,6 +2511,52 @@ public:
             }
             if (!instance_.program) {
                 throw std::logic_error("state image slot resize requires a program");
+            }
+            if (release_tail_references &&
+                instance_.program->state_image_active_base_slots() > target_base_slots) {
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    const bool shrinkable =
+                        instance_.program->state_image_slots_shrinkable(target_base_slots);
+                    const auto step =
+                        models::text_arch::execution::state_ec_tail_cleanup_step(
+                            shrinkable,
+                            instance_.program
+                                ->state_image_droppable_checkpoint_device_replicas(),
+                            resources_.has_retained_checkpoints());
+                    if (step ==
+                        models::text_arch::execution::StateEcTailCleanupStep::
+                            DropHostBackedDeviceReplicas) {
+                        const std::uint32_t dropped =
+                            instance_.program->drop_checkpoint_state_image_device_replicas(
+                                std::numeric_limits<std::uint32_t>::max());
+                        if (dropped != 0) {
+                            std::fprintf(stderr,
+                                         "[state-slot-major] idle shrink cleanup: released %u "
+                                         "checkpoint device StateImage replica(s); Host replicas "
+                                         "retained\n",
+                                         dropped);
+                            std::fflush(stderr);
+                        }
+                        continue;
+                    }
+                    if (step == models::text_arch::execution::StateEcTailCleanupStep::
+                                    ReleaseRetainedContextHandles) {
+                        // Idle-only equivalent of the WDDM retained-context drop: no live
+                        // request or active lane exists under this idle verdict.
+                        resources_.release_all(*instance_.program);
+                        std::fprintf(stderr,
+                                     "[state-slot-major] idle shrink cleanup: released retained "
+                                     "context checkpoint handles (idle; active lanes untouched)\n");
+                        std::fflush(stderr);
+                        continue;
+                    }
+                    break; // None (shrinkable) or Blocked (no cleanup left)
+                }
+                if (!instance_.program->state_image_slots_shrinkable(target_base_slots)) {
+                    throw std::logic_error(
+                        "state image store tail slots are not all free/pin-free after idle "
+                        "tail-reference cleanup");
+                }
             }
             log_resize_verdict("state image slots", "accepted", verdict.why);
             if (!instance_.program->release_decode_graphs_for_memory()) {
@@ -3233,7 +3286,8 @@ public:
         if (target >= active) { return false; }
         const auto peak = state_ec_peak_demand_;
         try {
-            if (!resize_state_image_slots_checked(target)) {
+            if (!resize_state_image_slots_checked(target,
+                                                  /*release_tail_references=*/true)) {
                 state_ec_idle_retry_at_ms_ = now + 1000;
                 return false;
             }
@@ -3241,6 +3295,8 @@ public:
             state_ec_peak_window_start_ms_ = now;
             state_ec_peak_demand_ = 0;
             refresh_state_ec_pool_credit();
+            models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
+                "C8 state idle shrink 8->4");
             const auto after = instance_.program->state_image_active_base_slots();
             std::fprintf(stderr,
                          "[state-slot-major] idle shrink base=%u->%u (C8 state<->EC, mode=%s, "
@@ -3349,6 +3405,8 @@ public:
                 models::text_arch::execution::param_bus().note_value("expert_pool_mb", after_mb);
                 models::text_arch::execution::policy_controller().note_pool_state_ec_reclaim(
                     before_mb, after_mb);
+                models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
+                    "state-EC reclaim + admission-pre state grow");
                 std::fprintf(stderr,
                              "[state-slot-major] state<->EC reclaim expert pool %.0f -> %.0f MiB "
                              "to baseline before state grow (active=%u target=%u queued=%zu)\n",
@@ -3407,6 +3465,8 @@ public:
                 state_ec_peak_demand_ = 0;
                 refresh_state_ec_pool_credit();
             }
+            models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
+                "state-image admission-pre grow");
         }
         std::fprintf(stderr,
                      "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu "
@@ -3816,6 +3876,12 @@ public:
             // describes - so they are dropped here and the next layer captures fresh.
             models::text_arch::execution::discard_layer_graph_captures();
             models::text_arch::execution::param_bus().note_value("expert_pool_mb", after_mb);
+            if (std::abs(after_mb - from_mb) > 0.5) {
+                // task-62: an EC/pool capacity change is a geometry transition for the measured
+                // merge gate just like a state-image resize. Discard the old-geometry EWMA.
+                models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
+                    "expert pool resize");
+            }
             // Headroom growth waits for this confirmation (not for a score or a free sample that
             // unrelated allocations can move) before it accepts the step at the next window.
             models::text_arch::execution::policy_controller().note_pool_resize_applied(from_mb,
