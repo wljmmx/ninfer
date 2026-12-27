@@ -2793,6 +2793,124 @@ public:
         }
     }
 
+    // task-83: state-residency-driven QSA profile (opt-in for A/B: NINFER_STATE_PROFILE_QSA=1).
+    // Auto/Performance only: when the elastic StateImage store holds only 1..2 base lanes, the
+    // QSA stream geometry takes the C1/C2-equivalent profile (32768 stream slots, 131072-block
+    // host-tier window for the effective 2..4-row table); 3+ lanes restore the construction
+    // profile. It reuses the existing idle QSA resize executor (graph release/recapture at full
+    // idle); Stable, WDDM pressure/recovery and any parked QSA target keep ownership. It never
+    // moves a state lane, changes EC/state logic or touches a live request.
+    [[nodiscard]] bool state_profile_qsa_enabled() const noexcept {
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_STATE_PROFILE_QSA");
+            return value != nullptr && *value != '\0' &&
+                   !(value[0] == '0' && value[1] == '\0');
+        }();
+        return enabled;
+    }
+
+    [[nodiscard]] bool state_profile_qsa_targets(std::int32_t& target_slots,
+                                                 std::uint64_t& target_window) const noexcept {
+        if (instance_.program == nullptr) return false;
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        if (!capacity.enabled || capacity.table_rows == 0 || capacity.n_blocks == 0) return false;
+        const std::uint32_t active = instance_.program->state_image_active_base_slots();
+        if (active == 0) return false; // no elastic state info -> keep the construction profile
+        const auto& adapter = ninfer::loop::loop_adapter();
+        const std::uint32_t loop_capacity =
+            adapter.loaded() && adapter.num_passes > 0
+                ? static_cast<std::uint32_t>(adapter.num_passes)
+                : 1U;
+        const std::uint64_t blocks_per_row = capacity.n_blocks / capacity.table_rows;
+        const auto mode = models::text_arch::execution::policy_controller().mode;
+        const auto ladder = ninfer::qsa_state_profile_target(
+            mode, active, loop_capacity, blocks_per_row, capacity.n_blocks);
+        if (ladder.slots > 0 && ladder.window_blocks > 0) {
+            target_slots = ladder.slots;
+            target_window = ladder.window_blocks;
+            return true;
+        }
+        // Larger residencies keep (or restore) the construction profile. Never invent a value
+        // when the construction baseline was not captured (governor disabled -> no live profile).
+        target_slots = qsa_construction_slots_ > 0 ? qsa_construction_slots_ : capacity.slots_after;
+        target_window = qsa_construction_window_blocks_ > 0
+                            ? qsa_construction_window_blocks_
+                            : capacity.window_blocks_after_min;
+        return target_slots > 0 && target_window > 0;
+    }
+
+    void request_state_profile_qsa_resize() {
+        if (!state_profile_qsa_enabled() || !qsa_resize_available_ ||
+            instance_.program == nullptr) {
+            return;
+        }
+        const std::uint64_t now = monotonic_ms();
+        if (now < state_profile_qsa_retry_at_ms_) return;
+        auto& controller = models::text_arch::execution::policy_controller();
+        if (controller.mode == ninfer::ControllerMode::Stable) return;
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) return;
+        if (!state_ec_dynamic_eligible_) return;
+        if (pending_qsa_resize_.load(std::memory_order_acquire) != 0) return;
+        std::int32_t target_slots = 0;
+        std::uint64_t target_window = 0;
+        if (!state_profile_qsa_targets(target_slots, target_window)) return;
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        if (capacity.slots_after == target_slots &&
+            capacity.window_blocks_after_min == target_window &&
+            capacity.window_blocks_after_max == target_window) {
+            state_profile_qsa_pending_.store(false, std::memory_order_release);
+            return;
+        }
+        if (state_profile_qsa_pending_.exchange(true, std::memory_order_acq_rel)) return;
+        {
+            std::lock_guard lock(queue_mutex_);
+        }
+        queue_cv_.notify_all();
+    }
+
+    void apply_state_profile_qsa_resize() {
+        if (!state_profile_qsa_pending_.exchange(false, std::memory_order_acq_rel)) return;
+        if (!state_profile_qsa_enabled() || !qsa_resize_available_ ||
+            instance_.program == nullptr) {
+            return;
+        }
+        auto& controller = models::text_arch::execution::policy_controller();
+        if (controller.mode == ninfer::ControllerMode::Stable) return;
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) return;
+        if (pending_qsa_resize_.load(std::memory_order_acquire) != 0) return;
+        std::int32_t target_slots = 0;
+        std::uint64_t target_window = 0;
+        if (!state_profile_qsa_targets(target_slots, target_window)) return;
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        if (capacity.slots_after == target_slots &&
+            capacity.window_blocks_after_min == target_window &&
+            capacity.window_blocks_after_max == target_window) {
+            return;
+        }
+        try {
+            const auto report = resize_qsa_stream_capacity_checked(
+                target_slots, target_window, /*drop_retained_context=*/false);
+            if (!report.enabled) return;
+            state_profile_qsa_retry_at_ms_ = 0;
+            std::fprintf(stderr,
+                         "[state-profile] QSA state_lanes=%u: slots %d -> %d, window %llu -> "
+                         "%llu (C1/C2-equivalent small-state profile; idle window)\n",
+                         instance_.program->state_image_active_base_slots(), report.slots_before,
+                         report.slots_after,
+                         static_cast<unsigned long long>(report.window_blocks_before_min),
+                         static_cast<unsigned long long>(report.window_blocks_after_min));
+            std::fflush(stderr);
+        } catch (const std::exception& error) {
+            state_profile_qsa_retry_at_ms_ = monotonic_ms() + 5000;
+            std::fprintf(stderr,
+                         "[state-profile] QSA resize deferred: %s (target slots=%d window=%llu; "
+                         "retry at a later idle point)\n",
+                         error.what(), target_slots,
+                         static_cast<unsigned long long>(target_window));
+            std::fflush(stderr);
+        }
+    }
+
     [[nodiscard]] std::uint64_t resize_expert_pool_checked(
         std::uint64_t target_bytes, bool allow_graph_release = false,
         bool drop_retained_context = false) {
@@ -4125,6 +4243,7 @@ public:
         apply_pending_expert_pool_resize();
         apply_pending_kv_resize();
         apply_pending_qsa_resize();
+        apply_state_profile_qsa_resize();
         apply_adaptive_hot_set_at_idle();
         apply_pending_vision_recapture();
         apply_pending_wddm_recovery();
@@ -6690,8 +6809,9 @@ private:
         // froze its offsets against.
         models::text_arch::execution::param_bus().note_value(
             "graph_on", instance_.expert_pool_pinned ? 1.0 : 0.0);
-        // The controller has no QSA callable: non-pressure QSA trading was removed 2026-12-26.
-        // QSA stays at its startup geometry; only the WDDM governor may shrink/restore it.
+        // state-profile QSA changes only use the internal idle executor; there is no controller
+        // trade callable (non-pressure QSA trading was removed 2026-12-26). The WDDM governor and
+        // the opt-in state-residency ladder are the only owners of live QSA geometry.
         init_wddm_governor();
         // T131: the control plane's starting view. initial_freeze_* is the policy this process
         // configured (the bus read the environment once, at construction); auto/stable's bundle
@@ -6721,6 +6841,10 @@ private:
             // WDDM free sample, its own wall-clock window, and never needs decode_tps or a host
             // layer tick. QSA and state images are untouched (Stable is a no-op).
             models::text_arch::execution::policy_controller().slow_pool_headroom_step();
+            // task-83: state-residency-driven QSA profile (opt-in; Auto/Performance only).
+            // Re-evaluated every pass: a shrunken elastic state residency parks the C1/C2-like
+            // QSA window/slots for the idle executor; a grown residency restores construction.
+            request_state_profile_qsa_resize();
             // Heartbeat for the hang watchdog: stamped once per loop turn, so a turn that never
             // returns shows up as "no pass for N s" instead of an 85-minute silence.
             last_pass_ms_.store(monotonic_ms(), std::memory_order_relaxed);
@@ -6746,6 +6870,8 @@ private:
                     wddm_force_cache_drop_.load(std::memory_order_acquire);
                 const bool qsa_dial_pending =
                     pending_qsa_resize_.load(std::memory_order_acquire) != 0;
+                const bool state_profile_qsa_due =
+                    state_profile_qsa_pending_.load(std::memory_order_acquire);
                 // Post-pressure recovery is due for its next restore step (the retry backoff
                 // expired). It must not be parked behind the idle wait: the snapshot below runs
                 // one step per idle scheduling point.
@@ -6756,12 +6882,14 @@ private:
                 if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction() && !pool_dial_pending &&
                     !kv_dial_pending && !cache_drop_pending && !qsa_dial_pending &&
+                    !state_profile_qsa_due &&
                     !control_pending_.load(std::memory_order_acquire) && !wddm_recovery_due) {
                     const auto wake = [&] {
                         return stopping_ || !pending_.empty() ||
                                pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                                pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                                pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
+                               state_profile_qsa_pending_.load(std::memory_order_acquire) ||
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                                vision_recapture_pending_.load(std::memory_order_acquire) ||
                                control_pending_.load(std::memory_order_acquire) ||
@@ -6772,6 +6900,7 @@ private:
                         ninfer::expert_profile_runtime_pending() ||
                         state_ec_dynamic_eligible_ ||
                         pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
+                        state_profile_qsa_pending_.load(std::memory_order_acquire) ||
                         vision_recapture_pending_.load(std::memory_order_acquire)) {
                         // The idle engine still has to sample pressure and apply a parked shrink;
                         // a timed wait is the cheap wake-up. Without the governor the original
@@ -6802,6 +6931,7 @@ private:
                     (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                              pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                              pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
+                             state_profile_qsa_pending_.load(std::memory_order_acquire) ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                              vision_recapture_pending_.load(std::memory_order_acquire) ||
                              pool_graph_recapture_pending_ ||
@@ -7573,6 +7703,11 @@ private:
     // task-18: parked QSA host-tier resize target, packed (window_blocks << 32) | slots (0 = none).
     // Written by request_qsa_pressure_resize(), consumed at the worker's idle scheduling point.
     std::atomic<std::uint64_t> pending_qsa_resize_{0};
+    // task-83: state-residency-driven QSA profile (opt-in NINFER_STATE_PROFILE_QSA=1). The worker
+    // loop re-evaluates the target on every pass; this flag is the wake record for the idle
+    // executor. retry_at_ms is a simple backoff after a refused/deferred QSA resize.
+    std::atomic<bool> state_profile_qsa_pending_{false};
+    std::uint64_t state_profile_qsa_retry_at_ms_ = 0;
     std::mutex resize_mutex_;
 
     // T131: the control plane's parked write (see park_control). control_pending_ is the wake

@@ -140,6 +140,41 @@ int main() {
               qsa_stream_pressure_slots_target(0, 4) == 0,
           "pressure slot target halves the baseline, floored at table rows");
 
+    // task-83: active QSA table rows follow the actual elastic StateImage residency, not the
+    // startup C8 table. C8 state1 (table_rows=16, loop capacity 2) is the C1-equivalent 2 rows;
+    // state2 -> 4; full state8 -> 16; no elastic info -> the full table (stock behaviour).
+    const auto c8_state1_rows = qsa_active_table_rows(16, 2, 1);
+    check(c8_state1_rows.lane_slots == 1 && c8_state1_rows.passes == 2 &&
+              c8_state1_rows.max_concurrency == 8 && c8_state1_rows.rows == 2,
+          "C8 state1 active QSA rows = 2 (C1-equivalent), stride 8");
+    check(qsa_active_table_rows(16, 2, 2).rows == 4 &&
+              qsa_active_table_rows(16, 2, 8).rows == 16 &&
+              qsa_active_table_rows(16, 2, 0).rows == 16 &&
+              qsa_active_table_rows(8, 2, 4).rows == 8 &&
+              qsa_active_table_rows(8, 1, 1).rows == 1,
+          "QSA active rows follow state residency (2/4/16, full fallback, C4, loop-off)");
+    const auto auto_state1_target = qsa_state_profile_target(
+        ControllerMode::Auto, 1, 2, 65536, 1048576);
+    check(auto_state1_target.slots == 32768 && auto_state1_target.window_blocks == 131072,
+          "state1 C8 QSA target is the C1/C2 profile (32768 slots, 131072 window)");
+    const auto auto_state2_target = qsa_state_profile_target(
+        ControllerMode::Auto, 2, 2, 65536, 1048576);
+    check(auto_state2_target.slots == 32768 && auto_state2_target.window_blocks == 131072,
+          "state2 C8 QSA target is the C2 profile (32768 slots, 131072 window)");
+    const auto auto_state3_target = qsa_state_profile_target(
+        ControllerMode::Auto, 3, 2, 65536, 1048576);
+    check(auto_state3_target.slots == 0 && auto_state3_target.window_blocks == 0,
+          "state>=3 keeps the construction C4/C8 QSA profile (no ladder target)");
+    const auto perf_state1_target = qsa_state_profile_target(
+        ControllerMode::Performance, 1, 2, 65536, 1048576);
+    check(perf_state1_target.slots == 32768 && perf_state1_target.window_blocks == 131072,
+          "performance state1 QSA target matches the C1 window cap");
+    const auto loop_off_state1_target = qsa_state_profile_target(
+        ControllerMode::Auto, 1, 1, 65536, 524288);
+    check(loop_off_state1_target.slots == 32768 &&
+              loop_off_state1_target.window_blocks == 65536,
+          "loop-off state1 target uses the effective 1-row geometry");
+
     // 2026-12-26 q4native C4/262k long-context QSA matrix (132k prompt, EC14000): 16K is the knee
     // for all three modes (24K only +2.9% Perf / +1.2% Stable, no Auto gain, for ~170 MiB). Only
     // this validated scene gets the startup default; every other tier/context/variant stays auto.

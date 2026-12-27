@@ -3,6 +3,7 @@
 #include "ops/softmax_attention/qsa/kv_stream_demand_plan.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "core/controller_mode.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -406,7 +407,23 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             }
             const std::uint64_t visible_blocks =
                 pass_visible_host > 0 ? (static_cast<std::uint64_t>(pass_visible_host) + 3) / 4 : 0;
-            const std::uint64_t total_rows = stream_runtime->table_rows();
+            // task-83: the host-tier direct branch only needs the rows an active state lane can
+            // address. A shrunken StateImage residency (state1..2) makes the startup C8 table
+            // (max_concurrency x loop capacity = 16 rows) behave like the C1/C2 equivalent (2..4
+            // rows): without this, window/16 = 8192 tokens was the direct-branch ceiling even
+            // when only 1..2 state lanes existed. Only active lanes in each loop pass are pinned.
+            const auto& loop_now = ninfer::loop::loop_adapter();
+            const std::uint32_t loop_capacity =
+                loop_now.loaded() && loop_now.num_passes > 0
+                    ? static_cast<std::uint32_t>(loop_now.num_passes)
+                    : 1U;
+            const std::uint32_t active_state_slots =
+                state_.active_base_slots() > 0
+                    ? static_cast<std::uint32_t>(state_.active_base_slots())
+                    : 0U;
+            const auto active_rows = ninfer::qsa_active_table_rows(
+                stream_runtime->table_rows(), loop_capacity, active_state_slots);
+            const std::uint64_t total_rows = active_rows.rows;
             const bool conservative =
                 pass_visible_host > 0 && total_rows > 0 &&
                 total_rows <= tier->window_blocks() &&
@@ -462,10 +479,18 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 // reserves free slots so a victim is never a block of the same incoming batch.
                 std::vector<std::uint64_t> pins;
                 pins.reserve(static_cast<std::size_t>(total_rows * visible_blocks));
-                for (std::uint64_t r = 0; r < total_rows; ++r)
-                    for (std::uint64_t g = 0; g < visible_blocks; ++g)
-                        pins.push_back(
-                            r * static_cast<std::uint64_t>(stream_runtime->blocks_per_row()) + g);
+                const auto blocks_per_row =
+                    static_cast<std::uint64_t>(stream_runtime->blocks_per_row());
+                for (std::uint32_t pass = 0; pass < active_rows.passes; ++pass) {
+                    const std::uint64_t row_base =
+                        static_cast<std::uint64_t>(pass) * active_rows.max_concurrency;
+                    for (std::uint32_t lane = 0; lane < active_rows.lane_slots; ++lane) {
+                        const std::uint64_t r = row_base + lane;
+                        if (r >= stream_runtime->table_rows()) continue; // defensive
+                        for (std::uint64_t g = 0; g < visible_blocks; ++g)
+                            pins.push_back(r * blocks_per_row + g);
+                    }
+                }
                 tier->pin_blocks(pins.data(), pins.size(), s);
                 stream_prepare.host_window =
                     const_cast<std::uint8_t*>(tier->window_device_base());

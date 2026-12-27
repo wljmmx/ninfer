@@ -305,6 +305,67 @@ qsa_stream_pressure_slots_target(std::int32_t baseline_slots,
                                                        : target;
 }
 
+// task-83: active QSA stream table rows for the current state residency. The startup table has
+// `table_rows = max_concurrency * loop_capacity` rows; loop pass p starts at p * max_concurrency
+// (the kernels derive pass p's KV row as lane + p * max_concurrency). When the elastic StateImage
+// store currently holds only `active_state_base_slots` base lanes, only lanes [0, active) in each
+// pass can be addressed. Using the full startup row count for the host-tier direct-branch budget
+// made a state1 C8 scene look like a 16-row table (window / 16 blocks) instead of the C1-equivalent
+// 2-row table. 0 = no elastic state information -> keep the full table (stock behaviour).
+struct QsaActiveTableRows {
+    std::uint32_t lane_slots = 0;
+    std::uint32_t passes = 1;
+    std::uint32_t max_concurrency = 0; // row stride between loop passes
+    std::uint32_t rows = 0;            // lane_slots * passes
+};
+
+[[nodiscard]] inline constexpr QsaActiveTableRows
+qsa_active_table_rows(std::uint64_t table_rows, std::uint32_t loop_capacity,
+                      std::uint32_t active_state_base_slots) noexcept {
+    if (table_rows == 0 || loop_capacity == 0) return {};
+    const std::uint64_t stride64 = table_rows / loop_capacity;
+    if (stride64 == 0 || stride64 > 0xffffffffULL) return {};
+    const auto stride = static_cast<std::uint32_t>(stride64);
+    const auto lanes =
+        active_state_base_slots == 0 || active_state_base_slots > stride
+            ? stride
+            : active_state_base_slots;
+    return {.lane_slots = lanes, .passes = loop_capacity, .max_concurrency = stride,
+            .rows = lanes * loop_capacity};
+}
+
+// task-83: state-residency-driven QSA capacity targets for the small-residency band (1..2 base
+// state lanes). That is the C1/C2-equivalent profile: a loop table of <= 4 effective rows, the
+// engine's auto stream-slot default min(n_blocks, 32768), and the normal-geometry host-tier
+// window cap (131072) for the effective geometry. State counts >= 3 return slots == 0: the caller
+// keeps (or restores) the construction profile. Stable is handled by the caller (no live change).
+// These are policy targets only; EngineCore applies them through the idle QSA resize executor.
+struct QsaStateProfileTarget {
+    std::int32_t slots = 0;
+    std::uint64_t window_blocks = 0;
+};
+
+[[nodiscard]] inline constexpr QsaStateProfileTarget
+qsa_state_profile_target(ControllerMode mode, std::uint32_t state_base_slots,
+                         std::uint32_t loop_capacity, std::uint64_t blocks_per_row,
+                         std::uint64_t n_blocks) noexcept {
+    if (state_base_slots == 0 || state_base_slots > 2U || loop_capacity == 0 ||
+        blocks_per_row == 0 || n_blocks == 0) {
+        return {};
+    }
+    const std::uint64_t effective_rows =
+        static_cast<std::uint64_t>(state_base_slots) * loop_capacity;
+    const std::uint64_t effective_blocks =
+        std::min<std::uint64_t>(n_blocks, effective_rows * blocks_per_row);
+    const std::uint64_t window_cap = qsa_host_tier_window_cap(mode, effective_blocks);
+    const std::uint64_t window = std::min<std::uint64_t>(effective_blocks, window_cap);
+    // QsaStreamRuntime's construction default when no recipe/env pins a stream-slot count.
+    constexpr std::uint64_t kAutoStreamSlots = 32768;
+    const auto slots =
+        static_cast<std::int32_t>(std::min<std::uint64_t>(effective_blocks, kAutoStreamSlots));
+    return {.slots = slots, .window_blocks = window};
+}
+
 // Streamed-QSA storage is a deployment-scene decision, not an operator-only env switch.
 //   stable       only at the 262k default ceiling and above; when the Device can no longer hold
 //                the context, the predictable host-backed streamed layout is the fallback.
