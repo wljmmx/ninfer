@@ -3391,6 +3391,12 @@ public:
         const auto demand_max_slots =
             state_ec_dynamic ? std::min(max_slots, max_concurrency_) : max_slots;
         if (active == 0 || demand_max_slots == 0 || active >= demand_max_slots) { return false; }
+        // task-70: repeated state shrink/grow recaptures leave unused CUDA graph-pool blocks
+        // cached. Return those to the OS before measuring the grow budget so a second full
+        // cycle sees the same free-memory baseline as the first. Live graph allocations stay.
+        if (state_ec_dynamic) {
+            instance_.program->trim_cuda_graph_memory_for_idle();
+        }
         std::size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
         const auto demand =

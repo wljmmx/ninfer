@@ -846,6 +846,9 @@ public:
     // Returns true when graphs are installed again. On failure decode stays eager (one-way fallback
     // logged) until restart.
     [[nodiscard]] bool recapture_decode_graphs_for_memory() noexcept;
+    // task-70: return unused CUDA graph-pool blocks cached by repeated release/recapture cycles
+    // to the OS. Safe at any quiescent/idle point; blocks still used by live graph execs stay.
+    void trim_cuda_graph_memory_for_idle() noexcept;
     // Legacy one-way guard kept for callers that explicitly refuse recapture. The static-seat
     // replan no longer calls it: after the QSA host-tier window flush and the partition rebuild the
     // idle recapture is safe. Idempotent.

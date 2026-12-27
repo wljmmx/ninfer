@@ -371,20 +371,23 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
 // The state-credit path therefore keeps the WDDM high + 64 MiB floor and one worst-case shard
 // as a conservative transient-restore guard: high + shard + 64. Every other scene keeps the
 // legacy conservative reserve byte-for-byte so pre-existing behavior is unchanged.
-// task-68 audit: no shard staging buffer is allocated by the grow path (the new tail is directly
-// VMM-mapped and zeroed; a restore writes the preallocated state slot), so this one-shard term
-// is intentionally conservative, not an observed allocation. It is kept unchanged, and the task-67
-// ~99 MiB deficit is instead removed by pausing the EC headroom dial while state credit is
-// outstanding (the released state bytes remain free for grow-back) plus the generic reclaim to
-// baseline before any grow. Host tests use the task-67 measured numbers to prove the resulting
-// budget is positive with the same WDDM high + shard + 64 reserve. No WDDM margin is lowered.
+// task-68/70 audit: no shard staging buffer is allocated by the grow path (the new tail is directly
+// VMM-mapped and zeroed; a restore writes the preallocated state slot). Task-68 kept the one-shard
+// term as a conservative guard, but task-69's second C8 cycle showed its ~87 MiB residual graph/
+// cache drift leaves the round-2 grow ~56 MiB short of need even after the headroom pause and the
+// all-C reclaim. Task-70 removes only this non-allocated shard term from the dynamic path:
+// WDDM high + 64 MiB stays unchanged. Combined with the idle graph-memory trim (graph pool
+// blocks released by recaptures) this makes repeated grow-back fit without lowering WDDM safety.
 [[nodiscard]] inline std::size_t state_image_grow_reserve_bytes(
     bool state_ec_dynamic, double wddm_reserve_mib, std::size_t shard_staging_bytes,
     std::size_t pending_lanes, std::size_t max_concurrency) noexcept {
     const std::size_t high =
         static_cast<std::size_t>(std::max(0.0, wddm_reserve_mib) * 1048576.0);
     constexpr std::size_t kSafetyMargin = 64ULL << 20;
-    if (state_ec_dynamic) { return high + shard_staging_bytes + kSafetyMargin; }
+    if (state_ec_dynamic) {
+        (void)shard_staging_bytes;
+        return high + kSafetyMargin;
+    }
     return high + shard_staging_bytes * (pending_lanes + max_concurrency) + kSafetyMargin;
 }
 

@@ -252,15 +252,21 @@ int main() {
                 15000.0, kC4Base, kVmm, 1ULL * kSlotBytes) == 15000.0,
             "an existing default ceiling above the credit ceiling was lowered");
 
-    // ---- task-68: grow-back budget with the task-67 measured values. The one-shard reserve is
-    // audited as conservative (no shard staging allocation is made by the grow path); it is kept
-    // unchanged, while pausing headroom growth leaves the headroom EC step available as free.
+    // ---- task-68/70: grow-back budget with the task-67/69 measured values. The one-shard term
+    // was audited as conservative (no shard staging allocation is made by the grow path); task-70
+    // removes only that non-allocated term so repeated C8 cycles fit with WDDM high +64 unchanged.
     {
-        constexpr std::size_t kTask67Reserve = 1296039936ULL; // high + shard + 64, unchanged
+        constexpr std::size_t kTask67Reserve =
+            1100ULL * 1048576ULL + 64ULL * 1048576ULL; // task-70: high + 64 only
         constexpr std::size_t kTask67Shard = 75497472ULL;
         require(execution::state_image_grow_reserve_bytes(
                     true, 1100.0, kTask67Shard, 8, 8) == kTask67Reserve,
-                "task-68 must keep the WDDM high + one shard + 64 MiB reserve");
+                "task-70 dynamic reserve must be WDDM high + 64 MiB (no unallocated shard)");
+        require(execution::state_image_grow_reserve_bytes(
+                    true, 1100.0, 0, 8, 8) == kTask67Reserve &&
+                    execution::state_image_grow_reserve_bytes(
+                        true, 1100.0, kTask67Shard, 5, 8) == kTask67Reserve,
+                "dynamic reserve must be independent of shard/pending/max_concurrency");
         const auto plan_for = [](const execution::StateImageDemand& demand,
                                  std::size_t slot_bytes, std::size_t free_bytes,
                                  std::size_t reserve_bytes) {
@@ -289,7 +295,7 @@ int main() {
             plan_for(d8from1, kC8Slot, kC8PausedFree4 + 3ULL * kC8Slot, kTask67Reserve);
         require(paused1.grow && paused1.target_slots == 8 &&
                     paused1.bytes_needed == 7ULL * kC8Slot && paused1.feasible,
-                "C8 1->8 must fit the paused headroom budget with the unchanged reserve");
+                "C8 1->8 must fit the paused headroom budget with the task-70 reserve");
         // C4 task-67 state2->4: its grown EC 14563-13959 MiB was 604 MiB that pausing keeps free.
         constexpr std::size_t kC4Need2 = 2ULL * kC8Slot;
         constexpr std::size_t kTask67C4Free = 1094586368ULL;
@@ -301,6 +307,45 @@ int main() {
         require(paused4.grow && paused4.target_slots == 4 &&
                     paused4.bytes_needed == kC4Need2 && paused4.feasible,
                 "C4 2->4 must be feasible once the 604 MiB headroom growth stays free");
+
+        // task-70: task-69 two C8 cycles. Round 1 grow saw free=1931845632, round 2 grow
+        // saw free=1840947200 after the first cycle (before graph-pool trim was available).
+        // The task-70 dynamic reserve (high+64) must make BOTH rounds feasible, and repeated
+        // cycles at the lower round-2 free must remain feasible instead of accumulating a fail.
+        constexpr std::size_t kTask69Round1Free = 1931845632ULL;
+        constexpr std::size_t kTask69Round2Free = 1840947200ULL;
+        const auto round1 = plan_for(d8, kC8Slot, kTask69Round1Free, kTask67Reserve);
+        const auto round2 = plan_for(d8, kC8Slot, kTask69Round2Free, kTask67Reserve);
+        require(round1.grow && round1.feasible && round2.grow && round2.feasible,
+                "task-69 round1/round2 C8 4->8 must both fit the task-70 reserve");
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            require(plan_for(d8, kC8Slot, kTask69Round2Free, kTask67Reserve).feasible,
+                    "repeated C8 cycles at the round-2 free baseline must stay feasible");
+            require(plan_for(d8from1, kC8Slot,
+                             kTask69Round2Free + 3ULL * kC8Slot,
+                             kTask67Reserve).feasible,
+                    "repeated C8 1->8 cycles must stay feasible");
+        }
+        // Pause/credit state still cycles idempotently: shrink -> credit, grow -> credit0.
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            std::uint32_t active = 8U;
+            while (active > 4U) {
+                active = execution::state_ec_idle_shrink_target(
+                    true, active, 8U, 0U, 20000, 60000);
+                require(execution::state_ec_headroom_growth_paused(8U, active),
+                        "cycle shrink must pause headroom while credit is outstanding");
+            }
+            require(active == 4U &&
+                        execution::state_ec_released_credit_bytes(
+                            8U, active, kC8Slot) == 4ULL * kC8Slot,
+                    "cycle shrink credit is not idempotent across four steps");
+            active = execution::state_image_slot_target(
+                execution::state_ec_dynamic_admission_demand(8U, active, 8U),
+                ControllerMode::Auto);
+            require(active == 8U &&
+                        !execution::state_ec_headroom_growth_paused(8U, active),
+                    "cycle grow must restore state8/high-water and resume headroom");
+        }
     }
 
     // ---- task-60 regression: exact task-59 post-reclaim numbers remain feasible with generic
@@ -340,9 +385,9 @@ int main() {
             true, 1100.0, kLiveShardBytes, 7, 8);
         const auto dynamic_reserve8 = execution::state_image_grow_reserve_bytes(
             true, 1100.0, kLiveShardBytes, 8, 8);
-        require(dynamic_reserve7 == kHighBytes + kLiveShardBytes + kMarginBytes &&
+        require(dynamic_reserve7 == kHighBytes + kMarginBytes &&
                     dynamic_reserve8 == dynamic_reserve7,
-                "dynamic reserve is not high + one shard + 64 MiB / pending-independent");
+                "dynamic reserve is not task-70 high + 64 MiB / pending-independent");
         const auto grow7 = execution::plan_state_image_elastic(
             d7, ControllerMode::Auto, kLiveBaseSlotBytes, kFree7, 0, 0, dynamic_reserve7);
         const auto grow8 = execution::plan_state_image_elastic(

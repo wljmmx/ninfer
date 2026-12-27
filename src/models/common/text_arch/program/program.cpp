@@ -7,11 +7,53 @@
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "models/common/text_arch/execution/expert_stream.h"
 #include "ops/loop/loop_adapter.hpp"
+#include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <utility>
 
 namespace ninfer::models::text_arch {
+
+namespace {
+
+// task-70: CUDA keeps freed blocks from graph capture in a graph memory pool. Repeated
+// StateImage shrink/grow recaptures in the first C8 cycle left ~87 MiB of unused pooled graph
+// memory, making the second grow4->8 miss its free-memory budget. Trim only blocks not in use by
+// a live graph; this never releases a executing/scheduled graph allocation.
+void trim_cuda_graph_memory_and_log(int device, const char* where) noexcept {
+    std::uint64_t reserved_before = 0;
+    std::uint64_t used_before = 0;
+    std::uint64_t reserved_after = 0;
+    std::uint64_t used_after = 0;
+    const cudaError_t attr_before = cudaDeviceGetGraphMemAttribute(
+        device, cudaGraphMemAttrReservedMemCurrent, &reserved_before);
+    if (attr_before == cudaSuccess) {
+        (void)cudaDeviceGetGraphMemAttribute(device, cudaGraphMemAttrUsedMemCurrent, &used_before);
+    }
+    const cudaError_t trimmed = cudaDeviceGraphMemTrim(device);
+    const cudaError_t attr_after = cudaDeviceGetGraphMemAttribute(
+        device, cudaGraphMemAttrReservedMemCurrent, &reserved_after);
+    if (attr_after == cudaSuccess) {
+        (void)cudaDeviceGetGraphMemAttribute(device, cudaGraphMemAttrUsedMemCurrent, &used_after);
+    }
+    if (trimmed == cudaSuccess) {
+        std::fprintf(stderr,
+                     "[cuda-graph-mem] trim (%s): reserved %.1f -> %.1f MiB, used %.1f -> %.1f MiB\n",
+                     where, static_cast<double>(reserved_before) / 1048576.0,
+                     static_cast<double>(reserved_after) / 1048576.0,
+                     static_cast<double>(used_before) / 1048576.0,
+                     static_cast<double>(used_after) / 1048576.0);
+    } else if (trimmed != cudaSuccess) {
+        std::fprintf(stderr, "[cuda-graph-mem] trim (%s) unavailable/failed: %s\n", where,
+                     cudaGetErrorName(trimmed));
+    }
+    if (trimmed != cudaSuccess || attr_before != cudaSuccess || attr_after != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    std::fflush(stderr);
+}
+
+} // namespace
 
 
 SequencePlan::SequencePlan(std::unique_ptr<detail::SequencePlanImpl> impl) noexcept
@@ -522,7 +564,13 @@ bool Program::release_decode_graphs_for_memory() noexcept {
                  "[wddm-governor] released whole-step decode graphs for the idle pool resize "
                  "(controller will recapture them under the new plan)\n");
     std::fflush(stderr);
+    trim_cuda_graph_memory_and_log(impl_->device.device, "after graph release");
     return true;
+}
+
+void Program::trim_cuda_graph_memory_for_idle() noexcept {
+    if (!impl_ || !impl_->use_cuda_graph) { return; }
+    trim_cuda_graph_memory_and_log(impl_->device.device, "state-grow precheck");
 }
 
 bool Program::decode_graphs_released() const noexcept {
@@ -610,6 +658,7 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
                          impl_->speculative_finish_graphs.profiles.size() +
                          impl_->speculative_round_graphs.profiles.size());
         std::fflush(stderr);
+        trim_cuda_graph_memory_and_log(impl_->device.device, "after graph recapture");
         return true;
     } catch (const std::exception& error) {
         clear_all();
@@ -622,6 +671,7 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
                      "[wddm-governor] decode graph recapture failed: %s (eager until restart)\n",
                      error.what());
         std::fflush(stderr);
+        trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture failure");
         return false;
     } catch (...) {
         clear_all();
@@ -631,6 +681,7 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
                      "[wddm-governor] decode graph recapture failed (unknown exception; eager "
                      "until restart)\n");
         std::fflush(stderr);
+        trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture failure");
         return false;
     }
 }
