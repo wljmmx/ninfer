@@ -3140,6 +3140,131 @@ public:
         control_cv_.notify_all();
     }
 
+    // task-58: C8 true-8 state<->EC dynamic. Sample the real accepted/unfinished request count
+    // (active + running + waiting) on every worker pass; this is the demand behind both the
+    // idle-shrink low-demand window and the admission-pre grow. Never use the configured ceiling.
+    void sample_state_ec_demand() {
+        if (!state_ec_dynamic_eligible_) { return; }
+        const std::uint64_t now = monotonic_ms();
+        if (state_ec_peak_window_start_ms_ == 0) { state_ec_peak_window_start_ms_ = now; }
+        if (now >= state_ec_peak_window_start_ms_ &&
+            now - state_ec_peak_window_start_ms_ >=
+                models::text_arch::execution::kStateEcDemandWindowMs) {
+            state_ec_peak_window_start_ms_ = now;
+            state_ec_peak_demand_ = 0;
+        }
+        const auto raw = outstanding_.load(std::memory_order_relaxed);
+        const auto demand = static_cast<std::uint32_t>(
+            std::min<std::size_t>(raw, static_cast<std::size_t>(0xFFFFFFFFu)));
+        if (demand > state_ec_peak_demand_) { state_ec_peak_demand_ = demand; }
+        if (demand != 0) { state_ec_last_busy_ms_ = now; }
+    }
+
+    [[nodiscard]] bool state_ec_idle_shrink_due(std::uint64_t now_ms) const {
+        if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return false; }
+        const auto mode = models::text_arch::execution::policy_controller().mode;
+        if (mode == ninfer::ControllerMode::Stable) { return false; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
+        if (admission_decision_.has_value() || context_owner_ != nullptr ||
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); })) {
+            return false;
+        }
+        const std::uint32_t active = instance_.program->state_image_active_base_slots();
+        const std::uint32_t max_slots = instance_.program->state_image_max_base_slots();
+        const std::uint64_t idle_ms =
+            now_ms > state_ec_last_busy_ms_ ? now_ms - state_ec_last_busy_ms_ : 0;
+        const std::uint64_t since_last_change =
+            state_ec_last_state_change_ms_ == 0
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (now_ms > state_ec_last_state_change_ms_
+                       ? now_ms - state_ec_last_state_change_ms_
+                       : 0);
+        const auto target = models::text_arch::execution::state_ec_idle_shrink_target(
+            true, active, max_slots, state_ec_peak_demand_, idle_ms, since_last_change);
+        return target < active;
+    }
+
+    // Recompute credit from the live active state slots and move ONLY the expert_pool_mb hard
+    // ceiling. The ordinary Auto/Performance headroom band still decides whether/how far EC grows.
+    void refresh_state_ec_pool_credit() {
+        if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return; }
+        const auto active = instance_.program->state_image_active_base_slots();
+        state_ec_credit_bytes_ = models::text_arch::execution::state_ec_released_credit_bytes(
+            state_ec_startup_state_slots_, active,
+            instance_.program->state_image_bytes_per_base_slot());
+        const double baseline_mb =
+            static_cast<double>(state_ec_base_pool_bytes_) / 1048576.0;
+        const double vmm_mb = static_cast<double>(state_ec_vmm_pool_limit_bytes_) / 1048576.0;
+        const double ceiling_mb = models::text_arch::execution::state_ec_pool_ceiling_mb(
+            baseline_mb, vmm_mb, state_ec_credit_bytes_);
+        const bool retuned =
+            models::text_arch::execution::param_bus().retune_hi("expert_pool_mb", ceiling_mb);
+        std::fprintf(stderr,
+                     "[state-slot-major] state<->EC credit: state=%u/%u credit=%.1f MiB "
+                     "pool_ceiling=%.1f MiB baseline=%.1f MiB%s\n",
+                     active, state_ec_startup_state_slots_,
+                     static_cast<double>(state_ec_credit_bytes_) / 1048576.0, ceiling_mb,
+                     baseline_mb, retuned ? "" : " (pool ceiling retune refused)");
+        std::fflush(stderr);
+    }
+
+    // Executed only at the worker's idle scheduling point, outside the execution lock. The resize
+    // entry re-checks the full idle contract under execution+queue locks, synchronizes, releases
+    // and recaptures the decode graphs and refuses if any lane is live — so a busy engine can
+    // never shrink a slot it is using.
+    [[nodiscard]] bool try_idle_state_ec_shrink() {
+        if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return false; }
+        const auto now = monotonic_ms();
+        if (!state_ec_idle_shrink_due(now)) { return false; }
+        if (now < state_ec_idle_retry_at_ms_) { return false; }
+        const std::uint32_t active = instance_.program->state_image_active_base_slots();
+        const std::uint32_t max_slots = instance_.program->state_image_max_base_slots();
+        const std::uint64_t idle_ms =
+            now > state_ec_last_busy_ms_ ? now - state_ec_last_busy_ms_ : 0;
+        const std::uint64_t since_last_change =
+            state_ec_last_state_change_ms_ == 0
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (now > state_ec_last_state_change_ms_
+                       ? now - state_ec_last_state_change_ms_
+                       : 0);
+        const auto target = models::text_arch::execution::state_ec_idle_shrink_target(
+            true, active, max_slots, state_ec_peak_demand_, idle_ms, since_last_change);
+        if (target >= active) { return false; }
+        const auto peak = state_ec_peak_demand_;
+        try {
+            if (!resize_state_image_slots_checked(target)) {
+                state_ec_idle_retry_at_ms_ = now + 1000;
+                return false;
+            }
+            state_ec_last_state_change_ms_ = now;
+            state_ec_peak_window_start_ms_ = now;
+            state_ec_peak_demand_ = 0;
+            refresh_state_ec_pool_credit();
+            const auto after = instance_.program->state_image_active_base_slots();
+            std::fprintf(stderr,
+                         "[state-slot-major] idle shrink base=%u->%u (C8 state<->EC, mode=%s, "
+                         "idle=%llu ms, peak=%u, released=%.1f MiB)\n",
+                         active, after,
+                         ninfer::controller_mode_name(
+                             models::text_arch::execution::policy_controller().mode),
+                         static_cast<unsigned long long>(idle_ms), peak,
+                         static_cast<double>(active > after ? active - after : 0) *
+                             static_cast<double>(
+                                 instance_.program->state_image_bytes_per_base_slot()) /
+                             1048576.0);
+            std::fflush(stderr);
+            return true;
+        } catch (const std::exception& error) {
+            state_ec_idle_retry_at_ms_ = now + 1000;
+            std::fprintf(stderr,
+                         "[state-slot-major] idle shrink deferred: %s (active=%u target=%u)\n",
+                         error.what(), active, target);
+            std::fflush(stderr);
+            return false;
+        }
+    }
+
     // The worker's own scheduling point: apply a parked pool target while idle. Runs OUTSIDE
     // task-39: quiescent admission-pre window (no executing unit, no resident/context
     // transaction, pending queue allowed). Compute demand from the actual queue, grow the opt-in
@@ -3168,32 +3293,99 @@ public:
         if (active == 0 || max_slots == 0) { return false; }
         std::size_t free_bytes = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
-        const auto demand = models::text_arch::execution::admission_pre_state_image_demand(
-            max_slots, active, static_cast<std::uint32_t>(pending_.size()),
-            wddm_governor_active_);
+        const bool state_ec_dynamic = state_ec_dynamic_eligible_;
+        const auto demand =
+            state_ec_dynamic
+                ? models::text_arch::execution::state_ec_dynamic_admission_demand(
+                      max_slots, active, static_cast<std::uint32_t>(pending_.size()))
+                : models::text_arch::execution::admission_pre_state_image_demand(
+                      max_slots, active, static_cast<std::uint32_t>(pending_.size()),
+                      wddm_governor_active_);
         const std::size_t restore_staging_reserve =
             static_cast<std::size_t>(instance_.program->state_image_shard_staging_bytes()) *
             (static_cast<std::size_t>(pending_.size()) +
              static_cast<std::size_t>(max_concurrency_));
+        const std::size_t plan_reserve =
+            static_cast<std::size_t>((wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0) * 1048576.0) +
+            restore_staging_reserve + (64ULL << 20);
         // 2026-12-26: state-image growth uses free headroom only. It must not shrink QSA or EC to
         // fund another state slot: QSA/EC stay fixed outside the WDDM emergency and the user asked
         // for coordinated priorities ("do not rob one to pay the other"). If free after the
         // reserve cannot cover the grow, defer instead of trading.
-        const auto plan = models::text_arch::execution::plan_state_image_elastic(
+        // task-58: the exception to that rule is the C8 true-8 state<->EC path: bytes actually
+        // released by an idle state-tail shrink may have raised the C8 EC ceiling and grown the
+        // expert pool. A demand-driven state grow first reclaims that grown pool back to its
+        // startup baseline (never below); QSA is still never touched.
+        const bool state_ec_pool_grown =
+            state_ec_dynamic && instance_.expert_pool_capacity() > state_ec_base_pool_bytes_;
+        const std::size_t state_ec_expert_releasable =
+            state_ec_pool_grown
+                ? static_cast<std::size_t>(instance_.expert_pool_capacity() -
+                                           state_ec_base_pool_bytes_)
+                : 0U;
+        auto plan = models::text_arch::execution::plan_state_image_elastic(
             demand, static_cast<ninfer::ControllerMode>(
                         models::text_arch::execution::policy_controller().mode),
             instance_.program->state_image_bytes_per_base_slot(), free_bytes,
-            /*qsa_releasable_bytes=*/0U, /*expert_releasable_bytes=*/0U,
-            static_cast<std::size_t>((wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0) * 1048576.0) +
-                restore_staging_reserve + (64ULL << 20));
+            /*qsa_releasable_bytes=*/0U, state_ec_expert_releasable, plan_reserve);
         if (!plan.grow) { return false; }
+        if (state_ec_pool_grown) {
+            // Quiescent admission-pre already proves no executing unit and no resident/context
+            // transaction; execution_mutex_+queue_mutex_ are held for the whole mutation. Release
+            // the graphs that baked the old pool offsets, resize the expert pool to its startup
+            // baseline, then replan from the real free bytes before touching state images.
+            const auto pool_before = instance_.expert_pool_capacity();
+            try {
+                device_.synchronize();
+                const auto pool_after = instance_.resize_expert_pool(
+                    state_ec_base_pool_bytes_, /*allow_graph_release=*/true);
+                pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+                pending_pool_resize_lease_retries_ = 0;
+                const double before_mb = static_cast<double>(pool_before >> 20);
+                const double after_mb = static_cast<double>(pool_after >> 20);
+                models::text_arch::execution::param_bus().note_value("expert_pool_mb", after_mb);
+                models::text_arch::execution::policy_controller().note_pool_state_ec_reclaim(
+                    before_mb, after_mb);
+                std::fprintf(stderr,
+                             "[state-slot-major] state<->EC reclaim expert pool %.0f -> %.0f MiB "
+                             "to baseline before state grow (active=%u target=%u queued=%zu)\n",
+                             before_mb, after_mb, active, plan.target_slots,
+                             static_cast<unsigned>(pending_.size()));
+                std::fflush(stderr);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr,
+                             "[state-slot-major] state<->EC reclaim deferred: %s (pool stays "
+                             "%.0f MiB, active=%u target=%u)\n",
+                             error.what(),
+                             static_cast<double>(instance_.expert_pool_capacity() >> 20), active,
+                             plan.target_slots);
+                std::fflush(stderr);
+                return false;
+            }
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
+            plan = models::text_arch::execution::plan_state_image_elastic(
+                demand, static_cast<ninfer::ControllerMode>(
+                            models::text_arch::execution::policy_controller().mode),
+                instance_.program->state_image_bytes_per_base_slot(), free_bytes,
+                /*qsa_releasable_bytes=*/0U, /*expert_releasable_bytes=*/0U, plan_reserve);
+            if (!plan.grow) { return false; }
+        }
         if (!plan.feasible) {
-            std::fprintf(stderr,
-                         "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
-                         "target=%u need=%zu free=%zu (free headroom insufficient; QSA/EC release "
-                         "is disabled)\n",
-                         active, static_cast<unsigned>(pending_.size()), plan.target_slots,
-                         plan.bytes_needed, free_bytes);
+            if (state_ec_dynamic) {
+                std::fprintf(stderr,
+                             "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
+                             "target=%u need=%zu free=%zu (free headroom insufficient at EC "
+                             "baseline; QSA untouched)\n",
+                             active, static_cast<unsigned>(pending_.size()), plan.target_slots,
+                             plan.bytes_needed, free_bytes);
+            } else {
+                std::fprintf(stderr,
+                             "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
+                             "target=%u need=%zu free=%zu (free headroom insufficient; QSA/EC "
+                             "release is disabled)\n",
+                             active, static_cast<unsigned>(pending_.size()), plan.target_slots,
+                             plan.bytes_needed, free_bytes);
+            }
             std::fflush(stderr);
             return false;
         }
@@ -3206,6 +3398,12 @@ public:
             // the recapture rebuilds the permanent host-leg partition first so the capture warm-up
             // does not enter the dynamic split path's in-capture stream synchronise.
             (void)instance_.program->recapture_decode_graphs_for_memory();
+            if (state_ec_dynamic) {
+                state_ec_last_state_change_ms_ = monotonic_ms();
+                state_ec_peak_window_start_ms_ = state_ec_last_state_change_ms_;
+                state_ec_peak_demand_ = 0;
+                refresh_state_ec_pool_credit();
+            }
         }
         std::fprintf(stderr,
                      "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu "
@@ -5687,6 +5885,42 @@ private:
         if (pool_mb > 0.0) {
             const double vmm_limit_mb = std::max(
                 pool_mb, static_cast<double>(instance_.expert_pool_limit() >> 20));
+            // task-58: eligibility is decided from the live state-image arena the recipe really
+            // seeded (8 base slots), not from the configured maximum. Only an applied q4native C8
+            // true-8 recipe in Auto/Performance participates; an operator override below 8,
+            // C4/C1/C2, C8 low (state1) and Stable opt out.
+            if (instance_.program != nullptr) {
+                const auto state_active = instance_.program->state_image_active_base_slots();
+                const auto state_max = instance_.program->state_image_max_base_slots();
+                state_ec_dynamic_eligible_ =
+                    ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                        ninfer::controller_recipe_startup(),
+                        models::text_arch::execution::policy_controller().mode, state_active,
+                        state_max);
+                if (state_ec_dynamic_eligible_) {
+                    state_ec_startup_state_slots_ = state_active;
+                    state_ec_base_pool_bytes_ = instance_.expert_pool_capacity();
+                    state_ec_vmm_pool_limit_bytes_ = instance_.expert_pool_limit();
+                    const auto now = monotonic_ms();
+                    state_ec_last_busy_ms_ = now;
+                    state_ec_peak_window_start_ms_ = now;
+                    state_ec_last_state_change_ms_ = 0;
+                    state_ec_peak_demand_ = 0;
+                    std::fprintf(stderr,
+                                 "[state-slot-major] state<->EC dynamic eligible: C8 true-8 "
+                                 "state=%u/%u pool_baseline=%.2f MiB vmm_ceiling=%.2f MiB "
+                                 "(Auto/Performance; idle>=%llu ms cooldown>=%llu ms keep>=%u; "
+                                 "QSA/window/merge unchanged)\n",
+                                 state_active, state_max, state_ec_base_pool_bytes_ / 1048576.0,
+                                 state_ec_vmm_pool_limit_bytes_ / 1048576.0,
+                                 static_cast<unsigned long long>(
+                                     models::text_arch::execution::kStateEcIdleShrinkDelayMs),
+                                 static_cast<unsigned long long>(
+                                     models::text_arch::execution::kStateEcChangeCooldownMs),
+                                 models::text_arch::execution::kStateEcDynamicKeepSlots);
+                    std::fflush(stderr);
+                }
+            }
             // task-44: the C8 true-8 default seeds all 8 StateImages and pays for them with
             // EC12800, leaving only ~163 MiB above WDDM LOW 850 at the burst trough. The ordinary
             // Auto headroom band [1200,1300] would grow the expert pool by up to ~254 MiB from an
@@ -5756,6 +5990,9 @@ private:
         }
         for (;;) {
             wddm_governor_tick();
+            // task-58: track real active/running/waiting demand for the C8 state<->EC idle
+            // shrink window before the scheduling wait; this runs on every worker pass.
+            sample_state_ec_demand();
             // Whole-step CUDA graph decode never enters the host FFN split path, so the
             // split_path_window()/slow_pool_step() callback does not run there. Drive the
             // free-headroom dial from the worker's scheduling point instead: it uses the fresh
@@ -5810,6 +6047,7 @@ private:
                     };
                     if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
                         ninfer::expert_profile_runtime_pending() ||
+                        state_ec_dynamic_eligible_ ||
                         pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                         vision_recapture_pending_.load(std::memory_order_acquire)) {
                         // The idle engine still has to sample pressure and apply a parked shrink;
@@ -5844,11 +6082,15 @@ private:
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                              vision_recapture_pending_.load(std::memory_order_acquire) ||
                              wddm_recovery_due ||
+                             state_ec_idle_shrink_due(monotonic_ms()) ||
                              ninfer::expert_route_adaptive_enabled() ||
                              ninfer::expert_profile_runtime_pending());
             }
             if (idle_for_pool_dial) {
                 apply_pending_pool_resize();
+                // task-58: only the fully idle window can release the C8 true-8 state tail. The
+                // resize entry itself rechecks the idle contract, synchronizes and recaptures.
+                (void)try_idle_state_ec_shrink();
                 continue; // re-evaluate the queue before the next round starts
             }
             // T131: the control plane's own scheduling point. A parked mode/freeze write is
@@ -6564,6 +6806,21 @@ private:
     // task-23: an idle window deferred by host upload leases re-parks the same target for the
     // next idle cycle; bounded so a live lease cannot spin the worker forever.
     std::uint32_t pending_pool_resize_lease_retries_ = 0;
+    // task-58: C8 true-8 state<->EC dynamic (worker-thread owned). Only an applied q4native C8
+    // recipe that actually started at 8 base StateImages is eligible; Auto/Performance may idle
+    // shrink 8->4, credit only the released state bytes to the pool dial ceiling, and reclaim a
+    // grown EC back to the startup baseline before an admission-pre state grow. Stable/C4/C1/C2
+    // never enter these members' active paths.
+    bool state_ec_dynamic_eligible_ = false;
+    std::uint32_t state_ec_startup_state_slots_ = 0;
+    std::uint64_t state_ec_base_pool_bytes_ = 0;
+    std::uint64_t state_ec_vmm_pool_limit_bytes_ = 0;
+    std::uint64_t state_ec_credit_bytes_ = 0;
+    std::uint64_t state_ec_last_busy_ms_ = 0;
+    std::uint64_t state_ec_peak_window_start_ms_ = 0;
+    std::uint64_t state_ec_last_state_change_ms_ = 0;
+    std::uint64_t state_ec_idle_retry_at_ms_ = 0;
+    std::uint32_t state_ec_peak_demand_ = 0;
     // 13.4: the parked KV page target (0 = none). Same handshake as the pool one; kept in page
     // groups because that is the unit the pool's edge is measured in.
     std::atomic<double> pending_kv_pages_{0.0};

@@ -246,6 +246,18 @@ public:
         return index < 0 ? std::nan("") : specs_[static_cast<std::size_t>(index)].lo;
     }
 
+    // task-58: the C8 state<->EC credit moves only the expert-pool hard ceiling as StateImage
+    // slots are released/restored. Keep the live value, applier and cooldown untouched: the
+    // running capacity is still the pool's real capacity, only its allowed growth headroom moved.
+    bool retune_hi(const char* name, double hi) {
+        const int index = find(name);
+        if (index < 0 || std::isnan(hi)) { return false; }
+        ParamSpec& spec = specs_[static_cast<std::size_t>(index)];
+        if (hi < spec.lo) { return false; }
+        spec.hi = hi;
+        return true;
+    }
+
     // Installs the accepted executor for a parameter and pins its real range/initial value.
     // Used by the engine worker thread for "concurrency" (v8 9.3): the bus is thread-local and
     // the engine worker is the thread that both runs the model (the controller) and schedules

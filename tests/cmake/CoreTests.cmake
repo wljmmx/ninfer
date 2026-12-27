@@ -51,6 +51,12 @@ ninfer_add_test(ninfer_prefill_decode_quota_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_prefill_decode_quota.cpp"
   LIBRARIES ninfer_core ninfer_artifact)
 
+# task-58: C8 true-8 state<->EC dynamic eligibility, idle tail-shrink hysteresis/cooldown,
+# released-state credit/ceiling and admission-pre grow funding. Host-only.
+ninfer_add_test(ninfer_state_ec_dynamic_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_state_ec_dynamic.cpp"
+  LIBRARIES ninfer_core ninfer_artifact)
+
 # Opt-in controller-owned q4native 262k recipe (docs section 186): pure host mapping and the live
 # scheduler policy, no device or model needed.
 ninfer_add_test(ninfer_controller_recipe_test

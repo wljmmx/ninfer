@@ -199,6 +199,25 @@ struct StateImageElasticPlan {
     return demand;
 }
 
+// task-58: demand for the C8 true-8 state<->EC path at the same quiescent admission-pre point.
+// The already-mapped active base slots ARE the kept capacity (4 after an idle tail shrink);
+// they are not live occupancy because resident_empty() is a precondition here. So grow only
+// by the real queued demand beyond that kept capacity: queued 1..4 keeps state4, queued 5..8
+// grows toward 8. The old active+queued rule would undo an idle shrink with every single
+// request (4 -> 5 -> idle 4 -> 5 churn) and is left unchanged for every other scene.
+[[nodiscard]] inline StateImageDemand state_ec_dynamic_admission_demand(
+    std::uint32_t max_slots, std::uint32_t active_slots,
+    std::uint32_t queued_lanes) noexcept {
+    StateImageDemand demand;
+    demand.max_slots = std::max(1U, max_slots);
+    demand.active_slots = std::min(demand.max_slots, std::max(1U, active_slots));
+    demand.busy_lanes = 0;
+    demand.waiting_lanes = queued_lanes;
+    demand.admission_shortfall = 0;
+    demand.memory_pressure = false;
+    return demand;
+}
+
 [[nodiscard]] inline StateImageElasticPlan plan_state_image_elastic(
     const StateImageDemand& demand, ninfer::ControllerMode mode, std::size_t bytes_per_base_slot,
     std::size_t free_bytes, std::size_t qsa_releasable_bytes,
@@ -222,6 +241,63 @@ struct StateImageElasticPlan {
     deficit -= plan.expert_release_bytes;
     plan.feasible = deficit == 0;
     return plan;
+}
+
+// task-58: C8 true-8 state<->EC dynamic. The C8 near/auto-safe default seeds all 8 device
+// StateImages and pays for them with EC12800. While the engine is genuinely idle for a
+// sustained low-demand window, Auto/Performance may release the tail half (8 -> 4; never below
+// half of the true-8 capacity) and credit exactly those released state bytes to the expert-pool
+// growth ceiling. The ordinary free-headroom band still decides whether/how far to grow EC.
+// When a new burst arrives, the quiescent admission-pre state-slot grow path raises the state
+// images back toward demand; if EC had grown, that same idle window first shrinks EC back to
+// its startup baseline so state8 returns at ~EC12800. QSA/window, C4/C1/C2, merged prefill and
+// Stable are never touched: Stable never actively shrinks or credits by this policy.
+inline constexpr std::uint32_t kStateEcDynamicTrue8Slots = 8U;
+inline constexpr std::uint32_t kStateEcDynamicKeepSlots  = 4U; // keep at least half of true-8
+inline constexpr std::uint64_t kStateEcIdleShrinkDelayMs = 20000ULL;
+inline constexpr std::uint64_t kStateEcDemandWindowMs    = 60000ULL;
+inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
+
+// Target base slots for an idle tail shrink. `peak_demand` is the maximum accepted/unfinished
+// (active + running + waiting) request count sampled over the current demand window; a window
+// that ever needed more than the kept half is not low-demand. Idle duration and the cooldown
+// since the last state change both have to expire. Returns active_slots when no shrink is due.
+[[nodiscard]] inline std::uint32_t state_ec_idle_shrink_target(
+    bool eligible, std::uint32_t active_slots, std::uint32_t max_slots,
+    std::uint32_t peak_demand, std::uint64_t idle_ms,
+    std::uint64_t since_last_change_ms) noexcept {
+    if (!eligible || max_slots < kStateEcDynamicTrue8Slots ||
+        active_slots <= kStateEcDynamicKeepSlots) {
+        return active_slots;
+    }
+    if (peak_demand > kStateEcDynamicKeepSlots) { return active_slots; }
+    if (idle_ms < kStateEcIdleShrinkDelayMs ||
+        since_last_change_ms < kStateEcChangeCooldownMs) {
+        return active_slots;
+    }
+    return std::max(kStateEcDynamicKeepSlots, max_slots / 2U);
+}
+
+// Credit is the state-image bytes actually released by keeping fewer active base slots. It is
+// recomputed from the live active count, so growing state back shrinks the credit and returning
+// to true-8 restores zero credit (and the startup EC ceiling).
+[[nodiscard]] inline std::uint64_t state_ec_released_credit_bytes(
+    std::uint32_t startup_slots, std::uint32_t active_slots,
+    std::uint64_t bytes_per_base_slot) noexcept {
+    if (active_slots >= startup_slots || bytes_per_base_slot == 0) { return 0; }
+    return static_cast<std::uint64_t>(startup_slots - active_slots) * bytes_per_base_slot;
+}
+
+// The expert-pool dial ceiling: startup/baseline capacity plus only the released StateImage
+// bytes, hard-capped by the VMM reservation ceiling. With zero credit this is the baseline, so
+// the C8 true-8 reservation holds exactly as before until a state tail is released.
+[[nodiscard]] inline double state_ec_pool_ceiling_mb(
+    double baseline_pool_mb, double vmm_ceiling_mb, std::uint64_t credit_bytes) noexcept {
+    if (!(baseline_pool_mb > 0.0) || !(vmm_ceiling_mb > baseline_pool_mb)) {
+        return vmm_ceiling_mb;
+    }
+    const double credit_mb = static_cast<double>(credit_bytes) / 1048576.0;
+    return std::min(vmm_ceiling_mb, baseline_pool_mb + credit_mb);
 }
 
 // v8 12.5 pool direction, part 2: free-headroom growth. The WDDM governor publishes the current
@@ -1354,6 +1430,28 @@ public:
         ++dial.pressure_shrinks;
         std::fprintf(stderr,
                      "[ctl] pool dial epoch reset after WDDM pressure shrink %.0f -> %.0f MiB "
+                     "(mode=%s)\n",
+                     from_mb, to_mb, ninfer::controller_mode_name(mode));
+        std::fflush(stderr);
+    }
+
+    // task-58: the C8 state<->EC grow path shrank an already-credited expert pool back to its
+    // startup baseline to fund a demand-driven StateImage grow. The geometry changed outside the
+    // headroom dial, so restart its observation epoch (this is not a WDDM pressure shrink).
+    void note_pool_state_ec_reclaim(double from_mb, double to_mb) {
+        auto& dial = pool_dial;
+        dial.in_flight   = false;
+        dial.up_paid     = false;
+        dial.up_by_headroom = false;
+        dial.headroom_step_mb = 0.0;
+        dial.headroom_applied = false;
+        dial.falsified   = 0;
+        dial.refused_streak = 0;
+        dial.park_windows = 0;
+        dial.started     = false;
+        dial.last_step   = clock_now();
+        std::fprintf(stderr,
+                     "[ctl] pool dial epoch reset after state-EC reclaim %.0f -> %.0f MiB "
                      "(mode=%s)\n",
                      from_mb, to_mb, ninfer::controller_mode_name(mode));
         std::fflush(stderr);

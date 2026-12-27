@@ -678,6 +678,20 @@ struct ControllerRecipeStartup {
     return std::min(vmm_ceiling_mb, live_pool_mb);
 }
 
+// task-58 (2026-12-27): C8 true-8 state<->EC dynamic eligibility. Only the applied q4native C8
+// recipe that really seeded all 8 StateImages and is currently in Auto/Performance participates.
+// The live arena must have started with the 8 base slots (an operator override below 8 opts
+// out); C4/C1/C2, C8 low (state1), Stable and non-applied scenes return false. QSA/window and
+// the merged-prefill policy are deliberately not part of this gate.
+[[nodiscard]] inline bool controller_recipe_c8_state_ec_dynamic_eligible(
+    const ControllerRecipeStartup& startup, ninfer::ControllerMode mode,
+    std::uint32_t active_base_slots, std::uint32_t max_base_slots) noexcept {
+    return startup.applied && startup.variant == ControllerRecipeVariant::Q4Native &&
+           startup.concurrency >= 8U && startup.state_image_slots >= 8U &&
+           mode != ninfer::ControllerMode::Stable && active_base_slots == 8U &&
+           max_base_slots >= 8U;
+}
+
 // task-56 (2026-12-27): q4native C8 262k vision true-8 auto-safe near (state_images=8, EC12800)
 // takes the measured 16K QSA stream-slot knee. task-55 A/B on the no-state/EC-override default
 // (8x100k vision prompts, merged 4x1024): QSA 4096/8192/16384 gave makespan

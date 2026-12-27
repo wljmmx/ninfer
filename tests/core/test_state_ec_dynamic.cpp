@@ -1,0 +1,229 @@
+// task-58: host checks for C8 true-8 state<->EC dynamic policy. Pure host arithmetic/policy
+// (controller_recipe.h + expert_path_control.h); no device, model, worker or live process.
+//
+// C8 true-8 seeds 8 StateImages / EC12800. Auto/Performance may idle shrink 8 -> 4 (at least
+// half kept), credit only the released StateImage bytes to the expert-pool growth ceiling, and
+// on a new burst let the existing admission-pre grow path reclaim an already-grown EC back to
+// its startup baseline before growing state back. Stable, C4/C1/C2, QSA/window and merged
+// prefill are not part of this policy.
+
+#include "core/controller_recipe.h"
+#include "models/common/text_arch/execution/expert_path_control.h"
+
+#include <cstdint>
+#include <cstdio>
+
+namespace execution = ninfer::models::text_arch::execution;
+
+namespace {
+
+int failures = 0;
+
+void require(bool condition, const char* what) {
+    if (condition) { return; }
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    ++failures;
+}
+
+} // namespace
+
+int main() {
+    using ninfer::ControllerMode;
+    using ninfer::ControllerRecipeStartup;
+    using ninfer::ControllerRecipeVariant;
+
+    ControllerRecipeStartup c8{};
+    c8.applied = true;
+    c8.variant = ControllerRecipeVariant::Q4Native;
+    c8.concurrency = 8;
+    c8.state_image_slots = 8;
+
+    // ---- eligibility: C8 true-8 Auto/Performance only ----
+    require(ninfer::controller_recipe_c8_state_ec_dynamic_eligible(c8, ControllerMode::Auto, 8, 8),
+            "C8 true-8 Auto is not eligible");
+    require(ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                c8, ControllerMode::Performance, 8, 8),
+            "C8 true-8 Performance is not eligible");
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                c8, ControllerMode::Stable, 8, 8),
+            "Stable must not actively shrink/credit C8 state");
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                c8, ControllerMode::Auto, 4, 8),
+            "operator state-slot override below 8 must opt out");
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                c8, ControllerMode::Auto, 8, 6),
+            "max state slots below true-8 must opt out");
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                c8, ControllerMode::Auto, 9, 16),
+            "a non-true-8 active slot count (operator override) must opt out");
+    auto c4 = c8;
+    c4.concurrency = 4;
+    c4.state_image_slots = 4;
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                c4, ControllerMode::Auto, 4, 4),
+            "C4 must not enter the C8 state<->EC path");
+    auto c8_low = c8;
+    c8_low.state_image_slots = 1;
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                c8_low, ControllerMode::Auto, 1, 8),
+            "C8 low (state1) must not enter the C8 state<->EC path");
+    auto not_applied = c8;
+    not_applied.applied = false;
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                not_applied, ControllerMode::Auto, 8, 8),
+            "non-applied recipe must not enter the C8 state<->EC path");
+    auto precision = c8;
+    precision.variant = ControllerRecipeVariant::Precision;
+    require(!ninfer::controller_recipe_c8_state_ec_dynamic_eligible(
+                precision, ControllerMode::Auto, 8, 8),
+            "non-q4native variant must not enter the C8 state<->EC path");
+
+    // ---- idle tail shrink: 8 -> 4 after low-demand idle + cooldown, never below half ----
+    require(execution::state_ec_idle_shrink_target(true, 8, 8, 4, 20000, 60000) == 4,
+            "idle 8-slot true-8 with low demand did not target the kept half (4)");
+    require(execution::state_ec_idle_shrink_target(true, 8, 8, 0, 25000, 60001) == 4,
+            "long idle low-demand true-8 did not target 4");
+    require(execution::state_ec_idle_shrink_target(true, 8, 8, 4, 19999, 60000) == 8,
+            "idle shrink fired before the idle delay");
+    require(execution::state_ec_idle_shrink_target(true, 8, 8, 4, 20000, 59999) == 8,
+            "idle shrink fired before the cooldown since the last state change");
+    require(execution::state_ec_idle_shrink_target(true, 8, 8, 5, 25000, 120000) == 8,
+            "a demand window that needed >4 lanes must not shrink");
+    require(execution::state_ec_idle_shrink_target(true, 8, 8, 8, 25000, 120000) == 8,
+            "a full C8 demand window must not shrink");
+    require(execution::state_ec_idle_shrink_target(true, 4, 8, 0, 120000, 120000) == 4,
+            "state already at the kept half moved");
+    require(execution::state_ec_idle_shrink_target(false, 8, 8, 0, 120000, 120000) == 8,
+            "ineligible mode/scene was shrunk");
+    require(execution::state_ec_idle_shrink_target(true, 8, 6, 0, 120000, 120000) == 8,
+            "a non-true-8 max slot count was shrunk");
+    require(execution::state_ec_idle_shrink_target(true, 5, 8, 4, 25000, 120000) == 4,
+            "an eligible above-half state did not shrink to the kept half");
+
+    // ---- released bytes credit + EC ceiling ----
+    constexpr std::uint64_t kBytesPerBaseSlot = 149782528ULL; // 2 * ~74.9 MB slot block
+    require(execution::state_ec_released_credit_bytes(8, 4, kBytesPerBaseSlot) ==
+                4ULL * kBytesPerBaseSlot,
+            "8->4 did not credit exactly four base-slot byte blocks");
+    require(execution::state_ec_released_credit_bytes(8, 8, kBytesPerBaseSlot) == 0,
+            "state8 must have zero credit");
+    require(execution::state_ec_released_credit_bytes(8, 5, kBytesPerBaseSlot) ==
+                3ULL * kBytesPerBaseSlot,
+            "partial state grow must shrink the credit from live active slots");
+    require(execution::state_ec_released_credit_bytes(8, 4, 0) == 0,
+            "zero bytes-per-slot must credit zero");
+    require(execution::state_ec_released_credit_bytes(4, 5, kBytesPerBaseSlot) == 0,
+            "credit cannot go negative above startup slots");
+
+    constexpr double kBaselinePool = 12750.25; // EC12800 named pool (capacity MiB)
+    constexpr double kVmmCeiling = 15999.0;
+    const double credit_mb = static_cast<double>(4ULL * kBytesPerBaseSlot) / 1048576.0;
+    const double credited = execution::state_ec_pool_ceiling_mb(
+        kBaselinePool, kVmmCeiling, 4ULL * kBytesPerBaseSlot);
+    require(credited > kBaselinePool && credited <= kBaselinePool + credit_mb + 1e-9,
+            "8->4 credit did not raise the EC ceiling by only the released bytes");
+    require(execution::state_ec_pool_ceiling_mb(kBaselinePool, kVmmCeiling, 0) == kBaselinePool,
+            "zero state credit must restore the startup/baseline EC ceiling");
+    require(execution::state_ec_pool_ceiling_mb(kBaselinePool, kVmmCeiling,
+                                                8ULL * 1024ULL * 1024ULL * 1024ULL) == kVmmCeiling,
+            "state credit exceeded the VMM ceiling");
+    require(execution::state_ec_pool_ceiling_mb(0.0, kVmmCeiling, 4ULL * kBytesPerBaseSlot) ==
+                kVmmCeiling,
+            "unknown baseline should not fabricate a ceiling");
+    // The ordinary Auto headroom band still decides whether/how far to grow: after an idle
+    // shrink the freed bytes raise free to ~2126 MiB, and the same [1200,1300] band may step
+    // only up to the credited ceiling (no rule change, no growth beyond released state bytes).
+    {
+        const auto band = execution::pool_headroom_policy_for(ControllerMode::Auto, 1100.0);
+        const auto grow = execution::plan_pool_headroom_growth(
+            band, /*free_mib=*/2126.0, kBaselinePool, credited);
+        require(grow.grow && grow.target_mb <= credited + 1e-9 &&
+                    grow.target_mb > kBaselinePool,
+                "Auto headroom band did not grow within the state-credit ceiling");
+        require(!execution::plan_pool_headroom_growth(
+                     band, /*free_mib=*/1554.0, kBaselinePool, kBaselinePool)
+                     .grow,
+                "zero-credit C8 baseline must still block Auto idle pool growth");
+    }
+
+    // task-58 demand-aware grow: after an idle shrink to 4 kept slots, queued 1..4 must NOT
+    // grow (otherwise every single low-concurrency request would undo the shrink 4->5 and
+    // churn EC/graphs). Only queued >4 grows state; 8 queued targets the full state8.
+    const auto one_queued = execution::state_ec_dynamic_admission_demand(8, 4, 1);
+    require(execution::state_image_slot_target(one_queued, ControllerMode::Auto) == 1,
+            "C8 dynamic queued=1 did not ask for only one slot");
+    require(!execution::plan_state_image_elastic(
+                 one_queued, ControllerMode::Auto, kBytesPerBaseSlot, 0, 0,
+                 4ULL * kBytesPerBaseSlot, 0)
+                 .grow,
+            "C8 dynamic queued=1 would undo the idle shrink to 4");
+    const auto four_queued = execution::state_ec_dynamic_admission_demand(8, 4, 4);
+    require(execution::state_image_slot_target(four_queued, ControllerMode::Auto) == 4 &&
+                !execution::plan_state_image_elastic(
+                     four_queued, ControllerMode::Auto, kBytesPerBaseSlot, 0, 0,
+                     4ULL * kBytesPerBaseSlot, 0)
+                     .grow,
+            "C8 dynamic queued=4 must stay at the kept state4");
+    const auto five_queued = execution::state_ec_dynamic_admission_demand(8, 4, 5);
+    require(execution::state_image_slot_target(five_queued, ControllerMode::Auto) == 5,
+            "C8 dynamic queued=5 did not target a 4->5 grow");
+    const auto eight_queued = execution::state_ec_dynamic_admission_demand(8, 4, 8);
+    require(execution::state_image_slot_target(eight_queued, ControllerMode::Auto) == 8,
+            "C8 dynamic queued=8 did not target state8");
+    // Existing task-39 admission-pre demand is deliberately unchanged for C4/other scenes.
+    const auto old_demand = execution::admission_pre_state_image_demand(8, 1, 1, false);
+    require(execution::state_image_slot_target(old_demand, ControllerMode::Auto) == 2,
+            "task-39 active+queued admission-pre demand changed for non-C8-dynamic scenes");
+
+    // The existing admission-pre grow plan can use only the released state credit (expert
+    // reclaimable bytes), with QSA releasable still zero: 4 active -> 8 target with no free
+    // headroom is feasible only when the 4-slot byte credit is offered back.
+    const auto demand = eight_queued;
+    require(demand.admission_shortfall == 0 && demand.waiting_lanes == 8,
+            "C8 dynamic admission-pre burst demand is not 8 queued lanes");
+    const auto funded = execution::plan_state_image_elastic(
+        demand, ControllerMode::Auto, kBytesPerBaseSlot, /*free=*/0,
+        /*qsa_releasable=*/0, /*expert_releasable=*/4ULL * kBytesPerBaseSlot, /*reserve=*/0);
+    require(funded.grow && funded.target_slots == 8 && funded.feasible &&
+                funded.qsa_release_bytes == 0 &&
+                funded.expert_release_bytes == 4ULL * kBytesPerBaseSlot,
+            "state credit did not fund the 4->8 admission-pre grow without touching QSA");
+    const auto unfunded = execution::plan_state_image_elastic(
+        demand, ControllerMode::Auto, kBytesPerBaseSlot, /*free=*/0,
+        /*qsa_releasable=*/0, /*expert_releasable=*/0, /*reserve=*/0);
+    require(unfunded.grow && !unfunded.feasible,
+            "a zero-credit zero-free 4->8 grow must defer, not silently shrink/skip");
+    const auto stable = execution::plan_state_image_elastic(
+        demand, ControllerMode::Stable, kBytesPerBaseSlot, /*free=*/0,
+        /*qsa_releasable=*/0, /*expert_releasable=*/4ULL * kBytesPerBaseSlot, /*reserve=*/0);
+    require(!stable.grow, "Stable must not grow state images from a burst");
+
+    // task-58: retuning the expert_pool_mb ceiling must keep the live value and applier; the
+    // controller's headroom dial reads hi_of() on its next window.
+    {
+        execution::ParamBus bus;
+        bus.attach_applier("expert_pool_mb", kBaselinePool, 1024.0, kBaselinePool,
+                           [](double) { return true; });
+        require(bus.hi_of("expert_pool_mb") == kBaselinePool,
+                "param bus baseline expert_pool_mb ceiling wrong");
+        require(bus.retune_hi("expert_pool_mb", credited),
+                "param bus retune_hi rejected the state credit ceiling");
+        require(bus.hi_of("expert_pool_mb") == credited,
+                "param bus hi_of did not return the retuned ceiling");
+        require(bus.get("expert_pool_mb") == kBaselinePool,
+                "param bus retune_hi changed the live pool value");
+        require(!bus.retune_hi("expert_pool_mb", 1.0),
+                "param bus retune_hi accepted a hi below the registered lo");
+        require(!bus.retune_hi("unknown_task58_param", credited),
+                "param bus retune_hi accepted an unknown parameter");
+        require(bus.retune_hi("expert_pool_mb", kBaselinePool),
+                "param bus retune_hi could not restore the baseline ceiling");
+    }
+
+    if (failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("state<->EC dynamic: C8 true-8 policy OK\n");
+    return 0;
+}
