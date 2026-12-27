@@ -200,20 +200,38 @@ constexpr void prefill_merge_priority_order(std::span<PrefillMergeCandidate> can
     }
 }
 
-// task46: the widest rectangle class that `lanes` rows can use inside the column budget: the
-// largest prefill class W with W * lanes <= columns_cap and W <= max_width (the backend ceiling).
-// 0 when not even the smallest class fits. This replaces the fixed DFlash2 1024-column row cap of
-// task143: that cap was a workspace-budget choice (the transient [feature,width,batch] tap plane
-// was not budgeted yet), later commits reserve the plane for the full prefill_chunk columns
-// (startup.cpp dflash_prefill_features), and prefill_batch() itself only requires
-// width*batch <= prefill_chunk. So 2 lanes get 2048 columns each (4096 columns total), 3..4 get
-// 1024, 5..8 get 512; the pack drafter's 2064-slot ring still covers a 2048-wide context (the
-// context() call keeps every row when n <= kRing) and all batch ops admit batch <= 8.
+// task46: the widest rectangle class that `lanes` rows can use inside the column budget.
+// For 2..4 eligible lanes: the largest prefill class W with W * lanes <= columns_cap and
+// W <= max_width (the backend ceiling), 0 when not even the smallest class fits. This replaces
+// the fixed DFlash2 1024-column row cap of task143: that cap was a workspace-budget choice (the
+// transient [feature,width,batch] tap plane was not budgeted yet), later commits reserve the
+// plane for the full prefill_chunk columns (startup.cpp dflash_prefill_features), and
+// prefill_batch() itself only requires width*batch <= prefill_chunk. So 2 lanes get 2048 columns
+// each (4096 columns total), 3..4 get 1024; task48 measured those shapes PASS (2x2048 hash equal,
+// +1%). The pack drafter's 2064-slot ring still covers a 2048-wide context (the context() call
+// keeps every row when n <= kRing) and all batch ops admit batch <= 8.
+//
+// task49: five or more eligible lanes go BACK to the 1024-column row cap. task48 measured the C8
+// 8x512 adaptive rectangle worse than the task40 4x1024 rotation (246.36 s / 3215 tok/s vs
+// 230.31 s / 3439, TTFT spread 69 s, and the measured throughput gate blocked/churned on it), so
+// the predicted "better by columns" did not hold on the 8-lane host-heavy path. With the 1024
+// cap, prefill_batch_fit() takes the largest prefix of 1024-wide rows that fits the columns
+// (four at chunk 4096, two at chunk 2048) and the task40 remaining-order priority rotates which
+// lanes those are - the fair C8 rotation. No 8x512 rectangle is produced any more.
 constexpr std::uint32_t prefill_merge_width_for_lanes(
     std::size_t lanes, std::uint32_t columns_cap,
     std::uint32_t max_width = static_cast<std::uint32_t>(
         kPrefillShapeClasses[std::size(kPrefillShapeClasses) - 1])) {
-    if (lanes == 0 || columns_cap == 0) { return 0; }
+    if (lanes == 0 || columns_cap == 0 || max_width == 0) { return 0; }
+    if (lanes >= 5) {
+        std::uint32_t width = 0;
+        for (const auto candidate : kPrefillShapeClasses) {
+            const auto value = static_cast<std::uint32_t>(candidate);
+            if (value > max_width || value > 1024U) { break; }
+            width = value;
+        }
+        return width;
+    }
     const std::uint32_t per_row =
         columns_cap / static_cast<std::uint32_t>(lanes);
     std::uint32_t width = 0;

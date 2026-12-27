@@ -6165,7 +6165,8 @@ private:
                                      "merged=%.0fms separate=%.0fms | merge=%d waiting=%u | "
                                      "host_tier_serial=%d owner=%d window=%llutok long=%u "
                                      "held=%u mask=0x%x | merge_tps=%.0f/%.0f ratio=%.2f "
-                                     "meas_blocked=%d probing=%d |",
+                                     "meas_blocked=%d probing=%d warmup=%u shape_passes=%u "
+                                     "shape_used=%d shapes=%llu |",
                                      queued, fit.width, fit.lanes, fit.merged_ms,
                                      fit.separate_ms, prefill_merge_active() ? 1 : 0,
                                      static_cast<unsigned>(prefill_merge_waiting_),
@@ -6184,7 +6185,13 @@ private:
                                          : 0.0,
                                      merge_measure_ratio,
                                      merge_measure.blocked ? 1 : 0,
-                                     merge_measure.probing ? 1 : 0);
+                                     merge_measure.probing ? 1 : 0,
+                                     static_cast<unsigned>(
+                                         merge_measure.merged_warmup_remaining),
+                                     static_cast<unsigned>(merge_measure.shape_passes),
+                                     merge_measure.shape_probe_used ? 1 : 0,
+                                     static_cast<unsigned long long>(
+                                         merge_measure.shape_changes));
                         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                             const auto& resident = slots_[lane];
                             std::fprintf(stderr, " l%u[%d/%d/rem%u/%d]", lane,

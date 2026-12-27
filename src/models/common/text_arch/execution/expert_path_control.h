@@ -439,25 +439,44 @@ qsa_host_tier_window_tokens(std::uint64_t window_blocks) noexcept {
 // token (measured C4 2x1024 merged ~1.23k tok/s against two independent 4096-token single-lane
 // passes ~1.63k tok/s). This gate compares the realized wall-clock throughput of merged passes
 // with the realized wall-clock throughput of single-lane prefill passes in the same process:
-//   * block merge when merged_tps < 90% of separate_tps after >= 2 merged samples and >= 1
-//     separate baseline sample (two merged passes; one full single-lane pass is enough evidence
-//     for the baseline, and requiring two would miss a burst whose only single-lane pass happens
-//     before the merge turns on);
-//   * while blocked, keep merge off and open a probe after the backoff delay (or immediately when
-//     the merged shape changes, e.g. C4 2x1024 -> C8 8x512): the probe resets the merged EWMA
-//     and lets the model fit turn merge on again for fresh samples;
+//   * block merge when merged_tps < 90% of separate_tps after >= 2 merged samples and >= 2
+//     full-size separate baseline samples;
+//   * while blocked, keep merge off and open a probe after the backoff delay (task-50 allows a
+//     stable GROWN shape to open one earlier): the probe resets the merged EWMA and lets the
+//     model fit turn merge on again for fresh samples;
 //   * a probe resumes merge only when merged_tps >= 95% of separate_tps (the 90..95% band is
 //     hysteresis: active stays active, blocked stays blocked);
 //   * failed probes back off 10 s -> 20 s -> 40 s -> 80 s -> 120 s (cap).
+// task-50 warmup / steady-state guards (task-48 observed cold startup merged samples blocking a
+// healthy 3x1024 C3 merge for 10 s, then shape-shrink probes churning the C8 tail):
+//   * the merged arm needs a new measurement epoch: startup, every fit-shape change and every
+//     probe open reset its EWMA and discard the next 3 merged samples. The separate baseline is
+//     warmed separately (>= 2 full-size samples) and keeps its EWMA across probes;
+//   * samples under 512 tokens are ignored: a window/tail pass measures startup overhead, not
+//     steady pass throughput (the 487-token startup pass in task-48 was one such sample);
+//   * a changed shape opens a probe only when it GROWS (more lanes, or wider at the same lane
+//     count), has been observed unchanged for >= 4 scheduling passes and the block is >= 5 s old.
+//     Tails / shrinking lane counts / starting-frame ramp changes therefore wait for the timed
+//     probe. After any probe opens, further shape-change probes are disabled until the block is
+//     cleared (or a new block starts), so a failed shape probe cannot churn shapes; timed probes
+//     still retry with the 10/20/40/80/120 s backoff.
 // With an arm unmeasured the gate is neutral and the model fit decides exactly as before, so a
 // merge that is really faster at C8 keeps its default. Samples are token-weighted EWMAs over an
-// 8192-token window (roughly the last two full 4096-token single-lane passes). Samples under 256
-// tokens are ignored: a window-sized tail measures startup overhead, not steady pass throughput.
+// 8192-token window (roughly the last two full 4096-token single-lane passes).
+inline constexpr std::uint32_t kPrefillMergeWarmupSamples       = 3;
+inline constexpr std::uint32_t kPrefillMergeShapeStablePasses    = 4;
+inline constexpr double kPrefillMergeShapeProbeMinAgeSeconds     = 5.0;
+
 struct PrefillMergeThroughput {
     double merged_tps   = -1.0; // token-weighted EWMA, tokens/second, -1 = unmeasured
     double separate_tps = -1.0;
     std::uint64_t merged_samples   = 0; // samples in the current measurement epoch
     std::uint64_t separate_samples = 0;
+    std::uint32_t merged_warmup_remaining = kPrefillMergeWarmupSamples;
+    std::uint64_t merged_warmup_skipped = 0; // diagnostics: startup/transition samples discarded
+    std::uint32_t shape_passes          = 0; // consecutive observes of the current fit shape
+    bool shape_probe_used               = false; // one early shape probe per block epoch
+    std::chrono::steady_clock::time_point blocked_at{};
     bool blocked = false; // measured gate suppresses merge
     bool probing = false; // a blocked probe is allowed to turn merge on for fresh samples
     std::uint32_t probe_failures = 0;
@@ -467,6 +486,7 @@ struct PrefillMergeThroughput {
     std::uint64_t blocks         = 0; // diagnostics
     std::uint64_t probes         = 0;
     std::uint64_t probe_successes = 0;
+    std::uint64_t shape_changes  = 0;
 };
 
 class PolicyController {
@@ -494,8 +514,8 @@ public:
     static constexpr double kPrefillMergeBlockRatio        = 0.90;
     static constexpr double kPrefillMergeResumeRatio       = 0.95;
     static constexpr std::uint32_t kPrefillMergeMinMergedSamples    = 2;
-    static constexpr std::uint32_t kPrefillMergeMinSeparateSamples  = 1;
-    static constexpr std::uint32_t kPrefillMergeMinTokens           = 256;
+    static constexpr std::uint32_t kPrefillMergeMinSeparateSamples  = 2;
+    static constexpr std::uint32_t kPrefillMergeMinTokens           = 512;
     static constexpr double kPrefillMergeEwmaWindowTokens  = 8192.0;
     static constexpr double kPrefillMergeProbeBaseSeconds  = 10.0;
     static constexpr double kPrefillMergeProbeMaxSeconds   = 120.0;
@@ -628,10 +648,24 @@ public:
     void observe_prefill_waiting(std::uint32_t waiting) { prefill_waiting = waiting; }
 
     // task-47: the current fit rectangle (lanes x class width). The measured throughput gate keys
-    // its block to this shape, so evidence from 2x1024 does not veto a different 8x512 C8 shape.
+    // its block to this shape. task-50: a shape change starts a fresh merged measurement epoch
+    // (warmup) and the number of consecutive passes with the same shape gates shape-change
+    // probes, so starting-frame ramps and shrinking tails do not churn the gate.
     void observe_prefill_shape(std::uint32_t lanes, std::uint32_t width) noexcept {
-        prefill_fit_lanes = lanes;
-        prefill_fit_width = width;
+        auto& state = prefill_merge_throughput;
+        if (lanes != prefill_fit_lanes || width != prefill_fit_width) {
+            prefill_fit_lanes = lanes;
+            prefill_fit_width = width;
+            ++state.shape_changes;
+            state.shape_passes = (lanes >= 2 && width > 0) ? 1U : 0U;
+            // Earlier merged samples were taken on another rectangle and the first passes of the
+            // new one can still be cold/transitional: discard them instead of mixing shapes.
+            state.merged_tps              = -1.0;
+            state.merged_samples          = 0;
+            state.merged_warmup_remaining = kPrefillMergeWarmupSamples;
+        } else if (lanes >= 2 && width > 0) {
+            ++state.shape_passes;
+        }
     }
 
     // task-47: one committed merged pass: tokens it processed and its wall-clock seconds (the
@@ -655,6 +689,20 @@ public:
             std::fflush(stderr);
         }
         if (state.blocked && !state.probing) { return; }
+        if (state.merged_warmup_remaining > 0) {
+            // task-50: the first merged passes after startup / a shape change / a probe open are
+            // cold or transitional; they must not trip the 90% block or fail a probe.
+            --state.merged_warmup_remaining;
+            ++state.merged_warmup_skipped;
+            if (prefill_merge_throughput_verbose()) {
+                std::fprintf(stderr,
+                             "[prefill-merge-throughput] merged warmup skip tokens=%u tps=%.1f "
+                             "remaining=%u\n",
+                             tokens, tps, state.merged_warmup_remaining);
+                std::fflush(stderr);
+            }
+            return;
+        }
         const double alpha =
             static_cast<double>(tokens) /
             (static_cast<double>(tokens) + kPrefillMergeEwmaWindowTokens);
@@ -666,7 +714,9 @@ public:
 
     // task-47: one committed single-lane prefill pass (the separate baseline). Recorded even
     // while the gate blocks, so the baseline keeps following the current workload and the next
-    // probe is compared against fresh evidence.
+    // probe is compared against fresh evidence. task-50: a warmed baseline needs >= 2 full-size
+    // samples (kPrefillMergeMinSeparateSamples / kPrefillMergeMinTokens); the early tail/startup
+    // samples do not satisfy it, and the token-weighted EWMA lets later steady passes take over.
     void observe_prefill_separate_pass(std::uint32_t tokens, double seconds) {
         if (!prefill_merge_measure_gate || !prefill_merge_throughput_gate_enabled()) { return; }
         if (tokens < kPrefillMergeMinTokens || !(seconds > 0.0) || !std::isfinite(seconds)) {
@@ -712,18 +762,23 @@ public:
     void open_prefill_merge_probe(const char* why) {
         auto& state   = prefill_merge_throughput;
         state.probing = true;
+        // task-50: one early shape probe per block epoch. Once any probe opens, further
+        // shape-change probes wait for the block/probe cycle to clear; timed probes still retry.
+        state.shape_probe_used = true;
         // Fresh merged evidence only: the samples that caused the block belong to the old state
-        // (and possibly the old shape). The separate baseline is kept.
-        state.merged_tps     = -1.0;
-        state.merged_samples = 0;
+        // (and possibly the old shape), and the first probe passes can still be cold. The
+        // separate baseline is kept.
+        state.merged_tps              = -1.0;
+        state.merged_samples          = 0;
+        state.merged_warmup_remaining = kPrefillMergeWarmupSamples;
         ++state.probes;
         std::fprintf(stderr,
                      "[ctl] prefill merge throughput: PROBE (%s) fit_shape=%ux%u "
                      "blocked_shape=%ux%u separate=%.1f tok/s need=%u merged_samples, "
-                     "%u separate\n",
+                     "%u separate + %u warmup\n",
                      why, prefill_fit_lanes, prefill_fit_width, state.blocked_lanes,
                      state.blocked_width, state.separate_tps, kPrefillMergeMinMergedSamples,
-                     kPrefillMergeMinSeparateSamples);
+                     kPrefillMergeMinSeparateSamples, kPrefillMergeWarmupSamples);
         std::fflush(stderr);
     }
 
@@ -736,12 +791,22 @@ public:
         if (state.probing) { return false; }
         const auto now   = clock_now();
         const bool due   = now >= state.probe_after;
-        const bool shape_changed =
+        const bool shape_grew =
             prefill_fit_lanes >= 2 && prefill_fit_width > 0 &&
-            (prefill_fit_lanes != state.blocked_lanes ||
-             prefill_fit_width != state.blocked_width);
-        if (!due && !shape_changed) { return true; }
-        open_prefill_merge_probe(shape_changed ? "shape" : "interval");
+            (prefill_fit_lanes > state.blocked_lanes ||
+             (prefill_fit_lanes == state.blocked_lanes &&
+              prefill_fit_width > state.blocked_width));
+        // task-50: tails/shrinking lane counts and starting-frame ramps must not open a shape
+        // probe. Only a stable GROWN rectangle, after the block has aged past its settle delay,
+        // may do so - and only once per block epoch (open_prefill_merge_probe marks it used).
+        const auto min_age = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(kPrefillMergeShapeProbeMinAgeSeconds));
+        const bool shape_probe_allowed =
+            !state.shape_probe_used && shape_grew &&
+            state.shape_passes >= kPrefillMergeShapeStablePasses &&
+            now >= state.blocked_at + min_age;
+        if (!due && !shape_probe_allowed) { return true; }
+        open_prefill_merge_probe(shape_probe_allowed && !due ? "shape" : "interval");
         return false;
     }
 
@@ -761,6 +826,7 @@ public:
                 state.blocked         = false;
                 state.probing         = false;
                 state.probe_failures  = 0;
+                state.shape_probe_used = false;
                 ++state.probe_successes;
                 std::fprintf(stderr,
                              "[ctl] prefill merge throughput: PROBE OK merged=%.1f separate=%.1f "
@@ -776,6 +842,7 @@ public:
                 // backoff).
                 state.blocked_lanes  = prefill_fit_lanes;
                 state.blocked_width  = prefill_fit_width;
+                state.blocked_at     = now;
                 const auto delay     = prefill_merge_probe_delay(state.probe_failures);
                 state.probe_after    = now + delay;
                 std::fprintf(stderr,
@@ -792,9 +859,11 @@ public:
             state.blocked        = true;
             state.probing        = false;
             state.probe_failures = 0;
+            state.shape_probe_used = false;
             ++state.blocks;
             state.blocked_lanes  = prefill_fit_lanes;
             state.blocked_width  = prefill_fit_width;
+            state.blocked_at     = now;
             const auto delay     = prefill_merge_probe_delay(0);
             state.probe_after    = now + delay;
             std::fprintf(stderr,
