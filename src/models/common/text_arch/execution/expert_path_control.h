@@ -225,6 +225,30 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     return mode != ninfer::ControllerMode::Stable;
 }
 
+// task-68: while part of the mapped high-water state capacity is released (credit outstanding),
+// the ordinary EC headroom dial must not grow the expert pool into those bytes. They are the
+// budget reserved for a demand-driven state grow-back; otherwise the grow sees free memory that
+// a partially applied EC headroom step consumed and defers (task-67 C8/C4). When state grows
+// back to the high-water mark, credit reaches zero and the normal headroom policy resumes.
+[[nodiscard]] inline bool state_ec_headroom_growth_paused(
+    std::uint32_t high_water_slots, std::uint32_t active_slots) noexcept {
+    return high_water_slots > active_slots;
+}
+
+// task-68: graph recapture reserves real StateImage slots for its capture dry run. A pool growth
+// that releases the captured graphs must be refused BEFORE the resize when no Device slot can be
+// reserved: dropping host-backed replicas is safe (host stays authoritative), but with none there
+// is no legal recapture and letting the capture throw std::bad_alloc leaves graphs eager until
+// restart (task-67 C4). The caller defers the EC growth until an idle state-tail cleanup frees a
+// slot; no retained prefix is sacrificed just to grow the pool.
+[[nodiscard]] inline bool state_image_recapture_can_reserve(
+    std::uint32_t device_occupied, std::uint32_t device_capacity,
+    std::uint32_t droppable_checkpoint_device_replicas) noexcept {
+    if (device_capacity == 0U) { return false; }
+    return device_occupied < device_capacity ||
+           droppable_checkpoint_device_replicas != 0U;
+}
+
 // task-66: generic admission-pre demand for the state<->EC path at the quiescent pre-admit
 // point (resident_empty is a precondition, so those active slots are capacity, not live
 // occupancy). Queued demand grows to exactly the queued count, except that once it exceeds half
@@ -347,6 +371,13 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
 // The state-credit path therefore keeps the WDDM high + 64 MiB floor and one worst-case shard
 // as a conservative transient-restore guard: high + shard + 64. Every other scene keeps the
 // legacy conservative reserve byte-for-byte so pre-existing behavior is unchanged.
+// task-68 audit: no shard staging buffer is allocated by the grow path (the new tail is directly
+// VMM-mapped and zeroed; a restore writes the preallocated state slot), so this one-shard term
+// is intentionally conservative, not an observed allocation. It is kept unchanged, and the task-67
+// ~99 MiB deficit is instead removed by pausing the EC headroom dial while state credit is
+// outstanding (the released state bytes remain free for grow-back) plus the generic reclaim to
+// baseline before any grow. Host tests use the task-67 measured numbers to prove the resulting
+// budget is positive with the same WDDM high + shard + 64 reserve. No WDDM margin is lowered.
 [[nodiscard]] inline std::size_t state_image_grow_reserve_bytes(
     bool state_ec_dynamic, double wddm_reserve_mib, std::size_t shard_staging_bytes,
     std::size_t pending_lanes, std::size_t max_concurrency) noexcept {
@@ -1474,6 +1505,11 @@ public:
         std::uint64_t blocked_ceiling   = 0; // windows the pool ceiling left no useful step
         std::uint64_t blocked_unconfirmed = 0; // headroom step waiting for the worker apply
     } pool_dial;
+    // task-68: state<->EC grow-back reserve. While StateImage credit is outstanding (active
+    // slots below the mapped high-water mark), the generic state policy keeps the released bytes
+    // free for the demand grow and pauses all ordinary expert-pool growth paths. Stable already
+    // never grows; this flag is cleared when the state grows back to the high-water mark.
+    bool pool_headroom_growth_paused = false;
 
     // 13.4 - the KV half of the L1 slow dial. Same lifecycle as the pool dial (one step per
     // period, one decision window between verdicts, the 3% tps rail, exponential park after a
@@ -1599,6 +1635,31 @@ public:
         std::fflush(stderr);
     }
 
+    // task-68: the state grow path or an idle state-tail shrink withdrew a parked headroom
+    // growth because the free bytes are reserved for StateImage grow-back. This is neither a
+    // refusal by the idle contract nor a measured falsification: restart the dial epoch.
+    void note_pool_growth_withdrawn_for_state() {
+        auto& dial = pool_dial;
+        dial.in_flight = false;
+        dial.up_paid   = false;
+        dial.up_by_headroom = false;
+        dial.headroom_step_mb = 0.0;
+        dial.headroom_applied = false;
+        dial.started = false;
+        dial.last_step = clock_now();
+        std::fprintf(stderr,
+                     "[ctl] pool headroom growth withdrawn for state-image grow (free reserved)\n");
+        std::fflush(stderr);
+    }
+
+    void set_pool_headroom_growth_paused(bool paused) noexcept {
+        pool_headroom_growth_paused = paused;
+    }
+
+    [[nodiscard]] bool pool_headroom_growth_is_paused() const noexcept {
+        return pool_headroom_growth_paused;
+    }
+
     // task-27: a pool step is parked but its idle window kept being deferred by host upload
     // leases. Do not let the dial's verdict clock expire on a capacity the engine has not
     // applied yet: extend the observation epoch and keep the in-flight verdict pending.
@@ -1648,6 +1709,7 @@ public:
             ++dial.blocked_pressure;
             return;
         }
+        if (pool_headroom_growth_paused) { return; }
         if (signals.decode_tps <= 0.0) {
             ++dial.blocked_tps;
             return; // nothing measurable to judge by
@@ -1872,6 +1934,7 @@ public:
         const PoolHeadroomPolicy headroom = pool_headroom_policy();
         if (!headroom.allow_growth) { return; } // governor has not published HIGH/free yet
         if (signals.device_pressure || signals.device_free_mib < 0.0) { return; }
+        if (pool_headroom_growth_paused) { return; }
 
         const double now_mb = bus.get("expert_pool_mb");
         if (!(now_mb > 0.0)) { return; }

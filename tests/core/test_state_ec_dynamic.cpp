@@ -104,6 +104,44 @@ int main() {
     require(execution::state_ec_idle_shrink_target(true, 8U, 8U, 0U, 120000, 120000) == 7U,
             "C8 one-good idle window did not target 7");
 
+    // ---- task-68: headroom dial is paused while released state credit is outstanding ----
+    for (const std::uint32_t c : kCaps) {
+        require(!execution::state_ec_headroom_growth_paused(c, c),
+                "headroom must resume at the high-water state count");
+        for (std::uint32_t active = 1U; active < c; ++active) {
+            require(execution::state_ec_headroom_growth_paused(c, active),
+                    "headroom must pause while StateImage credit is outstanding");
+        }
+    }
+    require(execution::state_ec_headroom_growth_paused(8, 4) &&
+                execution::state_ec_headroom_growth_paused(4, 2) &&
+                execution::state_ec_headroom_growth_paused(2, 1),
+            "C8/C4/C2 credit states must pause the headroom dial");
+    require(!execution::state_ec_headroom_growth_paused(8, 8) &&
+                !execution::state_ec_headroom_growth_paused(4, 4),
+            "headroom must not stay paused at C8/C4 high-water");
+    execution::policy_controller().set_pool_headroom_growth_paused(true);
+    require(execution::policy_controller().pool_headroom_growth_is_paused(),
+            "PolicyController headroom pause setter did not latch");
+    execution::policy_controller().set_pool_headroom_growth_paused(false);
+    require(!execution::policy_controller().pool_headroom_growth_is_paused(),
+            "PolicyController headroom pause setter did not clear");
+
+    // ---- task-68: recapture guard (no bad_alloc when retained checkpoints occupy all slots) ----
+    require(!execution::state_image_recapture_can_reserve(4, 4, 0),
+            "C4 all-Device checkpoint slots with no droppable host replica must defer recapture");
+    require(execution::state_image_recapture_can_reserve(4, 4, 1),
+            "one host-backed droppable checkpoint replica must permit recapture");
+    require(execution::state_image_recapture_can_reserve(3, 4, 0),
+            "a free Device StateImage slot must permit recapture");
+    require(!execution::state_image_recapture_can_reserve(8, 8, 0),
+            "C8 all-Device checkpoint slots with no droppable replica must defer recapture");
+    require(execution::state_image_recapture_can_reserve(8, 8, 1) &&
+                execution::state_image_recapture_can_reserve(4, 8, 0),
+            "a droppable C8 replica or spare slot must permit recapture");
+    require(!execution::state_image_recapture_can_reserve(0, 0, 1),
+            "zero-capacity store has no usable capture slot");
+
     // ---- generic demand grow: actual queued demand, half-capacity burst anticipation ----
     for (const std::uint32_t c : kCaps) {
         const auto target_for = [c](std::uint32_t queued) {
@@ -213,6 +251,57 @@ int main() {
     require(execution::state_ec_dynamic_pool_ceiling_mb(
                 15000.0, kC4Base, kVmm, 1ULL * kSlotBytes) == 15000.0,
             "an existing default ceiling above the credit ceiling was lowered");
+
+    // ---- task-68: grow-back budget with the task-67 measured values. The one-shard reserve is
+    // audited as conservative (no shard staging allocation is made by the grow path); it is kept
+    // unchanged, while pausing headroom growth leaves the headroom EC step available as free.
+    {
+        constexpr std::size_t kTask67Reserve = 1296039936ULL; // high + shard + 64, unchanged
+        constexpr std::size_t kTask67Shard = 75497472ULL;
+        require(execution::state_image_grow_reserve_bytes(
+                    true, 1100.0, kTask67Shard, 8, 8) == kTask67Reserve,
+                "task-68 must keep the WDDM high + one shard + 64 MiB reserve");
+        const auto plan_for = [](const execution::StateImageDemand& demand,
+                                 std::size_t slot_bytes, std::size_t free_bytes,
+                                 std::size_t reserve_bytes) {
+            return execution::plan_state_image_elastic(
+                demand, ControllerMode::Auto, slot_bytes, free_bytes, 0, 0, reserve_bytes);
+        };
+        constexpr std::size_t kC8Slot = 150994944ULL;
+        constexpr std::size_t kC8Need8 = 4ULL * kC8Slot;
+        constexpr std::size_t kTask67C8FreeAfterReclaim = 1801125888ULL;
+        constexpr std::size_t kTask67C8HeadroomGrown = 442ULL * 1048576ULL;
+        constexpr std::size_t kC8PausedFree4 =
+            kTask67C8FreeAfterReclaim + kTask67C8HeadroomGrown;
+        const auto d8 = execution::state_ec_dynamic_admission_demand(8, 4, 8);
+        const auto unpaused =
+            plan_for(d8, kC8Slot, kTask67C8FreeAfterReclaim, kTask67Reserve);
+        require(unpaused.grow && unpaused.bytes_needed == kC8Need8 &&
+                    !unpaused.feasible,
+                "task-67 unpaused C8 4->8 deficit did not reproduce");
+        const auto paused = plan_for(d8, kC8Slot, kC8PausedFree4, kTask67Reserve);
+        require(paused.grow && paused.bytes_needed == kC8Need8 && paused.feasible &&
+                    paused.qsa_release_bytes == 0 && paused.expert_release_bytes == 0,
+                "C8 4->8 must be feasible once the 442 MiB headroom growth stays free");
+        // From state1 the three additional released slots join the same paused free budget.
+        const auto d8from1 = execution::state_ec_dynamic_admission_demand(8, 1, 8);
+        const auto paused1 =
+            plan_for(d8from1, kC8Slot, kC8PausedFree4 + 3ULL * kC8Slot, kTask67Reserve);
+        require(paused1.grow && paused1.target_slots == 8 &&
+                    paused1.bytes_needed == 7ULL * kC8Slot && paused1.feasible,
+                "C8 1->8 must fit the paused headroom budget with the unchanged reserve");
+        // C4 task-67 state2->4: its grown EC 14563-13959 MiB was 604 MiB that pausing keeps free.
+        constexpr std::size_t kC4Need2 = 2ULL * kC8Slot;
+        constexpr std::size_t kTask67C4Free = 1094586368ULL;
+        constexpr std::size_t kTask67C4HeadroomGrown = 604ULL * 1048576ULL;
+        const auto dc4 = execution::state_ec_dynamic_admission_demand(4, 2, 4);
+        const auto paused4 = plan_for(dc4, kC8Slot,
+                                      kTask67C4Free + kTask67C4HeadroomGrown,
+                                      kTask67Reserve);
+        require(paused4.grow && paused4.target_slots == 4 &&
+                    paused4.bytes_needed == kC4Need2 && paused4.feasible,
+                "C4 2->4 must be feasible once the 604 MiB headroom growth stays free");
+    }
 
     // ---- task-60 regression: exact task-59 post-reclaim numbers remain feasible with generic
     // dynamic reserve (WDDM high + 64 MiB + one shard; no pending+C double count) ----

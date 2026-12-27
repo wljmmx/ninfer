@@ -723,6 +723,10 @@ std::uint32_t Program::state_image_droppable_checkpoint_device_replicas() const 
     return impl_ ? impl_->state_image_droppable_checkpoint_device_replicas() : 0U;
 }
 
+bool Program::state_image_recapture_slot_available() const noexcept {
+    return impl_ ? impl_->state_image_recapture_slot_available() : false;
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {
     return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));

@@ -2545,8 +2545,10 @@ public:
                         // request or active lane exists under this idle verdict.
                         resources_.release_all(*instance_.program);
                         std::fprintf(stderr,
-                                     "[state-slot-major] idle shrink cleanup: released retained "
-                                     "context checkpoint handles (idle; active lanes untouched)\n");
+                                     "[state-slot-major] idle shrink cleanup: no droppable "
+                                     "host-backed checkpoint device replica; released retained "
+                                     "context checkpoint handles to free the tail (idle; active "
+                                     "lanes untouched; prefix cache may be dropped)\n");
                         std::fflush(stderr);
                         continue;
                     }
@@ -3245,11 +3247,33 @@ public:
 
     // Recompute credit from the live active state slots and move ONLY the expert_pool_mb hard
     // ceiling. The ordinary Auto/Performance headroom band still decides whether/how far EC grows.
+    // task-68: while any credit is outstanding (active below mapped high-water), the headroom
+    // dial is paused so those released StateImage bytes stay free for the demand grow-back. A
+    // parked headroom target is withdrawn rather than allowed to compete with that grow.
+    void withdraw_pending_pool_growth_for_state() {
+        const double current_mb =
+            static_cast<double>(instance_.expert_pool_capacity() >> 20);
+        const double pending_mb =
+            pending_pool_resize_mb_.load(std::memory_order_acquire);
+        if (pending_mb > current_mb + 0.5) {
+            pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+            pending_pool_resize_lease_retries_ = 0;
+            models::text_arch::execution::policy_controller()
+                .note_pool_growth_withdrawn_for_state();
+        }
+    }
+
     void refresh_state_ec_pool_credit() {
         if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return; }
         const auto active = instance_.program->state_image_active_base_slots();
         state_ec_high_water_slots_ =
             std::max(state_ec_high_water_slots_, active);
+        const bool headroom_paused =
+            models::text_arch::execution::state_ec_headroom_growth_paused(
+                state_ec_high_water_slots_, active);
+        models::text_arch::execution::policy_controller()
+            .set_pool_headroom_growth_paused(headroom_paused);
+        if (headroom_paused) { withdraw_pending_pool_growth_for_state(); }
         state_ec_credit_bytes_ = models::text_arch::execution::state_ec_released_credit_bytes(
             state_ec_high_water_slots_, active,
             instance_.program->state_image_bytes_per_base_slot());
@@ -3390,14 +3414,14 @@ public:
         // fund another state slot: QSA/EC stay fixed outside the WDDM emergency and the user asked
         // for coordinated priorities ("do not rob one to pay the other"). If free after the
         // reserve cannot cover the grow, defer instead of trading.
-        // task-58/66: the exception is the generic state<->EC credit path: bytes actually
-        // released by an idle state-tail shrink may have raised the state-credit EC ceiling and
-        // grown the expert pool. A demand-driven state grow first reclaims that grown pool back
-        // to its startup baseline only where the credit ceiling was actually binding (the
-        // default-clamped C8 true-C case); QSA is still never touched.
+        // task-58/66/68: the generic state<->EC credit path. Bytes actually released by an idle
+        // state-tail shrink may have raised the EC ceiling and grown the headroom pool (C4/C6 as
+        // well as clamped true-C8). A demand-driven state grow always reclaims the expert pool
+        // back to its startup baseline before touching state images: all dynamic state scenes,
+        // not only C8. The headroom dial is paused while credit is outstanding, so it cannot
+        // consume the bytes needed for grow-back. QSA is never touched.
         const bool state_ec_pool_grown =
-            state_ec_dynamic && state_ec_reclaim_on_grow_ &&
-            instance_.expert_pool_capacity() > state_ec_base_pool_bytes_;
+            state_ec_dynamic && instance_.expert_pool_capacity() > state_ec_base_pool_bytes_;
         const std::size_t state_ec_expert_releasable =
             state_ec_pool_grown
                 ? static_cast<std::size_t>(instance_.expert_pool_capacity() -
@@ -3409,6 +3433,23 @@ public:
             instance_.program->state_image_bytes_per_base_slot(), free_bytes,
             /*qsa_releasable_bytes=*/0U, state_ec_expert_releasable, plan_reserve);
         if (!plan.grow) { return false; }
+        if (state_ec_dynamic) {
+            withdraw_pending_pool_growth_for_state();
+            // task-68: a grow recaptures graphs and needs real Device StateImage slots. Drop
+            // only host-backed checkpoint Device replicas first (their Host replica stays
+            // authoritative; a later restore re-uploads it). Device-only retained checkpoints
+            // are never silently discarded here.
+            const std::uint32_t dropped =
+                instance_.program->drop_checkpoint_state_image_device_replicas(
+                    std::numeric_limits<std::uint32_t>::max());
+            if (dropped != 0) {
+                std::fprintf(stderr,
+                             "[state-slot-major] state grow cleanup: dropped %u host-backed "
+                             "checkpoint device StateImage replica(s); Host replicas retained\n",
+                             dropped);
+                std::fflush(stderr);
+            }
+        }
         if (state_ec_pool_grown) {
             // Quiescent admission-pre already proves no executing unit and no resident/context
             // transaction; execution_mutex_+queue_mutex_ are held for the whole mutation. Release
@@ -3880,6 +3921,20 @@ public:
         const double from_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         const auto target    = static_cast<std::uint64_t>(mb) << 20;
         try {
+            // task-68: a pool growth releases the whole-step graphs and recaptures them under the
+            // new geometry. Recapture needs at least one real Device StateImage slot for its dry
+            // run (graphs.cpp). Retained local checkpoints can be Device-only, so there may be no
+            // host-backed replica that can be dropped without losing the prefix. Refuse the pool
+            // growth BEFORE resize_expert_pool releases the graphs; otherwise the capture throws
+            // std::bad_alloc and the server is left eager until restart (task-67 C4). A later
+            // idle state-tail cleanup frees the slot and the normal headroom retry applies.
+            if (target > instance_.expert_pool_capacity() && instance_.program != nullptr &&
+                instance_.program->state_image_elastic_enabled() &&
+                !instance_.program->state_image_recapture_slot_available()) {
+                throw std::logic_error(
+                    "expert pool grow requires a reservable StateImage capture slot; no "
+                    "droppable host-backed checkpoint device replica (idle tail cleanup pending)");
+            }
             // A controller pool step (headroom growth or a miss-score revert) can arrive while
             // whole-step decode graphs / static host seats still pin the old pool windows. The
             // idle contract above is already held: release those graphs, resize, replan the
@@ -5992,6 +6047,8 @@ private:
                 state_ec_peak_window_start_ms_ = now;
                 state_ec_last_state_change_ms_ = 0;
                 state_ec_peak_demand_ = 0;
+                models::text_arch::execution::policy_controller()
+                    .set_pool_headroom_growth_paused(false);
             }
         }
         if (pool_mb > 0.0) {
@@ -6010,8 +6067,9 @@ private:
                 ninfer::controller_recipe_startup(), state_base_slots, vmm_limit_mb, pool_mb);
             if (state_ec_dynamic_eligible_) {
                 state_ec_default_pool_ceiling_mb_ = pool_limit_mb;
-                state_ec_reclaim_on_grow_ =
-                    pool_limit_mb + 0.5 < vmm_limit_mb;
+                // task-68: every generic dynamic state scene reclaims EC to baseline before a
+                // demand grow, not just the default-clamped C8 case.
+                state_ec_reclaim_on_grow_ = true;
                 std::fprintf(stderr,
                              "[state-slot-major] state<->EC dynamic eligible: runtime elastic "
                              "C=%u state=%u/%u pool_baseline=%.2f MiB vmm_ceiling=%.2f MiB "
@@ -6917,7 +6975,7 @@ private:
     std::uint64_t state_ec_vmm_pool_limit_bytes_ = 0;
     std::uint64_t state_ec_credit_bytes_ = 0;
     double state_ec_default_pool_ceiling_mb_ = 0.0; // pre-dynamic ceiling (VMM or true-C clamp)
-    bool state_ec_reclaim_on_grow_ = false;         // only where that ceiling was binding (C8)
+    bool state_ec_reclaim_on_grow_ = false;         // task-68: true for every dynamic state scene
     std::uint64_t state_ec_last_busy_ms_ = 0;
     std::uint64_t state_ec_peak_window_start_ms_ = 0;
     std::uint64_t state_ec_last_state_change_ms_ = 0;

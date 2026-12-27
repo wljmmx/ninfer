@@ -331,6 +331,9 @@ public:
     drop_checkpoint_state_image_device_replicas(std::uint32_t wanted) noexcept;
     [[nodiscard]] std::uint32_t
     state_image_droppable_checkpoint_device_replicas() const noexcept;
+    // task-68: can a graph recapture reserve at least one real Device StateImage slot (including
+    // a safe host-backed checkpoint replica drop)? Used before releasing graphs for pool growth.
+    [[nodiscard]] bool state_image_recapture_slot_available() const noexcept;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPromptData&&,
                                                const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] std::vector<float> causal_score(PreparedPromptData&&, std::uint32_t first_target);

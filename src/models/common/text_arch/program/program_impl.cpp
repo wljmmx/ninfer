@@ -10,6 +10,7 @@
 #include "models/common/text_arch/program/kv_tier_stats.h"
 #include "models/common/text_arch/program/execution_context.h"
 #include "models/common/text_arch/execution/expert_stream.h"
+#include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/linear.h"
 #include "core/startup.h"
 #include "core/device.h"
@@ -1683,6 +1684,13 @@ std::uint32_t ProgramImpl::drop_checkpoint_state_image_device_replicas(
 
 std::uint32_t ProgramImpl::state_image_droppable_checkpoint_device_replicas() const noexcept {
     return state_store ? state_store->droppable_checkpoint_device_replicas() : 0U;
+}
+
+bool ProgramImpl::state_image_recapture_slot_available() const noexcept {
+    if (!state_store) { return true; }
+    return execution::state_image_recapture_can_reserve(
+        state_store->device_occupied(), state_store->device_capacity(),
+        state_store->droppable_checkpoint_device_replicas());
 }
 
 } // namespace ninfer::models::text_arch::detail
