@@ -167,12 +167,22 @@ public:
         const auto current = static_cast<std::uint32_t>(free_device_slots_.size());
         if (target_capacity <= current) { return target_capacity == current; }
         if (target_capacity > max_device_capacity_) { return false; }
+        // task-64: only [0, free_device_count_) is the free list. If some low slots are occupied
+        // (a retained checkpoint, etc.) then [free_device_count_, current) holds stale ids from
+        // before the capacity shrank; appending at `current` and adding the count left those
+        // stale ids counted as free. That handed out same Device slot twice (C8 4->8 after a
+        // state4 phase) -> aliased StateImage bindings and gdn_replay_fold overlap. Resize to the
+        // new capacity and write the new tail ids starting at free_device_count_, overwriting the
+        // stale entries; all previously-free ids [0, free_device_count_) stay intact.
+        const std::uint32_t free_before = free_device_count_;
         try {
+            free_device_slots_.resize(target_capacity);
             for (std::uint32_t slot = current; slot < target_capacity; ++slot) {
-                free_device_slots_.push_back(static_cast<std::int32_t>(slot));
-                ++free_device_count_;
+                free_device_slots_[free_device_count_++] = static_cast<std::int32_t>(slot);
             }
         } catch (...) {
+            // resize() is the only throwing step; if it fails nothing was changed.
+            free_device_count_ = free_before;
             return false;
         }
         return true;

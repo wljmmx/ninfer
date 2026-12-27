@@ -218,6 +218,86 @@ int main() {
                 "repeated cycle left unexpected droppable checkpoint replicas");
     }
 
+    // 1d) task-64: grow_device_slots must not expose stale free ids when low slots are occupied.
+    // C8 state4->8 follows this exact shape: shrink to 4, four lanes allocate, one slot is
+    // released while three remain occupied (retained checkpoints), then grow to 8. The buggy
+    // append-at-vector-size path counted stale entries 1..3 as free, handing the same Device
+    // slot to new lanes (duplicate physical state slots -> gdn_replay_fold rows overlap).
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 16),
+                                      .max_base_slots = 8,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 4096};
+        const auto layout = plan_state_image_slot_layout(spec);
+        LayoutBuilder builder;
+        const auto device_layout = plan_state_image_device_pool(builder, spec.state);
+        std::vector<std::byte> backing(layout.reserved_bytes());
+        StateImageDevicePool pool(DeviceSpan{backing.data(), backing.size()}, layout,
+                                  device_layout.host, 8);
+        detail::StateImageStore store(pool, nullptr, 8, 8, 8);
+        // Mimic the startup capture-driven free-list order [0..7], then shrink to state4.
+        std::vector<detail::StateImageHandle> all;
+        for (int i = 0; i < 8; ++i) {
+            auto state = store.reserve_destination();
+            require(state.has_value(), "task-64 initial state allocation failed");
+            if (!state) { break; }
+            all.push_back(*state);
+        }
+        for (const auto state : all) { (void)store.release(state); }
+        require(store.shrink_device_slots(4), "task-64 state4 shrink failed");
+        // State4 phase: four distinct lanes allocate, then only one slot is released while the
+        // other three are retained (checkpoint/pin).
+        std::vector<detail::StateImageHandle> low;
+        for (int i = 0; i < 4; ++i) {
+            auto state = store.reserve_destination();
+            require(state.has_value(), "task-64 state4 allocation failed");
+            if (!state) { break; }
+            low.push_back(*state);
+        }
+        require(low.size() == 4, "task-64 state4 did not allocate four states");
+        (void)store.release(low[3]);
+        low.resize(3); // three occupied low slots remain
+        require(store.grow_device_slots(8), "task-64 state4->8 store grow failed");
+        std::vector<detail::StateImageHandle> burst;
+        for (int i = 0; i < 5; ++i) {
+            auto state = store.reserve_destination();
+            require(state.has_value(), "task-64 burst device-slot allocation failed");
+            if (!state) { break; }
+            burst.push_back(*state);
+        }
+        require(burst.size() == 5, "task-64 grow exposed too few free device slots");
+        for (const auto state : burst) {
+            const auto slot = store.physical_slot(state);
+            for (const auto held : low) {
+                require(slot != store.physical_slot(held),
+                        "task-64 grow exposed a still-occupied low slot to a new lane");
+            }
+        }
+        // The three retained low slots become free later; reallocation must still not duplicate
+        // any of the five active burst slots.
+        for (const auto state : low) { (void)store.release(state); }
+        std::vector<detail::StateImageHandle> later;
+        for (int i = 0; i < 3; ++i) {
+            auto state = store.reserve_destination();
+            require(state.has_value(), "task-64 later lane allocation failed");
+            if (!state) { break; }
+            later.push_back(*state);
+        }
+        require(later.size() == 3, "task-64 later lanes did not allocate three states");
+        std::vector<std::int32_t> active_slots;
+        for (const auto state : burst) { active_slots.push_back(store.physical_slot(state)); }
+        for (const auto state : later) { active_slots.push_back(store.physical_slot(state)); }
+        std::int64_t duplicates = 0;
+        for (std::size_t i = 0; i < active_slots.size(); ++i) {
+            for (std::size_t j = i + 1; j < active_slots.size(); ++j) {
+                if (active_slots[i] == active_slots[j]) { ++duplicates; }
+            }
+        }
+        require(active_slots.size() == 8 && duplicates == 0,
+                "task-64 grow exposed duplicate physical StateImage slots (replay row overlap)");
+    }
+
     // 2) GDN + DFlash local (Qwen4-like family, arbitrary geometry): K/V components per layer.
     {
         StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 16),
