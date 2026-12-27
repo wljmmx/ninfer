@@ -171,6 +171,58 @@ int main() {
                                                          ControllerMode::Performance, 4,
                                                          262144) == 0,
           "other variants keep auto QSA slots");
+    // task-56: task-55 measured the q4native C8 262k vision true-8 auto-safe near scene
+    // (state_images=8, EC12800) at QSA 4096/8192/16384 -> makespan 235.8/184.3/160.3 s,
+    // aggregate 3360/4298/4942 tok/s, TTFT median 231.7/178.4/156.4 s. 16384 held min WDDM free
+    // 963.3 > LOW 850, enter 0, state 8/8, EC constant. Only this scene takes the 16K default.
+    {
+        ControllerRecipeStartup c8_true8{};
+        c8_true8.applied = true;
+        c8_true8.variant = ControllerRecipeVariant::Q4Native;
+        c8_true8.concurrency = 8;
+        c8_true8.max_context = 262144;
+        c8_true8.auto_safe = true;
+        c8_true8.auto_safe_tier = ControllerRecipeAutoSafeTier::Near;
+        c8_true8.state_image_slots = 8;
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 262144, true, 8) ==
+                  16384,
+              "task-56 q4native C8/262k vision true-8 auto-safe near QSA default is 16384");
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 262144, false, 8) == 0,
+              "task-56 non-vision C8 keeps the engine auto QSA default (not the 16K knee)");
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 131072, true, 8) == 0 &&
+                  controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 1048576, true, 8) ==
+                      0,
+              "task-56 other C8 contexts keep the original 4096/auto QSA logic");
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 262144, true, 1) == 0,
+              "task-56 an effective state1 (state-slot override) opts out of the C8 16K default");
+        ControllerRecipeStartup c8_low = c8_true8;
+        c8_low.auto_safe_tier = ControllerRecipeAutoSafeTier::Low;
+        c8_low.state_image_slots = 1;
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_low, 8, 262144, true, 1) == 0,
+              "task-56 C8 low (EC14000/state1) keeps the original 4096 QSA auto");
+        ControllerRecipeStartup c8_full = c8_true8;
+        c8_full.auto_safe = false;
+        c8_full.auto_safe_tier = ControllerRecipeAutoSafeTier::Full;
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_full, 8, 262144, true, 8) == 0,
+              "task-56 C8 full (EC15300/state8, auto_safe=false) keeps the original 4096 QSA auto");
+        ControllerRecipeStartup c8_not_applied = c8_true8;
+        c8_not_applied.applied = false;
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_not_applied, 8, 262144, true, 8) ==
+                  0,
+              "task-56 the C8 16K default requires the applied q4native recipe");
+        ControllerRecipeStartup c4 = c8_true8;
+        c4.concurrency = 4;
+        c4.state_image_slots = 4;
+        check(controller_recipe_c8_qsa_stream_slots_default(c4, 4, 262144, true, 4) == 0 &&
+                  controller_recipe_qsa_stream_slots_default(
+                      ControllerRecipeVariant::Q4Native, ControllerMode::Auto, 4, 262144) ==
+                      16384,
+              "task-56 leaves the q4native C4/262k 16K QSA default unchanged");
+        check(qsa_host_tier_policy(ControllerMode::Auto).large_geometry_window_cap_blocks ==
+                      32768 &&
+                  qsa_host_tier_window_cap(ControllerMode::Auto, 262144) == 131072,
+              "task-56 keeps the C8 QSA host-tier window at 32768 blocks (policy unchanged)");
+    }
 
     // Every supported lane count has a profile; arbitrary lane counts are refused.
     for (const std::uint32_t c : {1U, 2U, 4U, 8U}) {
@@ -186,7 +238,8 @@ int main() {
     // C4 uses the console-tuned memory split; C8 uses the known-safe state8/EC15300 pair.
     // QSA stream slots are NOT recipe-owned: q4native leaves NINFER_QSA_STREAM_SLOTS unset and
     // the KV/engine auto logic chooses the count (QsaStreamRuntime min(n_blocks,32768), family
-    // auto 8192 for C>=4 / 4096 for vision C>=8).
+    // auto 8192 for C>=4 / 4096 for vision C>=8; task-56 raises only the C8 262k vision true-8
+    // auto-safe near scene to the measured 16384 knee through the engine default).
     const auto c1 = controller_recipe_profile(ControllerMode::Auto, 1);
     check(c1.keep_tail_capture && c1.prefill_chunk == 4096 && c1.lane_quantum == 1 &&
               c1.state_image_slots == 1 && c1.qsa_stream_slots == 0 &&
@@ -321,9 +374,9 @@ int main() {
     check_env(c4_near_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
     // task-44: C8 near is the true-8 default. task-43 proved EC14000/state1 is effectively C1
     // (state-slot-major admission grow deferred at ~1.4 GiB free), so the C8 near tier seeds and
-    // holds all 8 StateImages and lowers EC to 12800 for WDDM margin. QSA stays auto (vision C8
-    // resolves to 4096 slots / 32768 window blocks at the engine default), chunk/ALLOW_BIG/keep-tail
-    // stay the C8 profile's values.
+    // holds all 8 StateImages and lowers EC to 12800 for WDDM margin. QSA stays auto in the
+    // recipe; the engine default resolves this task-56 scene to 16384 slots / 32768 window
+    // blocks, and chunk/ALLOW_BIG/keep-tail stay the C8 profile's values.
     const auto c8_near = controller_recipe_apply_auto_safe(
         controller_recipe_profile(ControllerMode::Auto, 8),
         ControllerRecipeAutoSafeTier::Near);
@@ -340,7 +393,7 @@ int main() {
     check_env(c8_near_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
     check_env(c8_near_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "0");
     check(env_value(c8_near_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
-          "C8 near leaves QSA stream slots auto (vision C8 engine default resolves 4096)");
+          "C8 near leaves QSA stream slots auto (task-56 engine default resolves 16384)");
     check(env_value(c8_near_env, "NINFER_QSA_HOST_TIER_WINDOW") == nullptr,
           "C8 near leaves the QSA host-tier window to qsa_host_tier_policy (32768 blocks)");
     const auto c8_low = controller_recipe_apply_auto_safe(
@@ -640,6 +693,9 @@ int main() {
     check_env(c8_started_env, "NINFER_EXPERT_CACHE_MB", "12800");
     check(env_value(c8_started_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
           "task-44 C8 startup profile keeps QSA stream slots auto");
+    check(controller_recipe_c8_qsa_stream_slots_default(
+              c8_startup, c8_startup.concurrency, c8_startup.max_context, true, 8) == 16384,
+          "task-56 the real C8 near startup record selects the 16384 QSA engine default");
 
     // The startup record must carry the loop-runtime flag so /control/state reports keep-tail=1
     // and same-mode restart_required stays empty for a C8 loop launch.

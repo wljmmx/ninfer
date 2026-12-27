@@ -21,7 +21,8 @@ kept only as an explicit opt-in fallback.
 - `NINFER_QSA_STREAM_SLOTS` is **not** emitted by the q4native recipe: the profile field is 0
   (auto) and QSA stream capacity is chosen by the KV/engine auto logic (see the QSA follow-up
   below): QsaStreamRuntime default `min(n_blocks,32768)` for C1/C2, family auto 8192 for C>=4
-  (4096 for vision C>=8). An explicit operator env still wins.
+  (4096 for vision C>=8); task-56 raises only the C8 262k vision true-8 auto-safe near scene to
+  16384. An explicit operator env still wins.
 - Auto-safe from console-tuned's NVML tiers, using cudaMemGetInfo and
   heavy = enable_vision || speculative.backend==DFlash2:
   - full threshold light 22750 / heavy 24300 MiB;
@@ -144,9 +145,10 @@ Code-level default (no env override), `controller_recipe_apply_auto_safe(Near)`:
 
 - **C8 (concurrency >= 8) near seeds and holds `state_image_slots = concurrency = 8`** and
   **`expert_cache_mb = 12800`**. All 8 lanes bind at admission; there is no grow to defer.
-- QSA is still **auto/unset** for q4native: the engine family auto selects **4096 stream slots**
-  and `qsa_host_tier_policy` the **32768-block window** for vision C>=8. No QSA literal is
-  emitted by the recipe; C4's validated 16K QSA startup default is untouched.
+- QSA is still **auto/unset** for q4native: at this step the engine family auto selects **4096
+  stream slots** and `qsa_host_tier_policy` the **32768-block window** for vision C>=8. No QSA
+  literal is emitted by the recipe; C4's validated 16K QSA startup default is untouched.
+  (task-56 later raises only this C8 scene's default to 16384; see the next section.)
 - `chunk4096`, `ALLOW_BIG=1`, `keep_tail=0`, live quantum 8 stay the C8 profile's values.
 - **C8-only headroom guard** (`controller_recipe_c8_true8_pool_growth_capped` /
   `controller_recipe_pool_growth_ceiling_mb`, used at the engine worker's `expert_pool_mb` bus
@@ -166,7 +168,7 @@ declared 37450-page ceiling with EC13000 / state8, so the 200 MiB taken out of t
 pool (12950.25 -> ~12750.25 MiB) returns directly to free memory. Expected idle WDDM free
 ~1554 MiB and expected burst min ~1013 MiB (812.91 + ~200), i.e. ~163 MiB above LOW 850;
 EC12900 would be only ~913 MiB (~63 above LOW). Expected runtime: EC pool 12750.25 MiB,
-state base 8/8, QSA 4096 / window 32768, 8/8 max_running.
+state base 8/8, QSA 4096 at this step (task-56 -> 16384) / window 32768, 8/8 max_running.
 
 Host validation: `tests/test_controller_recipe.cpp` covers C8 near state8 / EC12800 / QSA auto /
 window-unset / chunk / keep-tail, the startup record and reconstructed startup profile, C8 low
@@ -180,7 +182,58 @@ unchanged. Build and test ran through `.temp/task131/resource_gate.py`
 **GPU validation is task-45**: the same default C8 burst without
 `NINFER_STATE_IMAGE_DEVICE_SLOTS` / `NINFER_EXPERT_CACHE_MB` overrides, confirming state8/8,
 max_running=8 / prefilling=8, merged 4x1024 fairness, min WDDM free > 850 with WDDM enter=0,
-EC ~12800 (pool ~12750 MiB), QSA 4096 / 32768 not folded, recapture 0. Also include a
+EC ~12800 (pool ~12750 MiB), QSA 4096 at this step / 32768 not folded, recapture 0. Also include a
 post-idle-wait arm: wait >60 s after ready (no requests) before the 8x132k burst and confirm the
 pool stays ~12750.25 MiB (no `[ctl] pool headroom up` for the C8 state8 scene) and the min free
 stays ~1013 MiB above LOW 850.
+
+## C8 true-8 QSA 16K default (task-56, 2026-12-27)
+
+task-55 A/B on HEAD `ba2959732` (C8 262k vision DFlash2, task-44 defaults state8/EC12800, **no
+state/EC override**; explicit `NINFER_QSA_STREAM_SLOTS=4096/8192/16384`; 8x100k simultaneous
+uncached prompts, merged 4x1024):
+
+| QSA slots | makespan | aggregate | TTFT median | min WDDM free |
+|---:|---:|---:|---:|---:|
+| 4096 (old default) | 235.8 s | 3360 tok/s | 231.7 s | 1234.9 MiB |
+| 8192 | 184.3 s | 4298 tok/s | 178.4 s | 1206.2 MiB |
+| **16384** | **160.3 s** | **4942 tok/s** | **156.4 s** | **963.3 MiB** |
+
+All three: state base 8/8, EC pool 12782.25 MiB constant, host-tier window 32768 blocks, WDDM
+enter 0, recapture/fatal 0, no QSA fold; merged 4x1024 fair (92-97 passes per lane, all lanes
+first served by pass 13). 16384 costs +255 MiB slot storage vs 4096 and leaves 113 MiB above
+LOW 850 (task-55 report: `.temp/prefill-validation/REPORT-task55.md`).
+
+Code-level default (no env override):
+
+- `controller_recipe_c8_qsa_stream_slots_default(startup, concurrency, max_context,
+  enable_vision, effective_state_image_slots)` returns **16384** only when the applied q4native
+  recipe is C8, 262144 context, vision, auto-safe **near**, the recorded `state_image_slots` is
+  8, and the effective Device state images (`device_state_image_slots(max_concurrency)`, an
+  operator `NINFER_STATE_IMAGE_DEVICE_SLOTS` included) are still >= 8. Otherwise it returns 0.
+- `model_instance.cpp` (`apply_qsa_streamed_profile_defaults`) consults that helper before the
+  existing C4 default and writes `NINFER_QSA_STREAM_SLOTS` through the normal `set_env_default`
+  path (an explicit operator env still wins). Log: `[defaults] q4native C8/262k vision true-8
+  auto-safe near: QSA stream slots -> 16384 (task-55 measured 16K knee; window stays 32768
+  blocks; NINFER_QSA_STREAM_SLOTS env wins)`.
+- The recipe still emits no `NINFER_QSA_STREAM_SLOTS` (profile field 0 = auto). The QSA
+  host-tier window stays **32768 blocks**; C8 **low** (state1), C8 **full** (`auto_safe=false`,
+  EC15300/state8), non-vision C8 (engine auto 8192), all other contexts (131072, 1M, ...) keep
+  their original 4096/auto logic; C4's validated 16K QSA default is unchanged. Merge shape/gate,
+  EC12800, state8 and the task-44 headroom ceiling clamp are not touched; other variants are
+  unchanged.
+
+Host validation: `tests/test_controller_recipe.cpp` adds a task-56 block asserting the 16384
+result only for C8 262k vision auto-safe near with effective state8, and 0 for non-vision,
+131072/1M contexts, effective state1, C8 low, C8 full, recipe-not-applied and C4; it also
+asserts the 32768-block window policy and C4's 16384 default are unchanged.
+`resource_gate.py` build (2026-12-27 11:57): `ninfer_controller_recipe_test`,
+`ninfer_controller_headroom_test`, `ninfer-serve` rc 0; new serve sha256
+`97438ADAD6F3C8C02536956293E92E3458B07A3668B323B138C15A8D25652540` (mtime 11:57:51).
+Tests PASS: `controller recipe: ok`, `controller headroom: all checks passed`, split-pool,
+scheduler, prefill host-tier serial and `console startup env: ok`. No GPU/live run.
+
+GPU validation is task-57: the no-override default C8 262k vision burst (8x100k) must show
+actual QSA **16384** / window **32768**, state 8/8, max_running/max_prefilling 8, merged 4x1024
+fairness, TTFT ~156 s / makespan ~160 s / aggregate ~4942 tok/s, min WDDM free > 850 (~963,
+repeat twice), WDDM enter 0, recapture/fatal 0, EC constant.

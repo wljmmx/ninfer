@@ -2601,8 +2601,10 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     // state1 for C1/C2/C4; below 22000 is the low tier EC14000 / state1. NINFER_QSA_STREAM_SLOTS
     // is not emitted for q4native: QSA stays on the
     // KV/engine auto logic (QsaStreamRuntime min(n_blocks,32768) for C1/C2, family auto 8192
-    // for C>=4 and 4096 for vision C>=8) and the state-slot-major dynamic trade uses that real
-    // capacity. chunk4096 + ALLOW_BIG stay (the console tuned tiers were measured with them) and
+    // for C>=4 and 4096 for vision C>=8; task-56 raises only the C8 262k vision true-8 near
+    // default to 16384 via controller_recipe_c8_qsa_stream_slots_default) and the
+    // state-slot-major dynamic trade uses that real capacity. chunk4096 + ALLOW_BIG stay (the
+    // console tuned tiers were measured with them) and
     // the one StateImage of C1/C2/C4 near grows through the existing state-slot-major admission
     // path when memory allows. Stable already owns the low geometry and is unchanged;
     // other variants keep the earlier chunk2048 / EC14000 thresholds. Thresholds are overridable
@@ -4723,19 +4725,38 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
     // 2026-12-26: the validated q4native C4/262k scene instead takes its measured 16K knee
     // (16384 in Auto/Performance/Stable) from controller_recipe_qsa_stream_slots_default();
     // every other tier, context and variant keeps the 8192/4096 caps below.
+    // task-56: the q4native C8 262k vision true-8 auto-safe near scene (state_images=8, EC12800)
+    // takes its own measured 16K knee (controller_recipe_c8_qsa_stream_slots_default). Its
+    // low/state1, full, non-vision and other-context forms keep the 4096/8192/auto logic below.
+    // The 32768-block host-tier window is owned by qsa_host_tier_policy and is unchanged.
     if (options.max_concurrency >= 4) {
         const bool vision_large_team = options.enable_vision && options.max_concurrency >= 8;
         std::uint32_t qsa_slots = vision_large_team ? 4096U : 8192U;
         const auto recipe = ninfer::controller_recipe_startup();
-        const std::uint32_t mode_default = ninfer::controller_recipe_qsa_stream_slots_default(
-            recipe.applied ? recipe.variant : ninfer::ControllerRecipeVariant::Unknown,
-            controller_mode(), options.max_concurrency, options.max_context);
+        const std::uint32_t c8_default =
+            ninfer::controller_recipe_c8_qsa_stream_slots_default(
+                recipe, options.max_concurrency, options.max_context, options.enable_vision,
+                models::text_arch::detail::device_state_image_slots(options.max_concurrency));
+        const std::uint32_t mode_default =
+            c8_default != 0U
+                ? c8_default
+                : ninfer::controller_recipe_qsa_stream_slots_default(
+                      recipe.applied ? recipe.variant : ninfer::ControllerRecipeVariant::Unknown,
+                      controller_mode(), options.max_concurrency, options.max_context);
         if (mode_default != 0U) {
             qsa_slots = mode_default;
-            std::fprintf(stderr,
-                         "[defaults] q4native C4/262k %s: QSA stream slots -> %u (validated "
-                         "long-context knee; NINFER_QSA_STREAM_SLOTS env wins)\n",
-                         controller_mode_name(controller_mode()), qsa_slots);
+            if (c8_default != 0U) {
+                std::fprintf(stderr,
+                             "[defaults] q4native C8/262k vision true-8 auto-safe near: QSA "
+                             "stream slots -> %u (task-55 measured 16K knee; window stays 32768 "
+                             "blocks; NINFER_QSA_STREAM_SLOTS env wins)\n",
+                             qsa_slots);
+            } else {
+                std::fprintf(stderr,
+                             "[defaults] q4native C4/262k %s: QSA stream slots -> %u (validated "
+                             "long-context knee; NINFER_QSA_STREAM_SLOTS env wins)\n",
+                             controller_mode_name(controller_mode()), qsa_slots);
+            }
             std::fflush(stderr);
         }
         set_env_default("NINFER_QSA_STREAM_SLOTS", std::to_string(qsa_slots).c_str());

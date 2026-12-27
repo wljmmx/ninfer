@@ -311,7 +311,9 @@ struct ControllerRecipeProfile {
 //               QSA stream slots are NOT owned by the q4native recipe (qsa_stream_slots=0 /
 //               NINFER_QSA_STREAM_SLOTS unset): QsaStreamRuntime defaults to min(n_blocks,32768)
 //               for C1/C2 and the engine family QSA auto picks 8192 for C>=4 (4096 for vision
-//               C>=8). C1/C2/C4 keep the capture point for chat prefix reuse; C8 uses the merge fold.
+//               C>=8; task-56 raises only the C8 262k vision true-8 auto-safe near scene to
+//               16384 via controller_recipe_c8_qsa_stream_slots_default). C1/C2/C4 keep the
+//               capture point for chat prefix reuse; C8 uses the merge fold.
 //   performance same measured memory placement as auto (no unmeasured pool growth) but gives up
 //               prefix reuse for merged-prefill throughput (KEEP_TAIL_CAPTURE=0) and uses the
 //               existing aggressive scheduling/freeze/concurrency mode bundle.
@@ -453,9 +455,11 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
         // bytes directly to free memory: EC12800 is expected to raise the min to ~1013 MiB
         // (~163 above LOW); EC12900 would be only ~913 MiB (~63 above LOW, thinner than the
         // measured 100-sample noise band). EC12800 is the default; task-45 re-measures it on GPU.
-        // QSA stays auto/unset: vision C>=8 picks 4096 stream slots / 32768 window blocks, and
-        // chunk4096 + ALLOW_BIG + keep_tail=0 are preserved from the C8 profile. The Auto
-        // free-headroom pool dial is clamped to the startup capacity for this C8 state8
+        // QSA stays auto/unset in the recipe: normally vision C>=8 picks 4096 stream slots, but
+        // this C8 262k vision true-8 near scene takes the task-56 measured 16384 knee through
+        // controller_recipe_c8_qsa_stream_slots_default in the engine default; the window stays
+        // 32768 blocks and chunk4096 + ALLOW_BIG + keep_tail=0 are preserved from the C8 profile.
+        // The Auto free-headroom pool dial is clamped to the startup capacity for this C8 state8
         // reservation (controller_recipe_c8_true8_pool_growth_capped below) so an idle sample of
         // ~1554 MiB cannot grow the pool back toward ~13004 after its 60 s window.
         if (profile.concurrency >= 8) {
@@ -544,7 +548,8 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     // Memory / layout choices (startup-scoped). NINFER_QSA_STREAM_SLOTS is only emitted when a
     // profile explicitly owns a fixed count (non-q4native q4x auto-safe); the unified q4native
     // recipe leaves it unset so the KV/engine auto logic owns it (QsaStreamRuntime default
-    // min(n_blocks,32768), family auto 8192 for C>=4 / 4096 for vision C>=8).
+    // min(n_blocks,32768), family auto 8192 for C>=4 / 4096 for vision C>=8; the engine default
+    // raises only the C8 262k vision true-8 near scene to 16384, task-56).
     add("NINFER_EXPERT_CACHE_MB", std::to_string(profile.expert_cache_mb));
     if (profile.qsa_stream_slots != 0) {
         add("NINFER_QSA_STREAM_SLOTS", std::to_string(profile.qsa_stream_slots));
@@ -671,6 +676,32 @@ struct ControllerRecipeStartup {
         return vmm_ceiling_mb;
     }
     return std::min(vmm_ceiling_mb, live_pool_mb);
+}
+
+// task-56 (2026-12-27): q4native C8 262k vision true-8 auto-safe near (state_images=8, EC12800)
+// takes the measured 16K QSA stream-slot knee. task-55 A/B on the no-state/EC-override default
+// (8x100k vision prompts, merged 4x1024): QSA 4096/8192/16384 gave makespan
+// 235.8/184.3/160.3 s, aggregate 3360/4298/4942 tok/s and TTFT median 231.7/178.4/156.4 s.
+// 16384 held min WDDM free 963.3 MiB (> LOW 850), WDDM enter 0, recapture/fatal 0, state base
+// 8/8, EC pool constant 12782.25 MiB; the extra slot storage is +255 MiB (4096 -> 16384).
+// Only this validated scene gets the 16K default: the applied q4native recipe must be C8,
+// 262k, vision, auto-safe near, with the true-8 state_image_slots recorded AND the effective
+// Device state images still >= 8 (an operator state-slot override opts out). C8 low (state1),
+// C8 full (auto_safe=false), non-vision scenes, every other context and other variants return
+// 0 and keep the existing engine 4096/8192/auto logic. The 32768-block host-tier window, the
+// merge gate, EC, state slots and the headroom policy are not read or changed here.
+[[nodiscard]] inline constexpr std::uint32_t controller_recipe_c8_qsa_stream_slots_default(
+    const ControllerRecipeStartup& startup, std::uint32_t concurrency,
+    std::uint32_t max_context, bool enable_vision,
+    std::uint32_t effective_state_image_slots) noexcept {
+    if (!startup.applied || startup.variant != ControllerRecipeVariant::Q4Native ||
+        !startup.auto_safe || startup.auto_safe_tier != ControllerRecipeAutoSafeTier::Near ||
+        startup.concurrency != 8U || concurrency != 8U || max_context != 262144U ||
+        !enable_vision || startup.state_image_slots < 8U ||
+        effective_state_image_slots < 8U) {
+        return 0U;
+    }
+    return 16384U;
 }
 
 namespace controller_recipe_detail {

@@ -23,8 +23,12 @@ buffer is small and separate. Thinking/reasoning tokens count inside `completion
 
 Common memory/engine policy in these files:
 
-- QSA slots are **auto** (no fixed 49152): engine derives them from max_context / KV geometry,
-  with state-slot-major trade and WDDM recovery.
+- QSA slots are **auto** (no fixed env literal): engine derives them from max_context / KV
+  geometry, with state-slot-major trade and WDDM recovery. For the 262k C8 vision true-8
+  auto-safe near default (state8/EC12800), task-56 resolves the engine default to **16384
+  stream slots** (task-55: makespan 235.8→160.3 s, aggregate 3360→4942 tok/s, min WDDM free
+  963.3 MiB, enter 0); C8 low/full and other contexts keep their original 4096/auto logic.
+  The QSA host-tier window stays 32768 blocks.
 - `qsa_visible_tokens` is the context ceiling (512k/1m auto-raise path).
 - `expert_host_arena_mb=19000`, `kv_dtype=rk4v4`, `kv_capacity=auto`.
 - `state_image_device_slots=1` for C1/C2/C4 (dynamic grow), fixed `q4_expert_profile.bin`
@@ -40,5 +44,4 @@ Common memory/engine policy in these files:
 
 These files are configuration documents / presets. A launcher can map them to
 `/api/launch` fields and env knobs; they do not alter engine behavior unless passed.
-
 

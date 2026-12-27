@@ -1,5 +1,20 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-27 — task-56: C8 true-8 QSA default 16384 (was 4096)
+
+task-55 measured the q4native C8 262k vision true-8 auto-safe near scene (state8/EC12800, no
+state/EC override) with explicit QSA 4096/8192/16384: makespan 235.8/184.3/160.3 s, aggregate
+3360/4298/4942 tok/s, TTFT median 231.7/178.4/156.4 s; 16384 held min WDDM free 963.3 MiB
+(> LOW 850), WDDM enter 0, recapture/fatal 0, state 8/8, EC pool 12782.25 MiB constant, window
+32768 blocks, +255 MiB slot storage. The engine default now resolves this scene to **16384**
+QSA stream slots via `controller_recipe_c8_qsa_stream_slots_default` (applied q4native C8,
+262k, vision, auto_safe near, state_image_slots 8, effective state slots >= 8), called from
+`apply_qsa_streamed_profile_defaults` (explicit `NINFER_QSA_STREAM_SLOTS` still wins). The recipe
+still emits no QSA literal; C8 low/state1, C8 full, non-vision C8, other contexts and C4's 16K
+default are unchanged. Window stays 32768 blocks; merge gate, EC, state and headroom unchanged.
+Host tests updated; GPU repeat (no env override) is task-57. See
+`docs/maintainer/unified-controller-recipe.md`.
+
 ## 2026-12-27 — task-44: C8 near true-8 default (state8 / EC12800)
 
 task-43 proved the unified C8 262k / vision default at free23036 MiB took auto-safe near
