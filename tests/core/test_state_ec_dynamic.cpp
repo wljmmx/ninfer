@@ -165,8 +165,8 @@ int main() {
                      .grow,
             "C8 dynamic queued=4 must stay at the kept state4");
     const auto five_queued = execution::state_ec_dynamic_admission_demand(8, 4, 5);
-    require(execution::state_image_slot_target(five_queued, ControllerMode::Auto) == 5,
-            "C8 dynamic queued=5 did not target a 4->5 grow");
+    require(execution::state_image_slot_target(five_queued, ControllerMode::Auto) == 8,
+            "C8 dynamic queued=5 did not jump straight to state8");
     const auto eight_queued = execution::state_ec_dynamic_admission_demand(8, 4, 8);
     require(execution::state_image_slot_target(eight_queued, ControllerMode::Auto) == 8,
             "C8 dynamic queued=8 did not target state8");
@@ -197,6 +197,94 @@ int main() {
         demand, ControllerMode::Stable, kBytesPerBaseSlot, /*free=*/0,
         /*qsa_releasable=*/0, /*expert_releasable=*/4ULL * kBytesPerBaseSlot, /*reserve=*/0);
     require(!stable.grow, "Stable must not grow state images from a burst");
+
+    // task-60: reproduce task-59's exact post-reclaim failures (queued7/free2004.0 MB,
+    // queued8/free2034.1 MB) and verify the state-credit grow budget succeeds. Live geometry:
+    // 2 passes per base slot -> 150,994,944 B/base, 75,497,472 B/pass-shard; WDDM high=1100 MiB.
+    {
+        constexpr std::size_t kLiveBaseSlotBytes = 150994944ULL;
+        constexpr std::size_t kLiveShardBytes = 75497472ULL;
+        constexpr std::size_t kHighBytes = 1100ULL * 1024ULL * 1024ULL;
+        constexpr std::size_t kMarginBytes = 64ULL * 1024ULL * 1024ULL;
+        constexpr std::size_t kFree7 = 2004111360ULL; // task-59 queued=7 after EC reclaim
+        constexpr std::size_t kFree8 = 2034135040ULL; // task-59 queued=8 after EC reclaim
+        constexpr std::size_t kNeed7 = 452984832ULL;  // 3 base slots
+        constexpr std::size_t kNeed8 = 603979776ULL;  // 4 base slots
+
+        // The task-59 queued=7 log was from the old queued-count target7 (3 slots, 432 MiB).
+        execution::StateImageDemand legacy7;
+        legacy7.max_slots = 8;
+        legacy7.active_slots = 4;
+        legacy7.waiting_lanes = 7;
+        const auto d7 = execution::state_ec_dynamic_admission_demand(8, 4, 7);
+        require(execution::state_image_slot_target(legacy7, ControllerMode::Auto) == 7,
+                "task-60 legacy queued7 target7 simulation wrong");
+        require(execution::state_image_slot_target(d7, ControllerMode::Auto) == 8,
+                "task-60 queued7 did not jump straight to state8");
+        const auto d8 = execution::state_ec_dynamic_admission_demand(8, 4, 8);
+        require(execution::state_image_slot_target(d8, ControllerMode::Auto) == 8,
+                "task-60 queued8 did not target state8");
+
+        // Old reserve (pending + C = 15/16 shards) reproduces the reported deferral exactly.
+        const auto old_reserve7 = execution::state_image_grow_reserve_bytes(
+            /*state_ec_dynamic=*/false, 1100.0, kLiveShardBytes, 7, 8);
+        const auto old_reserve8 = execution::state_image_grow_reserve_bytes(
+            /*state_ec_dynamic=*/false, 1100.0, kLiveShardBytes, 8, 8);
+        require(old_reserve7 == kHighBytes + 15ULL * kLiveShardBytes + kMarginBytes,
+                "task-60 legacy reserve7 arithmetic changed");
+        require(old_reserve8 == kHighBytes + 16ULL * kLiveShardBytes + kMarginBytes,
+                "task-60 legacy reserve8 arithmetic changed");
+        const auto old7 = execution::plan_state_image_elastic(
+            legacy7, ControllerMode::Auto, kLiveBaseSlotBytes, kFree7, 0, 0, old_reserve7);
+        const auto old8 = execution::plan_state_image_elastic(
+            d8, ControllerMode::Auto, kLiveBaseSlotBytes, kFree8, 0, 0, old_reserve8);
+        require(old7.grow && old7.bytes_needed == kNeed7 && old7.bytes_free == 0 &&
+                    !old7.feasible,
+                "task-60 old reserve did not reproduce queued7 grow deferral");
+        require(old8.grow && old8.bytes_needed == kNeed8 && old8.bytes_free == 0 &&
+                    !old8.feasible,
+                "task-60 old reserve did not reproduce queued8 grow deferral");
+
+        // New dynamic state-credit reserve: high + 64 + ONE shard (not pending+C). Both task-59
+        // bursts become feasible without touching QSA, after the EC reclaim to baseline.
+        const auto dynamic_reserve7 = execution::state_image_grow_reserve_bytes(
+            /*state_ec_dynamic=*/true, 1100.0, kLiveShardBytes, 7, 8);
+        const auto dynamic_reserve8 = execution::state_image_grow_reserve_bytes(
+            /*state_ec_dynamic=*/true, 1100.0, kLiveShardBytes, 8, 8);
+        require(dynamic_reserve7 == kHighBytes + kLiveShardBytes + kMarginBytes,
+                "task-60 dynamic reserve7 is not high + one shard + 64 MiB");
+        require(dynamic_reserve8 == dynamic_reserve7,
+                "task-60 dynamic reserve still scales with pending (double count)");
+        require(dynamic_reserve7 < old_reserve7 && dynamic_reserve8 < old_reserve8,
+                "task-60 dynamic reserve did not remove the over-count");
+
+        const auto grow7 = execution::plan_state_image_elastic(
+            d7, ControllerMode::Auto, kLiveBaseSlotBytes, kFree7, 0, 0, dynamic_reserve7);
+        require(grow7.grow && grow7.target_slots == 8 && grow7.feasible &&
+                    grow7.bytes_needed == kNeed8 && grow7.qsa_release_bytes == 0 &&
+                    grow7.expert_release_bytes == 0,
+                "task-60 queued7/free2004 grow to state8 is still infeasible after EC reclaim");
+        require(kFree7 - grow7.bytes_needed > kHighBytes + kMarginBytes,
+                "task-60 queued7 grow would not leave free above WDDM high + 64 MiB");
+        const auto grow8 = execution::plan_state_image_elastic(
+            d8, ControllerMode::Auto, kLiveBaseSlotBytes, kFree8, 0, 0, dynamic_reserve8);
+        require(grow8.grow && grow8.target_slots == 8 && grow8.feasible &&
+                    grow8.bytes_needed == kNeed8 && grow8.qsa_release_bytes == 0 &&
+                    grow8.expert_release_bytes == 0,
+                "task-60 queued8/free2034 grow is still infeasible after EC reclaim");
+        require(kFree8 - grow8.bytes_needed > kHighBytes + kMarginBytes,
+                "task-60 queued8 grow would not leave free above WDDM high + 64 MiB");
+        require(kFree7 - grow7.bytes_needed > dynamic_reserve7 &&
+                    kFree8 - grow8.bytes_needed > dynamic_reserve8,
+                "task-60 post-grow free does not cover the dynamic reserve (high+shard+64)");
+
+        // A dynamic grow that still lacks real free remains refused (guard stays real): half the
+        // queued8 free cannot cover the 4-slot need above high + one shard + 64.
+        const auto starved = execution::plan_state_image_elastic(
+            d8, ControllerMode::Auto, kLiveBaseSlotBytes, kFree8 / 2, 0, 0, dynamic_reserve8);
+        require(starved.grow && !starved.feasible,
+                "task-60 dynamic reserve stopped guarding against genuinely insufficient free");
+    }
 
     // task-58: retuning the expert_pool_mb ceiling must keep the live value and applier; the
     // controller's headroom dial reads hi_of() on its next window.

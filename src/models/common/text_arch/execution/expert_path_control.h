@@ -199,12 +199,21 @@ struct StateImageElasticPlan {
     return demand;
 }
 
-// task-58: demand for the C8 true-8 state<->EC path at the same quiescent admission-pre point.
+// task-58/60 C8 true-8 state<->EC dynamic thresholds (see the full policy note below).
+inline constexpr std::uint32_t kStateEcDynamicTrue8Slots = 8U;
+inline constexpr std::uint32_t kStateEcDynamicKeepSlots  = 4U; // keep at least half of true-8
+inline constexpr std::uint64_t kStateEcIdleShrinkDelayMs = 20000ULL;
+inline constexpr std::uint64_t kStateEcDemandWindowMs    = 60000ULL;
+inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
+
+// task-58/60: demand for the C8 true-8 state<->EC path at the same quiescent admission-pre point.
 // The already-mapped active base slots ARE the kept capacity (4 after an idle tail shrink);
-// they are not live occupancy because resident_empty() is a precondition here. So grow only
-// by the real queued demand beyond that kept capacity: queued 1..4 keeps state4, queued 5..8
-// grows toward 8. The old active+queued rule would undo an idle shrink with every single
-// request (4 -> 5 -> idle 4 -> 5 churn) and is left unchanged for every other scene.
+// they are not live occupancy because resident_empty() is a precondition here. Queued 1..4 keeps
+// state4 (the old active+queued rule would undo an idle shrink with every single request:
+// 4 -> 5 -> idle 4 -> 5 churn), while any queued demand above the kept half grows straight to
+// true-8. Jumping 4 -> 8 (not partial 4 -> 7) matters because the burst's eighth request can
+// still be on the submit path when admission-pre sees queued=7; a state7 grow would leave that
+// request waiting for a lane even after the burst was intended to restore state8.
 [[nodiscard]] inline StateImageDemand state_ec_dynamic_admission_demand(
     std::uint32_t max_slots, std::uint32_t active_slots,
     std::uint32_t queued_lanes) noexcept {
@@ -212,7 +221,10 @@ struct StateImageElasticPlan {
     demand.max_slots = std::max(1U, max_slots);
     demand.active_slots = std::min(demand.max_slots, std::max(1U, active_slots));
     demand.busy_lanes = 0;
-    demand.waiting_lanes = queued_lanes;
+    demand.waiting_lanes =
+        queued_lanes > kStateEcDynamicKeepSlots
+            ? std::min(demand.max_slots, kStateEcDynamicTrue8Slots)
+            : queued_lanes;
     demand.admission_shortfall = 0;
     demand.memory_pressure = false;
     return demand;
@@ -252,12 +264,6 @@ struct StateImageElasticPlan {
 // images back toward demand; if EC had grown, that same idle window first shrinks EC back to
 // its startup baseline so state8 returns at ~EC12800. QSA/window, C4/C1/C2, merged prefill and
 // Stable are never touched: Stable never actively shrinks or credits by this policy.
-inline constexpr std::uint32_t kStateEcDynamicTrue8Slots = 8U;
-inline constexpr std::uint32_t kStateEcDynamicKeepSlots  = 4U; // keep at least half of true-8
-inline constexpr std::uint64_t kStateEcIdleShrinkDelayMs = 20000ULL;
-inline constexpr std::uint64_t kStateEcDemandWindowMs    = 60000ULL;
-inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
-
 // Target base slots for an idle tail shrink. `peak_demand` is the maximum accepted/unfinished
 // (active + running + waiting) request count sampled over the current demand window; a window
 // that ever needed more than the kept half is not low-demand. Idle duration and the cooldown
@@ -298,6 +304,28 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     }
     const double credit_mb = static_cast<double>(credit_bytes) / 1048576.0;
     return std::min(vmm_ceiling_mb, baseline_pool_mb + credit_mb);
+}
+
+// task-60: budget the admission-pre state-slot grow keeps free before mapping new slots.
+// The historical formula charged WDDM high + 64 MiB PLUS one pass-shard per (pending + C). That
+// is not a device allocation made by an LMCache restore:
+//   - prefetch payloads are host-side CheckpointPrefetchCache entries, bounded by its capacity C;
+//     a pending request already holding a claim is one of those C entries, so pending + C
+//     double-counts it;
+//   - import_state writes a host StateImage slot (HostContextArena) and restored KV pages come
+//     from the preallocated device KV pool; a restored checkpoint uses one of the state slots
+//     that this grow is adding. No extra device staging buffer scales with pending + C.
+// The C8 state-credit path therefore keeps the WDDM high + 64 MiB floor and one worst-case shard
+// as a conservative transient-restore guard: high + shard + 64. Every other scene keeps the
+// legacy conservative reserve byte-for-byte so C4/LMCache behavior is unchanged.
+[[nodiscard]] inline std::size_t state_image_grow_reserve_bytes(
+    bool state_ec_dynamic, double wddm_reserve_mib, std::size_t shard_staging_bytes,
+    std::size_t pending_lanes, std::size_t max_concurrency) noexcept {
+    const std::size_t high =
+        static_cast<std::size_t>(std::max(0.0, wddm_reserve_mib) * 1048576.0);
+    constexpr std::size_t kSafetyMargin = 64ULL << 20;
+    if (state_ec_dynamic) { return high + shard_staging_bytes + kSafetyMargin; }
+    return high + shard_staging_bytes * (pending_lanes + max_concurrency) + kSafetyMargin;
 }
 
 // v8 12.5 pool direction, part 2: free-headroom growth. The WDDM governor publishes the current

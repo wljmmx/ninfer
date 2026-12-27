@@ -3301,13 +3301,16 @@ public:
                 : models::text_arch::execution::admission_pre_state_image_demand(
                       max_slots, active, static_cast<std::uint32_t>(pending_.size()),
                       wddm_governor_active_);
-        const std::size_t restore_staging_reserve =
-            static_cast<std::size_t>(instance_.program->state_image_shard_staging_bytes()) *
-            (static_cast<std::size_t>(pending_.size()) +
-             static_cast<std::size_t>(max_concurrency_));
+        // task-60: the C8 state-credit grow cannot require (pending+C) shard staging reserves —
+        // LMCache staging is host-side and bounded by prefetch capacity C; pending + C double
+        // counts the pending claims. Keep WDDM high +64 MiB + one shard for that path; all other
+        // scenes keep the legacy conservative reserve unchanged.
         const std::size_t plan_reserve =
-            static_cast<std::size_t>((wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0) * 1048576.0) +
-            restore_staging_reserve + (64ULL << 20);
+            models::text_arch::execution::state_image_grow_reserve_bytes(
+                state_ec_dynamic, wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0,
+                static_cast<std::size_t>(instance_.program->state_image_shard_staging_bytes()),
+                static_cast<std::size_t>(pending_.size()),
+                static_cast<std::size_t>(max_concurrency_));
         // 2026-12-26: state-image growth uses free headroom only. It must not shrink QSA or EC to
         // fund another state slot: QSA/EC stay fixed outside the WDDM emergency and the user asked
         // for coordinated priorities ("do not rob one to pay the other"). If free after the
@@ -3374,17 +3377,17 @@ public:
             if (state_ec_dynamic) {
                 std::fprintf(stderr,
                              "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
-                             "target=%u need=%zu free=%zu (free headroom insufficient at EC "
-                             "baseline; QSA untouched)\n",
+                             "target=%u need=%zu free=%zu reserve=%zu avail=%zu (free headroom "
+                             "insufficient at EC baseline; QSA untouched)\n",
                              active, static_cast<unsigned>(pending_.size()), plan.target_slots,
-                             plan.bytes_needed, free_bytes);
+                             plan.bytes_needed, free_bytes, plan_reserve, plan.bytes_free);
             } else {
                 std::fprintf(stderr,
                              "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
-                             "target=%u need=%zu free=%zu (free headroom insufficient; QSA/EC "
-                             "release is disabled)\n",
+                             "target=%u need=%zu free=%zu reserve=%zu avail=%zu (free headroom "
+                             "insufficient; QSA/EC release is disabled)\n",
                              active, static_cast<unsigned>(pending_.size()), plan.target_slots,
-                             plan.bytes_needed, free_bytes);
+                             plan.bytes_needed, free_bytes, plan_reserve, plan.bytes_free);
             }
             std::fflush(stderr);
             return false;
@@ -3407,9 +3410,9 @@ public:
         }
         std::fprintf(stderr,
                      "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu "
-                     "qsa_release=%zu expert_release=%zu\n",
+                     "reserve=%zu qsa_release=%zu expert_release=%zu\n",
                      active, resized ? plan.target_slots : active,
-                     static_cast<unsigned>(pending_.size()), free_bytes,
+                     static_cast<unsigned>(pending_.size()), free_bytes, plan_reserve,
                      plan.qsa_release_bytes, plan.expert_release_bytes);
         std::fflush(stderr);
         return resized;
