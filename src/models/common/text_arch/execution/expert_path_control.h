@@ -199,21 +199,39 @@ struct StateImageElasticPlan {
     return demand;
 }
 
-// task-58/60 C8 true-8 state<->EC dynamic thresholds (see the full policy note below).
-inline constexpr std::uint32_t kStateEcDynamicTrue8Slots = 8U;
-inline constexpr std::uint32_t kStateEcDynamicKeepSlots  = 4U; // keep at least half of true-8
+// task-66: general runtime state<->EC dynamic thresholds for every elastic StateImage store and
+// every concurrency C >= 2 (C=1 is a no-op). Shrink is fixed step 1 down to one slot.
+inline constexpr std::uint32_t kStateEcDynamicMinSlots  = 1U;
 inline constexpr std::uint64_t kStateEcIdleShrinkDelayMs = 20000ULL;
 inline constexpr std::uint64_t kStateEcDemandWindowMs    = 60000ULL;
 inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
 
-// task-58/60: demand for the C8 true-8 state<->EC path at the same quiescent admission-pre point.
-// The already-mapped active base slots ARE the kept capacity (4 after an idle tail shrink);
-// they are not live occupancy because resident_empty() is a precondition here. Queued 1..4 keeps
-// state4 (the old active+queued rule would undo an idle shrink with every single request:
-// 4 -> 5 -> idle 4 -> 5 churn), while any queued demand above the kept half grows straight to
-// true-8. Jumping 4 -> 8 (not partial 4 -> 7) matters because the burst's eighth request can
-// still be on the submit path when admission-pre sees queued=7; a state7 grow would leave that
-// request waiting for a lane even after the burst was intended to restore state8.
+// task-66: generic runtime eligibility. Whether a model uses state-image elasticity is a runtime
+// property of its Program (the slot-major elastic StateImage store), not a recipe/variant name.
+// Any concurrency C>=2 with at least two state slots is eligible; C=1 and non-elastic stores
+// no-op. Mode is checked at the action (Stable never actively shrinks), not here, so an
+// Auto/Performance engine that starts at any active slot count can grow/shrink uniformly.
+[[nodiscard]] inline bool state_ec_dynamic_runtime_eligible(
+    bool state_image_elastic_enabled, std::uint32_t max_concurrency,
+    std::uint32_t active_base_slots, std::uint32_t max_base_slots) noexcept {
+    return state_image_elastic_enabled && max_concurrency >= 2U && max_base_slots >= 2U &&
+           active_base_slots >= kStateEcDynamicMinSlots &&
+           active_base_slots <= max_base_slots;
+}
+
+// Stable is the conservative mode: it never actively shrinks or raises EC credit. Auto and
+// Performance use the demand-aware policy.
+[[nodiscard]] inline bool state_ec_mode_can_shrink(ninfer::ControllerMode mode) noexcept {
+    return mode != ninfer::ControllerMode::Stable;
+}
+
+// task-66: generic admission-pre demand for the state<->EC path at the quiescent pre-admit
+// point (resident_empty is a precondition, so those active slots are capacity, not live
+// occupancy). Queued demand grows to exactly the queued count, except that once it exceeds half
+// of the available state capacity it grows straight to max: a burst's last requests can still
+// be on the submit path when we see e.g. queued=5 of 8 (C8) or queued=3 of 4 (C4), so a partial
+// target would leave lanes waiting for a lane. This is relative to max_slots, not a fixed 4/8
+// threshold, and state1+2-queued grows to 2 for every C>=2.
 [[nodiscard]] inline StateImageDemand state_ec_dynamic_admission_demand(
     std::uint32_t max_slots, std::uint32_t active_slots,
     std::uint32_t queued_lanes) noexcept {
@@ -221,10 +239,9 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     demand.max_slots = std::max(1U, max_slots);
     demand.active_slots = std::min(demand.max_slots, std::max(1U, active_slots));
     demand.busy_lanes = 0;
-    demand.waiting_lanes =
-        queued_lanes > kStateEcDynamicKeepSlots
-            ? std::min(demand.max_slots, kStateEcDynamicTrue8Slots)
-            : queued_lanes;
+    const std::uint32_t burst_threshold =
+        std::max(2U, (demand.max_slots + 1U) / 2U);
+    demand.waiting_lanes = queued_lanes > burst_threshold ? demand.max_slots : queued_lanes;
     demand.admission_shortfall = 0;
     demand.memory_pressure = false;
     return demand;
@@ -255,48 +272,48 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     return plan;
 }
 
-// task-58: C8 true-8 state<->EC dynamic. The C8 near/auto-safe default seeds all 8 device
-// StateImages and pays for them with EC12800. While the engine is genuinely idle for a
-// sustained low-demand window, Auto/Performance may release the tail half (8 -> 4; never below
-// half of the true-8 capacity) and credit exactly those released state bytes to the expert-pool
-// growth ceiling. The ordinary free-headroom band still decides whether/how far to grow EC.
-// When a new burst arrives, the quiescent admission-pre state-slot grow path raises the state
-// images back toward demand; if EC had grown, that same idle window first shrinks EC back to
-// its startup baseline so state8 returns at ~EC12800. QSA/window, C4/C1/C2, merged prefill and
-// Stable are never touched: Stable never actively shrinks or credits by this policy.
-// Target base slots for an idle tail shrink. `peak_demand` is the maximum accepted/unfinished
-// (active + running + waiting) request count sampled over the current demand window; a window
-// that ever needed more than the kept half is not low-demand. Idle duration and the cooldown
-// since the last state change both have to expire. Returns active_slots when no shrink is due.
+// task-66: generic state<->EC dynamic for any model and any C>=2. While the engine is genuinely
+// idle after a sustained low-demand window, Auto/Performance releases one tail slot per step
+// (C -> C-1 -> ... -> 1, never below one) and credits exactly the state bytes actually released
+// at the high-water mark to the expert-pool ceiling. The ordinary headroom band still decides
+// whether/how far EC grows. A returning demand grows the state images at the admission-pre idle
+// window; when EC had been grown by that credit, the same window first reclaims it to the
+// startup baseline. QSA/window, merge shape and every layout-specific geometry stay untouched;
+// Stable never actively shrinks/credits, and C=1 is a no-op.
+// Target base slots for one idle shrink step. `peak_demand` is the maximum accepted/unfinished
+// (active+running+waiting) count over the current demand window; when it reaches the active
+// slot count every active slot has been needed, so no shrink. Idle duration and cooldown since
+// the last state change must both expire. Returns active_slots when no step is due; otherwise
+// active_slots-1 (fixed step 1, min 1).
 [[nodiscard]] inline std::uint32_t state_ec_idle_shrink_target(
     bool eligible, std::uint32_t active_slots, std::uint32_t max_slots,
     std::uint32_t peak_demand, std::uint64_t idle_ms,
     std::uint64_t since_last_change_ms) noexcept {
-    if (!eligible || max_slots < kStateEcDynamicTrue8Slots ||
-        active_slots <= kStateEcDynamicKeepSlots) {
+    if (!eligible || max_slots < 2U || active_slots <= kStateEcDynamicMinSlots ||
+        active_slots > max_slots) {
         return active_slots;
     }
-    if (peak_demand > kStateEcDynamicKeepSlots) { return active_slots; }
+    if (peak_demand >= active_slots) { return active_slots; }
     if (idle_ms < kStateEcIdleShrinkDelayMs ||
         since_last_change_ms < kStateEcChangeCooldownMs) {
         return active_slots;
     }
-    return std::max(kStateEcDynamicKeepSlots, max_slots / 2U);
+    return active_slots - 1U;
 }
 
-// Credit is the state-image bytes actually released by keeping fewer active base slots. It is
-// recomputed from the live active count, so growing state back shrinks the credit and returning
-// to true-8 restores zero credit (and the startup EC ceiling).
+// Credit is the state-image bytes actually released relative to the mapped high-water mark.
+// That works for every startup slot count/layout: true-C startup has high_water=C, while a C4
+// low near startup state1 only earns credit after it has really grown (high_water updated to
+// the mapped capacity) and then released slots. Growing back consumes the credit again.
 [[nodiscard]] inline std::uint64_t state_ec_released_credit_bytes(
-    std::uint32_t startup_slots, std::uint32_t active_slots,
+    std::uint32_t high_water_slots, std::uint32_t active_slots,
     std::uint64_t bytes_per_base_slot) noexcept {
-    if (active_slots >= startup_slots || bytes_per_base_slot == 0) { return 0; }
-    return static_cast<std::uint64_t>(startup_slots - active_slots) * bytes_per_base_slot;
+    if (active_slots >= high_water_slots || bytes_per_base_slot == 0) { return 0; }
+    return static_cast<std::uint64_t>(high_water_slots - active_slots) * bytes_per_base_slot;
 }
 
-// The expert-pool dial ceiling: startup/baseline capacity plus only the released StateImage
-// bytes, hard-capped by the VMM reservation ceiling. With zero credit this is the baseline, so
-// the C8 true-8 reservation holds exactly as before until a state tail is released.
+// The expert-pool dial ceiling from credit: baseline capacity plus only the released StateImage
+// bytes, hard-capped by the VMM reservation ceiling.
 [[nodiscard]] inline double state_ec_pool_ceiling_mb(
     double baseline_pool_mb, double vmm_ceiling_mb, std::uint64_t credit_bytes) noexcept {
     if (!(baseline_pool_mb > 0.0) || !(vmm_ceiling_mb > baseline_pool_mb)) {
@@ -304,6 +321,18 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     }
     const double credit_mb = static_cast<double>(credit_bytes) / 1048576.0;
     return std::min(vmm_ceiling_mb, baseline_pool_mb + credit_mb);
+}
+
+// task-66: combine the credit ceiling with the mode's existing/default ceiling. A startup that
+// was not clamped (C4/C6 or any C whose normal headroom already allows the VMM ceiling) keeps
+// its default ceiling (no regression to C4 headroom); a clamped true-C startup (C8) raises only
+// by actual released state bytes and returns to its baseline when the credit is consumed.
+[[nodiscard]] inline double state_ec_dynamic_pool_ceiling_mb(
+    double default_ceiling_mb, double baseline_pool_mb, double vmm_ceiling_mb,
+    std::uint64_t credit_bytes) noexcept {
+    const double credit_ceiling =
+        state_ec_pool_ceiling_mb(baseline_pool_mb, vmm_ceiling_mb, credit_bytes);
+    return std::max(default_ceiling_mb, credit_ceiling);
 }
 
 // task-60: budget the admission-pre state-slot grow keeps free before mapping new slots.
@@ -315,9 +344,9 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
 //   - import_state writes a host StateImage slot (HostContextArena) and restored KV pages come
 //     from the preallocated device KV pool; a restored checkpoint uses one of the state slots
 //     that this grow is adding. No extra device staging buffer scales with pending + C.
-// The C8 state-credit path therefore keeps the WDDM high + 64 MiB floor and one worst-case shard
+// The state-credit path therefore keeps the WDDM high + 64 MiB floor and one worst-case shard
 // as a conservative transient-restore guard: high + shard + 64. Every other scene keeps the
-// legacy conservative reserve byte-for-byte so C4/LMCache behavior is unchanged.
+// legacy conservative reserve byte-for-byte so pre-existing behavior is unchanged.
 [[nodiscard]] inline std::size_t state_image_grow_reserve_bytes(
     bool state_ec_dynamic, double wddm_reserve_mib, std::size_t shard_staging_bytes,
     std::size_t pending_lanes, std::size_t max_concurrency) noexcept {
@@ -328,7 +357,7 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     return high + shard_staging_bytes * (pending_lanes + max_concurrency) + kSafetyMargin;
 }
 
-// task-62: idle state-image tail cleanup ladder for repeat C8 shrink cycles. After a burst,
+// task-62: idle state-image tail cleanup ladder for repeat shrink cycles. After a burst,
 // retained prefix checkpoints can hold the tail Device StateImage slots. The safe idle window
 // may first drop host-backed checkpoint Device replicas (the Host replica stays authoritative;
 // a later restore re-uploads it), then — only if the tail is still occupied — release retained
@@ -835,8 +864,8 @@ public:
         }
     }
 
-    // task-62: a state-image or expert-pool geometry transition (C8 idle 8->4, admission-pre
-    // 4->8, the EC reclaim/credit pool resize, WDDM pool resize) invalidates the measured merge
+    // task-62: a state-image or expert-pool geometry transition (idle tail shrink, admission-pre
+    // grow, the EC reclaim/credit pool resize, WDDM pool resize) invalidates the measured merge
     // evidence: the separate baseline and merged EWMA were taken under another state/EC
     // geometry, and reusing them blocked a fresh 4x1024 burst on its first two post-grow
     // samples (task-61 ratio 0.81, then 0.52/0.66/0.61 probe failures). Start a fresh epoch:
@@ -1532,7 +1561,7 @@ public:
         std::fflush(stderr);
     }
 
-    // task-58: the C8 state<->EC grow path shrank an already-credited expert pool back to its
+    // task-58/66: the state<->EC grow path shrank an already-credited expert pool back to its
     // startup baseline to fund a demand-driven StateImage grow. The geometry changed outside the
     // headroom dial, so restart its observation epoch (this is not a WDDM pressure shrink).
     void note_pool_state_ec_reclaim(double from_mb, double to_mb) {
