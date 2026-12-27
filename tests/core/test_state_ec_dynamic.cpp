@@ -868,6 +868,124 @@ int main() {
         execution::policy_controller().set_pool_headroom_burst_hold(false);
     }
 
+    // ---- task-82: dynamic shrunken state grows EC by free band; highwater restores baseline ----
+    {
+        constexpr std::uint64_t kMiB = 1048576ULL;
+        constexpr std::uint64_t kCredit7 = 7ULL * kSlotBytes; // state1 with highwater8 (generic 100MiB slots)
+        const double old_ceiling = execution::state_ec_dynamic_pool_ceiling_mb(
+            kBaseline, kBaseline, kVmm, kCredit7);
+        require(old_ceiling > kBaseline && old_ceiling < kVmm,
+                "task-82 old credit ceiling precondition changed");
+
+        // Old credit cap: EC already at baseline+credit cannot grow even with free above Auto band.
+        const auto auto_policy = execution::pool_headroom_policy_for(ControllerMode::Auto, 1100.0);
+        const double at_old_cap = std::floor(old_ceiling);
+        const auto old_plan = execution::plan_pool_headroom_growth(
+            auto_policy, 2000.0, at_old_cap, old_ceiling);
+        require(!old_plan.grow, "task-82 old credit cap was expected to block growth");
+
+        // Relaxed dynamic active ceiling: state1 (< highwater8) may use the VMM ceiling; the
+        // ordinary Auto band then targets free=high (1300) instead of stopping at the old cap.
+        const double relaxed_ceiling =
+            execution::state_ec_dynamic_active_pool_ceiling_mb(
+                kBaseline, kBaseline, kVmm, 1U, 8U, kCredit7);
+        require(relaxed_ceiling == kVmm,
+                "task-82 shrunken-state ceiling did not relax to the VMM ceiling");
+        const auto relaxed_plan = execution::plan_pool_headroom_growth(
+            auto_policy, 2000.0, at_old_cap, relaxed_ceiling);
+        require(relaxed_plan.grow && relaxed_plan.target_mb > old_ceiling &&
+                    relaxed_plan.target_mb <= kVmm &&
+                    relaxed_plan.step_mb == 700.0,
+                "task-82 relaxed ceiling did not plan the Auto free-band target");
+        // Free after this step is 2000-700=1300 (high edge), still above WDDM LOW850 and the
+        // Auto low edge; the planner never spends the safety/WDDM reserve.
+        require(relaxed_plan.target_mb == at_old_cap + 700.0 &&
+                    2000.0 - relaxed_plan.step_mb == auto_policy.high_mib,
+                "task-82 relaxed free-band target arithmetic is wrong");
+        // VMM is still a hard ceiling; free-band tries to spend but is capped at VMM.
+        const auto vmm_capped = execution::plan_pool_headroom_growth(
+            auto_policy, 5000.0, 15800.0, relaxed_ceiling);
+        require(vmm_capped.grow && vmm_capped.target_mb == kVmm &&
+                    vmm_capped.step_mb == 199.0,
+                "task-82 free-band growth exceeded/capped incorrectly at the VMM ceiling");
+        const auto perf_policy =
+            execution::pool_headroom_policy_for(ControllerMode::Performance, 1100.0);
+        const auto perf_plan = execution::plan_pool_headroom_growth(
+            perf_policy, 2000.0, at_old_cap, relaxed_ceiling);
+        require(perf_plan.grow && perf_plan.step_mb == 500.0,
+                "task-82 Performance free-band did not use its 1400..1500 policy");
+
+        // State7 is still below highwater8 and also uses the relaxed ceiling.
+        const double state7_ceiling =
+            execution::state_ec_dynamic_active_pool_ceiling_mb(
+                kBaseline, kBaseline, kVmm, 7U, 8U, kSlotBytes);
+        require(state7_ceiling == kVmm,
+                "task-82 state7 below highwater did not relax its ceiling");
+        // State8 highwater restores the C8 true-8 baseline/default safe ceiling.
+        const double highwater_ceiling =
+            execution::state_ec_highwater_pool_ceiling_mb(kBaseline, kBaseline, kVmm);
+        require(highwater_ceiling == kBaseline,
+                "task-82 C8 highwater did not restore the baseline safe ceiling");
+        require(execution::state_ec_dynamic_active_pool_ceiling_mb(
+                    kBaseline, kBaseline, kVmm, 8U, 8U, 0U) == kBaseline,
+                "task-82 active8/highwater8 did not use the baseline ceiling");
+        // C4's default ceiling was already the VMM ceiling; C4 must stay unchanged at both low
+        // and high state (no new credit cap and no baseline clamp).
+        require(execution::state_ec_dynamic_active_pool_ceiling_mb(
+                    kVmm, kC4Base, kVmm, 1U, 4U, 3ULL * kSlotBytes) == kVmm &&
+                    execution::state_ec_dynamic_active_pool_ceiling_mb(
+                        kVmm, kC4Base, kVmm, 4U, 4U, 0U) == kVmm &&
+                    execution::state_ec_highwater_pool_ceiling_mb(
+                        kVmm, kC4Base, kVmm) == kVmm,
+                "task-82 C4 ceiling changed (must remain its default VMM ceiling)");
+
+        // Need-based reclaim still works after relaxed growth and brings EC back to the C8
+        // highwater baseline BEFORE growing state to8, so the post-grow ceiling retune succeeds.
+        // Generic numbers: EC grown to baseline+1407 with free1300; growing state1->8 needs100
+        // MiB, reserve1484 MiB, floor1024. Without the highwater clamp the measured-deficit
+        // target would remain above baseline; the clamp restores baseline exactly.
+        const std::uint64_t need = 100ULL * kMiB;
+        const std::uint64_t free_bytes = 1300ULL * kMiB;
+        const std::uint64_t reserve = 1484ULL * kMiB;
+        const double current_ec = kBaseline + 1407.0;
+        const double need_target =
+            execution::state_ec_need_reclaim_target_pool_mb(
+                current_ec, need, free_bytes, reserve, 1024.0);
+        require(need_target > kBaseline && need_target < current_ec,
+                "task-82 need-reclaim precondition no longer needs a highwater clamp");
+        const double highwater_target = std::floor(highwater_ceiling);
+        const double clamped = std::min(need_target, highwater_target);
+        require(clamped == highwater_target && clamped <= kBaseline,
+                "task-82 highwater grow target was not clamped to the baseline ceiling");
+        // Freed bytes are enough for the grow + reserve after the baseline clamp; after grow
+        // free remains ≥ reserve and EC is at baseline (not above).
+        const double freed = current_ec - clamped;
+        require(free_bytes + freed * kMiB >= need + reserve &&
+                    clamped == std::floor(kBaseline),
+                "task-82 highwater re-baseline did not leave enough safe free bytes");
+
+        // A severe need still reclaims below baseline / toward the safe floor; the highwater
+        // clamp is a maximum, never a floor that would prevent deeper reclaim.
+        const double deep_target =
+            execution::state_ec_need_reclaim_target_pool_mb(
+                5000.0, 300ULL * kMiB, 0ULL, reserve, 1024.0);
+        require(deep_target < kBaseline && deep_target >= 1024.0 &&
+                    std::min(deep_target, highwater_target) == deep_target,
+                "task-82 severe need reclaim was incorrectly raised by the highwater clamp");
+        // Stable has no active growth: the controller's growth rule must stay off.
+        {
+            auto& controller = execution::policy_controller();
+            const auto saved_mode = controller.mode;
+            controller.mode = ControllerMode::Stable;
+            require(!controller.pool_growth_rule().allow_growth,
+                    "task-82 Stable pool growth gate changed");
+            controller.mode = ControllerMode::Auto;
+            require(controller.pool_growth_rule().allow_growth,
+                    "task-82 Auto pool growth gate changed");
+            controller.mode = saved_mode;
+        }
+    }
+
     // ---- task-58: retuning the expert_pool_mb ceiling keeps live value/applier ----
     {
         const double credited = execution::state_ec_dynamic_pool_ceiling_mb(

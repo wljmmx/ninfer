@@ -3319,9 +3319,9 @@ public:
             static_cast<double>(state_ec_base_pool_bytes_) / 1048576.0;
         const double vmm_mb = static_cast<double>(state_ec_vmm_pool_limit_bytes_) / 1048576.0;
         const double ceiling_mb =
-            models::text_arch::execution::state_ec_dynamic_pool_ceiling_mb(
-                state_ec_default_pool_ceiling_mb_, baseline_mb, vmm_mb,
-                state_ec_credit_bytes_);
+            models::text_arch::execution::state_ec_dynamic_active_pool_ceiling_mb(
+                state_ec_default_pool_ceiling_mb_, baseline_mb, vmm_mb, active,
+                state_ec_high_water_slots_, state_ec_credit_bytes_);
         const bool has_pool = state_ec_default_pool_ceiling_mb_ > 0.0;
         const bool retuned =
             has_pool && models::text_arch::execution::param_bus().retune_hi(
@@ -3949,10 +3949,35 @@ public:
                 if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
                 const double current_pool_mb =
                     static_cast<double>(instance_.expert_pool_capacity() >> 20);
-                const double target_pool_mb =
+                double target_pool_mb =
                     models::text_arch::execution::state_ec_need_reclaim_target_pool_mb(
                         current_pool_mb, need_bytes, free_bytes, plan_reserve,
                         state_ec_pool_floor_mb);
+                if (target_slots >= state_ec_high_water_slots_) {
+                    // task-82: a grow reaching the observed StateImage high-water mark consumes
+                    // the low-state free slack. Restore the default/baseline EC ceiling before
+                    // the state grow, even if free bytes alone would have allowed the grow
+                    // without a reclaim. This keeps state8 true-8 safe (and is a no-op for C4,
+                    // whose default ceiling is already the VMM ceiling).
+                    const double baseline_mb =
+                        static_cast<double>(state_ec_base_pool_bytes_) / 1048576.0;
+                    const double vmm_mb =
+                        static_cast<double>(state_ec_vmm_pool_limit_bytes_) / 1048576.0;
+                    const double highwater_ceiling_mb =
+                        models::text_arch::execution::state_ec_highwater_pool_ceiling_mb(
+                            state_ec_default_pool_ceiling_mb_, baseline_mb, vmm_mb);
+                    const double highwater_target_mb = std::floor(highwater_ceiling_mb);
+                    if (target_pool_mb > highwater_target_mb + 0.5) {
+                        std::fprintf(stderr,
+                                     "[state-slot-major] state<->EC highwater re-baseline: "
+                                     "expert pool target %.0f -> %.0f MiB (state target=%u "
+                                     "reaches highwater=%u; baseline safety)\n",
+                                     target_pool_mb, highwater_target_mb, target_slots,
+                                     state_ec_high_water_slots_);
+                        std::fflush(stderr);
+                        target_pool_mb = highwater_target_mb;
+                    }
+                }
                 if (target_pool_mb >= current_pool_mb - 0.5) { break; }
                 if (!graphs_released_for_reclaim) {
                     if (!instance_.program->release_decode_graphs_for_memory()) {

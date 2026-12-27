@@ -441,6 +441,34 @@ inline constexpr std::uint64_t kStateEcActiveShrinkDelayMs = 20000ULL;
     return std::max(default_ceiling_mb, credit_ceiling);
 }
 
+// task-82: at a dynamically SHRUNKEN state (active < observed high-water), released StateImage
+// slots are free device memory, not a hard upper bound on the expert pool. Let the ordinary
+// free-headroom Auto/Performance band spend device free memory up to the VMM reservation limit;
+// the band itself keeps the WDDM/safety floor. Once state grows back to high-water, return to
+// the default/baseline ceiling (C8 true-8 restores its >=baseline safe geometry; C4's default
+// ceiling is already the VMM ceiling). The task-66 credit helper remains available for the
+// high-water/legacy calculation and its existing tests.
+[[nodiscard]] inline double state_ec_dynamic_active_pool_ceiling_mb(
+    double default_ceiling_mb, double baseline_pool_mb, double vmm_ceiling_mb,
+    std::uint32_t active_slots, std::uint32_t high_water_slots,
+    std::uint64_t credit_bytes) noexcept {
+    if (high_water_slots > active_slots && vmm_ceiling_mb > 0.0) {
+        return vmm_ceiling_mb;
+    }
+    return state_ec_dynamic_pool_ceiling_mb(default_ceiling_mb, baseline_pool_mb,
+                                            vmm_ceiling_mb, credit_bytes);
+}
+
+// The EC ceiling that must hold when a grow reaches the StateImage high-water mark: credit is
+// zero there (the previous state releases are consumed by the grow) and the default/baseline
+// geometry is authoritative. Used by the need-reclaim path to release surplus EC BEFORE the
+// state grow so the post-grow retune cannot fail while the live pool is above its safe ceiling.
+[[nodiscard]] inline double state_ec_highwater_pool_ceiling_mb(
+    double default_ceiling_mb, double baseline_pool_mb, double vmm_ceiling_mb) noexcept {
+    return state_ec_dynamic_pool_ceiling_mb(default_ceiling_mb, baseline_pool_mb,
+                                            vmm_ceiling_mb, 0U);
+}
+
 // task-60: budget the admission-pre state-slot grow keeps free before mapping new slots.
 // The historical formula charged WDDM high + 64 MiB PLUS one pass-shard per (pending + C). That
 // is not a device allocation made by an LMCache restore:
