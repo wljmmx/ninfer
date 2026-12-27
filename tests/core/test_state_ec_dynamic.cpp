@@ -10,6 +10,7 @@
 // releases slots.
 
 #include "models/common/text_arch/execution/expert_path_control.h"
+#include "models/common/text_arch/execution/capture_row_policy.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -173,6 +174,8 @@ int main() {
                 "resident4+high queued burst did not target full state8");
         require(target(8, 1, 0, 2) == 2U,
                 "admission-pre empty residents state1+2 did not still target2");
+        require(target(8, 1, 1, 1) == 2U,
+                "state1 resident1 + one pending request must still target2 (queued demand)");
         require(target(8, 8, 8, 8) == 8U,
                 "queued demand cannot exceed max state capacity");
     }
@@ -192,6 +195,27 @@ int main() {
                     false, false, false, false, false, true),
             "active-safe quiescent window must allow resident lanes but reject execution/"
             "transaction/decision/paused/materializing/capture");
+
+    // ---- task-76: pack-native DFlash2 profile startup (full_layer_count==0) ----
+    // The Full KV execution table is absent (backend_rows=0), but the old capture path still
+    // warms/captures batch widths 1..C. That must not require rows that were never allocated;
+    // when a real MTP/Full backend table exists, insufficient free rows must still refuse.
+    require(execution::graph_capture_rows_available(8U, 8U, false, 0U),
+            "pack-native DFlash2 profile capture batch8 wrongly required backend rows");
+    require(execution::graph_capture_rows_available(1U, 8U, false, 0U),
+            "pack-native DFlash2 profile capture batch1 wrongly required backend rows");
+    require(!execution::graph_capture_rows_available(8U, 8U, true, 0U),
+            "an allocated backend table with zero free rows must refuse capture");
+    require(!execution::graph_capture_rows_available(8U, 8U, true, 4U),
+            "an allocated backend table with 4 free rows must refuse batch8");
+    require(execution::graph_capture_rows_available(8U, 8U, true, 8U),
+            "an allocated backend table with 8 free rows must allow batch8");
+    require(!execution::graph_capture_rows_available(9U, 8U, false, 0U),
+            "capture must refuse a batch wider than the free text rows");
+    require(execution::graph_capture_backend_row(3U, {}) == 3,
+            "pack-native DFlash2 backend ingress fallback must keep the old row mapping");
+    require(execution::graph_capture_backend_row(1U, {5, 7}) == 7,
+            "allocated backend ingress must use the selected free execution row");
 
     // ---- task-74: resident-lane state simulations (old idle-only path would never shrink/grow) ----
     {

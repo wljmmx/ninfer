@@ -1,4 +1,5 @@
 #include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/capture_row_policy.h"
 #include "models/common/text_arch/execution/ffn.h"
 #include "models/common/text_arch/execution/expert_stream.h"
 #include "models/common/text_arch/execution/step_gate.h"
@@ -312,6 +313,15 @@ void ProgramImpl::prepare_graphs() {
             *dflash->full, *backend_kv_addresses, dflash_capture_allocations,
             "DFlash Full KV cache");
     }
+    // Pack-native DFlash2 artifacts (full_layer_count==0, e.g. NINFER_DFLASH2_PACK_GRAPH)
+    // have no Full KV execution table at all: `dflash->full` is null and the old capture path
+    // still wrote 0..batch-1 into the (unused) dflash_kv_table_rows ingress. Do not require
+    // backend rows that were never allocated; only a real MTP/Full backend table needs free
+    // rows, and its allocated vector is never empty (reserve_capture_rows throws on zero).
+    const bool backend_capture_allocated = !backend_capture_rows.empty();
+    const auto backend_capture_row = [&](std::uint32_t row) -> std::int32_t {
+        return execution::graph_capture_backend_row(row, backend_capture_rows);
+    };
     device.synchronize();
 
     const auto clear_stable_controls = [&] {
@@ -346,12 +356,17 @@ void ProgramImpl::prepare_graphs() {
         if (batch_size == 0 || batch_size > max_concurrency) {
             throw std::logic_error("CUDA Graph representative batch is invalid");
         }
-        if (batch_size > text_capture_rows.size() ||
-            (speculative_backend != SpeculativeBackend::None &&
-             batch_size > backend_capture_rows.size())) {
+        if (!execution::graph_capture_rows_available(
+                batch_size, static_cast<std::uint32_t>(text_capture_rows.size()),
+                backend_capture_allocated,
+                static_cast<std::uint32_t>(backend_capture_rows.size()))) {
             throw std::runtime_error(
                 "CUDA Graph representative batch needs more free KV execution rows than are "
-                "currently available (resident lanes retained)");
+                "currently available (resident lanes retained): batch=" +
+                std::to_string(batch_size) + " text_rows=" +
+                std::to_string(text_capture_rows.size()) + " backend_rows=" +
+                std::to_string(backend_capture_rows.size()) + " speculative_backend=" +
+                std::to_string(static_cast<int>(speculative_backend)));
         }
         work.reset();
         clear_stable_controls();
@@ -438,7 +453,7 @@ void ProgramImpl::prepare_graphs() {
                                     "graph representative DFlash target RoPE position");
                 }
                 dflash_host_ingress->text_kv_table_rows[row]      = text_capture_rows[row];
-                dflash_host_ingress->dflash_kv_table_rows[row]    = backend_capture_rows[row];
+                dflash_host_ingress->dflash_kv_table_rows[row]    = backend_capture_row(row);
                 dflash_host_ingress->active_lanes[row]            = static_cast<std::int32_t>(row);
                 dflash_host_ingress->state_source_slots[row]      = capture_state_slot(row);
                 dflash_host_ingress->state_destination_slots[row] = capture_state_slot(row);
@@ -469,7 +484,7 @@ void ProgramImpl::prepare_graphs() {
                                     "graph representative MTP RoPE position");
                 }
                 mtp_host_ingress->text_kv_table_rows[row]      = text_capture_rows[row];
-                mtp_host_ingress->mtp_kv_table_rows[row]       = backend_capture_rows[row];
+                mtp_host_ingress->mtp_kv_table_rows[row]       = backend_capture_row(row);
                 mtp_host_ingress->state_source_slots[row]      = capture_state_slot(row);
                 mtp_host_ingress->state_destination_slots[row] = capture_state_slot(row);
                 mtp_host_ingress->ple_slots[row]               = static_cast<std::int32_t>(row);

@@ -3738,7 +3738,7 @@ public:
                                  "need=%llu reserve=%zu free_before=%zu deficit=%llu "
                                  "target_pool=%.0f floor=%.0f)\n",
                                  before_mb, after_mb, active, target_slots,
-                                 static_cast<unsigned>(pending_.size()),
+                                 pending_.size(),
                                  static_cast<unsigned long long>(need_bytes), plan_reserve,
                                  free_bytes, static_cast<unsigned long long>(deficit),
                                  static_cast<double>(target_pool_ceil_mb),
@@ -3759,7 +3759,7 @@ public:
                                  error.what(),
                                  static_cast<double>(instance_.expert_pool_capacity() >> 20),
                                  active, target_slots,
-                                 static_cast<unsigned>(pending_.size()));
+                                 pending_.size());
                     std::fflush(stderr);
                     return false;
                 }
