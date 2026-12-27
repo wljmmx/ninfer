@@ -3592,6 +3592,209 @@ public:
         }
     }
 
+    // task-80: active-safe EC free-headroom growth. The controller parks a headroom target via
+    // the bus after its observation window; continuous resident decode lanes never open the
+    // full-idle apply window, so the target stayed parked and the dial's in-flight verdict
+    // expired. At the same quiescent worker point as active state shrink/grow (no executing
+    // unit, no context transaction/capture/transfer, no paused/materializing lane) apply the
+    // parked growth with resident lanes retained:
+    //   * recompute the target from the CURRENT free sample, Auto/Perf band and StateImage credit
+    //     ceiling instead of blindly using an old state/ceiling target;
+    //   * cancel a stale target that no longer plans growth (never apply it as a shrink);
+    //   * release decode graphs (their expert offsets bake the old pool) and recapture them at
+    //     the next idle window; no StateImage capture slot is required here;
+    //   * WDDM pressure/recovery, need-based state-grow reserve, burst hold and Stable all win:
+    //     this runs after state grow/shrink, skips when any of those are active, and never
+    //     shrinks the pool.
+    [[nodiscard]] bool try_active_expert_pool_headroom_growth() {
+        if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return false; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
+        auto& controller = models::text_arch::execution::policy_controller();
+        if (controller.mode == ninfer::ControllerMode::Stable) { return false; }
+        if (controller.pool_headroom_burst_is_held()) { return false; }
+        if (controller.signals.device_pressure || controller.signals.device_free_mib < 0.0) {
+            return false;
+        }
+        const auto headroom = controller.pool_headroom_policy();
+        if (!headroom.allow_growth) { return false; }
+        const double capacity_quick =
+            static_cast<double>(instance_.expert_pool_capacity() >> 20);
+        const double parked_quick = pending_pool_resize_mb_.load(std::memory_order_acquire);
+        if (!(parked_quick > capacity_quick + 0.5)) { return false; }
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock()) { return false; }
+        std::unique_lock queue(queue_mutex_);
+        const bool holding_decision =
+            admission_decision_.has_value() || context_owner_ != nullptr ||
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); });
+        const bool capture_pending =
+            std::any_of(slots_.begin(), slots_.end(), [](const auto& request) {
+                return request && request->capture_pending;
+            });
+        if (!models::text_arch::execution::state_ec_quiescent_for_active_resize(
+                /*executing_unit=*/false, instance_.program->has_context_transaction(),
+                holding_decision, !paused_.empty(), static_cast<bool>(materializing_),
+                capture_pending)) {
+            return false;
+        }
+        const double current_mb =
+            static_cast<double>(instance_.expert_pool_capacity() >> 20);
+        const double parked = pending_pool_resize_mb_.load(std::memory_order_acquire);
+        if (!(parked > current_mb + 0.5)) { return false; }
+        auto& bus = models::text_arch::execution::param_bus();
+        const double hi = bus.hi_of("expert_pool_mb");
+        const auto resolved =
+            models::text_arch::execution::resolve_parked_pool_headroom_growth(
+                headroom, controller.signals.device_free_mib, parked, current_mb, hi);
+        if (resolved.cancel) {
+            pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+            pending_pool_resize_lease_retries_ = 0;
+            controller.note_pool_headroom_target_stale();
+            bus.note_value("expert_pool_mb", current_mb);
+            std::fprintf(stderr,
+                         "[ctl] active headroom target cancelled: parked=%.0f current=%.0f "
+                         "hi=%.0f free=%.1f (stale under current state/credit/free)\n",
+                         parked, current_mb, hi, controller.signals.device_free_mib);
+            std::fflush(stderr);
+            return false;
+        }
+        if (!resolved.apply || resolved.target_mb <= current_mb + 0.5) { return false; }
+        const double target_mb = resolved.target_mb;
+        if (std::abs(target_mb - parked) > 0.5) {
+            // The bus currently holds the old parked value. Publish the recomputed target so
+            // the apply/read-back handshake describes the capacity that is actually attempted.
+            bus.note_value("expert_pool_mb", target_mb);
+            std::fprintf(stderr,
+                         "[ctl] pool headroom target recomputed %.0f -> %.0f MiB at active "
+                         "apply (current=%.0f hi=%.0f free=%.1f state=%u)\n",
+                         parked, target_mb, current_mb, hi,
+                         controller.signals.device_free_mib,
+                         instance_.program->state_image_active_base_slots());
+            std::fflush(stderr);
+        }
+        const auto target_bytes = static_cast<std::uint64_t>(target_mb) << 20;
+        const bool capture_slot_available =
+            !instance_.program->state_image_elastic_enabled() ||
+            instance_.program->state_image_recapture_slot_available();
+        const bool defer_recapture = !capture_slot_available;
+        try {
+            device_.synchronize();
+            // allow_graph_release=true releases graph families whose expert offsets bake the
+            // old pool. Recapture immediately when a StateImage capture slot is available
+            // (safe with resident lanes, as task-74/76 proved); when every base slot is
+            // occupied by resident lanes defer recapture to the next idle window.
+            const auto after = instance_.resize_expert_pool(
+                target_bytes, /*allow_graph_release=*/true,
+                /*defer_graph_recapture=*/defer_recapture);
+            pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+            pending_pool_resize_lease_retries_ = 0;
+            const double after_mb = static_cast<double>(after >> 20);
+            bus.note_value("expert_pool_mb", after_mb);
+            if (!(after_mb > current_mb + 0.5)) {
+                std::fprintf(stderr,
+                             "[ctl] expert pool active headroom resize did not grow "
+                             "(capacity stays %.0f MiB)\n",
+                             current_mb);
+                std::fflush(stderr);
+                return false;
+            }
+            controller.note_pool_resize_applied(current_mb, after_mb);
+            models::text_arch::execution::discard_layer_graph_captures();
+            const bool graphs_released = instance_.program->decode_graphs_released();
+            if (graphs_released) { instance_.expert_pool_pinned = false; }
+            pool_graph_recapture_pending_ = graphs_released;
+            pool_graph_recapture_retry_at_ms_ = 0;
+            controller.reset_prefill_merge_epoch("expert pool headroom active resize");
+            std::fprintf(stderr,
+                         "[ctl] expert pool %.0f -> %.0f MiB (controller headroom active "
+                         "quiescent; resident lanes retained; recapture=%s; "
+                         "requested=%.0f hi=%.0f free=%.1f state=%u)\n",
+                         current_mb, after_mb,
+                         graphs_released ? "deferred to idle" : "immediate", target_mb, hi,
+                         controller.signals.device_free_mib,
+                         instance_.program->state_image_active_base_slots());
+            std::fflush(stderr);
+            return true;
+        } catch (const ExpertPoolLeaseBusy& error) {
+            constexpr std::uint32_t kActiveLeaseRetries = 20;
+            if (pending_pool_resize_lease_retries_ < kActiveLeaseRetries) {
+                ++pending_pool_resize_lease_retries_;
+                pending_pool_resize_mb_.store(target_mb, std::memory_order_release);
+                controller.note_pool_resize_deferred();
+                std::fprintf(stderr,
+                             "[ctl] expert pool active headroom resize deferred: %s; retry "
+                             "%u/%u at the next quiescent point (capacity stays %.0f MiB)\n",
+                             error.what(), pending_pool_resize_lease_retries_,
+                             kActiveLeaseRetries, current_mb);
+                std::fflush(stderr);
+                return false;
+            }
+            pending_pool_resize_lease_retries_ = 0;
+            pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+            bus.note_value("expert_pool_mb", current_mb);
+            std::fprintf(stderr,
+                         "[ctl] expert pool active headroom resize deferred too long: %s "
+                         "(capacity stays %.0f MiB)\n",
+                         error.what(), current_mb);
+            std::fflush(stderr);
+            return false;
+        } catch (const std::exception& error) {
+            pending_pool_resize_lease_retries_ = 0;
+            pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+            bus.note_value("expert_pool_mb", current_mb);
+            if (instance_.program != nullptr &&
+                instance_.program->decode_graphs_released()) {
+                instance_.expert_pool_pinned = false;
+                pool_graph_recapture_pending_ = true;
+                pool_graph_recapture_retry_at_ms_ = 0;
+            }
+            std::fprintf(stderr,
+                         "[ctl] expert pool active headroom resize refused: %s "
+                         "(capacity stays %.0f MiB)\n",
+                         error.what(), current_mb);
+            std::fflush(stderr);
+            return false;
+        }
+    }
+
+    // task-80: the active pool growth intentionally deferred whole-step graph recapture while
+    // resident lanes occupied StateImage slots. At a full-idle window, rebuild the families
+    // under the already-resized pool geometry without changing capacity (the static helper's
+    // target==before recapture-only path). Retry with a small backoff if capture resources are
+    // still unavailable; never block or interrupt a request.
+    void try_recapture_deferred_pool_graphs_idle() {
+        if (!pool_graph_recapture_pending_ || instance_.program == nullptr) { return; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return; }
+        if (!instance_.program->decode_graphs_released()) {
+            pool_graph_recapture_pending_ = false;
+            return;
+        }
+        const auto now = monotonic_ms();
+        if (now < pool_graph_recapture_retry_at_ms_) { return; }
+        try {
+            const auto current = instance_.expert_pool_capacity();
+            (void)resize_expert_pool_checked(current, /*allow_graph_release=*/true,
+                                             /*drop_retained_context=*/false);
+            if (!instance_.program->decode_graphs_released()) {
+                pool_graph_recapture_pending_ = false;
+                std::fprintf(stderr,
+                             "[ctl] deferred pool-graph recapture completed at idle "
+                             "(capacity %.0f MiB)\n",
+                             static_cast<double>(current >> 20));
+                std::fflush(stderr);
+            } else {
+                pool_graph_recapture_retry_at_ms_ = now + 1000;
+            }
+        } catch (const std::exception& error) {
+            pool_graph_recapture_retry_at_ms_ = now + 1000;
+            std::fprintf(stderr,
+                         "[ctl] deferred pool-graph recapture deferred: %s\n", error.what());
+            std::fflush(stderr);
+        }
+    }
+
     // The worker's own scheduling point: apply a parked pool target while idle. Runs OUTSIDE
     // task-39: quiescent admission-pre window (no executing unit, no resident/context
     // transaction, pending queue allowed). Compute demand from the actual queue, grow the opt-in
@@ -6537,6 +6740,7 @@ private:
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                                vision_recapture_pending_.load(std::memory_order_acquire) ||
                                control_pending_.load(std::memory_order_acquire) ||
+                               pool_graph_recapture_pending_ ||
                                ninfer::expert_profile_runtime_pending();
                     };
                     if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
@@ -6575,6 +6779,7 @@ private:
                              pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                              vision_recapture_pending_.load(std::memory_order_acquire) ||
+                             pool_graph_recapture_pending_ ||
                              wddm_recovery_due ||
                              state_ec_idle_shrink_due(monotonic_ms()) ||
                              ninfer::expert_route_adaptive_enabled() ||
@@ -6585,6 +6790,9 @@ private:
                 // task-58/66: only the fully idle window can release a state tail slot. The
                 // resize entry itself rechecks the idle contract, synchronizes and recaptures.
                 (void)try_idle_state_ec_shrink();
+                // task-80: active headroom growth may have left graphs eager because resident
+                // lanes occupied every StateImage slot; rebuild them now that capture is idle.
+                try_recapture_deferred_pool_graphs_idle();
                 continue; // re-evaluate the queue before the next round starts
             }
             // T131: the control plane's own scheduling point. A parked mode/freeze write is
@@ -6611,6 +6819,9 @@ private:
             // resident/decode-ready lanes stay live while only genuinely free tail slots and
             // unreferenced host-backed checkpoint replicas are released.
             (void)try_active_state_ec_shrink();
+            // task-80: after state grow/shrink have consumed their demand/credit, apply a
+            // parked EC headroom growth at this same quiescent point with resident lanes kept.
+            (void)try_active_expert_pool_headroom_growth();
             std::unique_lock execution_lock(execution_mutex_);
             bool executed = false;
             try {
@@ -7308,6 +7519,11 @@ private:
     // task-23: an idle window deferred by host upload leases re-parks the same target for the
     // next idle cycle; bounded so a live lease cannot spin the worker forever.
     std::uint32_t pending_pool_resize_lease_retries_ = 0;
+    // task-80: active-safe pool-headroom growth releases captured graphs (their expert offsets
+    // bake the old pool geometry) but cannot always recapture while resident lanes occupy every
+    // StateImage slot. Rebuild the families at the next full idle window; worker-thread owned.
+    bool pool_graph_recapture_pending_ = false;
+    std::uint64_t pool_graph_recapture_retry_at_ms_ = 0;
     // task-58/66: generic runtime state<->EC dynamic (worker-thread owned). Any model with an
     // elastic StateImage store and any C>=2 is eligible; C=1 and non-elastic stores are no-ops.
     // Auto/Performance may idle-shrink one tail slot per step down to1, credit the state bytes

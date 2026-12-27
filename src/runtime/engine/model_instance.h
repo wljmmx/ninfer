@@ -110,7 +110,8 @@ struct ModelInstance {
     // the whole-step families are recaptured under the new pool/seat plan, so the release is not
     // permanently one-way. Ordinary callers keep the strict refusal. Caller must hold the engine
     // idle contract.
-    std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false);
+    std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false,
+                                     bool defer_graph_recapture = false);
     // Task-60: reclaim device VRAM for the first vision-weight upload. Shrinks the expert pool,
     // replans static host seats when needed, repivots. Decode graphs stay released here (the
     // binding path can hold live lanes whose StateImages a capture dry run zeroes); EngineCore

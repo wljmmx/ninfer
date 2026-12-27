@@ -3002,7 +3002,8 @@ ModelInstance::~ModelInstance() {
 }
 
 std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
-                                                bool allow_graph_release) {
+                                                bool allow_graph_release,
+                                                bool defer_graph_recapture) {
     if (!expert_cache) { return 0; }
     // A static host-seat plan is sized from the pool geometry: any resize in either direction
     // changes resident_capacity and needs the seat list replanned (this is the geometry the old
@@ -3016,7 +3017,8 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     if (dynamic_static_replan && expert_host_residency && expert_host_residency->static_seats() &&
         (allow_graph_release || !expert_pool_pinned)) {
         const auto resized = resize_expert_pool_with_static_replan(
-            target_bytes, /*recapture_decode_graphs=*/allow_graph_release);
+            target_bytes,
+            /*recapture_decode_graphs=*/allow_graph_release && !defer_graph_recapture);
         if (resized == 0) {
             // A live host lease is a transient deferral: the engine catches this type and re-parks
             // the target for the next idle cycle (no capacity is noted back, so the dial keeps its
@@ -3061,10 +3063,12 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
         // seats still bake the pool layout: repivot before the next request too. q4native's
         // recapture path does the same repivot just before prepare_graphs.
         program->repivot_experts_for_pool_resize();
-        if (program->recapture_decode_graphs_for_memory()) {
-            expert_pool_pinned = true;
-        } else {
-            expert_pool_pinned = false;
+        if (!defer_graph_recapture) {
+            if (program->recapture_decode_graphs_for_memory()) {
+                expert_pool_pinned = true;
+            } else {
+                expert_pool_pinned = false;
+            }
         }
     }
     if (const char* debug = std::getenv("NINFER_EXPERT_DEBUG"); debug != nullptr && *debug) {

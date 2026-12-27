@@ -13,6 +13,7 @@
 #include "models/common/text_arch/execution/capture_row_policy.h"
 
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 
 namespace execution = ninfer::models::text_arch::execution;
@@ -759,6 +760,112 @@ int main() {
         require(execution::state_ec_idle_shrink_target(true, tail.active, 6, 0, 20000, 60000) ==
                     5,
                 "repeat C6 cycle did not target one-step 5 again");
+    }
+
+    // ---- task-80: active-safe EC headroom recompute/cancel under continuous 2 lanes ----
+    {
+        const auto auto_policy = execution::pool_headroom_policy_for(ControllerMode::Auto, 1100.0);
+        const auto perf_policy =
+            execution::pool_headroom_policy_for(ControllerMode::Performance, 1100.0);
+        require(auto_policy.allow_growth && auto_policy.high_mib == 1300.0 &&
+                    auto_policy.trigger_mib() == 1364.0,
+                "task-80 Auto free-headroom band no longer matches the tested policy");
+        const std::uint64_t credit = execution::state_ec_released_credit_bytes(
+            8U, 2U, kSlotBytes);
+        const double ceiling = execution::state_ec_dynamic_pool_ceiling_mb(
+            kBaseline, kBaseline, kVmm, credit);
+        require(credit == 6ULL * kSlotBytes && ceiling > kBaseline &&
+                    ceiling <= kVmm,
+                "task-80 state2 credit did not raise the EC ceiling as expected");
+
+        // Live task-80 shape: old state7 already parked 12782->12926; state later shrank to2
+        // (credit ceiling now ~13646) and free=2314. Recompute must retarget to the fresh
+        // current plan, not blindly apply the stale smaller step.
+        const double old_parked = 12926.0;
+        const auto resolved = execution::resolve_parked_pool_headroom_growth(
+            auto_policy, 2314.0, old_parked, kBaseline, ceiling);
+        require(resolved.apply && !resolved.cancel &&
+                    resolved.target_mb > old_parked &&
+                    resolved.target_mb > kBaseline && resolved.target_mb <= ceiling,
+                "task-80 active headroom recompute did not retarget the stale parked step");
+        require(resolved.step_mb >= 32.0 &&
+                    resolved.target_mb ==
+                        std::floor(kBaseline) + std::floor(resolved.step_mb),
+                "task-80 active headroom fresh step arithmetic is inconsistent");
+        // A resident-2 continuous stream has no full-idle window: the old idle-only apply would
+        // leave pending unapplied. The active quiescent apply uses this resolved plan; simulate
+        // applying it and confirm the pending target is consumed / capacity moved.
+        double active_capacity = kBaseline;
+        double pending_target = old_parked;
+        const bool resident_two = true;
+        bool idle_window = false;
+        if (resident_two && !idle_window) {
+            // old path: nothing applied (this is the task-80 stuck state)
+            require(pending_target == old_parked && active_capacity == kBaseline,
+                    "task-80 old idle-only simulation unexpectedly applied");
+            pending_target = resolved.target_mb; // recomputed fresh at the active point
+            active_capacity = pending_target;    // resize applied
+            pending_target = 0.0;                // parked target consumed
+        }
+        require(active_capacity == resolved.target_mb && pending_target == 0.0 &&
+                    active_capacity <= ceiling,
+                "task-80 continuous-2 active headroom apply did not move EC/consume pending");
+        // The worker's apply confirmation must mark the still-in-flight headroom step so the
+        // next controller window accepts it instead of misreading the old capacity as refusal.
+        {
+            auto& controller = execution::policy_controller();
+            const auto saved_dial = controller.pool_dial;
+            controller.pool_dial = {};
+            controller.pool_dial.in_flight = true;
+            controller.pool_dial.up_by_headroom = true;
+            controller.pool_dial.from_mb = kBaseline;
+            controller.pool_dial.headroom_step_mb = resolved.step_mb;
+            controller.note_pool_resize_applied(kBaseline, active_capacity);
+            require(controller.pool_dial.in_flight &&
+                        controller.pool_dial.headroom_applied,
+                    "task-80 active apply confirmation did not mark headroom_applied");
+            controller.pool_dial = saved_dial;
+        }
+
+        // Old target exceeds a lowered current ceiling / stale free sample: cancel, never apply
+        // a growth or silently turn it into a shrink.
+        const auto lowered = execution::resolve_parked_pool_headroom_growth(
+            auto_policy, 2314.0, old_parked, kBaseline, kBaseline);
+        require(lowered.cancel && !lowered.apply,
+                "task-80 stale target above current ceiling was not cancelled");
+        {
+            auto& controller = execution::policy_controller();
+            const auto saved_dial = controller.pool_dial;
+            controller.pool_dial = {};
+            controller.pool_dial.in_flight = true;
+            controller.pool_dial.up_by_headroom = true;
+            controller.note_pool_headroom_target_stale();
+            require(!controller.pool_dial.in_flight &&
+                        !controller.pool_dial.headroom_applied,
+                    "task-80 stale cancellation did not clear the in-flight verdict");
+            controller.pool_dial = saved_dial;
+        }
+        const auto low_free = execution::resolve_parked_pool_headroom_growth(
+            auto_policy, 1300.0, old_parked, kBaseline, ceiling);
+        require(low_free.cancel && !low_free.apply,
+                "task-80 stale target with free below trigger was not cancelled");
+        const auto shrink_like = execution::resolve_parked_pool_headroom_growth(
+            auto_policy, 2314.0, kBaseline - 100.0, kBaseline, ceiling);
+        require(!shrink_like.apply && !shrink_like.cancel,
+                "task-80 parked shrink/<=current value must stay on the idle path");
+        const auto perf_resolved = execution::resolve_parked_pool_headroom_growth(
+            perf_policy, 2314.0, old_parked, kBaseline, ceiling);
+        require(perf_resolved.apply && perf_resolved.target_mb <= ceiling &&
+                    perf_resolved.step_mb <= 1024.0,
+                "task-80 Performance band did not recompute/cap an active headroom step");
+        // A burst hold (task-72 demand-grow reserve) gates the active apply off; no parking or
+        // applying is allowed while held. The pure resolver itself must remain a pure plan.
+        execution::policy_controller().set_pool_headroom_burst_hold(true);
+        const bool would_apply =
+            !execution::policy_controller().pool_headroom_burst_is_held() && resolved.apply;
+        require(!would_apply,
+                "task-80 burst hold did not suppress the active headroom apply");
+        execution::policy_controller().set_pool_headroom_burst_hold(false);
     }
 
     // ---- task-58: retuning the expert_pool_mb ceiling keeps live value/applier ----

@@ -575,6 +575,38 @@ struct PoolHeadroomPlan {
     return plan;
 }
 
+// task-80: a parked headroom target may be based on an older state/credit ceiling or an older
+// free sample. Recompute it from the current policy/free/ceiling at the active-safe quiescent
+// apply point instead of blindly applying the parked number. A stale target that no longer
+// plans any growth is cancelled (never applied as a shrink); a still-valid growth is retargeted
+// to the current plan (larger or capped by the current StateImage credit ceiling).
+struct PoolHeadroomActivePlan {
+    bool apply = false;
+    bool cancel = false;
+    double target_mb = -1.0;
+    double step_mb = 0.0;
+};
+
+[[nodiscard]] inline PoolHeadroomActivePlan resolve_parked_pool_headroom_growth(
+    const PoolHeadroomPolicy& policy, double free_mib, double parked_target_mb,
+    double current_pool_mb, double pool_ceiling_mb) noexcept {
+    PoolHeadroomActivePlan resolved;
+    if (!(parked_target_mb > current_pool_mb + 0.5)) {
+        // Not a parked growth (a shrink or a stale <=current value is left to the idle contract).
+        return resolved;
+    }
+    const PoolHeadroomPlan fresh =
+        plan_pool_headroom_growth(policy, free_mib, current_pool_mb, pool_ceiling_mb);
+    if (!fresh.grow) {
+        resolved.cancel = true;
+        return resolved;
+    }
+    resolved.apply = true;
+    resolved.target_mb = fresh.target_mb;
+    resolved.step_mb = fresh.step_mb;
+    return resolved;
+}
+
 struct PolicyActuator {
     bool enabled  = false; // value in force
     bool wired    = false; // false: shadow, the switch does not exist yet
@@ -1734,6 +1766,25 @@ public:
         dial.last_step = clock_now();
         std::fprintf(stderr,
                      "[ctl] pool headroom growth withdrawn for state-image grow (free reserved)\n");
+        std::fflush(stderr);
+    }
+
+    // task-80: a parked free-headroom target became stale (StateImage credit ceiling lowered or
+    // the free sample fell inside the band) before an active-safe apply. It was never applied,
+    // so clear the in-flight verdict and restart the observation epoch; the next slow window
+    // will plan from the current geometry.
+    void note_pool_headroom_target_stale() {
+        auto& dial = pool_dial;
+        dial.in_flight = false;
+        dial.up_paid = false;
+        dial.up_by_headroom = false;
+        dial.headroom_step_mb = 0.0;
+        dial.headroom_applied = false;
+        dial.started = false;
+        dial.last_step = clock_now();
+        std::fprintf(stderr,
+                     "[ctl] pool headroom target cancelled (stale after state/ceiling/free "
+                     "change)\n");
         std::fflush(stderr);
     }
 
