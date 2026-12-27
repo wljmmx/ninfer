@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <span>
 
+#include "ninfer/types.h"
+
 namespace ninfer::models::text_arch::execution {
 
 inline constexpr std::int32_t kDecodeShapeClasses[] = {1, 2, 4, 8};
@@ -149,8 +151,8 @@ constexpr PrefillBatchFit prefill_batch_fit(std::span<const std::uint32_t> remai
     return best;
 }
 
-// task40: one lane's claim on a merged prefill rectangle. `tokens` is the row width actually
-// executed (after the prefill chunk, the DFlash2 per-row cap and the capture-frontier clamp);
+// task40: one lane's claim on a merged prefill rectangle. `tokens` is the row count actually
+// executed (after the adaptive per-row width, the prefill chunk and the capture-frontier clamp);
 // `remaining` is the prompt work the lane still owes and is only the fairness key below.
 struct PrefillMergeCandidate {
     std::uint32_t lane      = 0;
@@ -179,10 +181,10 @@ struct PrefillMergeScan {
 
 // task40: order merge candidates for the next rectangle. The largest remaining prompt goes first
 // (longest-remaining-first is the usual LPT order for the makespan of a queued batch), and the
-// lane id breaks ties deterministically. Because a selected lane's remaining count drops by the
-// row it just ran, the next pass prefers the lanes that were left out: with the DFlash2 row cap
-// of 1024 only four rows fit a 4096-column rectangle, so lanes 4..7 of an 8-lane burst are served
-// on the following pass instead of starving behind lanes 0..3.
+// lane id breaks ties deterministically. task46's adaptive width normally carries every eligible
+// lane in the rectangle (8x512 at 4096 columns), so the order mostly decides which prefix the fit
+// prices when it cannot take the whole set: the lanes that were left out keep their remaining
+// work and are the largest the next pass, so no lane starves behind a fixed lane-order prefix.
 constexpr void prefill_merge_priority_order(std::span<PrefillMergeCandidate> candidates) {
     for (std::size_t i = 1; i < candidates.size(); ++i) {
         const PrefillMergeCandidate value = candidates[i];
@@ -196,6 +198,31 @@ constexpr void prefill_merge_priority_order(std::span<PrefillMergeCandidate> can
         }
         candidates[at] = value;
     }
+}
+
+// task46: the widest rectangle class that `lanes` rows can use inside the column budget: the
+// largest prefill class W with W * lanes <= columns_cap and W <= max_width (the backend ceiling).
+// 0 when not even the smallest class fits. This replaces the fixed DFlash2 1024-column row cap of
+// task143: that cap was a workspace-budget choice (the transient [feature,width,batch] tap plane
+// was not budgeted yet), later commits reserve the plane for the full prefill_chunk columns
+// (startup.cpp dflash_prefill_features), and prefill_batch() itself only requires
+// width*batch <= prefill_chunk. So 2 lanes get 2048 columns each (4096 columns total), 3..4 get
+// 1024, 5..8 get 512; the pack drafter's 2064-slot ring still covers a 2048-wide context (the
+// context() call keeps every row when n <= kRing) and all batch ops admit batch <= 8.
+constexpr std::uint32_t prefill_merge_width_for_lanes(
+    std::size_t lanes, std::uint32_t columns_cap,
+    std::uint32_t max_width = static_cast<std::uint32_t>(
+        kPrefillShapeClasses[std::size(kPrefillShapeClasses) - 1])) {
+    if (lanes == 0 || columns_cap == 0) { return 0; }
+    const std::uint32_t per_row =
+        columns_cap / static_cast<std::uint32_t>(lanes);
+    std::uint32_t width = 0;
+    for (const auto candidate : kPrefillShapeClasses) {
+        const auto value = static_cast<std::uint32_t>(candidate);
+        if (value > per_row || value > max_width) { break; }
+        width = value;
+    }
+    return width;
 }
 
 // task40: the row a lane can offer a merged pass this turn, or 0 when it cannot join one.
@@ -238,9 +265,11 @@ constexpr std::uint32_t prefill_merge_row_tokens(std::uint32_t remaining, std::u
 constexpr PrefillMergeScan prefill_merge_scan(std::span<const PrefillMergeLane> lanes,
                                               std::span<PrefillMergeCandidate> out,
                                               std::uint32_t prefill_chunk,
-                                              std::uint32_t row_cap) {
+                                              std::uint32_t columns_cap,
+                                              std::uint32_t max_width = static_cast<std::uint32_t>(
+                                                  kPrefillShapeClasses[std::size(kPrefillShapeClasses) - 1])) {
     PrefillMergeScan result{};
-    if (row_cap == 0) { return result; }
+    if (max_width == 0) { return result; }
     for (const auto& lane : lanes) {
         const std::uint32_t remaining =
             lane.prompt_tokens > lane.cursor ? lane.prompt_tokens - lane.cursor : 0U;
@@ -255,7 +284,7 @@ constexpr PrefillMergeScan prefill_merge_scan(std::span<const PrefillMergeLane> 
         if (!lane.kv) { continue; }
         const std::uint32_t tokens = prefill_merge_row_tokens(
             remaining, lane.cursor, lane.prompt_tokens, lane.capture_frontier, prefill_chunk,
-            row_cap);
+            max_width);
         if (tokens == 0) {
             if (lane.capture_frontier != 0) { result.single_lane_turn_needed = true; }
             continue;
@@ -264,6 +293,54 @@ constexpr PrefillMergeScan prefill_merge_scan(std::span<const PrefillMergeLane> 
             out[result.count] = PrefillMergeCandidate{lane.lane, tokens, remaining};
         }
         ++result.count;
+    }
+    // task46: the width depends on how many rows the pass carries. Clip every row to the largest
+    // class whose k rows fit the column budget (capped at the largest ladder class so the engine's
+    // prefill_batch_fit() - which uses that default cap - prices the same rectangle); the
+    // remaining/frontier clamp above may already have made a row shorter, and prefill_batch_fit()
+    // then prices the class of the widest actual row count (a shorter row just pads less).
+    const std::uint32_t cap = std::min(
+        columns_cap,
+        static_cast<std::uint32_t>(kPrefillShapeClasses[std::size(kPrefillShapeClasses) - 1]));
+    std::uint32_t width = prefill_merge_width_for_lanes(result.count, cap, max_width);
+    if (width == 0) {
+        result.count = 0;
+        return result;
+    }
+    if (result.count >= 2) {
+        // task46 backoff: the widest rectangle is the requested shape, but a short companion lane
+        // can make it price worse than the rows apart (the old fixed 1024-column cap kept those
+        // pairs mergeable). If the wider class is not accepted by prefill_batch_fit(), fall back
+        // to the known-safe 1024-column shape and price that; if it is not accepted either, keep
+        // the widest clip so the engine's fit reports "no fit" exactly as before.
+        // The acceptance prices the rows in the same priority order the engine and the executor
+        // will use (longest remaining first), not the scan's lane order.
+        std::array<PrefillMergeCandidate, kMaximumConcurrency> ordered{};
+        for (std::size_t i = 0; i < result.count && i < ordered.size(); ++i) {
+            ordered[i] = out[i];
+        }
+        prefill_merge_priority_order(std::span<PrefillMergeCandidate>(ordered.data(), result.count));
+        std::array<std::uint32_t, kMaximumConcurrency> priced{};
+        const std::uint32_t widest = width;
+        std::uint32_t chosen = 0;
+        for (;;) {
+            for (std::size_t i = 0; i < result.count; ++i) {
+                priced[i] = std::min(ordered[i].tokens, width);
+            }
+            const auto fit = prefill_batch_fit(
+                std::span<const std::uint32_t>(priced.data(), result.count), {},
+                static_cast<std::int32_t>(cap));
+            if (fit.lanes >= 2 && fit.width > 0) {
+                chosen = width;
+                break;
+            }
+            if (width <= 1024) { break; }
+            width = 1024;
+        }
+        width = chosen != 0 ? chosen : widest;
+    }
+    for (std::size_t i = 0; i < result.count && i < out.size(); ++i) {
+        out[i].tokens = std::min(out[i].tokens, width);
     }
     return result;
 }

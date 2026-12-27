@@ -685,16 +685,18 @@ public:
     // cursor lives in the Program, not in the engine's request record, so the batch container asks
     // here for what a merged pass would be padded to.
     [[nodiscard]] std::uint32_t prefill_remaining(std::uint32_t lane) const;
-    // Per-row token cap the merged prefill executor applies (DFlash2's feature/tap rectangle is
-    // capped at 1024 columns per row). 0 means a merged pass is not available for this backend.
-    // The engine's fit/report candidate set has to price the same rows the executor can select.
+    // Backend width ceiling of one merged prefill row (0 means a merged pass is not available for
+    // this backend at all). task46: the fixed DFlash2 1024-column cap is gone; the adaptive width
+    // (largest prefill class whose k rows fit the prefill chunk's column budget) bounds a row now,
+    // so this is the widest class for every backend with a merged sink.
     [[nodiscard]] std::uint32_t prefill_merged_row_cap() const;
     // Counts of the rows the merged executor would actually price on this scheduling pass, in the
-    // executor's priority order, with the DFlash row cap, narrow-path eligibility and the
-    // capture-boundary clamp applied. Lanes that cannot be a row (a capture transaction in flight,
-    // a Vision/MTP-only lane, the one-token capture-frontier step) are skipped - they do not zero
-    // the rest of the set. The engine calls prefill_batch_fit() on exactly these counts, so its
-    // gate and the executor agree.
+    // executor's priority order, with the adaptive per-row width (task46: 2 lanes -> 2048, 3..4 ->
+    // 1024, 5..8 -> 512 at a 4096-column chunk), narrow-path eligibility and the capture-boundary
+    // clamp applied. Lanes that cannot be a row (a capture transaction in flight, a Vision/MTP-only
+    // lane, the one-token capture-frontier step) are skipped - they do not zero the rest of the
+    // set. The engine calls prefill_batch_fit() on exactly these counts, so its gate and the
+    // executor agree.
     [[nodiscard]] std::size_t prefill_merge_candidate_counts(std::span<std::uint32_t> out) const;
     // task40: this pass's merge scan found a prefilling lane that only the single-lane path can
     // advance (the one-token capture-frontier step, a Vision session, an MTP bridge/head). The

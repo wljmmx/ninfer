@@ -313,7 +313,12 @@ std::uint32_t ProgramImpl::prefill_merged_row_cap() const {
     const bool dflash_merged =
         is_masked_draft_backend(speculative_backend) && draft_config && draft_config->pack_native;
     if (is_masked_draft_backend(speculative_backend) && !dflash_merged) { return 0U; }
-    return dflash_merged ? 1024U : std::numeric_limits<std::uint32_t>::max();
+    // task46: there is no fixed per-row width any more. The DFlash2 1024 cap was a workspace-budget
+    // choice; the transient [feature,width,batch] tap plane is budgeted for the full prefill_chunk
+    // columns now (startup.cpp dflash_prefill_features), and the adaptive width
+    // (prefill_merge_width_for_lanes) keeps a rectangle inside that column budget. The only
+    // backend without a merged sink is a masked draft that is not pack-native.
+    return std::numeric_limits<std::uint32_t>::max();
 }
 
 std::size_t ProgramImpl::prefill_merge_candidates(
@@ -341,7 +346,7 @@ std::size_t ProgramImpl::prefill_merge_candidates(
     }
     const auto scan = execution::prefill_merge_scan(
         std::span<const execution::PrefillMergeLane>(lanes.data(), max_concurrency), out,
-        prefill_chunk, prefill_merged_row_cap());
+        prefill_chunk, prefill_chunk, prefill_merged_row_cap());
     single_lane_turn_needed = scan.single_lane_turn_needed;
     return scan.count;
 }
@@ -488,10 +493,10 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         reject("single_lane_turn", candidate_count, 0);
         return std::nullopt;
     }
-    // task40: C8 rotation. DFlash2 caps a row at 1024 columns, so only four rows fit the 4096-column
-    // workspace and a fixed lane-order prefix would serve lanes 0..3 on every pass. Order by the
-    // remaining prompt work: after a pass the selected lanes' counts drop and the next pass carries
-    // the lanes that were left out.
+    // task40: fairness order. task46's adaptive width normally carries every eligible lane in the
+    // rectangle (8x512 at 4096 columns, 4x1024, 3x1024, 2x2048), so the order decides which prefix
+    // the fit prices when it cannot take the whole set; ordering by remaining prompt work means the
+    // lanes that were left out are the largest next pass and no fixed lane-order prefix starves.
     execution::prefill_merge_priority_order(
         std::span<execution::PrefillMergeCandidate>(candidates.data(), candidate_count));
 
@@ -505,8 +510,9 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         return std::nullopt;
     }
     for (std::size_t i = 0; i < built; ++i) {
-        // The scan applied the DFlash per-row cap and the capture-frontier clamp; prefill_batch_rows
-        // only knows the raw chunk. Keep the two on one count (and one arithmetic).
+        // The scan applied the adaptive per-row width and the capture-frontier clamp;
+        // prefill_batch_rows only knows the raw chunk. Keep the two on one count (and one
+        // arithmetic).
         rows[i].count = candidates[i].tokens;
     }
 
@@ -520,10 +526,14 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     // the engine's gate, the controller and this dispatch make one decision from one arithmetic.
     std::array<std::uint32_t, kMaximumConcurrency> priced{};
     for (std::size_t i = 0; i < built; ++i) { priced[i] = rows[i].count; }
+    const std::uint32_t columns_cap = std::min<std::uint32_t>(
+        prefill_chunk,
+        static_cast<std::uint32_t>(
+            execution::kPrefillShapeClasses[std::size(execution::kPrefillShapeClasses) - 1]));
     const auto decision = models::text_arch::execution::prefill_batch_fit(
         std::span<const std::uint32_t>(priced.data(), built),
         models::text_arch::execution::PrefillCostModel{},
-        static_cast<std::int32_t>(prefill_chunk));
+        static_cast<std::int32_t>(columns_cap));
     if (decision.lanes < 2 || decision.width <= 0) {
         reject("fit", decision.lanes, decision.width);
         return std::nullopt;

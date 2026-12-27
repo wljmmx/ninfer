@@ -1092,9 +1092,10 @@ public:
     // The batch container needs it to decide what a merged pass would be padded to; the cursor lives
     // here, not in the engine's request record.
     [[nodiscard]] std::uint32_t prefill_remaining(std::uint32_t lane) const;
-    // Per-row token cap of the merged prefill executor (0 = merged prefill unavailable for the
-    // active backend). The engine uses this for the fit/report candidate set, so the cost model
-    // prices the rows advance_prefill_batch() can actually select.
+    // Backend width ceiling of one merged prefill row (0 = merged prefill unavailable for the
+    // active backend). task46: the adaptive width bounds a row instead of a fixed DFlash2 1024 cap.
+    // The engine uses this for the fit/report candidate set, so the cost model prices the rows
+    // advance_prefill_batch() can actually select.
     [[nodiscard]] std::uint32_t prefill_merged_row_cap() const;
     // task40: the lanes a merged pass can carry this turn, in priority order. Lanes that cannot be
     // a row (a capture in flight, a Vision/MTP-only lane, a capture-frontier step) are skipped
@@ -1102,9 +1103,9 @@ public:
     // be served by the single-lane path first, so the merged executor declines this pass.
     [[nodiscard]] std::size_t prefill_merge_candidates(
         std::span<execution::PrefillMergeCandidate> out, bool& single_lane_turn_needed) const;
-    // Row counts advance_prefill_batch() would price this pass: priority order, DFlash row cap,
-    // narrow-path checks and the capture-boundary clamp. Lanes that cannot be a row are skipped;
-    // only a backend with no merged sink at all returns 0.
+    // Row counts advance_prefill_batch() would price this pass: priority order, the adaptive
+    // per-row width, narrow-path checks and the capture-boundary clamp. Lanes that cannot be a row
+    // are skipped; only a backend with no merged sink at all returns 0.
     [[nodiscard]] std::size_t prefill_merge_candidate_counts(std::span<std::uint32_t> out) const;
     [[nodiscard]] bool prefill_merge_needs_single_lane_turn() const;
     // port (sm_89): the live KV residency bound (0 = every logical page is resident) and how far a

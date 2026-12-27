@@ -125,10 +125,30 @@ int main() {
         }
     }
 
-    // task40: the row count of one merge candidate: the prefill chunk and DFlash2's 1024-column
-    // row cap bound it, and a capture frontier inside the prompt keeps one token for the
-    // single-lane capture step, while a frontier exactly at the prompt end is expressible in the
-    // merged commit.
+    // task46: the adaptive per-row width from the eligible row count: the largest prefill class
+    // whose k rows fit the column budget (4096). 2 -> 2048, 3/4 -> 1024, 5..8 -> 512.
+    {
+        using execution::prefill_merge_width_for_lanes;
+        check_equal(prefill_merge_width_for_lanes(2, 4096), 2048, "2 lanes -> 2048 columns each");
+        check_equal(prefill_merge_width_for_lanes(3, 4096), 1024, "3 lanes -> 1024 columns each");
+        check_equal(prefill_merge_width_for_lanes(4, 4096), 1024, "4 lanes -> 1024 columns each");
+        check_equal(prefill_merge_width_for_lanes(5, 4096), 512, "5 lanes -> 512 columns each");
+        check_equal(prefill_merge_width_for_lanes(6, 4096), 512, "6 lanes -> 512 columns each");
+        check_equal(prefill_merge_width_for_lanes(7, 4096), 512, "7 lanes -> 512 columns each");
+        check_equal(prefill_merge_width_for_lanes(8, 4096), 512, "8 lanes -> 512 columns each");
+        check_equal(prefill_merge_width_for_lanes(2, 2048), 1024, "chunk 2048: 2 lanes -> 1024");
+        check_equal(prefill_merge_width_for_lanes(4, 2048), 512, "chunk 2048: 4 lanes -> 512");
+        check_equal(prefill_merge_width_for_lanes(8, 2048), 256, "chunk 2048: 8 lanes -> 256");
+        check_equal(prefill_merge_width_for_lanes(2, 4096, 1024), 1024,
+                    "a backend ceiling caps the width");
+        check_equal(prefill_merge_width_for_lanes(2, 4096, 0), 0, "ceiling 0: no merged width");
+        check_equal(prefill_merge_width_for_lanes(0, 4096), 0, "no lanes: no merged width");
+        check_equal(prefill_merge_width_for_lanes(2, 16), 0, "too few columns: no class fits");
+    }
+
+    // task40: the row count of one merge candidate: the prefill chunk and the explicit row cap
+    // bound it, and a capture frontier inside the prompt keeps one token for the single-lane
+    // capture step, while a frontier exactly at the prompt end is expressible in the merged commit.
     {
         check_equal(execution::prefill_merge_row_tokens(5000, 0, 5000, 0, 4096, 1024), 1024,
                     "row cap 1024 bounds the row");
@@ -152,7 +172,8 @@ int main() {
     // task40: the scan skips lanes that cannot be a merged row instead of zeroing the others,
     // and reports when a lane needs the single-lane turn (a capture-frontier step, a Vision
     // session or an MTP bridge/head). A capture transaction in flight does not: it finishes on
-    // its own while the other lanes keep merging.
+    // its own while the other lanes keep merging. task46: the scanned rows are clipped to the
+    // adaptive width for the eligible row count.
     {
         const auto lane = [](std::uint32_t id, std::uint32_t cursor, std::uint32_t prompt) {
             execution::PrefillMergeLane l;
@@ -165,57 +186,68 @@ int main() {
             lane(0, 0, 8000), lane(1, 0, 8000), lane(2, 0, 8000), lane(3, 0, 8000)};
         std::array<execution::PrefillMergeCandidate, 8> out{};
 
-        auto scan = execution::prefill_merge_scan(lanes, out, 4096, 1024);
+        auto scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
         check_equal(scan.count, 4, "four eligible lanes are four candidates");
         check(!scan.single_lane_turn_needed, "four plain rows do not need a single-lane turn");
-        check_equal(out[0].tokens, 1024, "the scan emits the row count");
+        check_equal(out[0].tokens, 1024, "four lanes are clipped to the 1024-column class");
         check_equal(out[0].remaining, 8000, "the scan emits the remaining prompt work");
 
         lanes[1].capture_pending = true;
-        scan = execution::prefill_merge_scan(lanes, out, 4096, 1024);
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
         check_equal(scan.count, 3, "a capture transaction lane is skipped, not the whole set");
         check(!scan.single_lane_turn_needed,
               "a capture in flight finishes on its own and needs no single-lane turn");
         lanes[1].capture_pending = false;
 
         lanes[2].narrow_path = true;
-        scan = execution::prefill_merge_scan(lanes, out, 4096, 1024);
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
         check_equal(scan.count, 3, "a Vision/MTP narrow lane is skipped, not the whole set");
         check(scan.single_lane_turn_needed, "the narrow lane needs a single-lane turn");
         lanes[2].narrow_path = false;
 
         lanes[3].cursor = 7998;
         lanes[3].capture_frontier = 7999;
-        scan = execution::prefill_merge_scan(lanes, out, 4096, 1024);
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
         check_equal(scan.count, 3, "the lane one token before a capture frontier is not a row");
         check(scan.single_lane_turn_needed, "the capture-frontier step needs a single-lane turn");
         lanes[3].cursor = 0;
         lanes[3].capture_frontier = 0;
 
         lanes[0].kv = false;
-        scan = execution::prefill_merge_scan(lanes, out, 4096, 1024);
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
         check_equal(scan.count, 3, "a lane without a bound KV address is skipped");
         check(!scan.single_lane_turn_needed, "a missing KV address does not ask for a turn");
+
+        // Two eligible lanes: the column budget gives each 2048 columns; a backend ceiling still
+        // limits the width (max_width).
+        lanes[2].prompt_tokens = 0;
+        lanes[3].prompt_tokens = 0;
+        lanes[0].kv = true;
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
+        check_equal(scan.count, 2, "two eligible lanes are two candidates");
+        check_equal(out[0].tokens, 2048, "two lanes get the 2048-column adaptive width");
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096, 1024);
+        check_equal(out[0].tokens, 1024, "the backend ceiling caps the adaptive width");
     }
 
-    // task40: C8 rotation under the DFlash2 row cap. Eight 1024-token rows are 8192 columns, more
-    // than the 4096-column workspace: the fit takes four, and ordering by remaining prompt work
-    // (the selected rows drop behind) makes the next pass carry the other four instead of serving
-    // lanes 0..3 on every pass. No lane starves.
+    // task46: adaptive merged rectangle per concurrency. With `lane_count` equally long lanes the
+    // scan/priority/fit pipeline must pick the requested shape and carry every lane in it:
+    // C2 2x2048, C3 3x1024, C4 4x1024, C5..8 kx512 (C8 8x512 = 4096 columns). Each pass serves
+    // every lane, so no lane starves: three passes -> each lane is served three times.
     {
-        for (const std::uint32_t chunk : {4096U, 2048U}) {
+        const auto uniform = [&](std::size_t lane_count, std::uint32_t chunk, std::uint32_t width,
+                                 std::uint32_t columns) {
             std::array<execution::PrefillMergeLane, 8> lanes{};
-            for (std::uint32_t lane = 0; lane < lanes.size(); ++lane) {
+            for (std::uint32_t lane = 0; lane < lane_count; ++lane) {
                 lanes[lane].lane = lane;
                 lanes[lane].cursor = 0;
                 lanes[lane].prompt_tokens = 189000;
             }
             std::array<std::uint32_t, 8> served{};
-            const int passes = chunk == 4096U ? 4 : 8;
-            for (int pass = 0; pass < passes; ++pass) {
+            for (int pass = 0; pass < 3; ++pass) {
                 std::array<execution::PrefillMergeCandidate, 8> candidates{};
-                const auto scan = execution::prefill_merge_scan(lanes, candidates, chunk, 1024);
-                check_equal(scan.count, 8, "C8: all eight lanes are candidates");
+                const auto scan = execution::prefill_merge_scan(lanes, candidates, chunk, chunk);
+                check_equal(scan.count, lane_count, "adaptive: every eligible lane is a candidate");
                 execution::prefill_merge_priority_order(candidates);
                 std::array<std::uint32_t, 8> priced{};
                 for (std::size_t i = 0; i < scan.count; ++i) {
@@ -223,25 +255,73 @@ int main() {
                 }
                 const auto result = execution::prefill_batch_fit(
                     std::span<const std::uint32_t>(priced.data(), scan.count), {}, chunk);
-                check_equal(static_cast<std::uint64_t>(result.width), 1024,
-                            "C8: 1024-wide rows");
-                check_equal(result.lanes, chunk == 4096U ? 4U : 2U,
-                            "C8: the 4096-column workspace holds 4 rows at chunk 4096 / 2 at 2048");
+                check_equal(static_cast<std::uint64_t>(result.width), width,
+                            "adaptive: the requested width class");
+                check_equal(result.lanes, lane_count,
+                            "adaptive: the whole candidate set fits one rectangle");
+                check_equal(static_cast<std::uint64_t>(result.columns), columns,
+                            "adaptive: the rectangle fills the column budget");
                 for (std::size_t i = 0; i < result.lanes; ++i) {
                     auto& lane = lanes[candidates[i].lane];
+                    check_equal(candidates[i].tokens, width, "adaptive: row clipped to the width");
                     lane.cursor += candidates[i].tokens;
                     ++served[candidates[i].lane];
                 }
             }
-            for (std::uint32_t lane = 0; lane < lanes.size(); ++lane) {
-                check_equal(served[lane], 2, "C8: every lane is served, no starvation");
+            for (std::uint32_t lane = 0; lane < lane_count; ++lane) {
+                check_equal(served[lane], 3, "adaptive: every lane served every pass");
             }
-        }
+        };
+        uniform(2, 4096, 2048, 4096);
+        uniform(3, 4096, 1024, 3072);
+        uniform(4, 4096, 1024, 4096);
+        uniform(5, 4096, 512, 2560);
+        uniform(6, 4096, 512, 3072);
+        uniform(7, 4096, 512, 3584);
+        uniform(8, 4096, 512, 4096);
+        uniform(8, 2048, 256, 2048);
+        uniform(4, 2048, 512, 2048);
+        uniform(2, 2048, 1024, 2048);
     }
 
-    // task40: partial merge with two lanes held by a capture transaction. The remaining six still
-    // form the rectangle; the held lanes are never selected, and once they are free they are
-    // candidates again.
+    // task46: the capture-frontier clamp survives the adaptive width: the row stops one token
+    // before a mid-prompt frontier whatever the width is, that last token flags a single-lane
+    // turn, and a prompt-frontier capture stays mergeable.
+    {
+        std::array<execution::PrefillMergeLane, 4> lanes{};
+        for (std::uint32_t lane = 0; lane < 4; ++lane) {
+            lanes[lane].lane = lane;
+            lanes[lane].cursor = 0;
+            lanes[lane].prompt_tokens = 200000;
+            lanes[lane].capture_frontier = 199993;  // prompt - 7 (KEEP_TAIL_CAPTURE)
+        }
+        std::array<execution::PrefillMergeCandidate, 8> out{};
+        auto scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
+        check_equal(scan.count, 4, "capture tail: four candidates");
+        check_equal(out[0].tokens, 1024, "capture tail: clamp beyond the 4-lane adaptive width");
+        for (auto& lane : lanes) { lane.cursor = 199990; }
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
+        check_equal(scan.count, 4, "capture tail: still four candidates two tokens ahead");
+        check_equal(out[0].tokens, 2, "capture tail: the row stops at frontier-cursor-1");
+        for (auto& lane : lanes) { lane.cursor = 199992; }
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
+        check_equal(scan.count, 0, "capture tail: frontier-1 is not a merged row");
+        check(scan.single_lane_turn_needed, "capture tail: the last token needs a single-lane turn");
+        for (auto& lane : lanes) {
+            lane.cursor = 199993;
+            lane.capture_frontier = 0;
+        }
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
+        check_equal(scan.count, 4, "capture tail: lanes merge again after the capture");
+        for (auto& lane : lanes) { lane.capture_frontier = 200000; }
+        scan = execution::prefill_merge_scan(lanes, out, 4096, 4096);
+        check_equal(scan.count, 4, "prompt-frontier capture is a merged row");
+        check(!scan.single_lane_turn_needed, "prompt-frontier capture needs no single-lane turn");
+    }
+
+    // task40/task46: partial merge with two lanes held by a capture transaction. The remaining six
+    // still form the rectangle (at the 6-lane adaptive width 512, 6*512 = 3072 columns); the held
+    // lanes are never selected, and once they are free they are candidates again (8x512).
     {
         std::array<execution::PrefillMergeLane, 8> lanes{};
         for (std::uint32_t lane = 0; lane < lanes.size(); ++lane) {
@@ -251,9 +331,9 @@ int main() {
             lanes[lane].capture_pending = (lane == 1 || lane == 6);
         }
         std::array<std::uint32_t, 8> served{};
-        for (int pass = 0; pass < 4; ++pass) {
+        for (int pass = 0; pass < 2; ++pass) {
             std::array<execution::PrefillMergeCandidate, 8> candidates{};
-            const auto scan = execution::prefill_merge_scan(lanes, candidates, 4096, 1024);
+            const auto scan = execution::prefill_merge_scan(lanes, candidates, 4096, 4096);
             check_equal(scan.count, 6, "C8 partial: six lanes stay candidates");
             check(!scan.single_lane_turn_needed, "C8 partial: a pending capture asks for no turn");
             execution::prefill_merge_priority_order(candidates);
@@ -261,7 +341,11 @@ int main() {
             for (std::size_t i = 0; i < scan.count; ++i) { priced[i] = candidates[i].tokens; }
             const auto result = execution::prefill_batch_fit(
                 std::span<const std::uint32_t>(priced.data(), scan.count), {}, 4096);
-            check_equal(result.lanes, 4, "C8 partial: four of the six fit the rectangle");
+            check_equal(static_cast<std::uint64_t>(result.width), 512,
+                        "C8 partial: six rows get 512 columns each");
+            check_equal(result.lanes, 6, "C8 partial: all six candidates fit the rectangle");
+            check_equal(static_cast<std::uint64_t>(result.columns), 3072,
+                        "C8 partial: 6x512 rectangle");
             for (std::size_t i = 0; i < result.lanes; ++i) {
                 auto& lane = lanes[candidates[i].lane];
                 lane.cursor += candidates[i].tokens;
@@ -272,13 +356,73 @@ int main() {
         check_equal(served[6], 0, "C8 partial: a capture-held lane is never selected");
         for (std::uint32_t lane = 0; lane < lanes.size(); ++lane) {
             if (lane == 1 || lane == 6) { continue; }
-            check(served[lane] != 0, "C8 partial: every other lane is served");
+            check_equal(served[lane], 2, "C8 partial: every other lane is served every pass");
         }
         lanes[1].capture_pending = false;
         lanes[6].capture_pending = false;
         std::array<execution::PrefillMergeCandidate, 8> candidates{};
-        check_equal(execution::prefill_merge_scan(lanes, candidates, 4096, 1024).count, 8,
+        check_equal(execution::prefill_merge_scan(lanes, candidates, 4096, 4096).count, 8,
                     "C8 partial: the held lanes return to the candidate set");
+        check_equal(candidates[0].tokens, 512, "C8 partial: the full set is back to 8x512");
+    }
+
+    // task46 mixed lengths: the 512/1024 classes carry a short companion lane in the same
+    // rectangle when the fit prices it cheaper; the wider 2x2048 rectangle that fails the fit
+    // backs off to the old 1024-column shape, and a pair that is not cheaper at 1024 either is
+    // left to the single-lane path (no merge, no starvation).
+    {
+        std::array<execution::PrefillMergeLane, 8> lanes{};
+        const auto reset = [&] {
+            for (auto& lane : lanes) {
+                lane = execution::PrefillMergeLane{};
+                lane.cursor = 0;
+            }
+            for (std::uint32_t lane = 0; lane < lanes.size(); ++lane) { lanes[lane].lane = lane; }
+        };
+        const auto price = [&](std::span<const execution::PrefillMergeCandidate> candidates,
+                               std::size_t count) {
+            std::array<std::uint32_t, 8> priced{};
+            for (std::size_t i = 0; i < count; ++i) { priced[i] = candidates[i].tokens; }
+            return execution::prefill_batch_fit(
+                std::span<const std::uint32_t>(priced.data(), count), {}, 4096);
+        };
+        std::array<execution::PrefillMergeCandidate, 8> candidates{};
+        // 3 lanes: two long prompts + a 27-token tail -> 3x1024 includes the short lane.
+        reset();
+        lanes[0].prompt_tokens = 189000;
+        lanes[1].prompt_tokens = 189000;
+        lanes[2].prompt_tokens = 27;
+        auto scan = execution::prefill_merge_scan(lanes, candidates, 4096, 4096);
+        check_equal(scan.count, 3, "mixed 3: all three lanes are candidates");
+        execution::prefill_merge_priority_order(candidates);
+        auto result = price(candidates, scan.count);
+        check_equal(static_cast<std::uint64_t>(result.width), 1024, "mixed 3: 1024-wide rows");
+        check_equal(result.lanes, 3, "mixed 3: the 27-token lane stays in the rectangle");
+        // 2 lanes: a long prompt + a 500-token companion -> the widest 2x2048 is not cheaper;
+        // the backoff picks the old 1024-column shape (2x1024, companion pads).
+        reset();
+        lanes[0].prompt_tokens = 189000;
+        lanes[1].prompt_tokens = 500;
+        scan = execution::prefill_merge_scan(lanes, candidates, 4096, 4096);
+        check_equal(scan.count, 2, "mixed 2: both lanes are candidates");
+        check_equal(candidates[0].tokens, 1024, "mixed 2: the 2048 class backs off to 1024");
+        check_equal(candidates[1].tokens, 500, "mixed 2: the short row keeps its remaining");
+        execution::prefill_merge_priority_order(candidates);
+        result = price(candidates, scan.count);
+        check_equal(static_cast<std::uint64_t>(result.width), 1024, "mixed 2: 1024-wide rows");
+        check_equal(result.lanes, 2, "mixed 2: both lanes merge at the backed-off width");
+        // 2 lanes: a long prompt + a 27-token tail -> no width down to the 1024 backoff is
+        // cheaper, so no rectangle is priced and the single-lane path serves both.
+        reset();
+        lanes[0].prompt_tokens = 189000;
+        lanes[1].prompt_tokens = 27;
+        scan = execution::prefill_merge_scan(lanes, candidates, 4096, 4096);
+        check_equal(scan.count, 2, "mixed short: both lanes are candidates");
+        check_equal(candidates[0].tokens, 2048,
+                    "mixed short: no accepted backoff keeps the widest clip");
+        execution::prefill_merge_priority_order(candidates);
+        result = price(candidates, scan.count);
+        check_equal(result.lanes, 0, "mixed short: no merged fit; single-lane path takes it");
     }
 
     if (failures != 0) {

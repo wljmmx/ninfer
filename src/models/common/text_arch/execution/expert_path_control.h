@@ -409,6 +409,66 @@ qsa_host_tier_window_tokens(std::uint64_t window_blocks) noexcept {
     return plan;
 }
 
+// task-47: operator switch and diagnostics for the measured prefill-merge throughput gate. The
+// gate is on by default; NINFER_PREFILL_MERGE_THROUGHPUT=0/off/false leaves the model fit in
+// charge (the old behaviour, useful for an A/B arm). NINFER_PREFILL_MERGE_THROUGHPUT_LOG=1 prints
+// every merged/separable pass sample.
+[[nodiscard]] inline bool prefill_merge_throughput_gate_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("NINFER_PREFILL_MERGE_THROUGHPUT");
+        if (text == nullptr || *text == '\0') { return true; }
+        const std::string value(text);
+        return value != "0" && value != "off" && value != "false";
+    }();
+    return enabled;
+}
+
+[[nodiscard]] inline bool prefill_merge_throughput_verbose() {
+    static const bool verbose = [] {
+        const char* text = std::getenv("NINFER_PREFILL_MERGE_THROUGHPUT_LOG");
+        return text != nullptr && *text != '\0' && std::string(text) != "0";
+    }();
+    return verbose;
+}
+
+// task-47: measured prefill-merge throughput gate.
+//
+// prefill_batch_fit prices a merged rectangle against separate rows with a fixed cost model
+// (460 ms + 0.58 ms/token). It cannot see QSA host uploads, the pinned-tier pressure or the
+// DFlash2 per-row cap, so a rectangle the model calls cheaper can be slower in wall time per
+// token (measured C4 2x1024 merged ~1.23k tok/s against two independent 4096-token single-lane
+// passes ~1.63k tok/s). This gate compares the realized wall-clock throughput of merged passes
+// with the realized wall-clock throughput of single-lane prefill passes in the same process:
+//   * block merge when merged_tps < 90% of separate_tps after >= 2 merged samples and >= 1
+//     separate baseline sample (two merged passes; one full single-lane pass is enough evidence
+//     for the baseline, and requiring two would miss a burst whose only single-lane pass happens
+//     before the merge turns on);
+//   * while blocked, keep merge off and open a probe after the backoff delay (or immediately when
+//     the merged shape changes, e.g. C4 2x1024 -> C8 8x512): the probe resets the merged EWMA
+//     and lets the model fit turn merge on again for fresh samples;
+//   * a probe resumes merge only when merged_tps >= 95% of separate_tps (the 90..95% band is
+//     hysteresis: active stays active, blocked stays blocked);
+//   * failed probes back off 10 s -> 20 s -> 40 s -> 80 s -> 120 s (cap).
+// With an arm unmeasured the gate is neutral and the model fit decides exactly as before, so a
+// merge that is really faster at C8 keeps its default. Samples are token-weighted EWMAs over an
+// 8192-token window (roughly the last two full 4096-token single-lane passes). Samples under 256
+// tokens are ignored: a window-sized tail measures startup overhead, not steady pass throughput.
+struct PrefillMergeThroughput {
+    double merged_tps   = -1.0; // token-weighted EWMA, tokens/second, -1 = unmeasured
+    double separate_tps = -1.0;
+    std::uint64_t merged_samples   = 0; // samples in the current measurement epoch
+    std::uint64_t separate_samples = 0;
+    bool blocked = false; // measured gate suppresses merge
+    bool probing = false; // a blocked probe is allowed to turn merge on for fresh samples
+    std::uint32_t probe_failures = 0;
+    std::chrono::steady_clock::time_point probe_after{};
+    std::uint32_t blocked_lanes = 0; // shape of the measurement that caused the block
+    std::uint32_t blocked_width = 0;
+    std::uint64_t blocks         = 0; // diagnostics
+    std::uint64_t probes         = 0;
+    std::uint64_t probe_successes = 0;
+};
+
 class PolicyController {
 public:
     PolicySignals signals;
@@ -419,16 +479,30 @@ public:
     PolicyActuator freeze_set;
     // v8 9.3: enabled == true means SERIAL admission is in force (the engine fills one lane).
     PolicyActuator concurrency;
-    // 13.5: enabled == true means a prefill pass may carry several lanes' chunks at once. Unlike the
-    // serial rule this one needs no throughput verification: the criterion is arithmetic on the
-    // queued lanes' token counts (prefill_batch_fit), measured before the pass and identical for
-    // every pass of the same shape, so there is nothing for a tps window to disagree with. The
-    // agreement run exists only to keep a wash from flapping the switch.
+    // 13.5: enabled == true means a prefill pass may carry several lanes' chunks at once. The first
+    // criterion is arithmetic on the queued lanes' token counts (prefill_batch_fit), identical for
+    // every pass of the same shape. task-47 adds the measured throughput gate below because that
+    // model cannot see QSA/host upload or the per-row cap; the agreement run still keeps a wash
+    // from flapping the switch.
     PolicyActuator prefill_merge;
     std::uint32_t prefill_queued  = 0;
     std::uint32_t prefill_waiting = 0;
     double prefill_merged_ms     = -1.0;
     double prefill_separate_ms   = -1.0;
+    // task-47: measured throughput gate state and thresholds. The model fit above stays the first
+    // gate; this only vetoes/restores its answer from measured merged vs single-lane throughput.
+    static constexpr double kPrefillMergeBlockRatio        = 0.90;
+    static constexpr double kPrefillMergeResumeRatio       = 0.95;
+    static constexpr std::uint32_t kPrefillMergeMinMergedSamples    = 2;
+    static constexpr std::uint32_t kPrefillMergeMinSeparateSamples  = 1;
+    static constexpr std::uint32_t kPrefillMergeMinTokens           = 256;
+    static constexpr double kPrefillMergeEwmaWindowTokens  = 8192.0;
+    static constexpr double kPrefillMergeProbeBaseSeconds  = 10.0;
+    static constexpr double kPrefillMergeProbeMaxSeconds   = 120.0;
+    PrefillMergeThroughput prefill_merge_throughput;
+    std::uint32_t prefill_fit_lanes = 0; // current fit rectangle shape (lanes x class width)
+    std::uint32_t prefill_fit_width = 0;
+    bool prefill_merge_measure_gate = true; // test/operator hook (env handled by the helper above)
     ninfer::ControllerMode mode = ninfer::controller_mode();
     double link_gbps    = 0.0;
     std::uint64_t layers = 0;
@@ -552,6 +626,189 @@ public:
     // Without this the merge can never bootstrap: with the hold off, a lane starts prefilling the
     // pass after it binds, so a second row is never waiting when the fit is priced.
     void observe_prefill_waiting(std::uint32_t waiting) { prefill_waiting = waiting; }
+
+    // task-47: the current fit rectangle (lanes x class width). The measured throughput gate keys
+    // its block to this shape, so evidence from 2x1024 does not veto a different 8x512 C8 shape.
+    void observe_prefill_shape(std::uint32_t lanes, std::uint32_t width) noexcept {
+        prefill_fit_lanes = lanes;
+        prefill_fit_width = width;
+    }
+
+    // task-47: one committed merged pass: tokens it processed and its wall-clock seconds (the
+    // engine times the advance+commit branch). A token-weighted EWMA keeps large passes from
+    // being drowned by tiny tails. Samples that arrive while the gate is blocking are the old
+    // switch draining and are ignored; a probe resets the merged arm before collecting fresh ones.
+    void observe_prefill_merge_pass(std::uint32_t tokens, double seconds) {
+        if (!prefill_merge_measure_gate || !prefill_merge_throughput_gate_enabled()) { return; }
+        if (tokens < kPrefillMergeMinTokens || !(seconds > 0.0) || !std::isfinite(seconds)) {
+            return;
+        }
+        const double tps = static_cast<double>(tokens) / seconds;
+        auto& state      = prefill_merge_throughput;
+        if (prefill_merge_throughput_verbose()) {
+            std::fprintf(stderr,
+                         "[prefill-merge-throughput] merged tokens=%u wall_ms=%.1f tps=%.1f "
+                         "ewma=%.1f samples=%llu blocked=%d probing=%d\n",
+                         tokens, seconds * 1000.0, tps, state.merged_tps,
+                         static_cast<unsigned long long>(state.merged_samples),
+                         state.blocked ? 1 : 0, state.probing ? 1 : 0);
+            std::fflush(stderr);
+        }
+        if (state.blocked && !state.probing) { return; }
+        const double alpha =
+            static_cast<double>(tokens) /
+            (static_cast<double>(tokens) + kPrefillMergeEwmaWindowTokens);
+        state.merged_tps =
+            state.merged_tps < 0.0 ? tps : state.merged_tps + (tps - state.merged_tps) * alpha;
+        ++state.merged_samples;
+        evaluate_prefill_merge_throughput();
+    }
+
+    // task-47: one committed single-lane prefill pass (the separate baseline). Recorded even
+    // while the gate blocks, so the baseline keeps following the current workload and the next
+    // probe is compared against fresh evidence.
+    void observe_prefill_separate_pass(std::uint32_t tokens, double seconds) {
+        if (!prefill_merge_measure_gate || !prefill_merge_throughput_gate_enabled()) { return; }
+        if (tokens < kPrefillMergeMinTokens || !(seconds > 0.0) || !std::isfinite(seconds)) {
+            return;
+        }
+        const double tps = static_cast<double>(tokens) / seconds;
+        auto& state      = prefill_merge_throughput;
+        if (prefill_merge_throughput_verbose()) {
+            std::fprintf(stderr,
+                         "[prefill-merge-throughput] separate tokens=%u wall_ms=%.1f tps=%.1f "
+                         "ewma=%.1f samples=%llu blocked=%d probing=%d\n",
+                         tokens, seconds * 1000.0, tps, state.separate_tps,
+                         static_cast<unsigned long long>(state.separate_samples),
+                         state.blocked ? 1 : 0, state.probing ? 1 : 0);
+            std::fflush(stderr);
+        }
+        const double alpha =
+            static_cast<double>(tokens) /
+            (static_cast<double>(tokens) + kPrefillMergeEwmaWindowTokens);
+        state.separate_tps = state.separate_tps < 0.0
+                                 ? tps
+                                 : state.separate_tps + (tps - state.separate_tps) * alpha;
+        ++state.separate_samples;
+        // Decisions are taken when merged evidence arrives: a baseline update alone must not
+        // judge merged samples from a previous shape against the current fit rectangle.
+    }
+
+    [[nodiscard]] bool prefill_merge_measured_blocked() const noexcept {
+        return prefill_merge_throughput.blocked && !prefill_merge_throughput.probing;
+    }
+
+    static std::chrono::steady_clock::duration
+    prefill_merge_probe_delay(std::uint32_t failures) noexcept {
+        double seconds = kPrefillMergeProbeBaseSeconds;
+        for (std::uint32_t i = 0; i < failures && seconds < kPrefillMergeProbeMaxSeconds; ++i) {
+            seconds *= 2.0;
+        }
+        if (seconds > kPrefillMergeProbeMaxSeconds) { seconds = kPrefillMergeProbeMaxSeconds; }
+        return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(seconds));
+    }
+
+    void open_prefill_merge_probe(const char* why) {
+        auto& state   = prefill_merge_throughput;
+        state.probing = true;
+        // Fresh merged evidence only: the samples that caused the block belong to the old state
+        // (and possibly the old shape). The separate baseline is kept.
+        state.merged_tps     = -1.0;
+        state.merged_samples = 0;
+        ++state.probes;
+        std::fprintf(stderr,
+                     "[ctl] prefill merge throughput: PROBE (%s) fit_shape=%ux%u "
+                     "blocked_shape=%ux%u separate=%.1f tok/s need=%u merged_samples, "
+                     "%u separate\n",
+                     why, prefill_fit_lanes, prefill_fit_width, state.blocked_lanes,
+                     state.blocked_width, state.separate_tps, kPrefillMergeMinMergedSamples,
+                     kPrefillMergeMinSeparateSamples);
+        std::fflush(stderr);
+    }
+
+    // Called by want_prefill_merge() before the model fit answer is read. Returns true when the
+    // measured gate vetoes merge this pass. A due probe (time or changed shape) is opened here so
+    // the model fit can turn the merge back on for fresh samples.
+    [[nodiscard]] bool prefill_merge_throughput_suppresses() {
+        auto& state = prefill_merge_throughput;
+        if (!state.blocked) { return false; }
+        if (state.probing) { return false; }
+        const auto now   = clock_now();
+        const bool due   = now >= state.probe_after;
+        const bool shape_changed =
+            prefill_fit_lanes >= 2 && prefill_fit_width > 0 &&
+            (prefill_fit_lanes != state.blocked_lanes ||
+             prefill_fit_width != state.blocked_width);
+        if (!due && !shape_changed) { return true; }
+        open_prefill_merge_probe(shape_changed ? "shape" : "interval");
+        return false;
+    }
+
+    void evaluate_prefill_merge_throughput() {
+        auto& state = prefill_merge_throughput;
+        if (!prefill_merge_measure_gate || !prefill_merge_throughput_gate_enabled()) { return; }
+        if (state.merged_samples < kPrefillMergeMinMergedSamples ||
+            state.separate_samples < kPrefillMergeMinSeparateSamples) {
+            return;
+        }
+        if (!(state.merged_tps > 0.0) || !(state.separate_tps > 0.0)) { return; }
+        const double ratio = state.merged_tps / state.separate_tps;
+        const auto now     = clock_now();
+        if (state.blocked) {
+            if (!state.probing) { return; }
+            if (ratio >= kPrefillMergeResumeRatio) {
+                state.blocked         = false;
+                state.probing         = false;
+                state.probe_failures  = 0;
+                ++state.probe_successes;
+                std::fprintf(stderr,
+                             "[ctl] prefill merge throughput: PROBE OK merged=%.1f separate=%.1f "
+                             "tok/s ratio=%.2f shape=%ux%u -> merge allowed\n",
+                             state.merged_tps, state.separate_tps, ratio, prefill_fit_lanes,
+                             prefill_fit_width);
+            } else {
+                state.blocked        = true;
+                state.probing        = false;
+                ++state.probe_failures;
+                // This probe judged the current shape; a subsequent block must compare against it
+                // (otherwise a shape probe that failed would re-open on every pass and ignore the
+                // backoff).
+                state.blocked_lanes  = prefill_fit_lanes;
+                state.blocked_width  = prefill_fit_width;
+                const auto delay     = prefill_merge_probe_delay(state.probe_failures);
+                state.probe_after    = now + delay;
+                std::fprintf(stderr,
+                             "[ctl] prefill merge throughput: PROBE FAIL merged=%.1f separate=%.1f "
+                             "tok/s ratio=%.2f (< %.2f) failures=%u next_probe=%.0fs\n",
+                             state.merged_tps, state.separate_tps, ratio,
+                             kPrefillMergeResumeRatio, state.probe_failures,
+                             std::chrono::duration<double>(delay).count());
+            }
+            std::fflush(stderr);
+            return;
+        }
+        if (ratio < kPrefillMergeBlockRatio) {
+            state.blocked        = true;
+            state.probing        = false;
+            state.probe_failures = 0;
+            ++state.blocks;
+            state.blocked_lanes  = prefill_fit_lanes;
+            state.blocked_width  = prefill_fit_width;
+            const auto delay     = prefill_merge_probe_delay(0);
+            state.probe_after    = now + delay;
+            std::fprintf(stderr,
+                         "[ctl] prefill merge throughput: BLOCK merged=%.1f separate=%.1f tok/s "
+                         "ratio=%.2f (< %.2f) samples=%llu/%llu shape=%ux%u -> merge off; "
+                         "probe in %.0fs\n",
+                         state.merged_tps, state.separate_tps, ratio, kPrefillMergeBlockRatio,
+                         static_cast<unsigned long long>(state.merged_samples),
+                         static_cast<unsigned long long>(state.separate_samples),
+                         state.blocked_lanes, state.blocked_width,
+                         std::chrono::duration<double>(delay).count());
+            std::fflush(stderr);
+        }
+    }
 
     // One 32 MiB host-to-device copy, timed once: the link the Device would read host experts over.
     // Replaced by a per-layer measurement once that path exists.
@@ -736,7 +993,9 @@ public:
 
     // 13.5: merge when a rectangle exists and one pass prices cheaper than the rows apart. A 5%
     // margin keeps a wash from flapping; with no measurement yet the current state is held, so a
-    // freshly started engine does not merge before it has a fit to merge on.
+    // freshly started engine does not merge before it has a fit to merge on. task-47: when real
+    // merged-pass throughput is clearly below the measured single-lane throughput, the measured
+    // gate vetoes this answer until a probe finds merge competitive again.
     //
     // Scope, decided 2026-11-24: the merge is a QUEUED-BATCH optimisation, not a scheduling goal.
     // It applies to rows that are already staged when a pass runs - requests that arrived together
@@ -746,7 +1005,13 @@ public:
     // holding the dispatch to wait for it deadlocks (35 of 40 admission attempts came back
     // `tx_busy`). The engine keeps the switch and the fit and merges when the batch is there; a lone
     // request, or one whose neighbour is already running, is served exactly as before.
-    [[nodiscard]] bool want_prefill_merge() const {
+    [[nodiscard]] bool want_prefill_merge() {
+        // task-47: a measured throughput loss vetoes the model fit until a probe finds merge
+        // competitive again. Unmeasured arms leave the fit in charge (gate neutral).
+        if (prefill_merge_measure_gate && prefill_merge_throughput_gate_enabled() &&
+            prefill_merge_throughput_suppresses()) {
+            return false;
+        }
         // Bootstrap first: two or more requests with prefill work in the engine (one already
         // contributing a row, one waiting for a lane) is the state a merged pass exists for, and it
         // is the ONLY state in which holding admission can pay - a single request gains nothing from
@@ -781,7 +1046,11 @@ public:
         actuator.enabled = want;
         actuator.agree   = 0;
         actuator.settle_layers = 32;
-        actuator.reason = want ? "fit: one pass cheaper" : "fit: rows apart cheaper";
+        actuator.reason =
+            want ? "fit: one pass cheaper"
+                 : (prefill_merge_measured_blocked()
+                        ? "measured: merged throughput below separate"
+                        : "fit: rows apart cheaper");
         if (!wired) {
             actuator.enabled = was;
             actuator.reason  = "shadow";

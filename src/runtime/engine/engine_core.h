@@ -276,6 +276,15 @@ public:
                      "cannot form; short/medium prefills and decode are untouched)\n",
                      host_tier_prefill_serial_enabled_ ? "auto" : "off (operator)");
         std::fflush(stderr);
+        // task-47: the measured merged-vs-single-lane throughput gate is on by default; the
+        // operator env is only the A/B opt-out.
+        std::fprintf(stderr,
+                     "[ctl] prefill merge throughput gate: %s (measured merged vs single-lane "
+                     "tokens/s; NINFER_PREFILL_MERGE_THROUGHPUT=0 disables)\n",
+                     models::text_arch::execution::prefill_merge_throughput_gate_enabled()
+                         ? "on"
+                         : "off (operator)");
+        std::fflush(stderr);
         // One line, once: the queue budget the engine will judge waiting requests by. It is derived
         // from the context when the caller left it unset, and that has to be visible at startup - the
         // only other way to see it was to wait for a 503.
@@ -2256,13 +2265,24 @@ private:
         masks.outputs[0] = &request->output;
         auto* provider   = request->output.constrained() ? &masks : nullptr;
         ProgramCallScope program_call(*this);
+        // task-47: time the committed single-lane prefill turn for the measured merge throughput
+        // baseline. This is the separate arm: advance + commit + token bookkeeping, the same work
+        // the merged branch covers on the other side of the comparison.
+        const auto prefill_started = Clock::now();
         auto progress = instance_.program->advance_prefill(*request->sequence,
                                                            &program_call.failed_timing(), provider);
         program_call.finish(progress.timing);
+        const std::uint32_t processed_tokens = progress.processed_prompt_tokens;
         if (!request->first_output_timing) {
             record_execution_work(request->prefill_work, progress.timing);
         }
         resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
+        const double prefill_seconds =
+            std::chrono::duration<double>(Clock::now() - prefill_started).count();
+        if (processed_tokens != 0 && prefill_seconds > 0.0) {
+            models::text_arch::execution::policy_controller().observe_prefill_separate_pass(
+                processed_tokens, prefill_seconds);
+        }
         publish_runtime_stats();
     }
 
@@ -6076,6 +6096,10 @@ private:
                         std::span<const std::uint32_t>(remaining.data(), queued));
                     {
                         auto& control = models::text_arch::execution::policy_controller();
+                        // task-47: the current fit rectangle is the measured throughput gate's
+                        // shape key (lanes x class width); a changed shape opens a fresh probe.
+                        control.observe_prefill_shape(static_cast<std::uint32_t>(fit.lanes),
+                                                      static_cast<std::uint32_t>(fit.width));
                         // How many requests have prefill work but no row yet: the merge's bootstrap.
                         // Counted even when no row exists yet - that is exactly the state the
                         // bootstrap exists for, and gating the observation on `queued != 0` is what
@@ -6110,7 +6134,11 @@ private:
                                 if (!prefill_merge_pinned_) {
                                     (void)apply_prefill_merge(want ? 1.0 : 0.0);
                                     control.note_prefill_merge(
-                                        want, want ? "fit: one pass cheaper" : "fit: rows apart cheaper");
+                                        want,
+                                        want ? "fit: one pass cheaper"
+                                             : (control.prefill_merge_measured_blocked()
+                                                    ? "measured: merged throughput below separate"
+                                                    : "fit: rows apart cheaper"));
                                 }
                             }
                         } else {
@@ -6125,11 +6153,19 @@ private:
                     // and that is the whole question this counter exists to answer.
                     if (prefill_batch_verbose_ || prefill_batch_reports_ <= 8 ||
                         prefill_batch_reports_ % 32 == 0) {
+                        const auto& merge_measure =
+                            models::text_arch::execution::policy_controller()
+                                .prefill_merge_throughput;
+                        const double merge_measure_ratio =
+                            merge_measure.merged_tps > 0.0 && merge_measure.separate_tps > 0.0
+                                ? merge_measure.merged_tps / merge_measure.separate_tps
+                                : 0.0;
                         std::fprintf(stderr,
                                      "[prefill-batch] queued=%zu pick=%d lanes=%zu "
                                      "merged=%.0fms separate=%.0fms | merge=%d waiting=%u | "
                                      "host_tier_serial=%d owner=%d window=%llutok long=%u "
-                                     "held=%u mask=0x%x |",
+                                     "held=%u mask=0x%x | merge_tps=%.0f/%.0f ratio=%.2f "
+                                     "meas_blocked=%d probing=%d |",
                                      queued, fit.width, fit.lanes, fit.merged_ms,
                                      fit.separate_ms, prefill_merge_active() ? 1 : 0,
                                      static_cast<unsigned>(prefill_merge_waiting_),
@@ -6141,7 +6177,14 @@ private:
                                          host_tier_prefill_window_tokens_),
                                      static_cast<unsigned>(host_tier_prefill_long_lanes_),
                                      static_cast<unsigned>(host_tier_prefill_held_lanes_),
-                                     static_cast<unsigned>(host_tier_prefill_hold_mask_));
+                                     static_cast<unsigned>(host_tier_prefill_hold_mask_),
+                                     merge_measure.merged_tps > 0.0 ? merge_measure.merged_tps : 0.0,
+                                     merge_measure.separate_tps > 0.0
+                                         ? merge_measure.separate_tps
+                                         : 0.0,
+                                     merge_measure_ratio,
+                                     merge_measure.blocked ? 1 : 0,
+                                     merge_measure.probing ? 1 : 0);
                         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                             const auto& resident = slots_[lane];
                             std::fprintf(stderr, " l%u[%d/%d/rem%u/%d]", lane,
@@ -6300,6 +6343,11 @@ private:
                 // stayed latched on (want_prefill_merge held its state when merged_ms<=0) and the
                 // executor merged wasteful shapes such as [7, 1024] at width 1024.
                 const bool merge_fit_ok = fit.lanes >= 2 && fit.width > 0;
+                // task-47: the realized wall-clock of the merged branch, tokens it committed, is
+                // the merged arm of the measured throughput gate (the separate arm is timed in
+                // run_prefill_step). Started even when the attempt declines; only a committed
+                // merged result is recorded.
+                const auto merge_started = Clock::now();
                 auto merged = prefill_turn_allowed && prefill_merge_active() && merge_fit_ok &&
                                       !scheduler_.progress_owner()
                                   ? instance_.program->advance_prefill_batch()
@@ -6328,6 +6376,13 @@ private:
                             snapshot_cancellations());
                     }
                     executed = true;
+                    const double merge_seconds =
+                        std::chrono::duration<double>(Clock::now() - merge_started).count();
+                    const std::uint32_t merge_tokens = merged->progress.processed_prompt_tokens;
+                    if (merge_tokens != 0 && merge_seconds > 0.0) {
+                        models::text_arch::execution::policy_controller()
+                            .observe_prefill_merge_pass(merge_tokens, merge_seconds);
+                    }
                 } else if (hold_prefill || !prefill_turn_allowed) {
                     // A deliberate pass, not an idle one: the loop must not sleep waiting for work
                     // it just chose not to do.
