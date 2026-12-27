@@ -285,6 +285,30 @@ public:
                          ? "on"
                          : "off (operator)");
         std::fflush(stderr);
+        // task-52: dynamic P0-7 decode-turn quota for long single-lane prefill turns. Default on
+        // with a bounded decode time share; the env is an A/B/tuning override (0 disables).
+        if (const char* text = std::getenv("NINFER_PREFILL_DECODE_TIME_SHARE");
+            text != nullptr && *text != '\0') {
+            char* end             = nullptr;
+            const double parsed   = std::strtod(text, &end);
+            if (end != text && end != nullptr && *end == '\0' && parsed >= 0.0 && parsed <= 2.0) {
+                prefill_decode_time_share_ = parsed;
+            }
+        }
+        std::fprintf(stderr,
+                     "[ctl] prefill decode quota: dynamic single-lane turns > %.1fs share=%.2f "
+                     "max=%u (base Auto=%u Perf=%u Stable=%u; "
+                     "NINFER_PREFILL_DECODE_TIME_SHARE overrides, 0=off)\n",
+                     models::text_arch::execution::kPrefillDecodeLongTurnSeconds,
+                     prefill_decode_time_share_,
+                     models::text_arch::execution::kPrefillDecodeMaxTurns,
+                     ninfer::controller_residency_policy(ninfer::ControllerMode::Auto)
+                         .decode_turns_per_prefill,
+                     ninfer::controller_residency_policy(ninfer::ControllerMode::Performance)
+                         .decode_turns_per_prefill,
+                     ninfer::controller_residency_policy(ninfer::ControllerMode::Stable)
+                         .decode_turns_per_prefill);
+        std::fflush(stderr);
         // One line, once: the queue budget the engine will judge waiting requests by. It is derived
         // from the context when the caller left it unset, and that has to be visible at startup - the
         // only other way to see it was to wait for a 503.
@@ -2320,6 +2344,36 @@ private:
             std::fflush(stderr);
         }
         return true;
+    }
+
+    // task-52: measured wall times for the dynamic P0-7 turn quota. A decode round's wall is the
+    // cost of one extra decode turn; a single-lane prefill turn's wall is the time that quota is
+    // sharing. Merged turns only clear the single-lane flag (they keep the mode's base quota).
+    void observe_decode_round_wall(double seconds) {
+        if (!(seconds > 0.0) || !std::isfinite(seconds)) { return; }
+        decode_round_seconds_ =
+            decode_round_seconds_ <= 0.0
+                ? seconds
+                : decode_round_seconds_ + (seconds - decode_round_seconds_) * 0.25;
+    }
+
+    void observe_prefill_turn_wall(double seconds, bool merged) {
+        if (!(seconds > 0.0) || !std::isfinite(seconds)) { return; }
+        last_prefill_turn_single_lane_ = !merged;
+        if (!merged) {
+            single_lane_prefill_turn_seconds_ =
+                single_lane_prefill_turn_seconds_ <= 0.0
+                    ? seconds
+                    : single_lane_prefill_turn_seconds_ +
+                          (seconds - single_lane_prefill_turn_seconds_) * 0.25;
+        }
+        // Latch the time-share target once per executed turn, not on every pass: the decode
+        // round EWMA changes every pass and a per-pass ceil() would jitter the quota. Base 2 is
+        // just the helper's "dynamic enabled" mode; the gate applies max(mode base, latch).
+        prefill_decode_turns_latched_ =
+            models::text_arch::execution::effective_decode_turns_per_prefill(
+                2U, single_lane_prefill_turn_seconds_, decode_round_seconds_,
+                last_prefill_turn_single_lane_, prefill_decode_time_share_);
     }
 
     // v8 9.3: the lane limit in force - the controller may hold it below the configured maximum.
@@ -6033,8 +6087,11 @@ private:
                     // only; a prefill layer pass carries a whole chunk and its interval reads as
                     // a fraction-of-a-token tps. This is the decode dispatch's own marker.
                     models::text_arch::execution::policy_controller().observe_prefill(false);
+                    const auto decode_round_started = Clock::now();
                     worker_phase_ = "decode round";
                     run_decode_round(decode, cancelled);
+                    observe_decode_round_wall(
+                        std::chrono::duration<double>(Clock::now() - decode_round_started).count());
                     executed = true;
                 }
                 if (instance_.program->has_context_transaction()) {
@@ -6289,11 +6346,31 @@ private:
                 // from owning every pass and starving the decode lane.
                 bool prefill_turn_allowed = true;
                 {
+                    const auto mode =
+                        models::text_arch::execution::policy_controller().mode;
+                    const std::uint32_t base_turns =
+                        ninfer::controller_residency_policy(mode).decode_turns_per_prefill;
+                    // task-52: P0-7's count is a pass quota. For a long single-lane prefill turn
+                    // (measured wall > kPrefillDecodeLongTurnSeconds) scale it by the measured
+                    // decode-round wall so decode may spend up to the configured time share of
+                    // the prefill turn; merged turns and Stable (base=1) keep the mode quota.
                     const std::uint32_t turns =
-                        ninfer::controller_residency_policy(
-                            models::text_arch::execution::policy_controller().mode)
-                            .decode_turns_per_prefill;
-                    if (turns > 1) {
+                        base_turns <= 1U
+                            ? base_turns
+                            : std::max(base_turns, prefill_decode_turns_latched_);
+                    if (turns != prefill_decode_turns_reported_) {
+                        std::fprintf(stderr,
+                                     "[ctl] prefill decode turns: %u -> %u (base=%u mode=%s "
+                                     "single_lane_prefill=%.0fms decode_round=%.0fms share=%.2f)\n",
+                                     prefill_decode_turns_reported_, turns, base_turns,
+                                     ninfer::controller_mode_name(mode),
+                                     single_lane_prefill_turn_seconds_ * 1000.0,
+                                     decode_round_seconds_ * 1000.0,
+                                     prefill_decode_time_share_);
+                        std::fflush(stderr);
+                        prefill_decode_turns_reported_ = turns;
+                    }
+                    if (base_turns > 1) {
                         bool decode_waiting = false;
                         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                             if (slots_[lane] != nullptr && slots_[lane]->is_decode_ready()) {
@@ -6386,6 +6463,7 @@ private:
                     const double merge_seconds =
                         std::chrono::duration<double>(Clock::now() - merge_started).count();
                     const std::uint32_t merge_tokens = merged->progress.processed_prompt_tokens;
+                    observe_prefill_turn_wall(merge_seconds, true);
                     if (merge_tokens != 0 && merge_seconds > 0.0) {
                         models::text_arch::execution::policy_controller()
                             .observe_prefill_merge_pass(merge_tokens, merge_seconds);
@@ -6400,6 +6478,9 @@ private:
                     models::text_arch::execution::policy_controller().observe_prefill(true);
                     const auto request = slots_[*lane];
                     set_host_work_class(HostWorkClass::Prefill);
+                    // task-52: the single-lane/replay turn wall is the long-prefill input for the
+                    // dynamic P0-7 quota. Merged turns are recorded separately and keep the base.
+                    const auto single_prefill_started = Clock::now();
                     if (request->is_replaying()) {
                         ProgramCallScope call(*this);
                         auto progress = instance_.program->advance_replay(*request->sequence,
@@ -6428,6 +6509,10 @@ private:
                         worker_phase_ = "prefill step";
                         run_prefill_step(*lane, snapshot_cancellations());
                     }
+                    observe_prefill_turn_wall(
+                        std::chrono::duration<double>(Clock::now() - single_prefill_started)
+                            .count(),
+                        false);
                     scheduler_.prefill_executed(*lane, max_concurrency_);
                     update_recovery(request);
                     executed = true;
@@ -6638,6 +6723,14 @@ private:
     // execution-unit reservation exactly as it was: repeating decode inside a pass re-dispatches a
     // unit the previous turn already settled, which the Program refuses.
     std::uint32_t prefill_turn_credit_ = 0;
+    // task-52: wall-time inputs and the dynamic quota for a long single-lane prefill beside a
+    // ready decode lane. EWMA alpha 1/4 on both; 0 = not measured yet (keeps the mode base).
+    double single_lane_prefill_turn_seconds_ = 0.0;
+    double decode_round_seconds_            = 0.0;
+    bool last_prefill_turn_single_lane_     = false;
+    double prefill_decode_time_share_       = models::text_arch::execution::kPrefillDecodeTimeShare;
+    std::uint32_t prefill_decode_turns_latched_  = 0; // time-share target latched per prefill turn
+    std::uint32_t prefill_decode_turns_reported_ = 0;
     // Scheduling-pass clock and the last admission's stamp: the batching window that lets a burst
     // reach a dispatch together. Iterations of the scheduling loop, not milliseconds - the loop's
     // period varies with the work it does.

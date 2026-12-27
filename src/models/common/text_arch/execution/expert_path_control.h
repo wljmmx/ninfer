@@ -489,6 +489,41 @@ struct PrefillMergeThroughput {
     std::uint64_t shape_changes  = 0;
 };
 
+// task-52: dynamic P0-7 turn quota for a long single-lane prefill beside a ready decode lane.
+//
+// decode_turns_per_prefill counts passes, not wall time. P0-7 calibrated Auto=3 on short
+// (1024-token) prefill turns; a long-context QSA host-tier 4096-token turn can take 2.5-5 s, so
+// three decode rounds per turn still starves a decode lane to 1-5 tok/s (live 106k prefill:
+// ~819 tok/s prefill, decode 1-5 tok/s, no WDDM yet). When the most recent prefill turn was
+// single-lane and longer than kPrefillDecodeLongTurnSeconds, raise the quota so decode may spend
+// up to `time_share` of that turn's wall time in measured decode rounds:
+//   turns = max(base, ceil(prefill_turn_seconds * share / decode_turn_seconds)), capped.
+// Merged prefill turns keep the mode's base quota (C8 merge/fairness and the P0-7 short-turn
+// calibration are untouched), and base <= 1 (Stable strict alternation) is never raised.
+// Unknown/zero timings or a non-positive share keep the base. The engine feeds EWMA wall times
+// measured around run_decode_round() and around the committed single-lane/replay turn.
+inline constexpr double kPrefillDecodeLongTurnSeconds = 1.0;
+inline constexpr double kPrefillDecodeTimeShare       = 0.5;
+inline constexpr std::uint32_t kPrefillDecodeMaxTurns = 32;
+
+[[nodiscard]] inline std::uint32_t effective_decode_turns_per_prefill(
+    std::uint32_t base_turns, double prefill_turn_seconds, double decode_turn_seconds,
+    bool last_prefill_single_lane, double time_share = kPrefillDecodeTimeShare,
+    double long_turn_seconds = kPrefillDecodeLongTurnSeconds,
+    std::uint32_t max_turns = kPrefillDecodeMaxTurns) noexcept {
+    if (base_turns <= 1 || !last_prefill_single_lane) { return base_turns; }
+    if (!(prefill_turn_seconds > long_turn_seconds) || !(decode_turn_seconds > 0.0) ||
+        !(time_share > 0.0) || !std::isfinite(prefill_turn_seconds) ||
+        !std::isfinite(decode_turn_seconds)) {
+        return base_turns;
+    }
+    const double wanted =
+        std::ceil(prefill_turn_seconds * time_share / decode_turn_seconds);
+    if (!(wanted > static_cast<double>(base_turns))) { return base_turns; }
+    if (!(wanted < static_cast<double>(max_turns))) { return max_turns; }
+    return static_cast<std::uint32_t>(wanted);
+}
+
 class PolicyController {
 public:
     PolicySignals signals;

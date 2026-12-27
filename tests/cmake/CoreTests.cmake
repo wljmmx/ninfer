@@ -45,6 +45,12 @@ ninfer_add_test(ninfer_prefill_merge_throughput_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_prefill_merge_throughput.cpp"
   LIBRARIES ninfer_core ninfer_artifact)
 
+# task-52: dynamic P0-7 decode-turn quota for long single-lane prefill turns beside a ready
+# decode lane. Pure host arithmetic, no device/model/worker.
+ninfer_add_test(ninfer_prefill_decode_quota_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_prefill_decode_quota.cpp"
+  LIBRARIES ninfer_core ninfer_artifact)
+
 # Opt-in controller-owned q4native 262k recipe (docs section 186): pure host mapping and the live
 # scheduler policy, no device or model needed.
 ninfer_add_test(ninfer_controller_recipe_test
