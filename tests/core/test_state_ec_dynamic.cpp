@@ -104,29 +104,6 @@ int main() {
     require(execution::state_ec_idle_shrink_target(true, 8U, 8U, 0U, 120000, 120000) == 7U,
             "C8 one-good idle window did not target 7");
 
-    // ---- task-68: headroom dial is paused while released state credit is outstanding ----
-    for (const std::uint32_t c : kCaps) {
-        require(!execution::state_ec_headroom_growth_paused(c, c),
-                "headroom must resume at the high-water state count");
-        for (std::uint32_t active = 1U; active < c; ++active) {
-            require(execution::state_ec_headroom_growth_paused(c, active),
-                    "headroom must pause while StateImage credit is outstanding");
-        }
-    }
-    require(execution::state_ec_headroom_growth_paused(8, 4) &&
-                execution::state_ec_headroom_growth_paused(4, 2) &&
-                execution::state_ec_headroom_growth_paused(2, 1),
-            "C8/C4/C2 credit states must pause the headroom dial");
-    require(!execution::state_ec_headroom_growth_paused(8, 8) &&
-                !execution::state_ec_headroom_growth_paused(4, 4),
-            "headroom must not stay paused at C8/C4 high-water");
-    execution::policy_controller().set_pool_headroom_growth_paused(true);
-    require(execution::policy_controller().pool_headroom_growth_is_paused(),
-            "PolicyController headroom pause setter did not latch");
-    execution::policy_controller().set_pool_headroom_growth_paused(false);
-    require(!execution::policy_controller().pool_headroom_growth_is_paused(),
-            "PolicyController headroom pause setter did not clear");
-
     // ---- task-68: recapture guard (no bad_alloc when retained checkpoints occupy all slots) ----
     require(!execution::state_image_recapture_can_reserve(4, 4, 0),
             "C4 all-Device checkpoint slots with no droppable host replica must defer recapture");
@@ -141,6 +118,14 @@ int main() {
             "a droppable C8 replica or spare slot must permit recapture");
     require(!execution::state_image_recapture_can_reserve(0, 0, 1),
             "zero-capacity store has no usable capture slot");
+    require(!execution::policy_controller().pool_headroom_burst_is_held(),
+            "task-72 burst hold must start clear (no credit-outstanding pause)");
+    execution::policy_controller().set_pool_headroom_burst_hold(true);
+    require(execution::policy_controller().pool_headroom_burst_is_held(),
+            "task-72 burst hold setter did not latch");
+    execution::policy_controller().set_pool_headroom_burst_hold(false);
+    require(!execution::policy_controller().pool_headroom_burst_is_held(),
+            "task-72 burst hold setter did not clear");
 
     // ---- generic demand grow: actual queued demand, half-capacity burst anticipation ----
     for (const std::uint32_t c : kCaps) {
@@ -252,88 +237,138 @@ int main() {
                 15000.0, kC4Base, kVmm, 1ULL * kSlotBytes) == 15000.0,
             "an existing default ceiling above the credit ceiling was lowered");
 
-    // ---- task-68/70: grow-back budget with the task-67/69 measured values. The one-shard term
-    // was audited as conservative (no shard staging allocation is made by the grow path); task-70
-    // removes only that non-allocated term so repeated C8 cycles fit with WDDM high +64 unchanged.
+    // ---- task-72: need-based EC reclaim target, WDDM burst-aware reserve, C4/C8 low-free tests ----
     {
-        constexpr std::size_t kTask67Reserve =
-            1100ULL * 1048576ULL + 64ULL * 1048576ULL; // task-70: high + 64 only
-        constexpr std::size_t kTask67Shard = 75497472ULL;
+        constexpr std::uint64_t kMiB = 1048576ULL;
+        constexpr std::size_t kShard = 75497472ULL;
+        constexpr std::uint64_t kC8Slot = 150994944ULL;
+        // WDDM high+64 steady guard + (high-low) burst margin observed in task-71.
+        require(execution::state_ec_grow_wddm_high_mib(1100.0, 850.0) == 1350.0,
+                "task-72 Auto burst-aware high is not high + (high-low)");
+        require(execution::state_ec_grow_wddm_high_mib(1500.0, 1400.0) == 1600.0 &&
+                    execution::state_ec_grow_wddm_high_mib(1000.0, 1000.0) == 1000.0 &&
+                    execution::state_ec_grow_wddm_high_mib(1100.0, 1200.0) == 1100.0,
+                "burst-aware WDDM high must follow the configured band");
+        constexpr std::size_t kTask70BaseReserve = 1164ULL * kMiB;
+        constexpr std::size_t kTask72Reserve = 1414ULL * kMiB; // (1100+250)+64
         require(execution::state_image_grow_reserve_bytes(
-                    true, 1100.0, kTask67Shard, 8, 8) == kTask67Reserve,
-                "task-70 dynamic reserve must be WDDM high + 64 MiB (no unallocated shard)");
+                    true, 1100.0, kShard, 8, 8) == kTask70BaseReserve,
+                "task-72 kept the base high+64 dynamic reserve");
         require(execution::state_image_grow_reserve_bytes(
-                    true, 1100.0, 0, 8, 8) == kTask67Reserve &&
-                    execution::state_image_grow_reserve_bytes(
-                        true, 1100.0, kTask67Shard, 5, 8) == kTask67Reserve,
-                "dynamic reserve must be independent of shard/pending/max_concurrency");
+                    true, 1350.0, kShard, 8, 8) == kTask72Reserve,
+                "task-72 effective Auto reserve must be 1414 MiB");
         const auto plan_for = [](const execution::StateImageDemand& demand,
-                                 std::size_t slot_bytes, std::size_t free_bytes,
-                                 std::size_t reserve_bytes) {
+                                 std::size_t slot_bytes, std::uint64_t free_bytes,
+                                 std::uint64_t reserve_bytes) {
             return execution::plan_state_image_elastic(
                 demand, ControllerMode::Auto, slot_bytes, free_bytes, 0, 0, reserve_bytes);
         };
-        constexpr std::size_t kC8Slot = 150994944ULL;
-        constexpr std::size_t kC8Need8 = 4ULL * kC8Slot;
-        constexpr std::size_t kTask67C8FreeAfterReclaim = 1801125888ULL;
-        constexpr std::size_t kTask67C8HeadroomGrown = 442ULL * 1048576ULL;
-        constexpr std::size_t kC8PausedFree4 =
-            kTask67C8FreeAfterReclaim + kTask67C8HeadroomGrown;
-        const auto d8 = execution::state_ec_dynamic_admission_demand(8, 4, 8);
-        const auto unpaused =
-            plan_for(d8, kC8Slot, kTask67C8FreeAfterReclaim, kTask67Reserve);
-        require(unpaused.grow && unpaused.bytes_needed == kC8Need8 &&
-                    !unpaused.feasible,
-                "task-67 unpaused C8 4->8 deficit did not reproduce");
-        const auto paused = plan_for(d8, kC8Slot, kC8PausedFree4, kTask67Reserve);
-        require(paused.grow && paused.bytes_needed == kC8Need8 && paused.feasible &&
-                    paused.qsa_release_bytes == 0 && paused.expert_release_bytes == 0,
-                "C8 4->8 must be feasible once the 442 MiB headroom growth stays free");
-        // From state1 the three additional released slots join the same paused free budget.
-        const auto d8from1 = execution::state_ec_dynamic_admission_demand(8, 1, 8);
-        const auto paused1 =
-            plan_for(d8from1, kC8Slot, kC8PausedFree4 + 3ULL * kC8Slot, kTask67Reserve);
-        require(paused1.grow && paused1.target_slots == 8 &&
-                    paused1.bytes_needed == 7ULL * kC8Slot && paused1.feasible,
-                "C8 1->8 must fit the paused headroom budget with the task-70 reserve");
-        // C4 task-67 state2->4: its grown EC 14563-13959 MiB was 604 MiB that pausing keeps free.
-        constexpr std::size_t kC4Need2 = 2ULL * kC8Slot;
-        constexpr std::size_t kTask67C4Free = 1094586368ULL;
-        constexpr std::size_t kTask67C4HeadroomGrown = 604ULL * 1048576ULL;
-        const auto dc4 = execution::state_ec_dynamic_admission_demand(4, 2, 4);
-        const auto paused4 = plan_for(dc4, kC8Slot,
-                                      kTask67C4Free + kTask67C4HeadroomGrown,
-                                      kTask67Reserve);
-        require(paused4.grow && paused4.target_slots == 4 &&
-                    paused4.bytes_needed == kC4Need2 && paused4.feasible,
-                "C4 2->4 must be feasible once the 604 MiB headroom growth stays free");
+        const auto target_for = [](double current_pool_mb, std::uint64_t need_bytes,
+                                   std::uint64_t free_bytes, std::uint64_t reserve_bytes,
+                                   double floor_mb) {
+            return execution::state_ec_need_reclaim_target_pool_mb(
+                current_pool_mb, need_bytes, free_bytes, reserve_bytes, floor_mb);
+        };
+        const auto demand8 = execution::state_ec_dynamic_admission_demand(8, 4, 8);
+        constexpr std::uint64_t kC8Need = 4ULL * kC8Slot;
+        // No shrink when free already covers need+reserve; zero need is a no-op.
+        require(target_for(12782.25, kC8Need, 2100ULL * kMiB, kTask72Reserve, 1024.0) ==
+                    12782.25,
+                "need reclaim fired despite sufficient free");
+        require(target_for(12782.25, 0, 0, kTask72Reserve, 1024.0) == 12782.25,
+                "zero need must not shrink EC");
 
-        // task-70: task-69 two C8 cycles. Round 1 grow saw free=1931845632, round 2 grow
-        // saw free=1840947200 after the first cycle (before graph-pool trim was available).
-        // The task-70 dynamic reserve (high+64) must make BOTH rounds feasible, and repeated
-        // cycles at the lower round-2 free must remain feasible instead of accumulating a fail.
-        constexpr std::size_t kTask69Round1Free = 1931845632ULL;
-        constexpr std::size_t kTask69Round2Free = 1840947200ULL;
-        const auto round1 = plan_for(d8, kC8Slot, kTask69Round1Free, kTask67Reserve);
-        const auto round2 = plan_for(d8, kC8Slot, kTask69Round2Free, kTask67Reserve);
-        require(round1.grow && round1.feasible && round2.grow && round2.feasible,
-                "task-69 round1/round2 C8 4->8 must both fit the task-70 reserve");
-        for (int cycle = 0; cycle < 4; ++cycle) {
-            require(plan_for(d8, kC8Slot, kTask69Round2Free, kTask67Reserve).feasible,
-                    "repeated C8 cycles at the round-2 free baseline must stay feasible");
-            require(plan_for(d8from1, kC8Slot,
-                             kTask69Round2Free + 3ULL * kC8Slot,
-                             kTask67Reserve).feasible,
-                    "repeated C8 1->8 cycles must stay feasible");
+        // Task-71 low-free C8 examples: round1 free=1707614208, round2 free=1832951808.
+        // Both must shrink EC below the 12782 baseline, then fit state8 in one grow.
+        constexpr std::uint64_t kC8CapacityBytes = 12782ULL * kMiB + 262144ULL; // 12782.25
+        for (const std::uint64_t free_now :
+             {1707614208ULL, 1832951808ULL, 1931845632ULL, 1840947200ULL}) {
+            const double target =
+                target_for(12782.25, kC8Need, free_now, kTask72Reserve, 1024.0);
+            require(target < 12782.0 && target >= 1024.0,
+                    "C8 low-free target must go below baseline but stay above floor");
+            const std::uint64_t entry = static_cast<std::uint64_t>(target) << 20;
+            const std::uint64_t released =
+                kC8CapacityBytes > entry ? kC8CapacityBytes - entry : 0U;
+            const auto plan = plan_for(demand8, kC8Slot, free_now + released,
+                                       kTask72Reserve);
+            require(plan.grow && plan.bytes_needed == kC8Need && plan.feasible,
+                    "C8 low-free need reclaim did not make the grow feasible");
         }
-        // Pause/credit state still cycles idempotently: shrink -> credit, grow -> credit0.
+        // C8 state1->8 low-free example (need 7 slots): target below baseline and feasible.
+        const auto d8from1 = execution::state_ec_dynamic_admission_demand(8, 1, 8);
+        constexpr std::uint64_t kC8Need1 = 7ULL * kC8Slot;
+        constexpr std::uint64_t kC8State1Free = 1100ULL * kMiB;
+        {
+            const double target =
+                target_for(12782.25, kC8Need1, kC8State1Free, kTask72Reserve, 1024.0);
+            const std::uint64_t entry = static_cast<std::uint64_t>(target) << 20;
+            const auto plan = plan_for(
+                d8from1, kC8Slot, kC8State1Free + (kC8CapacityBytes - entry),
+                kTask72Reserve);
+            require(target < 12782.0 && target >= 1024.0 && plan.feasible &&
+                        plan.bytes_needed == kC8Need1,
+                    "C8 1->8 low-free need reclaim failed");
+        }
+        // C4 task-67 state2->4 free=1094586368, need 2 slots, baseline 13959:
+        // EC must go below baseline to fund the grow (old baseline-only reclaim could not).
+        constexpr std::uint64_t kC4CapacityBytes = 13959ULL * kMiB;
+        constexpr std::uint64_t kC4Need2 = 2ULL * kC8Slot;
+        constexpr std::uint64_t kC4Free2 = 1094586368ULL;
+        {
+            const double target =
+                target_for(13959.0, kC4Need2, kC4Free2, kTask72Reserve, 1024.0);
+            const std::uint64_t entry = static_cast<std::uint64_t>(target) << 20;
+            const auto plan = plan_for(
+                execution::state_ec_dynamic_admission_demand(4, 2, 4), kC8Slot,
+                kC4Free2 + (kC4CapacityBytes - entry), kTask72Reserve);
+            require(target < 13959.0 && target >= 1024.0 && plan.feasible &&
+                        plan.bytes_needed == kC4Need2,
+                    "C4 state2->4 low-free need reclaim failed");
+        }
+        // C4 state1->4 low-free example (need 3 slots).
+        constexpr std::uint64_t kC4Need1 = 3ULL * kC8Slot;
+        constexpr std::uint64_t kC4Free1 = 900ULL * kMiB;
+        {
+            const double target =
+                target_for(13959.0, kC4Need1, kC4Free1, kTask72Reserve, 1024.0);
+            const std::uint64_t entry = static_cast<std::uint64_t>(target) << 20;
+            const auto plan = plan_for(
+                execution::state_ec_dynamic_admission_demand(4, 1, 4), kC8Slot,
+                kC4Free1 + (kC4CapacityBytes - entry), kTask72Reserve);
+            require(target < 13959.0 && target >= 1024.0 && plan.feasible &&
+                        plan.bytes_needed == kC4Need1,
+                    "C4 state1->4 low-free need reclaim failed");
+        }
+        // C6 low-free example (synthetic capacity; generic any-C target arithmetic).
+        constexpr std::uint64_t kC6Need = 5ULL * kC8Slot;
+        constexpr std::uint64_t kC6Free = 700ULL * kMiB;
+        {
+            const double target =
+                target_for(6000.0, kC6Need, kC6Free, kTask72Reserve, 1024.0);
+            const std::uint64_t entry = static_cast<std::uint64_t>(target) << 20;
+            const auto plan = plan_for(
+                execution::state_ec_dynamic_admission_demand(6, 1, 6), kC8Slot,
+                kC6Free + (6000ULL * kMiB - entry), kTask72Reserve);
+            require(target < 6000.0 && target >= 1024.0 && plan.feasible &&
+                        plan.bytes_needed == kC6Need,
+                    "C6 state1->6 low-free need reclaim failed");
+        }
+        // Floor clamp: huge deficit clamps at the safe pool floor, never below.
+        require(target_for(1200.0, 5000ULL * kMiB, 0, kTask72Reserve, 1024.0) == 1024.0,
+                "need reclaim went below the pool floor");
+        require(target_for(1024.0, 5000ULL * kMiB, 0, kTask72Reserve, 1024.0) == 1024.0,
+                "need reclaim moved EC at/below the floor");
+        // Deficit rounding is to whole MiB upward: a sub-MiB deficit shrinks one whole MiB.
+        require(target_for(5000.0, 10ULL * kMiB, 0, 20ULL * kMiB + 1ULL, 1024.0) == 4969.0,
+                "need reclaim did not round the deficit up to whole MiB");
+        // Repeated cycles remain idempotent: shrink state -> credit -> demand grow -> state8;
+        // need-based reclaim uses the low-free round values every cycle and never accumulates.
         for (int cycle = 0; cycle < 4; ++cycle) {
             std::uint32_t active = 8U;
             while (active > 4U) {
                 active = execution::state_ec_idle_shrink_target(
                     true, active, 8U, 0U, 20000, 60000);
-                require(execution::state_ec_headroom_growth_paused(8U, active),
-                        "cycle shrink must pause headroom while credit is outstanding");
             }
             require(active == 4U &&
                         execution::state_ec_released_credit_bytes(
@@ -342,9 +377,14 @@ int main() {
             active = execution::state_image_slot_target(
                 execution::state_ec_dynamic_admission_demand(8U, active, 8U),
                 ControllerMode::Auto);
-            require(active == 8U &&
-                        !execution::state_ec_headroom_growth_paused(8U, active),
-                    "cycle grow must restore state8/high-water and resume headroom");
+            require(active == 8U, "cycle grow did not restore state8");
+            const double target =
+                target_for(12782.25, kC8Need, 1832951808ULL, kTask72Reserve, 1024.0);
+            const std::uint64_t entry = static_cast<std::uint64_t>(target) << 20;
+            require(plan_for(demand8, kC8Slot,
+                             1832951808ULL + (kC8CapacityBytes - entry),
+                             kTask72Reserve).feasible,
+                    "repeated-cycle need reclaim lost grow feasibility");
         }
     }
 

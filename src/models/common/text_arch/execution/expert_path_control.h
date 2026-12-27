@@ -225,16 +225,6 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     return mode != ninfer::ControllerMode::Stable;
 }
 
-// task-68: while part of the mapped high-water state capacity is released (credit outstanding),
-// the ordinary EC headroom dial must not grow the expert pool into those bytes. They are the
-// budget reserved for a demand-driven state grow-back; otherwise the grow sees free memory that
-// a partially applied EC headroom step consumed and defers (task-67 C8/C4). When state grows
-// back to the high-water mark, credit reaches zero and the normal headroom policy resumes.
-[[nodiscard]] inline bool state_ec_headroom_growth_paused(
-    std::uint32_t high_water_slots, std::uint32_t active_slots) noexcept {
-    return high_water_slots > active_slots;
-}
-
 // task-68: graph recapture reserves real StateImage slots for its capture dry run. A pool growth
 // that releases the captured graphs must be refused BEFORE the resize when no Device slot can be
 // reserved: dropping host-backed replicas is safe (host stays authoritative), but with none there
@@ -247,6 +237,47 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     if (device_capacity == 0U) { return false; }
     return device_occupied < device_capacity ||
            droppable_checkpoint_device_replicas != 0U;
+}
+
+// task-72: need-based EC reclaim target for a demanded StateImage grow. release only the
+// measured deficit (need + reserve - free_now), rounded up to whole MiB; never below the safe
+// pool floor. `need_bytes=(target_slots-active_slots)*bytes_per_base_slot`; the target is the
+// requested expert-pool capacity in MiB, clamped to the current capacity when nothing needs to
+// be released (or when the safe floor is already at/above current). The rule is independent of
+// model, recipe and C; QSA is never part of the release.
+[[nodiscard]] inline double state_ec_need_reclaim_target_pool_mb(
+    double current_pool_mb, std::uint64_t need_bytes, std::uint64_t free_bytes,
+    std::uint64_t reserve_bytes, double pool_floor_mb) noexcept {
+    if (!(current_pool_mb > 0.0) || need_bytes == 0) { return current_pool_mb; }
+    if (need_bytes <= free_bytes && reserve_bytes <= free_bytes - need_bytes) {
+        return current_pool_mb;
+    }
+    std::uint64_t deficit = 0;
+    if (need_bytes > free_bytes) {
+        deficit = (need_bytes - free_bytes) + reserve_bytes;
+    } else {
+        const std::uint64_t available = free_bytes - need_bytes;
+        deficit = reserve_bytes > available ? reserve_bytes - available : 0;
+    }
+    if (deficit == 0) { return current_pool_mb; }
+    const double deficit_mb = std::ceil(static_cast<double>(deficit) / 1048576.0);
+    double target = std::floor(current_pool_mb - deficit_mb);
+    if (target < pool_floor_mb) { target = pool_floor_mb; }
+    if (!(target > 0.0) || target >= current_pool_mb) { return current_pool_mb; }
+    return target;
+}
+
+// task-72: audit the need-based reserve from the task-71 C8 WDDM observation. WDDM high+64 was
+// enough to avoid the growth *fit* deficit but left post-grow free=1257 MiB, and the state8
+// burst thereafter dipped to 742 MiB (LOW850, enter=1): the burst transient was ~515 MiB.
+// Keep high+64 as the steady guard and add the WDDM high-low band as the burst margin:
+// auto high=1100/low=850 -> high 1350 +64 = 1414 MiB, leaving a predicted trough ~899 MiB.
+// (Task-68 audit established the old one-shard term is not an actual allocation.)
+[[nodiscard]] inline double state_ec_grow_wddm_high_mib(
+    double wddm_high_mib, double wddm_low_mib) noexcept {
+    if (!(wddm_high_mib > 0.0)) { return 0.0; }
+    const double band = wddm_high_mib - wddm_low_mib;
+    return wddm_high_mib + (band > 0.0 ? band : 0.0);
 }
 
 // task-66: generic admission-pre demand for the state<->EC path at the quiescent pre-admit
@@ -1508,11 +1539,11 @@ public:
         std::uint64_t blocked_ceiling   = 0; // windows the pool ceiling left no useful step
         std::uint64_t blocked_unconfirmed = 0; // headroom step waiting for the worker apply
     } pool_dial;
-    // task-68: state<->EC grow-back reserve. While StateImage credit is outstanding (active
-    // slots below the mapped high-water mark), the generic state policy keeps the released bytes
-    // free for the demand grow and pauses all ordinary expert-pool growth paths. Stable already
-    // never grows; this flag is cleared when the state grows back to the high-water mark.
-    bool pool_headroom_growth_paused = false;
+    // task-72: a dynamic demand grow reserves its post-grow free budget until the triggering
+    // requests drain. Headroom growth resumes at the next genuine idle sample, so
+    // low-concurrency credits can still grow EC (task-68's credit-outstanding pause was
+    // removed), while the full-state burst cannot consume the reserve before its state8 trough.
+    bool pool_headroom_burst_hold = false;
 
     // 13.4 - the KV half of the L1 slow dial. Same lifecycle as the pool dial (one step per
     // period, one decision window between verdicts, the 3% tps rail, exponential park after a
@@ -1655,13 +1686,23 @@ public:
         std::fflush(stderr);
     }
 
-    void set_pool_headroom_growth_paused(bool paused) noexcept {
-        pool_headroom_growth_paused = paused;
+    // task-72: hold headroom growth only for a post-grow burst reservation. Unlike the removed
+    // task-68 credit-outstanding pause, this is set by a demand grow and cleared by the engine
+    // at the next outstanding==0 sample. Low-concurrency idle credit still grows EC normally.
+    void set_pool_headroom_burst_hold(bool held) noexcept {
+        if (pool_headroom_burst_hold == held) { return; }
+        pool_headroom_burst_hold = held;
+        std::fprintf(stderr,
+                     "[ctl] pool headroom burst hold %s\n",
+                     held ? "on (EC reclaimed for demand grow; reserve protected until requests drain)"
+                          : "off (idle; headroom growth resumes)");
+        std::fflush(stderr);
     }
 
-    [[nodiscard]] bool pool_headroom_growth_is_paused() const noexcept {
-        return pool_headroom_growth_paused;
+    [[nodiscard]] bool pool_headroom_burst_is_held() const noexcept {
+        return pool_headroom_burst_hold;
     }
+
 
     // task-27: a pool step is parked but its idle window kept being deferred by host upload
     // leases. Do not let the dial's verdict clock expire on a capacity the engine has not
@@ -1712,7 +1753,7 @@ public:
             ++dial.blocked_pressure;
             return;
         }
-        if (pool_headroom_growth_paused) { return; }
+        if (pool_headroom_burst_hold) { return; }
         if (signals.decode_tps <= 0.0) {
             ++dial.blocked_tps;
             return; // nothing measurable to judge by
@@ -1937,7 +1978,7 @@ public:
         const PoolHeadroomPolicy headroom = pool_headroom_policy();
         if (!headroom.allow_growth) { return; } // governor has not published HIGH/free yet
         if (signals.device_pressure || signals.device_free_mib < 0.0) { return; }
-        if (pool_headroom_growth_paused) { return; }
+        if (pool_headroom_burst_hold) { return; }
 
         const double now_mb = bus.get("expert_pool_mb");
         if (!(now_mb > 0.0)) { return; }

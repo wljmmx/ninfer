@@ -3200,6 +3200,10 @@ public:
     // idle-shrink low-demand window and the admission-pre grow. Never use the configured ceiling.
     void sample_state_ec_demand() {
         if (!state_ec_dynamic_eligible_) { return; }
+        if (outstanding_.load(std::memory_order_acquire) == 0) {
+            models::text_arch::execution::policy_controller()
+                .set_pool_headroom_burst_hold(false);
+        }
         if (instance_.program != nullptr) {
             state_ec_high_water_slots_ = std::max(
                 state_ec_high_water_slots_,
@@ -3247,9 +3251,9 @@ public:
 
     // Recompute credit from the live active state slots and move ONLY the expert_pool_mb hard
     // ceiling. The ordinary Auto/Performance headroom band still decides whether/how far EC grows.
-    // task-68: while any credit is outstanding (active below mapped high-water), the headroom
-    // dial is paused so those released StateImage bytes stay free for the demand grow-back. A
-    // parked headroom target is withdrawn rather than allowed to compete with that grow.
+    // task-72: a parked headroom target is withdrawn when a real state grow is about to run, so
+    // the need-based EC reclaim owns the pool movement. Low-concurrency credit is allowed to
+    // grow EC again (the task-68 outstanding-credit pause is removed).
     void withdraw_pending_pool_growth_for_state() {
         const double current_mb =
             static_cast<double>(instance_.expert_pool_capacity() >> 20);
@@ -3268,12 +3272,6 @@ public:
         const auto active = instance_.program->state_image_active_base_slots();
         state_ec_high_water_slots_ =
             std::max(state_ec_high_water_slots_, active);
-        const bool headroom_paused =
-            models::text_arch::execution::state_ec_headroom_growth_paused(
-                state_ec_high_water_slots_, active);
-        models::text_arch::execution::policy_controller()
-            .set_pool_headroom_growth_paused(headroom_paused);
-        if (headroom_paused) { withdraw_pending_pool_growth_for_state(); }
         state_ec_credit_bytes_ = models::text_arch::execution::state_ec_released_credit_bytes(
             state_ec_high_water_slots_, active,
             instance_.program->state_image_bytes_per_base_slot());
@@ -3391,14 +3389,6 @@ public:
         const auto demand_max_slots =
             state_ec_dynamic ? std::min(max_slots, max_concurrency_) : max_slots;
         if (active == 0 || demand_max_slots == 0 || active >= demand_max_slots) { return false; }
-        // task-70: repeated state shrink/grow recaptures leave unused CUDA graph-pool blocks
-        // cached. Return those to the OS before measuring the grow budget so a second full
-        // cycle sees the same free-memory baseline as the first. Live graph allocations stay.
-        if (state_ec_dynamic) {
-            instance_.program->trim_cuda_graph_memory_for_idle();
-        }
-        std::size_t free_bytes = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
         const auto demand =
             state_ec_dynamic
                 ? models::text_arch::execution::state_ec_dynamic_admission_demand(
@@ -3406,45 +3396,50 @@ public:
                 : models::text_arch::execution::admission_pre_state_image_demand(
                       max_slots, active, static_cast<std::uint32_t>(pending_.size()),
                       wddm_governor_active_);
-        // task-60/66: the state-credit grow cannot require (pending+C) shard staging reserves —
-        // LMCache staging is host-side and bounded by prefetch capacity C; pending + C double
-        // counts the pending claims. Keep WDDM high +64 MiB + one shard for that path; all other
-        // scenes keep the legacy conservative reserve unchanged.
-        const std::size_t plan_reserve =
-            models::text_arch::execution::state_image_grow_reserve_bytes(
-                state_ec_dynamic, wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0,
-                static_cast<std::size_t>(instance_.program->state_image_shard_staging_bytes()),
-                static_cast<std::size_t>(pending_.size()),
-                static_cast<std::size_t>(max_concurrency_));
-        // 2026-12-26: state-image growth uses free headroom only. It must not shrink QSA or EC to
-        // fund another state slot: QSA/EC stay fixed outside the WDDM emergency and the user asked
-        // for coordinated priorities ("do not rob one to pay the other"). If free after the
-        // reserve cannot cover the grow, defer instead of trading.
-        // task-58/66/68: the generic state<->EC credit path. Bytes actually released by an idle
-        // state-tail shrink may have raised the EC ceiling and grown the headroom pool (C4/C6 as
-        // well as clamped true-C8). A demand-driven state grow always reclaims the expert pool
-        // back to its startup baseline before touching state images: all dynamic state scenes,
-        // not only C8. The headroom dial is paused while credit is outstanding, so it cannot
-        // consume the bytes needed for grow-back. QSA is never touched.
-        const bool state_ec_pool_grown =
-            state_ec_dynamic && instance_.expert_pool_capacity() > state_ec_base_pool_bytes_;
-        const std::size_t state_ec_expert_releasable =
-            state_ec_pool_grown
-                ? static_cast<std::size_t>(instance_.expert_pool_capacity() -
-                                           state_ec_base_pool_bytes_)
-                : 0U;
-        auto plan = models::text_arch::execution::plan_state_image_elastic(
-            demand, static_cast<ninfer::ControllerMode>(
-                        models::text_arch::execution::policy_controller().mode),
-            instance_.program->state_image_bytes_per_base_slot(), free_bytes,
-            /*qsa_releasable_bytes=*/0U, state_ec_expert_releasable, plan_reserve);
-        if (!plan.grow) { return false; }
+        const auto mode = static_cast<ninfer::ControllerMode>(
+            models::text_arch::execution::policy_controller().mode);
+        const auto target_slots =
+            models::text_arch::execution::state_image_slot_target(demand, mode);
+        if (target_slots <= active) { return false; }
         if (state_ec_dynamic) {
+            // Protect the post-grow free budget for the demand that triggered this grow until
+            // it drains. Low-concurrency idle samples clear this and can still grow EC.
+            models::text_arch::execution::policy_controller()
+                .set_pool_headroom_burst_hold(true);
+        }
+        // task-70/72: return unused cached graph-pool blocks before measuring what the grow
+        // actually needs (live graph allocations stay). This does not substitute for the
+        // need-based EC reclaim below.
+        if (state_ec_dynamic) {
+            instance_.program->trim_cuda_graph_memory_for_idle();
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
+
+        std::size_t plan_reserve = 0;
+        models::text_arch::execution::StateImageElasticPlan plan;
+        double state_ec_pool_floor_mb = 0.0;
+        if (!state_ec_dynamic) {
+            // Legacy admission path (non-elastic/dynamic-disabled scenes): EC is never traded.
+            plan_reserve =
+                models::text_arch::execution::state_image_grow_reserve_bytes(
+                    false, wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0,
+                    static_cast<std::size_t>(
+                        instance_.program->state_image_shard_staging_bytes()),
+                    static_cast<std::size_t>(pending_.size()),
+                    static_cast<std::size_t>(max_concurrency_));
+            plan = models::text_arch::execution::plan_state_image_elastic(
+                demand, mode, instance_.program->state_image_bytes_per_base_slot(),
+                free_bytes, /*qsa_releasable_bytes=*/0U, /*expert_releasable_bytes=*/0U,
+                plan_reserve);
+            if (!plan.grow) { return false; }
+        } else {
+            // task-72 need-based EC reclaim. Target state T comes from the real queued demand;
+            // release only the measured deficit and allow EC to go below its startup baseline.
+            // QSA is never part of this trade.
             withdraw_pending_pool_growth_for_state();
-            // task-68: a grow recaptures graphs and needs real Device StateImage slots. Drop
-            // only host-backed checkpoint Device replicas first (their Host replica stays
-            // authoritative; a later restore re-uploads it). Device-only retained checkpoints
-            // are never silently discarded here.
+            // Drop host-backed checkpoint Device replicas first (Host stays authoritative); a
+            // deferred recapture after state grow then has real slots and cannot bad-alloc.
             const std::uint32_t dropped =
                 instance_.program->drop_checkpoint_state_image_device_replicas(
                     std::numeric_limits<std::uint32_t>::max());
@@ -3455,52 +3450,140 @@ public:
                              dropped);
                 std::fflush(stderr);
             }
-        }
-        if (state_ec_pool_grown) {
-            // Quiescent admission-pre already proves no executing unit and no resident/context
-            // transaction; execution_mutex_+queue_mutex_ are held for the whole mutation. Release
-            // the graphs that baked the old pool offsets, resize the expert pool to its startup
-            // baseline, then replan from the real free bytes before touching state images.
-            const auto pool_before = instance_.expert_pool_capacity();
-            try {
-                device_.synchronize();
-                const auto pool_after = instance_.resize_expert_pool(
-                    state_ec_base_pool_bytes_, /*allow_graph_release=*/true);
-                pending_pool_resize_mb_.store(0.0, std::memory_order_release);
-                pending_pool_resize_lease_retries_ = 0;
-                const double before_mb = static_cast<double>(pool_before >> 20);
-                const double after_mb = static_cast<double>(pool_after >> 20);
-                models::text_arch::execution::param_bus().note_value("expert_pool_mb", after_mb);
-                models::text_arch::execution::policy_controller().note_pool_state_ec_reclaim(
-                    before_mb, after_mb);
-                models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
-                    "state-EC reclaim + admission-pre state grow");
+            const double wddm_high =
+                wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0;
+            const double wddm_low =
+                wddm_governor_enabled_ ? wddm_low_mib_ : wddm_high;
+            const double reserve_high =
+                models::text_arch::execution::state_ec_grow_wddm_high_mib(
+                    wddm_high, wddm_low);
+            plan_reserve =
+                models::text_arch::execution::state_image_grow_reserve_bytes(
+                    true, reserve_high,
+                    static_cast<std::size_t>(
+                        instance_.program->state_image_shard_staging_bytes()),
+                    static_cast<std::size_t>(pending_.size()),
+                    static_cast<std::size_t>(max_concurrency_));
+            const std::uint64_t slot_bytes =
+                instance_.program->state_image_bytes_per_base_slot();
+            const std::uint64_t need_bytes =
+                static_cast<std::uint64_t>(target_slots - active) * slot_bytes;
+            state_ec_pool_floor_mb = std::max(
+                wddm_pool_floor_mib_, instance_.adaptive_pool_floor_mib());
+            const std::uint64_t floor_bytes = static_cast<std::uint64_t>(
+                std::ceil(state_ec_pool_floor_mb * 1048576.0));
+            // If even shrinking EC all the way to the safe floor cannot create the required
+            // free bytes, do not release graphs or mutate anything: defer cleanly.
+            const std::uint64_t shrinkable_bytes =
+                instance_.expert_pool_capacity() > floor_bytes
+                    ? instance_.expert_pool_capacity() - floor_bytes
+                    : 0U;
+            if (need_bytes > free_bytes + shrinkable_bytes ||
+                plan_reserve > free_bytes + shrinkable_bytes - need_bytes) {
                 std::fprintf(stderr,
-                             "[state-slot-major] state<->EC reclaim expert pool %.0f -> %.0f MiB "
-                             "to baseline before state grow (active=%u target=%u queued=%zu)\n",
-                             before_mb, after_mb, active, plan.target_slots,
-                             static_cast<unsigned>(pending_.size()));
-                std::fflush(stderr);
-            } catch (const std::exception& error) {
-                std::fprintf(stderr,
-                             "[state-slot-major] state<->EC reclaim deferred: %s (pool stays "
-                             "%.0f MiB, active=%u target=%u)\n",
-                             error.what(),
-                             static_cast<double>(instance_.expert_pool_capacity() >> 20), active,
-                             plan.target_slots);
+                             "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
+                             "target=%u need=%llu free=%zu reserve=%zu floor=%.0f "
+                             "(even EC at the safe floor cannot cover the need; QSA untouched)\n",
+                             active, static_cast<unsigned>(pending_.size()), target_slots,
+                             static_cast<unsigned long long>(need_bytes), free_bytes,
+                             plan_reserve, state_ec_pool_floor_mb);
                 std::fflush(stderr);
                 return false;
             }
+            // Graph release is deferred-recapture: resize EC without recapturing, grow state,
+            // then recapture once under the final pool/state geometry (new tail slots are then
+            // available for the capture dry run even when all old slots were retained).
+            bool graphs_released_for_reclaim = false;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
+                const double current_pool_mb =
+                    static_cast<double>(instance_.expert_pool_capacity() >> 20);
+                const double target_pool_mb =
+                    models::text_arch::execution::state_ec_need_reclaim_target_pool_mb(
+                        current_pool_mb, need_bytes, free_bytes, plan_reserve,
+                        state_ec_pool_floor_mb);
+                if (target_pool_mb >= current_pool_mb - 0.5) { break; }
+                if (!graphs_released_for_reclaim) {
+                    if (!instance_.program->release_decode_graphs_for_memory()) {
+                        return false;
+                    }
+                    instance_.expert_pool_pinned = false;
+                    models::text_arch::execution::discard_layer_graph_captures();
+                    graphs_released_for_reclaim = true;
+                }
+                const auto pool_before = instance_.expert_pool_capacity();
+                const std::uint64_t target_pool_ceil_mb = static_cast<std::uint64_t>(
+                    std::ceil(target_pool_mb));
+                const std::uint64_t target_bytes = target_pool_ceil_mb << 20;
+                try {
+                    device_.synchronize();
+                    const auto pool_after = instance_.resize_expert_pool(
+                        target_bytes, /*allow_graph_release=*/false);
+                    pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+                    pending_pool_resize_lease_retries_ = 0;
+                    const double before_mb = static_cast<double>(pool_before >> 20);
+                    const double after_mb = static_cast<double>(pool_after >> 20);
+                    models::text_arch::execution::param_bus().note_value(
+                        "expert_pool_mb", after_mb);
+                    models::text_arch::execution::policy_controller()
+                        .note_pool_state_ec_reclaim(before_mb, after_mb);
+                    models::text_arch::execution::policy_controller()
+                        .reset_prefill_merge_epoch(
+                            "state-EC need reclaim + admission-pre state grow");
+                    const std::uint64_t required = need_bytes + plan_reserve;
+                    const std::uint64_t deficit =
+                        required > free_bytes ? required - free_bytes : 0U;
+                    std::fprintf(stderr,
+                                 "[state-slot-major] state<->EC reclaim expert pool %.0f -> %.0f MiB "
+                                 "(need-based before state grow; active=%u target=%u queued=%zu "
+                                 "need=%llu reserve=%zu free_before=%zu deficit=%llu "
+                                 "target_pool=%.0f floor=%.0f)\n",
+                                 before_mb, after_mb, active, target_slots,
+                                 static_cast<unsigned>(pending_.size()),
+                                 static_cast<unsigned long long>(need_bytes), plan_reserve,
+                                 free_bytes, static_cast<unsigned long long>(deficit),
+                                 static_cast<double>(target_pool_ceil_mb),
+                                 state_ec_pool_floor_mb);
+                    std::fflush(stderr);
+                    if (pool_after >= pool_before) { break; }
+                } catch (const std::exception& error) {
+                    // No live request exists; the released graphs must not leave decode dead if
+                    // the reclaim itself refused. Rebuild them under the current geometry.
+                    if (graphs_released_for_reclaim &&
+                        instance_.program->decode_graphs_released()) {
+                        instance_.expert_pool_pinned =
+                            instance_.program->recapture_decode_graphs_for_memory();
+                    }
+                    std::fprintf(stderr,
+                                 "[state-slot-major] state<->EC need reclaim deferred: %s (pool "
+                                 "stays %.0f MiB, active=%u target=%u queued=%zu)\n",
+                                 error.what(),
+                                 static_cast<double>(instance_.expert_pool_capacity() >> 20),
+                                 active, target_slots,
+                                 static_cast<unsigned>(pending_.size()));
+                    std::fflush(stderr);
+                    return false;
+                }
+            }
             if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
             plan = models::text_arch::execution::plan_state_image_elastic(
-                demand, static_cast<ninfer::ControllerMode>(
-                            models::text_arch::execution::policy_controller().mode),
-                instance_.program->state_image_bytes_per_base_slot(), free_bytes,
-                /*qsa_releasable_bytes=*/0U, /*expert_releasable_bytes=*/0U, plan_reserve);
-            if (!plan.grow) { return false; }
+                demand, mode, slot_bytes, free_bytes, /*qsa_releasable_bytes=*/0U,
+                /*expert_releasable_bytes=*/0U, plan_reserve);
+            if (!plan.grow) {
+                if (graphs_released_for_reclaim &&
+                    instance_.program->decode_graphs_released()) {
+                    instance_.expert_pool_pinned =
+                        instance_.program->recapture_decode_graphs_for_memory();
+                }
+                return false;
+            }
         }
         if (!plan.feasible) {
             if (state_ec_dynamic) {
+                if (instance_.program->decode_graphs_released()) {
+                    instance_.expert_pool_pinned =
+                        instance_.program->recapture_decode_graphs_for_memory();
+                }
                 std::fprintf(stderr,
                              "[state-slot-major] admission-pre grow deferred: active=%u queued=%u "
                              "target=%u need=%zu free=%zu reserve=%zu avail=%zu (free headroom "
@@ -3526,7 +3609,9 @@ public:
             // The StateImage resize released the families. Rebuild them under the final layout;
             // the recapture rebuilds the permanent host-leg partition first so the capture warm-up
             // does not enter the dynamic split path's in-capture stream synchronise.
-            (void)instance_.program->recapture_decode_graphs_for_memory();
+            const bool recaptured =
+                instance_.program->recapture_decode_graphs_for_memory();
+            if (state_ec_dynamic) { instance_.expert_pool_pinned = recaptured; }
             if (state_ec_dynamic) {
                 state_ec_last_state_change_ms_ = monotonic_ms();
                 state_ec_peak_window_start_ms_ = state_ec_last_state_change_ms_;
@@ -6054,7 +6139,7 @@ private:
                 state_ec_last_state_change_ms_ = 0;
                 state_ec_peak_demand_ = 0;
                 models::text_arch::execution::policy_controller()
-                    .set_pool_headroom_growth_paused(false);
+                    .set_pool_headroom_burst_hold(false);
             }
         }
         if (pool_mb > 0.0) {
@@ -6073,22 +6158,18 @@ private:
                 ninfer::controller_recipe_startup(), state_base_slots, vmm_limit_mb, pool_mb);
             if (state_ec_dynamic_eligible_) {
                 state_ec_default_pool_ceiling_mb_ = pool_limit_mb;
-                // task-68: every generic dynamic state scene reclaims EC to baseline before a
-                // demand grow, not just the default-clamped C8 case.
-                state_ec_reclaim_on_grow_ = true;
                 std::fprintf(stderr,
                              "[state-slot-major] state<->EC dynamic eligible: runtime elastic "
                              "C=%u state=%u/%u pool_baseline=%.2f MiB vmm_ceiling=%.2f MiB "
-                             "default_ceiling=%.2f MiB reclaim_on_grow=%d "
-                             "(step1 min1; idle>=%llu ms cooldown>=%llu ms; Stable never shrinks; "
-                             "QSA/window/merge unchanged)\n",
+                             "default_ceiling=%.2f MiB need_reclaim=1 "
+                             "(task-72 below-baseline allowed; step1 min1; idle>=%llu ms "
+                             "cooldown>=%llu ms; Stable never shrinks; QSA/window/merge unchanged)\n",
                              max_concurrency_, state_ec_high_water_slots_,
                              instance_.program ? instance_.program->state_image_max_base_slots()
                                                : 0U,
                              state_ec_base_pool_bytes_ / 1048576.0,
                              state_ec_vmm_pool_limit_bytes_ / 1048576.0,
                              state_ec_default_pool_ceiling_mb_,
-                             state_ec_reclaim_on_grow_ ? 1 : 0,
                              static_cast<unsigned long long>(
                                  models::text_arch::execution::kStateEcIdleShrinkDelayMs),
                              static_cast<unsigned long long>(
@@ -6981,7 +7062,6 @@ private:
     std::uint64_t state_ec_vmm_pool_limit_bytes_ = 0;
     std::uint64_t state_ec_credit_bytes_ = 0;
     double state_ec_default_pool_ceiling_mb_ = 0.0; // pre-dynamic ceiling (VMM or true-C clamp)
-    bool state_ec_reclaim_on_grow_ = false;         // task-68: true for every dynamic state scene
     std::uint64_t state_ec_last_busy_ms_ = 0;
     std::uint64_t state_ec_peak_window_start_ms_ = 0;
     std::uint64_t state_ec_last_state_change_ms_ = 0;
