@@ -883,6 +883,9 @@ public:
     // backed checkpoint replica may be dropped safely). Pool growth is deferred before it
     // releases/captures graphs when this is false.
     [[nodiscard]] bool state_image_recapture_slot_available() const noexcept;
+    // task-74: active-safe state resize support.
+    [[nodiscard]] std::uint32_t state_image_device_occupied_base_slots() const noexcept;
+    [[nodiscard]] bool state_image_active_resize_preserves_decode_graphs() const noexcept;
     [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;

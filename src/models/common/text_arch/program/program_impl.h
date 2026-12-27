@@ -334,6 +334,11 @@ public:
     // task-68: can a graph recapture reserve at least one real Device StateImage slot (including
     // a safe host-backed checkpoint replica drop)? Used before releasing graphs for pool growth.
     [[nodiscard]] bool state_image_recapture_slot_available() const noexcept;
+    // task-74: active-safe operations do not require an idle engine. These expose the state
+    // slot occupancy (resident lanes + retained checkpoints) and whether changing the active
+    // base slot count changes the pass mapping baked into a loop decode graph.
+    [[nodiscard]] std::uint32_t state_image_device_occupied_base_slots() const noexcept;
+    [[nodiscard]] bool state_image_active_resize_preserves_decode_graphs() const noexcept;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPromptData&&,
                                                const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] std::vector<float> causal_score(PreparedPromptData&&, std::uint32_t first_target);

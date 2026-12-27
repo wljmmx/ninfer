@@ -265,11 +265,29 @@ void ProgramImpl::prepare_graphs() {
             throw std::invalid_argument(std::string(label) +
                                         " cannot provide one Paged KV page per concurrent request");
         }
-        allocations.reserve(max_concurrency);
-        for (std::uint32_t row = 0; row < max_concurrency; ++row) {
+        // task-74: runtime recapture can coexist with resident lanes that hold their KV
+        // execution rows. Pick unbound rows instead of assuming 0..max_concurrency-1 are free.
+        // Capture rows are placeholders for the dry run; runtime ingress supplies the real
+        // row for each resident sequence. If fewer rows are free than a captured profile's
+        // batch, prepare_representative refuses the capture instead of touching live rows.
+        const std::vector<std::int32_t> free_rows = tables.free_rows();
+        const std::uint32_t capture_rows = static_cast<std::uint32_t>(
+            std::min<std::size_t>(max_concurrency, free_rows.size()));
+        if (capture_rows == 0) {
+            throw std::runtime_error(std::string(label) +
+                                     " graph capture has no free KV execution row");
+        }
+        allocations.reserve(capture_rows);
+        std::vector<std::int32_t> selected_rows;
+        selected_rows.reserve(capture_rows);
+        for (std::uint32_t row = 0; row < capture_rows; ++row) {
+            const std::int32_t execution_row = free_rows[row];
             std::optional<KVAddressSpaceHandle> allocation =
-                addresses.create_active(1, static_cast<std::int32_t>(row), device.stream);
-            if (!allocation) { throw std::bad_alloc(); }
+                addresses.create_active(1, execution_row, device.stream);
+            if (!allocation) {
+                throw std::runtime_error(std::string(label) +
+                                         " graph capture could not activate a free KV row");
+            }
             allocations.push_back(*allocation);
             addresses.ensure_mapped_to_tokens(*allocation, 1, device.stream);
 
@@ -279,16 +297,20 @@ void ProgramImpl::prepare_graphs() {
             tables.publish_repeated(addresses.execution_row(*allocation).handle(),
                                     addresses.physical_page(*allocation, 0),
                                     tables.logical_page_capacity(), device.stream);
+            selected_rows.push_back(execution_row);
         }
+        return selected_rows;
     };
-    reserve_capture_rows(decoder->text_kv, *text_kv_addresses, text_capture_allocations,
-                         "target KV cache");
+    const std::vector<std::int32_t> text_capture_rows = reserve_capture_rows(
+        decoder->text_kv, *text_kv_addresses, text_capture_allocations, "target KV cache");
+    std::vector<std::int32_t> backend_capture_rows;
     if (speculative_backend == SpeculativeBackend::Mtp) {
-        reserve_capture_rows(*decoder->mtp_cache(), *backend_kv_addresses, mtp_capture_allocations,
-                             "MTP KV cache");
+        backend_capture_rows = reserve_capture_rows(
+            *decoder->mtp_cache(), *backend_kv_addresses, mtp_capture_allocations, "MTP KV cache");
     } else if (dflash && dflash->full) {
-        reserve_capture_rows(*dflash->full, *backend_kv_addresses, dflash_capture_allocations,
-                             "DFlash Full KV cache");
+        backend_capture_rows = reserve_capture_rows(
+            *dflash->full, *backend_kv_addresses, dflash_capture_allocations,
+            "DFlash Full KV cache");
     }
     device.synchronize();
 
@@ -323,6 +345,13 @@ void ProgramImpl::prepare_graphs() {
     const auto prepare_representative = [&](std::uint32_t frontier, std::uint32_t batch_size) {
         if (batch_size == 0 || batch_size > max_concurrency) {
             throw std::logic_error("CUDA Graph representative batch is invalid");
+        }
+        if (batch_size > text_capture_rows.size() ||
+            (speculative_backend != SpeculativeBackend::None &&
+             batch_size > backend_capture_rows.size())) {
+            throw std::runtime_error(
+                "CUDA Graph representative batch needs more free KV execution rows than are "
+                "currently available (resident lanes retained)");
         }
         work.reset();
         clear_stable_controls();
@@ -408,8 +437,8 @@ void ProgramImpl::prepare_graphs() {
                         checked_i32(frontier + std::min(column, extent),
                                     "graph representative DFlash target RoPE position");
                 }
-                dflash_host_ingress->text_kv_table_rows[row]      = static_cast<std::int32_t>(row);
-                dflash_host_ingress->dflash_kv_table_rows[row]    = static_cast<std::int32_t>(row);
+                dflash_host_ingress->text_kv_table_rows[row]      = text_capture_rows[row];
+                dflash_host_ingress->dflash_kv_table_rows[row]    = backend_capture_rows[row];
                 dflash_host_ingress->active_lanes[row]            = static_cast<std::int32_t>(row);
                 dflash_host_ingress->state_source_slots[row]      = capture_state_slot(row);
                 dflash_host_ingress->state_destination_slots[row] = capture_state_slot(row);
@@ -439,8 +468,8 @@ void ProgramImpl::prepare_graphs() {
                         checked_i32(frontier + std::min(column, extent),
                                     "graph representative MTP RoPE position");
                 }
-                mtp_host_ingress->text_kv_table_rows[row]      = static_cast<std::int32_t>(row);
-                mtp_host_ingress->mtp_kv_table_rows[row]       = static_cast<std::int32_t>(row);
+                mtp_host_ingress->text_kv_table_rows[row]      = text_capture_rows[row];
+                mtp_host_ingress->mtp_kv_table_rows[row]       = backend_capture_rows[row];
                 mtp_host_ingress->state_source_slots[row]      = capture_state_slot(row);
                 mtp_host_ingress->state_destination_slots[row] = capture_state_slot(row);
                 mtp_host_ingress->ple_slots[row]               = static_cast<std::int32_t>(row);
@@ -457,7 +486,7 @@ void ProgramImpl::prepare_graphs() {
                     checked_i32(frontier, "graph representative ordinary position");
                 ordinary_host_ingress->rope_positions[row] =
                     checked_i32(frontier, "graph representative ordinary RoPE position");
-                ordinary_host_ingress->text_kv_table_rows[row] = static_cast<std::int32_t>(row);
+                ordinary_host_ingress->text_kv_table_rows[row] = text_capture_rows[row];
                 ordinary_host_ingress->state_source_slots[row] = capture_state_slot(row);
                 ordinary_host_ingress->state_destination_slots[row] = capture_state_slot(row);
                 ordinary_host_ingress->sampling[row]                = {};

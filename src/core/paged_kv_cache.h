@@ -439,6 +439,9 @@ public:
     [[nodiscard]] std::uint32_t logical_page_capacity() const noexcept;
     [[nodiscard]] std::int32_t row_count() const noexcept;
     [[nodiscard]] KVExecutionRowLease acquire(std::int32_t row);
+    // task-74: graph recapture may coexist with resident lanes; report unbound execution rows so
+    // the capture dry run can pick rows that do not collide with live sequences.
+    [[nodiscard]] std::vector<std::int32_t> free_rows() const;
 
     void publish(KVExecutionRowHandle row, std::uint32_t logical_begin,
                  std::span<const DeviceKVPageHandle> pages, cudaStream_t stream);

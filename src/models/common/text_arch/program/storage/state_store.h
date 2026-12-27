@@ -188,17 +188,23 @@ public:
         return true;
     }
 
-    // Shrink only tail slots that are entirely free. Active objects, pending transfers and pinned
-    // checkpoints keep their slots; any one of those makes this return false without mutation.
+    // task-74: shrink only tail slots that are entirely free. Active objects, pending transfers
+    // and pinned checkpoints in LOW slots stay valid and are never moved or unmapped; a resident
+    // lane may keep its low base slot while unused tail slots are returned. Only device slots
+    // >= target must all be free (a pin on any of them still blocks the shrink). The old
+    // `all slots below target free` rule was the idle-only assumption that made continuous
+    // low-concurrency shrink impossible.
     [[nodiscard]] bool can_shrink_device_slots(std::uint32_t target_capacity) const noexcept {
         const auto current = static_cast<std::uint32_t>(free_device_slots_.size());
         if (target_capacity >= current) { return true; }
         if (target_capacity == 0) { return false; }
-        std::uint32_t free_below = 0;
+        std::uint32_t free_tail = 0;
         for (std::uint32_t i = 0; i < free_device_count_; ++i) {
-            if (free_device_slots_[i] < static_cast<std::int32_t>(target_capacity)) { ++free_below; }
+            if (free_device_slots_[i] >= static_cast<std::int32_t>(target_capacity)) {
+                ++free_tail;
+            }
         }
-        return free_below == target_capacity;
+        return free_tail == current - target_capacity;
     }
 
     [[nodiscard]] bool shrink_device_slots(std::uint32_t target_capacity) noexcept {
@@ -849,13 +855,29 @@ private:
         const std::uint32_t index = free_objects_[--free_object_count_];
         Object& object            = objects_[index];
         object                    = Object{.generation = object.generation, .role = role};
-        if (with_device) { object.device_slot = free_device_slots_[--free_device_count_]; }
+        if (with_device) { object.device_slot = take_lowest_device_slot(); }
         return StateImageHandle(this, index, object.generation);
+    }
+
+    // task-74: active-safe shrink releases only tail base slots without moving a live state.
+    // Allocate new base-slot handles lowest-free-first so resident lanes naturally occupy the
+    // low slots while unused tail slots stay free (LIFO allocation tended to hand out the tail
+    // first, which made continuous 6-lane traffic look unshrinkable even though two slots were
+    // logically unused). Existing handles are never renumbered or moved.
+    [[nodiscard]] std::int32_t take_lowest_device_slot() noexcept {
+        std::uint32_t best = 0;
+        for (std::uint32_t index = 1; index < free_device_count_; ++index) {
+            if (free_device_slots_[index] < free_device_slots_[best]) { best = index; }
+        }
+        const std::int32_t slot = free_device_slots_[best];
+        free_device_slots_[best] = free_device_slots_[free_device_count_ - 1];
+        --free_device_count_;
+        return slot;
     }
 
     [[nodiscard]] std::optional<std::int32_t> take_device_slot() noexcept {
         if (free_device_count_ == 0) { return std::nullopt; }
-        return free_device_slots_[--free_device_count_];
+        return take_lowest_device_slot();
     }
 
     void return_device_slot(std::int32_t slot) noexcept {

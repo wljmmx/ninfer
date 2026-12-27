@@ -218,6 +218,52 @@ int main() {
                 "repeated cycle left unexpected droppable checkpoint replicas");
     }
 
+    // 1e) task-74: an active-safe shrink may not take a tail slot still held by a resident
+    // lane. Freeing the tail slot (without moving any low resident handle) makes it shrinkable.
+    {
+        StateImageSlotLayoutSpec spec{.state = simple_gdn(1, 16),
+                                      .max_base_slots = 8,
+                                      .loop_passes = 1,
+                                      .slot_alignment = 256,
+                                      .vmm_granularity = 4096};
+        const auto layout = plan_state_image_slot_layout(spec);
+        LayoutBuilder builder;
+        const auto device_layout = plan_state_image_device_pool(builder, spec.state);
+        std::vector<std::byte> backing(layout.reserved_bytes());
+        StateImageDevicePool pool(DeviceSpan{backing.data(), backing.size()}, layout,
+                                  device_layout.host, 8);
+        detail::StateImageStore store(pool, nullptr, 8, 8, 8);
+        std::vector<detail::StateImageHandle> handles;
+        for (int i = 0; i < 8; ++i) {
+            auto handle = store.reserve_destination();
+            require(handle.has_value(), "task-74 resident-state allocation failed");
+            if (handle) { handles.push_back(*handle); }
+        }
+        require(handles.size() == 8, "task-74 did not allocate eight resident states");
+        require(store.physical_slot(handles[0]) == 0 && store.physical_slot(handles[1]) == 1,
+                "task-74 active-safe state handles must allocate low slots first");
+        auto release_slot = [&](std::int32_t slot) {
+            for (const auto handle : handles) {
+                if (!store.valid(handle)) { continue; }
+                if (store.physical_slot(handle) == slot) {
+                    store.release(handle);
+                    return true;
+                }
+            }
+            return false;
+        };
+        require(!store.can_shrink_device_slots(7),"unexpected shrinkable tail before release");
+        require(release_slot(7), "task-74 could not release resident tail slot7");
+        require(store.can_shrink_device_slots(7),
+                "free tail slot7 must be shrinkable while low resident slots stay live");
+        require(!store.can_shrink_device_slots(6),
+                "resident slot6 must block shrink to6");
+        require(release_slot(6), "task-74 could not release resident tail slot6");
+        require(store.can_shrink_device_slots(6) && store.shrink_device_slots(6) &&
+                    store.device_capacity() == 6,
+                "freeing the tail must allow shrink to6 without moving resident low slots");
+    }
+
     // 1d) task-64: grow_device_slots must not expose stale free ids when low slots are occupied.
     // C8 state4->8 follows this exact shape: shrink to 4, four lanes allocate, one slot is
     // released while three remain occupied (retained checkpoints), then grow to 8. The buggy

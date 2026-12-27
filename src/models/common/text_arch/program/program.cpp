@@ -778,6 +778,14 @@ bool Program::state_image_recapture_slot_available() const noexcept {
     return impl_ ? impl_->state_image_recapture_slot_available() : false;
 }
 
+std::uint32_t Program::state_image_device_occupied_base_slots() const noexcept {
+    return impl_ ? impl_->state_image_device_occupied_base_slots() : 0U;
+}
+
+bool Program::state_image_active_resize_preserves_decode_graphs() const noexcept {
+    return impl_ ? impl_->state_image_active_resize_preserves_decode_graphs() : true;
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {
     return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));

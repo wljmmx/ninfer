@@ -1693,4 +1693,20 @@ bool ProgramImpl::state_image_recapture_slot_available() const noexcept {
         state_store->droppable_checkpoint_device_replicas());
 }
 
+std::uint32_t ProgramImpl::state_image_device_occupied_base_slots() const noexcept {
+    return state_store ? state_store->device_occupied() : 0U;
+}
+
+bool ProgramImpl::state_image_active_resize_preserves_decode_graphs() const noexcept {
+    if (!state_slot_major_arena) { return true; }
+    if (state_slot_major_arena->layout().loop_passes <= 1U) { return true; }
+    // With more than one loop pass the kernels derive pass p's state slot as
+    // base + p * active_base_slots, so changing active_base_slots while pass>=1 state is live
+    // would move every live state image. The stock T=1 bypass never executes pass>=1 state, so
+    // active-safe resize is valid there (pass0 base slots are unchanged). Loop-active runs keep
+    // the idle-only path until them.
+    const auto& adapter = ninfer::loop::loop_adapter();
+    return !adapter.loaded() || ninfer::loop::loop_adapter_bypass();
+}
+
 } // namespace ninfer::models::text_arch::detail

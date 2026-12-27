@@ -3221,7 +3221,47 @@ public:
         const auto demand = static_cast<std::uint32_t>(
             std::min<std::size_t>(raw, static_cast<std::size_t>(0xFFFFFFFFu)));
         if (demand > state_ec_peak_demand_) { state_ec_peak_demand_ = demand; }
+        const std::uint32_t active_slots =
+            instance_.program != nullptr
+                ? instance_.program->state_image_active_base_slots()
+                : 0U;
+        if (demand < active_slots) {
+            if (state_ec_low_demand_since_ms_ == 0) {
+                state_ec_low_demand_since_ms_ = now;
+            }
+        } else {
+            state_ec_low_demand_since_ms_ = now;
+        }
         if (demand != 0) { state_ec_last_busy_ms_ = now; }
+    }
+
+    [[nodiscard]] bool state_ec_active_shrink_due(std::uint64_t now_ms) const {
+        if (!state_ec_dynamic_eligible_ || instance_.program == nullptr ||
+            state_ec_low_demand_since_ms_ == 0) {
+            return false;
+        }
+        const auto mode = models::text_arch::execution::policy_controller().mode;
+        if (!models::text_arch::execution::state_ec_mode_can_shrink(mode)) { return false; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
+        if (admission_decision_.has_value() || context_owner_ != nullptr ||
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); })) {
+            return false;
+        }
+        const std::uint32_t active = instance_.program->state_image_active_base_slots();
+        const std::uint32_t max_slots = instance_.program->state_image_max_base_slots();
+        const std::uint64_t sustained_low_ms =
+            now_ms > state_ec_low_demand_since_ms_ ? now_ms - state_ec_low_demand_since_ms_ : 0;
+        const std::uint64_t since_last_change =
+            state_ec_last_state_change_ms_ == 0
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (now_ms > state_ec_last_state_change_ms_
+                       ? now_ms - state_ec_last_state_change_ms_
+                       : 0);
+        const auto target = models::text_arch::execution::state_ec_active_shrink_target(
+            true, active, max_slots, state_ec_peak_demand_, sustained_low_ms,
+            since_last_change);
+        return target < active;
     }
 
     [[nodiscard]] bool state_ec_idle_shrink_due(std::uint64_t now_ms) const {
@@ -3333,6 +3373,7 @@ public:
             state_ec_last_state_change_ms_ = now;
             state_ec_peak_window_start_ms_ = now;
             state_ec_peak_demand_ = 0;
+            state_ec_low_demand_since_ms_ = now;
             refresh_state_ec_pool_credit();
             models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
                 "state idle shrink");
@@ -3360,6 +3401,148 @@ public:
         }
     }
 
+    // task-74: active-safe shrink at the worker's quiescent scheduling point. Resident
+    // decode-ready lanes and queued requests are allowed; only an executing unit, context
+    // transaction/capture/transfer or paused/materializing lane blocks it. The tail StateImage
+    // slots must genuinely be free (resident lanes keep their low base slots; a used tail slot
+    // makes the shrink defer), and no live state image is moved or unmapped. When the decode
+    // graph is independent of the active base count (single-pass, or loop T=1 bypass), graphs
+    // stay captured and no capture-row/state-slot resource is needed; loop-active runs keep the
+    // idle-only path because changing pass stride would move resident pass>=1 states.
+    [[nodiscard]] bool try_active_state_ec_shrink() {
+        if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return false; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock()) { return false; }
+        std::unique_lock queue(queue_mutex_);
+        const auto now = monotonic_ms();
+        if (now < state_ec_idle_retry_at_ms_) { return false; }
+        if (!state_ec_active_shrink_due(now)) { return false; }
+        const bool holding_decision =
+            admission_decision_.has_value() || context_owner_ != nullptr ||
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); });
+        const bool capture_pending =
+            std::any_of(slots_.begin(), slots_.end(), [](const auto& request) {
+                return request && request->capture_pending;
+            });
+        if (!models::text_arch::execution::state_ec_quiescent_for_active_resize(
+                /*executing_unit=*/false, instance_.program->has_context_transaction(),
+                holding_decision, !paused_.empty(), static_cast<bool>(materializing_),
+                capture_pending)) {
+            return false;
+        }
+        if (!instance_.program->state_image_active_resize_preserves_decode_graphs()) {
+            state_ec_idle_retry_at_ms_ = now + 1000;
+            std::fprintf(stderr,
+                         "[state-slot-major] active shrink deferred: loop-active state mapping "
+                         "requires the idle path\n");
+            std::fflush(stderr);
+            return false;
+        }
+        const std::uint32_t active = instance_.program->state_image_active_base_slots();
+        const std::uint32_t max_slots = instance_.program->state_image_max_base_slots();
+        const std::uint64_t sustained_low_ms =
+            now > state_ec_low_demand_since_ms_ ? now - state_ec_low_demand_since_ms_ : 0;
+        const std::uint64_t since_last_change =
+            state_ec_last_state_change_ms_ == 0
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (now > state_ec_last_state_change_ms_
+                       ? now - state_ec_last_state_change_ms_
+                       : 0);
+        const auto target = models::text_arch::execution::state_ec_active_shrink_target(
+            true, active, max_slots, state_ec_peak_demand_, sustained_low_ms,
+            since_last_change);
+        if (target >= active) { return false; }
+        // A tail slot is only releasable when every pass slot it represents is free and
+        // unpinned. Host-backed checkpoint Device replicas are evicted first (Host remains);
+        // retained context handles are only released at a genuine idle point.
+        bool shrinkable = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            shrinkable = instance_.program->state_image_slots_shrinkable(target);
+            if (shrinkable) { break; }
+            const std::uint32_t droppable =
+                instance_.program->state_image_droppable_checkpoint_device_replicas();
+            if (droppable != 0) {
+                const std::uint32_t dropped =
+                    instance_.program->drop_checkpoint_state_image_device_replicas(
+                        std::numeric_limits<std::uint32_t>::max());
+                if (dropped != 0) {
+                    std::fprintf(stderr,
+                                 "[state-slot-major] active shrink cleanup: dropped %u "
+                                 "host-backed checkpoint device StateImage replica(s); Host "
+                                 "replicas retained\n",
+                                 dropped);
+                    std::fflush(stderr);
+                    continue;
+                }
+            }
+            if (outstanding_ == 0 && pending_.empty() && resident_empty() &&
+                resources_.has_retained_checkpoints()) {
+                resources_.release_all(*instance_.program);
+                std::fprintf(stderr,
+                             "[state-slot-major] active shrink cleanup: idle retained "
+                             "context checkpoint handles released (no resident lanes)\n");
+                std::fflush(stderr);
+                continue;
+            }
+            break;
+        }
+        if (!shrinkable) {
+            state_ec_idle_retry_at_ms_ = now + 1000;
+            std::fprintf(stderr,
+                         "[state-slot-major] active shrink deferred: tail StateImage slot "
+                         "is in use/pinned (active=%u target=%u resident_lanes=%s)\n",
+                         active, target, resident_empty() ? "none" : "present");
+            std::fflush(stderr);
+            return false;
+        }
+        try {
+            device_.synchronize();
+            if (!models::text_arch::execution::state_ec_quiescent_for_active_resize(
+                    /*executing_unit=*/false, instance_.program->has_context_transaction(),
+                    holding_decision, !paused_.empty(), static_cast<bool>(materializing_),
+                    capture_pending)) {
+                return false;
+            }
+            state_ec_high_water_slots_ = std::max(state_ec_high_water_slots_, active);
+            if (!instance_.program->resize_state_image_slots(target)) { return false; }
+            const auto observed_peak = state_ec_peak_demand_;
+            state_ec_last_state_change_ms_ = now;
+            state_ec_peak_window_start_ms_ = now;
+            state_ec_peak_demand_ = 0;
+            state_ec_low_demand_since_ms_ = now;
+            refresh_state_ec_pool_credit();
+            models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
+                "state active shrink");
+            const auto after = instance_.program->state_image_active_base_slots();
+            std::fprintf(stderr,
+                         "[state-slot-major] active shrink base=%u->%u (state<->EC dynamic, "
+                         "mode=%s, sustained_low=%llu ms, peak=%u, resident=%s, released=%.1f "
+                         "MiB, graphs=preserved)\n",
+                         active, after,
+                         ninfer::controller_mode_name(
+                             models::text_arch::execution::policy_controller().mode),
+                         static_cast<unsigned long long>(sustained_low_ms),
+                         observed_peak,
+                         resident_empty() ? "none" : "present",
+                         static_cast<double>(active > after ? active - after : 0) *
+                             static_cast<double>(
+                                 instance_.program->state_image_bytes_per_base_slot()) /
+                             1048576.0);
+            std::fflush(stderr);
+            return true;
+        } catch (const std::exception& error) {
+            state_ec_idle_retry_at_ms_ = now + 1000;
+            std::fprintf(stderr,
+                         "[state-slot-major] active shrink deferred: %s (active=%u target=%u)\n",
+                         error.what(), active, target);
+            std::fflush(stderr);
+            return false;
+        }
+    }
+
     // The worker's own scheduling point: apply a parked pool target while idle. Runs OUTSIDE
     // task-39: quiescent admission-pre window (no executing unit, no resident/context
     // transaction, pending queue allowed). Compute demand from the actual queue, grow the opt-in
@@ -3379,25 +3562,53 @@ public:
             admission_decision_.has_value() || context_owner_ != nullptr ||
             std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
                         [](const auto& decision) { return decision.has_value(); });
-        if (pending_.empty() || !resident_empty() || !paused_.empty() ||
-            instance_.program->has_context_transaction() || holding_decision) {
+        const bool capture_pending =
+            std::any_of(slots_.begin(), slots_.end(), [](const auto& request) {
+                return request && request->capture_pending;
+            });
+        if (pending_.empty() || !paused_.empty() ||
+            instance_.program->has_context_transaction() || holding_decision ||
+            static_cast<bool>(materializing_) || capture_pending) {
             return false;
         }
         const auto active = instance_.program->state_image_active_base_slots();
         const auto max_slots = instance_.program->state_image_max_base_slots();
         const bool state_ec_dynamic = state_ec_dynamic_eligible_;
+        if (!state_ec_dynamic && !resident_empty()) { return false; }
+        if (state_ec_dynamic && !resident_empty() &&
+            !instance_.program->state_image_active_resize_preserves_decode_graphs()) {
+            return false;
+        }
         const auto demand_max_slots =
             state_ec_dynamic ? std::min(max_slots, max_concurrency_) : max_slots;
         if (active == 0 || demand_max_slots == 0 || active >= demand_max_slots) { return false; }
+        const auto mode = static_cast<ninfer::ControllerMode>(
+            models::text_arch::execution::policy_controller().mode);
+        if (state_ec_dynamic) {
+            // task-74: host-backed checkpoint Device replicas are unreferenced cache; dropping
+            // them first (Host authoritative) frees real StateImage slots for the queued
+            // requests, including while resident lanes stay live. Device-only retained
+            // checkpoints and live resident state handles are never dropped.
+            const std::uint32_t dropped =
+                instance_.program->drop_checkpoint_state_image_device_replicas(
+                    std::numeric_limits<std::uint32_t>::max());
+            if (dropped != 0) {
+                std::fprintf(stderr,
+                             "[state-slot-major] state grow cleanup: dropped %u host-backed "
+                             "checkpoint device StateImage replica(s); Host replicas retained\n",
+                             dropped);
+                std::fflush(stderr);
+            }
+        }
         const auto demand =
             state_ec_dynamic
-                ? models::text_arch::execution::state_ec_dynamic_admission_demand(
-                      demand_max_slots, active, static_cast<std::uint32_t>(pending_.size()))
+                ? models::text_arch::execution::state_ec_active_admission_demand(
+                      demand_max_slots, active,
+                      instance_.program->state_image_device_occupied_base_slots(),
+                      static_cast<std::uint32_t>(pending_.size()))
                 : models::text_arch::execution::admission_pre_state_image_demand(
                       max_slots, active, static_cast<std::uint32_t>(pending_.size()),
                       wddm_governor_active_);
-        const auto mode = static_cast<ninfer::ControllerMode>(
-            models::text_arch::execution::policy_controller().mode);
         const auto target_slots =
             models::text_arch::execution::state_image_slot_target(demand, mode);
         if (target_slots <= active) { return false; }
@@ -3438,18 +3649,6 @@ public:
             // release only the measured deficit and allow EC to go below its startup baseline.
             // QSA is never part of this trade.
             withdraw_pending_pool_growth_for_state();
-            // Drop host-backed checkpoint Device replicas first (Host stays authoritative); a
-            // deferred recapture after state grow then has real slots and cannot bad-alloc.
-            const std::uint32_t dropped =
-                instance_.program->drop_checkpoint_state_image_device_replicas(
-                    std::numeric_limits<std::uint32_t>::max());
-            if (dropped != 0) {
-                std::fprintf(stderr,
-                             "[state-slot-major] state grow cleanup: dropped %u host-backed "
-                             "checkpoint device StateImage replica(s); Host replicas retained\n",
-                             dropped);
-                std::fflush(stderr);
-            }
             const double wddm_high =
                 wddm_governor_enabled_ ? wddm_high_mib_ : 1000.0;
             const double wddm_low =
@@ -3616,6 +3815,7 @@ public:
                 state_ec_last_state_change_ms_ = monotonic_ms();
                 state_ec_peak_window_start_ms_ = state_ec_last_state_change_ms_;
                 state_ec_peak_demand_ = 0;
+                state_ec_low_demand_since_ms_ = state_ec_last_state_change_ms_;
                 refresh_state_ec_pool_credit();
             }
             models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
@@ -6138,6 +6338,7 @@ private:
                 state_ec_peak_window_start_ms_ = now;
                 state_ec_last_state_change_ms_ = 0;
                 state_ec_peak_demand_ = 0;
+                state_ec_low_demand_since_ms_ = now;
                 models::text_arch::execution::policy_controller()
                     .set_pool_headroom_burst_hold(false);
             }
@@ -6353,6 +6554,10 @@ private:
                 kv_window_peak_ = 0.0;
             }
             (void)try_resize_state_images_before_admission();
+            // task-74: active-safe shrink at the quiescent worker point between rounds;
+            // resident/decode-ready lanes stay live while only genuinely free tail slots and
+            // unreferenced host-backed checkpoint replicas are released.
+            (void)try_active_state_ec_shrink();
             std::unique_lock execution_lock(execution_mutex_);
             bool executed = false;
             try {
@@ -7066,6 +7271,7 @@ private:
     std::uint64_t state_ec_peak_window_start_ms_ = 0;
     std::uint64_t state_ec_last_state_change_ms_ = 0;
     std::uint64_t state_ec_idle_retry_at_ms_ = 0;
+    std::uint64_t state_ec_low_demand_since_ms_ = 0;
     std::uint32_t state_ec_peak_demand_ = 0;
     // 13.4: the parked KV page target (0 = none). Same handshake as the pool one; kept in page
     // groups because that is the unit the pool's edge is measured in.

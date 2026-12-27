@@ -302,6 +302,25 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
     return demand;
 }
 
+// task-74: active-safe grow demand. busy_lanes is the observed Device StateImage occupancy
+// (resident lanes, plus retained checkpoints that really occupy slots); waiting is the queued
+// pending demand. A state grow is only useful when busy+waiting exceeds the current capacity.
+// The relative half-capacity burst anticipation stays for queued demand still on the submit path.
+[[nodiscard]] inline StateImageDemand state_ec_active_admission_demand(
+    std::uint32_t max_slots, std::uint32_t active_slots,
+    std::uint32_t occupied_slots, std::uint32_t queued_lanes) noexcept {
+    StateImageDemand demand;
+    demand.max_slots = std::max(1U, max_slots);
+    demand.active_slots = std::min(demand.max_slots, std::max(1U, active_slots));
+    demand.busy_lanes = std::min(demand.active_slots, occupied_slots);
+    const std::uint32_t burst_threshold =
+        std::max(2U, (demand.max_slots + 1U) / 2U);
+    demand.waiting_lanes = queued_lanes > burst_threshold ? demand.max_slots : queued_lanes;
+    demand.admission_shortfall = 0;
+    demand.memory_pressure = false;
+    return demand;
+}
+
 [[nodiscard]] inline StateImageElasticPlan plan_state_image_elastic(
     const StateImageDemand& demand, ninfer::ControllerMode mode, std::size_t bytes_per_base_slot,
     std::size_t free_bytes, std::size_t qsa_releasable_bytes,
@@ -354,6 +373,38 @@ inline constexpr std::uint64_t kStateEcChangeCooldownMs  = 60000ULL;
         return active_slots;
     }
     return active_slots - 1U;
+}
+
+// task-74: active-safe shrink uses observed sustained low concurrency, not wall-clock idle.
+// `sustained_low_ms` is how long the accepted/unfinished request count has stayed below active;
+// there may still be resident lanes and decode work. The demand-peak window and the cooldown
+// across state changes are the same hysteresis as the idle path. Fixed step 1, floor 1.
+inline constexpr std::uint64_t kStateEcActiveShrinkDelayMs = 20000ULL;
+
+[[nodiscard]] inline std::uint32_t state_ec_active_shrink_target(
+    bool eligible, std::uint32_t active_slots, std::uint32_t max_slots,
+    std::uint32_t peak_demand, std::uint64_t sustained_low_ms,
+    std::uint64_t since_last_change_ms) noexcept {
+    if (!eligible || max_slots < 2U || active_slots <= kStateEcDynamicMinSlots ||
+        active_slots > max_slots) {
+        return active_slots;
+    }
+    if (peak_demand >= active_slots) { return active_slots; }
+    if (sustained_low_ms < kStateEcActiveShrinkDelayMs ||
+        since_last_change_ms < kStateEcChangeCooldownMs) {
+        return active_slots;
+    }
+    return active_slots - 1U;
+}
+
+// task-74: the active-safe worker point requires an execution lock (no executing unit), no
+// context transaction/transfer, no held admission/capture decision, no paused/materializing
+// lane and no pending capture. Resident decode-ready lanes and queued requests are allowed.
+[[nodiscard]] inline bool state_ec_quiescent_for_active_resize(
+    bool executing_unit, bool context_transaction, bool holding_decision, bool paused_lane,
+    bool materializing_lane, bool capture_pending) noexcept {
+    return !executing_unit && !context_transaction && !holding_decision && !paused_lane &&
+           !materializing_lane && !capture_pending;
 }
 
 // Credit is the state-image bytes actually released relative to the mapped high-water mark.

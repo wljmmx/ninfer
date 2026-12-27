@@ -1147,6 +1147,15 @@ std::uint32_t KVExecutionTablePool::logical_page_capacity() const noexcept {
 
 std::int32_t KVExecutionTablePool::row_count() const noexcept { return spec_.table_rows; }
 
+std::vector<std::int32_t> KVExecutionTablePool::free_rows() const {
+    std::vector<std::int32_t> rows;
+    rows.reserve(row_in_use_.size());
+    for (std::size_t index = 0; index < row_in_use_.size(); ++index) {
+        if (!row_in_use_[index]) { rows.push_back(static_cast<std::int32_t>(index)); }
+    }
+    return rows;
+}
+
 KVExecutionRowLease KVExecutionTablePool::acquire(std::int32_t row_index) {
     if (row_index < 0 || row_index >= row_count()) {
         throw std::out_of_range("Paged KV execution row is out of range");

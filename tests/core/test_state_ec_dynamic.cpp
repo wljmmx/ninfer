@@ -104,6 +104,170 @@ int main() {
     require(execution::state_ec_idle_shrink_target(true, 8U, 8U, 0U, 120000, 120000) == 7U,
             "C8 one-good idle window did not target 7");
 
+    // ---- task-74: active-safe shrink uses sustained low concurrency, not full idle ----
+    // Continuous 6 lanes: 8->7->6 then stop because peak6 == active6.
+    {
+        std::uint32_t active = 8U;
+        require(execution::state_ec_active_shrink_target(
+                    true, active, 8U, 6U, 19999, 60000) == 8U,
+                "active shrink fired before the sustained low-demand delay");
+        require(execution::state_ec_active_shrink_target(
+                    true, active, 8U, 6U, 20000, 59999) == 8U,
+                "active shrink fired before the change cooldown");
+        require(execution::state_ec_active_shrink_target(
+                    true, active, 8U, 8U, 20000, 60000) == 8U,
+                "active shrink must be blocked when peak demand reaches active");
+        active = execution::state_ec_active_shrink_target(
+            true, active, 8U, 6U, 20000, 60000);
+        require(active == 7U, "continuous6 did not shrink state8->7");
+        active = execution::state_ec_active_shrink_target(
+            true, active, 8U, 6U, 20000, 60000);
+        require(active == 6U, "continuous6 did not shrink state7->6");
+        require(execution::state_ec_active_shrink_target(
+                    true, active, 8U, 6U, 20000, 60000) == 6U,
+                "continuous6 must stop at state6, not below the resident lanes");
+    }
+    // Continuous 1 lane: any C walks to1, never below the resident lane.
+    for (const std::uint32_t c : kCaps) {
+        std::uint32_t active = c;
+        std::uint32_t steps = 0;
+        while (active > 1U) {
+            const auto next = execution::state_ec_active_shrink_target(
+                true, active, c, 1U, 20000, 60000);
+            require(next == active - 1U,
+                    "active one-lane low-demand window must shrink exactly one step");
+            active = next;
+            if (++steps > 64U) { break; }
+        }
+        require(active == 1U && steps == c - 1U,
+                "active shrink with one lane did not walk any-C to1");
+        require(execution::state_ec_active_shrink_target(
+                    true, 1U, c, 1U, 120000, 120000) == 1U,
+                "active shrink must stop at state1 while the lane is resident");
+    }
+    require(execution::state_ec_active_shrink_target(
+                execution::state_ec_mode_can_shrink(ControllerMode::Stable), 8U, 8U, 1U,
+                120000, 120000) == 8U,
+            "Stable must not actively shrink state slots under low load");
+
+    // Resident+queue demand: busy resident state slots count as already-required capacity;
+    // queued requests add to the target, while spare active slots do not cause over-grow.
+    {
+        const auto target = [](std::uint32_t max, std::uint32_t active, std::uint32_t occupied,
+                               std::uint32_t queued) {
+            return execution::state_image_slot_target(
+                execution::state_ec_active_admission_demand(max, active, occupied, queued),
+                ControllerMode::Auto);
+        };
+        require(target(8, 6, 6, 2) == 8U,
+                "resident6+queued2 at state6 did not target state8");
+        require(target(8, 6, 6, 1) == 7U,
+                "resident6+queued1 at state6 did not target state7");
+        require(target(8, 8, 6, 2) == 8U,
+                "state8 with resident6 has enough spare slots for queued2");
+        require(target(4, 2, 2, 2) == 4U,
+                "C4 resident2+queued2 at state2 did not target state4");
+        require(target(8, 4, 3, 2) == 5U,
+                "resident3+queued2 at state4 did not target the exact needed state5");
+        require(target(8, 4, 4, 5) == 8U,
+                "resident4+high queued burst did not target full state8");
+        require(target(8, 1, 0, 2) == 2U,
+                "admission-pre empty residents state1+2 did not still target2");
+        require(target(8, 8, 8, 8) == 8U,
+                "queued demand cannot exceed max state capacity");
+    }
+    require(execution::state_ec_quiescent_for_active_resize(
+                false, false, false, false, false, false) &&
+                !execution::state_ec_quiescent_for_active_resize(
+                    true, false, false, false, false, false) &&
+                !execution::state_ec_quiescent_for_active_resize(
+                    false, true, false, false, false, false) &&
+                !execution::state_ec_quiescent_for_active_resize(
+                    false, false, true, false, false, false) &&
+                !execution::state_ec_quiescent_for_active_resize(
+                    false, false, false, true, false, false) &&
+                !execution::state_ec_quiescent_for_active_resize(
+                    false, false, false, false, true, false) &&
+                !execution::state_ec_quiescent_for_active_resize(
+                    false, false, false, false, false, true),
+            "active-safe quiescent window must allow resident lanes but reject execution/"
+            "transaction/decision/paused/materializing/capture");
+
+    // ---- task-74: resident-lane state simulations (old idle-only path would never shrink/grow) ----
+    {
+        const auto tail_free = [](std::uint32_t active, std::uint32_t target,
+                                  std::uint32_t used_mask) {
+            for (std::uint32_t slot = target; slot < active; ++slot) {
+                if ((used_mask & (1ULL << slot)) != 0) { return false; }
+            }
+            return true;
+        };
+        // Continuous6: resident lanes 0..5 stay live; free tail slots 7 and 6 release.
+        std::uint32_t active = 8U;
+        const std::uint32_t resident6_mask = 0x3FU;
+        std::uint32_t shrinks = 0;
+        while (active > 6U) {
+            const auto target = execution::state_ec_active_shrink_target(
+                true, active, 8U, 6U, 20000, 60000);
+            require(target < active, "resident6 simulation did not target a lower step");
+            require(tail_free(active, target, resident6_mask),
+                    "resident6 simulation tried to shrink a used StateImage tail slot");
+            active = target;
+            ++shrinks;
+        }
+        require(active == 6U && shrinks == 2U,
+                "continuous6 resident simulation did not walk 8->7->6");
+        // In-use tail: a lane holding slot7 blocks 8->7 until it releases; then 7->6 is
+        // still blocked by slot6 until that lane frees. No used slot is moved or unmapped.
+        {
+            std::uint32_t used = (1U << 7);
+            std::uint32_t a = 8U;
+            const auto t1 = execution::state_ec_active_shrink_target(
+                true, a, 8U, 6U, 20000, 60000);
+            require(!tail_free(a, t1, used),
+                    "in-use tail slot7 must block active shrink 8->7");
+            used &= ~(1U << 7); // the lane owning slot7 drains; no state move
+            require(tail_free(a, t1, used),
+                    "tail slot7 must become shrinkable once its lane releases");
+            a = t1;
+            used |= (1U << 6);
+            const auto t2 = execution::state_ec_active_shrink_target(
+                true, a, 8U, 6U, 20000, 60000);
+            require(t2 == 6U && !tail_free(a, t2, used),
+                    "in-use tail slot6 must block active shrink 7->6");
+        }
+        // Resident+queue grow: 4 resident lanes + 4 queued requests at active state4/C8.
+        // Target=8, and the new four base slots are admitted without dropping resident lanes.
+        {
+            std::uint32_t state = 4U;
+            std::uint32_t resident = 4U;
+            std::uint32_t queued = 8U; // more than the new free slots: no request may be lost
+            const std::uint32_t initial_total = resident + queued;
+            const auto demand = execution::state_ec_active_admission_demand(
+                8U, state, resident, queued);
+            const auto target = execution::state_image_slot_target(
+                demand, ControllerMode::Auto);
+            require(target == 8U, "resident4+queued8 at state4 did not target state8");
+            state = target; // grow once; resident lanes keep their low StateImage handles
+            const std::uint32_t free_slots = state - resident;
+            const std::uint32_t admitted = std::min(free_slots, queued);
+            queued -= admitted;
+            resident += admitted;
+            std::uint32_t completed = 0U;
+            require(resident == 8U && queued == 4U &&
+                        resident + queued + completed == initial_total,
+                    "resident+queue grow lost or duplicated a request");
+            completed += 4U;
+            resident -= 4U; // four lanes finish; the remaining four queued use the freed slots
+            const std::uint32_t admitted2 = std::min(state - resident, queued);
+            queued -= admitted2;
+            resident += admitted2;
+            require(queued == 0U && completed == 4U &&
+                        resident + queued + completed == initial_total,
+                    "queued requests were not served after resident lanes drained");
+        }
+    }
+
     // ---- task-68: recapture guard (no bad_alloc when retained checkpoints occupy all slots) ----
     require(!execution::state_image_recapture_can_reserve(4, 4, 0),
             "C4 all-Device checkpoint slots with no droppable host replica must defer recapture");
