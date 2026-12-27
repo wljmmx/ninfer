@@ -774,6 +774,20 @@ std::uint32_t Program::state_image_droppable_checkpoint_device_replicas() const 
     return impl_ ? impl_->state_image_droppable_checkpoint_device_replicas() : 0U;
 }
 
+std::uint32_t Program::drop_unreferenced_device_only_state_checkpoints(
+    std::uint32_t wanted) noexcept {
+    return impl_ ? impl_->drop_unreferenced_device_only_state_checkpoints(wanted) : 0U;
+}
+
+std::uint32_t Program::evict_unreferenced_state_checkpoints_for_lowest_slot() noexcept {
+    return impl_ ? impl_->evict_unreferenced_state_checkpoints_for_lowest_slot() : 0U;
+}
+
+std::string Program::state_image_tail_occupancy_text(
+    std::uint32_t target_base_slots) const {
+    return impl_ ? impl_->state_image_tail_occupancy_text(target_base_slots) : std::string{};
+}
+
 bool Program::state_image_recapture_slot_available() const noexcept {
     return impl_ ? impl_->state_image_recapture_slot_available() : false;
 }

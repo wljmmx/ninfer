@@ -879,6 +879,14 @@ public:
     drop_checkpoint_state_image_device_replicas(std::uint32_t wanted) noexcept;
     [[nodiscard]] std::uint32_t
     state_image_droppable_checkpoint_device_replicas() const noexcept;
+    // task-78: controlled DeviceOnly retained-checkpoint eviction for active-safe tail shrink
+    // and low-slot admission placement (quiescent worker point; drops the prefix-cache record).
+    [[nodiscard]] std::uint32_t
+    drop_unreferenced_device_only_state_checkpoints(std::uint32_t wanted) noexcept;
+    [[nodiscard]] std::uint32_t
+    evict_unreferenced_state_checkpoints_for_lowest_slot() noexcept;
+    [[nodiscard]] std::string
+    state_image_tail_occupancy_text(std::uint32_t target_base_slots) const;
     // task-68: a graph recapture needs at least one reservable Device StateImage slot (a host-
     // backed checkpoint replica may be dropped safely). Pool growth is deferred before it
     // releases/captures graphs when this is false.

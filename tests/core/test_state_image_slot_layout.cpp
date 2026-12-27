@@ -242,6 +242,11 @@ int main() {
         require(handles.size() == 8, "task-74 did not allocate eight resident states");
         require(store.physical_slot(handles[0]) == 0 && store.physical_slot(handles[1]) == 1,
                 "task-74 active-safe state handles must allocate low slots first");
+        const auto tail_before = store.tail_occupancy_at_or_above(7);
+        require(tail_before.reserved_or_other == 1 && tail_before.active_state_slots == 0 &&
+                    tail_before.device_only_checkpoints == 0 &&
+                    !store.lowest_free_device_slot().has_value(),
+                "task-78 tail occupancy must report the reserved slot7 and no free slot");
         auto release_slot = [&](std::int32_t slot) {
             for (const auto handle : handles) {
                 if (!store.valid(handle)) { continue; }
@@ -254,6 +259,9 @@ int main() {
         };
         require(!store.can_shrink_device_slots(7),"unexpected shrinkable tail before release");
         require(release_slot(7), "task-74 could not release resident tail slot7");
+        require(store.lowest_free_device_slot().has_value() &&
+                    *store.lowest_free_device_slot() == 7U,
+                "task-78 lowest free base slot must become7 after release");
         require(store.can_shrink_device_slots(7),
                 "free tail slot7 must be shrinkable while low resident slots stay live");
         require(!store.can_shrink_device_slots(6),

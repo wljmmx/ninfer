@@ -1686,6 +1686,111 @@ std::uint32_t ProgramImpl::state_image_droppable_checkpoint_device_replicas() co
     return state_store ? state_store->droppable_checkpoint_device_replicas() : 0U;
 }
 
+std::uint32_t ProgramImpl::drop_unreferenced_device_only_state_checkpoints_below(
+    std::uint32_t slot_limit, std::uint32_t wanted) noexcept {
+    if (!state_store || slot_limit == 0) { return 0U; }
+    std::uint32_t dropped = 0U;
+    for (std::uint32_t index = 0; index < checkpoints.size(); ++index) {
+        if (!checkpoints[index].value) { continue; }
+        const StateImageHandle state = checkpoints[index].value->state;
+        if (!state_store->valid(state)) { continue; }
+        // Multiple checkpoint records (e.g. the capture points of one group) can share the
+        // same DeviceOnly state image. They are all unreferenced only when the store's owner
+        // count equals the number of records sharing it; drop the whole group together so
+        // the last owner release actually frees the Device slot. Partial groups are skipped.
+        bool first = true;
+        for (std::uint32_t prior = 0; prior < index; ++prior) {
+            if (checkpoints[prior].value &&
+                checkpoints[prior].value->state == state) {
+                first = false;
+                break;
+            }
+        }
+        if (!first) { continue; }
+        std::uint32_t owners = 0U;
+        bool all_unpinned = true;
+        std::vector<CheckpointHandle> group;
+        for (std::uint32_t other = index; other < checkpoints.size(); ++other) {
+            const CheckpointSlot& slot = checkpoints[other];
+            if (!slot.value || !(slot.value->state == state)) { continue; }
+            ++owners;
+            if (slot.pins != 0) { all_unpinned = false; }
+            group.push_back(CheckpointHandle{this, other, slot.generation});
+        }
+        if (!all_unpinned || dropped + owners > wanted) { continue; }
+        if (!state_store->unreferenced_device_only_checkpoint(state, owners)) { continue; }
+        try {
+            const auto physical = state_store->physical_slot(state);
+            if (physical < 0 ||
+                static_cast<std::uint32_t>(physical) >= slot_limit) {
+                continue;
+            }
+        } catch (...) {
+            continue;
+        }
+        for (const CheckpointHandle handle : group) {
+            if (release_checkpoint(handle)) { ++dropped; }
+        }
+    }
+    return dropped;
+}
+
+std::uint32_t ProgramImpl::drop_unreferenced_device_only_state_checkpoints(
+    std::uint32_t wanted) noexcept {
+    return drop_unreferenced_device_only_state_checkpoints_below(
+        std::numeric_limits<std::uint32_t>::max(), wanted);
+}
+
+std::uint32_t ProgramImpl::evict_unreferenced_state_checkpoints_for_lowest_slot() noexcept {
+    if (!state_store) { return 0U; }
+    std::uint32_t host_dropped = 0U;
+    std::uint32_t device_only_dropped = 0U;
+    // Repeat because evicting a low checkpoint lowers the first free slot and can expose more
+    // stale low checkpoints. Never touch an active lane, a live reader, or a pinned entry.
+    for (int round = 0; round < 64; ++round) {
+        const auto lowest_free = state_store->lowest_free_device_slot();
+        const std::uint32_t limit =
+            lowest_free ? *lowest_free : state_store->device_capacity();
+        if (limit == 0) { break; }
+        const std::uint32_t host = state_store->drop_checkpoint_device_replicas_below(
+            limit, std::numeric_limits<std::uint32_t>::max());
+        const std::uint32_t device_only =
+            drop_unreferenced_device_only_state_checkpoints_below(
+                limit, std::numeric_limits<std::uint32_t>::max());
+        host_dropped += host;
+        device_only_dropped += device_only;
+        if (host == 0 && device_only == 0) { break; }
+    }
+    if (host_dropped != 0U || device_only_dropped != 0U) {
+        const auto lowest_free = state_store->lowest_free_device_slot();
+        std::fprintf(stderr,
+                     "[state-slot-major] active low-slot cleanup: dropped %u host-backed "
+                     "checkpoint device replica(s), %u unreferenced DeviceOnly checkpoint(s) "
+                     "(prefix cache entries may be dropped); lowest_free_base_slot=%d\n",
+                     host_dropped, device_only_dropped,
+                     lowest_free ? static_cast<int>(*lowest_free) : -1);
+        std::fflush(stderr);
+    }
+    return host_dropped + device_only_dropped;
+}
+
+std::string ProgramImpl::state_image_tail_occupancy_text(
+    std::uint32_t target_base_slots) const {
+    if (!state_store) { return "active_lane=0 host_backed=0 host_droppable=0 device_only=0 "
+                               "device_only_unreferenced=0 other=0"; }
+    const auto occupancy =
+        state_store->tail_occupancy_at_or_above(target_base_slots);
+    char buffer[256];
+    std::snprintf(
+        buffer, sizeof(buffer),
+        "active_lane=%u host_backed=%u host_droppable=%u device_only=%u "
+        "device_only_unreferenced=%u other=%u",
+        occupancy.active_state_slots, occupancy.host_backed_checkpoints,
+        occupancy.host_backed_droppable, occupancy.device_only_checkpoints,
+        occupancy.device_only_unreferenced_checkpoints, occupancy.reserved_or_other);
+    return buffer;
+}
+
 bool ProgramImpl::state_image_recapture_slot_available() const noexcept {
     if (!state_store) { return true; }
     return execution::state_image_recapture_can_reserve(

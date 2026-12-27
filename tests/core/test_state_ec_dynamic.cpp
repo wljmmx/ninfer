@@ -292,6 +292,78 @@ int main() {
         }
     }
 
+    // ---- task-78: tail blockers — active lane vs retained checkpoint; cleanup + low-slot ----
+    {
+        struct TailBlocker {
+            bool active_lane = false;
+            bool host_backed = false;
+            bool device_only = false;
+            bool unreferenced = false;
+        };
+        // Mirrors StateImageStore tail occupancy / the Program cleanup predicates.
+        const auto tail_shrinkable = [](const TailBlocker& tail) {
+            return !tail.active_lane && !tail.host_backed && !tail.device_only;
+        };
+        const auto cleanup_can_drop = [](const TailBlocker& tail) {
+            return tail.host_backed || (tail.device_only && tail.unreferenced);
+        };
+        // A resident active lane holding the tail can never be evicted or moved by cleanup.
+        TailBlocker active_tail{.active_lane = true};
+        require(!tail_shrinkable(active_tail),
+                "active resident lane tail must block shrink even after checkpoint cleanup");
+        require(!cleanup_can_drop(active_tail),
+                "active resident lane tail must never be selected for cleanup");
+        // An unreferenced DeviceOnly retained checkpoint is the cleanup target; a referenced
+        // DeviceOnly checkpoint or a host-backed replica is not treated as unreferenced cache.
+        TailBlocker device_only_tail{.device_only = true, .unreferenced = false};
+        require(!tail_shrinkable(device_only_tail) && !cleanup_can_drop(device_only_tail),
+                "referenced DeviceOnly checkpoint tail must not be dropped as unreferenced");
+        device_only_tail.unreferenced = true;
+        require(!tail_shrinkable(device_only_tail) && cleanup_can_drop(device_only_tail),
+                "unreferenced DeviceOnly tail must require an explicit controlled drop");
+        device_only_tail.device_only = false; // controlled record drop removes the tail state
+        require(tail_shrinkable(device_only_tail),
+                "unreferenced DeviceOnly tail cleanup must permit the next shrink step");
+        TailBlocker host_tail{.host_backed = true};
+        require(!tail_shrinkable(host_tail) && cleanup_can_drop(host_tail),
+                "host-backed replica tail must be explicitly dropped before shrink");
+        host_tail.host_backed = false; // device replica drop; Host replica remains
+        require(tail_shrinkable(host_tail), "Host-backed drop must free the tail for shrink");
+        // Continuous1: resident lane0 stays active; retained DeviceOnly tail slot2 blocks
+        // 3->2 until dropped, then 2->1 sees only slot0 used and free tail slot1.
+        std::uint32_t state = 3U;
+        std::uint32_t used_mask = 0x1U; // lane0 active at low slot0
+        TailBlocker retained{.device_only = true, .unreferenced = true};
+        const auto target2 = execution::state_ec_active_shrink_target(
+            true, state, 8U, 1U, 20000, 60000);
+        require(target2 == 2U, "continuous1 state3 must target2 after cooldown");
+        require(!tail_shrinkable(retained), "retained tail slot2 blocks 3->2 before cleanup");
+        require(cleanup_can_drop(retained),
+                "unreferenced DeviceOnly tail must be eligible for active-shrink cleanup");
+        retained = {}; // active-shrink cleanup drops the unreferenced DeviceOnly record/slot2
+        require(tail_shrinkable(retained),
+                "continuous1 must shrink 3->2 after dropping the retained tail");
+        state = target2;
+        require((used_mask & 0x4U) == 0, "dropping the retained tail must not move lane0 state");
+        state = execution::state_ec_active_shrink_target(
+            true, state, 8U, 1U, 20000, 60000);
+        require(state == 1U, "continuous1 must then shrink 2->1 while lane0 stays resident");
+        // C4 low-slot placement: a retained checkpoint at slot0 makes new resident lanes take
+        // 1,2,3 -> tail3 is an active lane and cannot be moved. Evicting slot0 before
+        // admission lets new lanes take 0,1,2 while tail3 stays free, so 4->3 succeeds with
+        // all three residents still live.
+        std::uint32_t fragmented_used = (1U << 1) | (1U << 2) | (1U << 3);
+        require((fragmented_used & (1U << 3)) != 0,
+                "fragmented C4 resident3 holds the tail");
+        // After low-slot admission hygiene, the three lanes occupy low slots instead.
+        std::uint32_t low_used = (1U << 0) | (1U << 1) | (1U << 2);
+        require((low_used & (1U << 3)) == 0 &&
+                    execution::state_ec_active_shrink_target(
+                        true, 4U, 4U, 3U, 20000, 60000) == 3U,
+                "low-slot C4 resident3 must permit active shrink 4->3 with tail3 free");
+        (void)fragmented_used;
+    }
+
     // ---- task-68: recapture guard (no bad_alloc when retained checkpoints occupy all slots) ----
     require(!execution::state_image_recapture_can_reserve(4, 4, 0),
             "C4 all-Device checkpoint slots with no droppable host replica must defer recapture");

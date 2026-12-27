@@ -3409,6 +3409,40 @@ public:
     // graph is independent of the active base count (single-pass, or loop T=1 bypass), graphs
     // stay captured and no capture-row/state-slot resource is needed; loop-active runs keep the
     // idle-only path because changing pass stride would move resident pass>=1 states.
+    // task-78: before admitting a new request at the quiescent worker point, evict only
+    // unreferenced retained checkpoint replicas that sit BELOW the first genuinely free base
+    // slot. This keeps new resident lanes on the lowest slots (so later tail shrink is not
+    // fragmented by stale checkpoints) without touching active lane state. Host-backed replicas
+    // keep their Host copy; an unreferenced DeviceOnly checkpoint loses its prefix-cache entry.
+    [[nodiscard]] bool try_active_state_low_slot_hygiene() {
+        if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return false; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
+        if (!models::text_arch::execution::state_ec_mode_can_shrink(
+                models::text_arch::execution::policy_controller().mode)) {
+            return false;
+        }
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock()) { return false; }
+        std::unique_lock queue(queue_mutex_);
+        if (pending_.empty()) { return false; }
+        const bool holding_decision =
+            admission_decision_.has_value() || context_owner_ != nullptr ||
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); });
+        const bool capture_pending =
+            std::any_of(slots_.begin(), slots_.end(), [](const auto& request) {
+                return request && request->capture_pending;
+            });
+        if (!models::text_arch::execution::state_ec_quiescent_for_active_resize(
+                /*executing_unit=*/false, instance_.program->has_context_transaction(),
+                holding_decision, !paused_.empty(), static_cast<bool>(materializing_),
+                capture_pending)) {
+            return false;
+        }
+        return instance_.program->evict_unreferenced_state_checkpoints_for_lowest_slot() != 0U;
+    }
+
     [[nodiscard]] bool try_active_state_ec_shrink() {
         if (!state_ec_dynamic_eligible_ || instance_.program == nullptr) { return false; }
         if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
@@ -3459,7 +3493,7 @@ public:
         // unpinned. Host-backed checkpoint Device replicas are evicted first (Host remains);
         // retained context handles are only released at a genuine idle point.
         bool shrinkable = false;
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
             shrinkable = instance_.program->state_image_slots_shrinkable(target);
             if (shrinkable) { break; }
             const std::uint32_t droppable =
@@ -3478,6 +3512,18 @@ public:
                     continue;
                 }
             }
+            const std::uint32_t device_only_dropped =
+                instance_.program->drop_unreferenced_device_only_state_checkpoints(
+                    std::numeric_limits<std::uint32_t>::max());
+            if (device_only_dropped != 0) {
+                std::fprintf(stderr,
+                             "[state-slot-major] active shrink cleanup: dropped %u unreferenced "
+                             "DeviceOnly retained checkpoint(s); prefix cache entries may be "
+                             "dropped\n",
+                             device_only_dropped);
+                std::fflush(stderr);
+                continue;
+            }
             if (outstanding_ == 0 && pending_.empty() && resident_empty() &&
                 resources_.has_retained_checkpoints()) {
                 resources_.release_all(*instance_.program);
@@ -3491,10 +3537,13 @@ public:
         }
         if (!shrinkable) {
             state_ec_idle_retry_at_ms_ = now + 1000;
+            const std::string occupancy =
+                instance_.program->state_image_tail_occupancy_text(target);
             std::fprintf(stderr,
                          "[state-slot-major] active shrink deferred: tail StateImage slot "
-                         "is in use/pinned (active=%u target=%u resident_lanes=%s)\n",
-                         active, target, resident_empty() ? "none" : "present");
+                         "is in use/pinned (active=%u target=%u resident_lanes=%s; %s)\n",
+                         active, target, resident_empty() ? "none" : "present",
+                         occupancy.c_str());
             std::fflush(stderr);
             return false;
         }
@@ -6553,6 +6602,10 @@ private:
                 models::text_arch::execution::policy_controller().observe_kv_pool(kv_window_peak_);
                 kv_window_peak_ = 0.0;
             }
+            // task-78: pending admission prefers the lowest free StateImage base slots;
+            // unreferenced retained checkpoints below that slot are evicted at this quiescent
+            // point (active lane states are never moved). Then run demand grow and active shrink.
+            (void)try_active_state_low_slot_hygiene();
             (void)try_resize_state_images_before_admission();
             // task-74: active-safe shrink at the quiescent worker point between rounds;
             // resident/decode-ready lanes stay live while only genuinely free tail slots and

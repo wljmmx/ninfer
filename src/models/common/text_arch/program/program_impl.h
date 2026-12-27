@@ -331,6 +331,19 @@ public:
     drop_checkpoint_state_image_device_replicas(std::uint32_t wanted) noexcept;
     [[nodiscard]] std::uint32_t
     state_image_droppable_checkpoint_device_replicas() const noexcept;
+    // task-78: unreferenced DeviceOnly retained checkpoints have no Host replica and no live
+    // reader. Dropping one removes its prefix-cache record; only call under the quiescent
+    // active-safe worker point. Host-backed checkpoint replicas are handled by the existing
+    // Host-authoritative droppers above.
+    [[nodiscard]] std::uint32_t
+    drop_unreferenced_device_only_state_checkpoints(std::uint32_t wanted) noexcept;
+    [[nodiscard]] std::uint32_t
+    drop_unreferenced_device_only_state_checkpoints_below(std::uint32_t slot_limit,
+                                                          std::uint32_t wanted) noexcept;
+    [[nodiscard]] std::uint32_t
+    evict_unreferenced_state_checkpoints_for_lowest_slot() noexcept;
+    [[nodiscard]] std::string
+    state_image_tail_occupancy_text(std::uint32_t target_base_slots) const;
     // task-68: can a graph recapture reserve at least one real Device StateImage slot (including
     // a safe host-backed checkpoint replica drop)? Used before releasing graphs for pool growth.
     [[nodiscard]] bool state_image_recapture_slot_available() const noexcept;

@@ -58,6 +58,19 @@ struct StateImageSelectors {
     std::int32_t destination = -1;
 };
 
+// task-78: diagnosis for an active-safe shrink whose tail slot is not free. A tail slot can be
+// held by a live resident lane (must never be moved/unmapped), by a host-backed checkpoint
+// Device replica (droppable, Host stays authoritative), or by an unreferenced DeviceOnly
+// retained checkpoint (droppable only as a whole checkpoint record; prefix cache may lose it).
+struct StateImageTailOccupancy {
+    std::uint32_t active_state_slots                  = 0;
+    std::uint32_t host_backed_checkpoints             = 0;
+    std::uint32_t host_backed_droppable               = 0;
+    std::uint32_t device_only_checkpoints             = 0;
+    std::uint32_t device_only_unreferenced_checkpoints = 0;
+    std::uint32_t reserved_or_other                   = 0;
+};
+
 class StateImageTransfer {
 public:
     StateImageTransfer() noexcept = default;
@@ -456,6 +469,94 @@ public:
             }
         }
         return count;
+    }
+
+    // task-78: only the Host-backed replicas below the first genuinely free slot need to be
+    // evicted for low-slot admission placement. Host remains authoritative; this is not a
+    // checkpoint-record drop. Used at the same quiescent worker point as active-safe resize.
+    [[nodiscard]] std::uint32_t
+    drop_checkpoint_device_replicas_below(std::uint32_t slot_limit,
+                                          std::uint32_t wanted) noexcept {
+        if (slot_limit == 0) { return 0; }
+        std::uint32_t freed = 0;
+        for (std::uint32_t index = 0; index < objects_.size() && freed < wanted; ++index) {
+            Object& object = objects_[index];
+            if (object.role != StateImageRole::CheckpointImmutable || !object.device_slot ||
+                !object.host_slot ||
+                static_cast<std::uint32_t>(*object.device_slot) >= slot_limit ||
+                object.source_pins != 0 || object.destination_pinned ||
+                has_pending_replica(object)) {
+                continue;
+            }
+            if (drop_device_replica(StateImageHandle(this, index, object.generation))) {
+                ++freed;
+            }
+        }
+        return freed;
+    }
+
+    // task-78: a DeviceOnly retained checkpoint has no Host replica. It is safe to drop the
+    // whole checkpoint record only when it is unreferenced: exactly the checkpoint record's own
+    // owner reference remains (no live reader), no source/destination pins and no pending
+    // replica. The Program removes the record and releases this owner reference atomically at
+    // the quiescent point; the prefix cache entry may be lost.
+    [[nodiscard]] bool
+    unreferenced_device_only_checkpoint(
+        StateImageHandle handle,
+        std::uint32_t expected_owner_references = 1U) const noexcept {
+        if (!valid(handle)) { return false; }
+        const Object& object = objects_[handle.index_];
+        return object.role == StateImageRole::CheckpointImmutable && object.device_slot.has_value() &&
+               !object.host_slot.has_value() &&
+               object.checkpoint_references == expected_owner_references &&
+               object.source_pins == 0 && !object.destination_pinned &&
+               !has_pending_replica(object);
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t> lowest_free_device_slot() const noexcept {
+        if (free_device_count_ == 0) { return std::nullopt; }
+        std::uint32_t lowest = std::numeric_limits<std::uint32_t>::max();
+        for (std::uint32_t index = 0; index < free_device_count_; ++index) {
+            const auto slot = free_device_slots_[index];
+            if (slot >= 0 && static_cast<std::uint32_t>(slot) < lowest) {
+                lowest = static_cast<std::uint32_t>(slot);
+            }
+        }
+        if (lowest == std::numeric_limits<std::uint32_t>::max()) { return std::nullopt; }
+        return lowest;
+    }
+
+    [[nodiscard]] StateImageTailOccupancy
+    tail_occupancy_at_or_above(std::uint32_t target_base_slots) const noexcept {
+        StateImageTailOccupancy occupancy;
+        for (const auto& object : objects_) {
+            if (!object.device_slot ||
+                static_cast<std::uint32_t>(*object.device_slot) < target_base_slots) {
+                continue;
+            }
+            if (object.role == StateImageRole::ActiveMutable) {
+                ++occupancy.active_state_slots;
+                continue;
+            }
+            if (object.role != StateImageRole::CheckpointImmutable) {
+                ++occupancy.reserved_or_other;
+                continue;
+            }
+            if (object.host_slot.has_value()) {
+                ++occupancy.host_backed_checkpoints;
+                if (object.source_pins == 0 && !object.destination_pinned &&
+                    !has_pending_replica(object)) {
+                    ++occupancy.host_backed_droppable;
+                }
+                continue;
+            }
+            ++occupancy.device_only_checkpoints;
+            if (object.checkpoint_references == 1U && object.source_pins == 0 &&
+                !object.destination_pinned && !has_pending_replica(object)) {
+                ++occupancy.device_only_unreferenced_checkpoints;
+            }
+        }
+        return occupancy;
     }
 
     [[nodiscard]] bool drop_host_replica(StateImageHandle handle) noexcept {
