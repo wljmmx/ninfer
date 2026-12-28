@@ -2902,17 +2902,11 @@ public:
         return static_cast<std::uint64_t>(parsed);
     }
 
-    // task-90: optional steady-free floor while the QSA small-state profile is active. Default 0
-    // (off: the stale-free refresh is the primary fix); set e.g. 1400 to keep the Auto band at
-    // [1400..1500] for the lifetime of the active profile. Restored to 0 on state>=3 restore,
-    // Stable/disabled or WDDM suspend by the sync guard below.
+    // task-96: steady-free floor while the QSA small-state profile is active. Default 1400 MiB
+    // (see controller_mode.h); NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB=0 opts out. Restored
+    // to 0 on state>=3 restore, Stable/disabled or WDDM suspend by the sync guard below.
     [[nodiscard]] double state_profile_qsa_headroom_floor_mib() const noexcept {
-        const char* value = std::getenv("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB");
-        if (value == nullptr || *value == '\0') return 0.0;
-        char* end = nullptr;
-        const double parsed = std::strtod(value, &end);
-        if (end == value || *end != '\0' || !(parsed > 0.0)) return 0.0;
-        return parsed;
+        return ninfer::qsa_state_profile_headroom_floor_mib();
     }
 
     [[nodiscard]] std::uint32_t state_profile_qsa_loop_capacity() const noexcept {
@@ -4351,6 +4345,57 @@ public:
         }
     }
 
+    // task-96: free one reservable StateImage device base slot using only checkpoint replicas
+    // that are safe at a proven-idle point: host-backed checkpoint device replicas first (the
+    // Host replica stays authoritative), then unreferenced/unpinned DeviceOnly checkpoints.
+    // Active lane state, pinned prefixes/readers and pending transfers are never touched.
+    // The caller must hold resize_mutex_, execution_mutex_ and queue_mutex_ and have verified
+    // idle_state_held(). Used by deferred recapture, WDDM recovery pool/graph restore and
+    // pending expert-pool growth.
+    [[nodiscard]] bool release_state_image_capture_slot_locked(const char* context) {
+        if (instance_.program == nullptr) { return false; }
+        if (instance_.program->state_image_recapture_slot_available()) { return true; }
+        const std::uint32_t host_dropped =
+            instance_.program->drop_checkpoint_state_image_device_replicas(1U);
+        const std::uint32_t device_only_dropped =
+            host_dropped == 0U
+                ? instance_.program->drop_unreferenced_device_only_state_checkpoints(
+                      std::numeric_limits<std::uint32_t>::max())
+                : 0U;
+        if (host_dropped + device_only_dropped != 0U) {
+            std::fprintf(stderr,
+                         "[ctl] %s: released %u host-backed + %u unreferenced DeviceOnly StateImage "
+                         "checkpoint replica(s) to open a capture slot\n",
+                         context, host_dropped, device_only_dropped);
+            std::fflush(stderr);
+        }
+        return instance_.program->state_image_recapture_slot_available();
+    }
+
+    // task-96: reusable idle-contract wrapper. Acquires the same resize/execution/queue locks as
+    // the resize entries and verifies idle_state_held before releasing any checkpoint replica.
+    // Returns false when no capture slot can be freed; *idle_lost is set when the locks or the
+    // idle verdict could not be obtained (busy engine / concurrent submission), distinguishing a
+    // retryable busy window from a genuinely full StateImage slot set.
+    [[nodiscard]] bool open_state_image_capture_slot_idle(const char* context,
+                                                          bool* idle_lost = nullptr) {
+        if (idle_lost != nullptr) { *idle_lost = false; }
+        if (instance_.program == nullptr) { return false; }
+        if (instance_.program->state_image_recapture_slot_available()) { return true; }
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock()) {
+            if (idle_lost != nullptr) { *idle_lost = true; }
+            return false;
+        }
+        std::unique_lock queue(queue_mutex_);
+        if (!idle_state_held().idle) {
+            if (idle_lost != nullptr) { *idle_lost = true; }
+            return false;
+        }
+        return release_state_image_capture_slot_locked(context);
+    }
+
     void try_recapture_deferred_pool_graphs_idle() {
         if (!pool_graph_recapture_pending_ || instance_.program == nullptr) { return; }
         if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return; }
@@ -4366,49 +4411,16 @@ public:
         // task-89 "bad allocation" was StateImage capture-slot exhaustion (handled below), not
         // host physical OOM. Keep the real value in the defer/attempt logs.
         const std::uint64_t host_available = available_physical_bytes();
-        // task-90: deferred recapture needs a reservable StateImage capture slot. After a burst,
-        // completed requests' unreferenced DeviceOnly checkpoints (or host-backed device
+        // task-90/96: deferred recapture needs a reservable StateImage capture slot. After a
+        // burst, completed requests' unreferenced DeviceOnly checkpoints (or host-backed device
         // replicas) can fill every base device image; the idle branch never runs the busy-path
         // low-slot hygiene, so the old retry reached prepare_graphs -> reserve_reset -> explicit
-        // std::bad_alloc (task-89 C4/off). Drop only unreferenced/unpinned checkpoint device
-        // replicas (never an active lane or pinned prefix); if no slot can be freed, keep the
-        // pending bit and retry with backoff instead of calling recapture.
+        // std::bad_alloc (task-89 C4/off). open_state_image_capture_slot_idle drops only safe
+        // checkpoint replicas under the idle contract; if no slot can be freed, keep the pending
+        // bit and retry with backoff instead of calling recapture.
         bool recapture_idle_lost = false;
-        const auto open_capture_slot = [&]() -> bool {
-            if (instance_.program->state_image_recapture_slot_available()) { return true; }
-            // Same idle-contract locks as the resize entries: no submission can reach the state
-            // store while checkpoint device replicas are released.
-            std::lock_guard serialize(resize_mutex_);
-            std::unique_lock execution(execution_mutex_, std::defer_lock);
-            if (!execution.try_lock()) {
-                recapture_idle_lost = true;
-                return false;
-            }
-            std::unique_lock queue(queue_mutex_);
-            if (!idle_state_held().idle) {
-                recapture_idle_lost = true;
-                return false;
-            }
-            if (!instance_.program->state_image_recapture_slot_available()) {
-                const std::uint32_t host_dropped =
-                    instance_.program->drop_checkpoint_state_image_device_replicas(1U);
-                const std::uint32_t device_only_dropped =
-                    host_dropped == 0U
-                        ? instance_.program->drop_unreferenced_device_only_state_checkpoints(
-                              std::numeric_limits<std::uint32_t>::max())
-                        : 0U;
-                if (host_dropped + device_only_dropped != 0U) {
-                    std::fprintf(stderr,
-                                 "[ctl] deferred pool-graph recapture: released %u host-backed + "
-                                 "%u unreferenced DeviceOnly StateImage checkpoint replica(s) to "
-                                 "open a capture slot\n",
-                                 host_dropped, device_only_dropped);
-                    std::fflush(stderr);
-                }
-            }
-            return instance_.program->state_image_recapture_slot_available();
-        };
-        if (!open_capture_slot()) {
+        if (!open_state_image_capture_slot_idle("deferred pool-graph recapture",
+                                                &recapture_idle_lost)) {
             pool_graph_recapture_retry_at_ms_ = now + 5000;
             if (recapture_idle_lost) {
                 std::fprintf(stderr,
@@ -5087,6 +5099,24 @@ public:
             std::fflush(stderr);
             return false;
         }
+        // task-96: a WDDM graph-only recovery has the same StateImage capture-slot requirement as
+        // every other runtime recapture. Open a slot under the already-held idle contract first;
+        // if none can be freed, throw so the caller records wddm_note_recovery_failure with the
+        // explicit reason and defers with backoff instead of letting prepare_graphs ->
+        // reserve_reset throw std::bad_alloc.
+        if (instance_.program->decode_graphs_released() &&
+            !instance_.program->state_image_recapture_slot_available() &&
+            !release_state_image_capture_slot_locked("WDDM recovery graph recapture")) {
+            char detail[256];
+            std::snprintf(detail, sizeof detail,
+                          "WDDM decode graph recovery: no reservable StateImage capture slot "
+                          "(active=%u/%u device_occupied=%u host_droppable=%u)",
+                          instance_.program->state_image_active_base_slots(),
+                          instance_.program->state_image_max_base_slots(),
+                          instance_.program->state_image_device_occupied_base_slots(),
+                          instance_.program->state_image_droppable_checkpoint_device_replicas());
+            throw std::logic_error(detail);
+        }
         models::text_arch::execution::discard_layer_graph_captures();
         instance_.program->repivot_experts_for_pool_resize();
         const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
@@ -5139,6 +5169,42 @@ public:
             return;
         }
         if (plan.restore_pool) {
+            // task-96: WDDM pool recovery recaptures whole-step graphs inside
+            // resize_expert_pool_checked. Completed-request checkpoints can fill every StateImage
+            // base device slot while the engine is idle; open a reservable capture slot first
+            // and, if impossible, defer with the recovery failure backoff (never call recapture
+            // and risk a StateImage reserve_reset bad_alloc).
+            bool idle_lost = false;
+            if (instance_.program == nullptr ||
+                !open_state_image_capture_slot_idle("WDDM recovery restore expert pool",
+                                                    &idle_lost)) {
+                if (idle_lost) {
+                    wddm_note_recovery_failure(
+                        "restore expert pool",
+                        "deferred: engine lost its idle window while opening a StateImage capture "
+                        "slot");
+                } else {
+                    char detail[320];
+                    std::snprintf(
+                        detail, sizeof detail,
+                        "no reservable StateImage capture slot (active=%u/%u device_occupied=%u "
+                        "host_droppable=%u; recovery deferred with backoff)",
+                        instance_.program != nullptr
+                            ? instance_.program->state_image_active_base_slots()
+                            : 0U,
+                        instance_.program != nullptr
+                            ? instance_.program->state_image_max_base_slots()
+                            : 0U,
+                        instance_.program != nullptr
+                            ? instance_.program->state_image_device_occupied_base_slots()
+                            : 0U,
+                        instance_.program != nullptr
+                            ? instance_.program->state_image_droppable_checkpoint_device_replicas()
+                            : 0U);
+                    wddm_note_recovery_failure("restore expert pool", detail);
+                }
+                return;
+            }
             try {
                 const auto before = instance_.expert_pool_capacity();
                 const auto after = resize_expert_pool_checked(
@@ -5400,9 +5466,20 @@ public:
             if (target > instance_.expert_pool_capacity() && instance_.program != nullptr &&
                 instance_.program->state_image_elastic_enabled() &&
                 !instance_.program->state_image_recapture_slot_available()) {
-                throw std::logic_error(
-                    "expert pool grow requires a reservable StateImage capture slot; no "
-                    "droppable host-backed checkpoint device replica (idle tail cleanup pending)");
+                // task-96: try the safe idle cleanup first (host-backed replica, then
+                // unreferenced/unpinned DeviceOnly checkpoint) so a completed-request checkpoint
+                // does not permanently refuse the growth; if no slot can be opened, keep the
+                // existing explicit refusal (never call recapture -> reserve_reset bad_alloc).
+                bool idle_lost = false;
+                if (!open_state_image_capture_slot_idle("expert pool grow", &idle_lost)) {
+                    throw std::logic_error(
+                        idle_lost
+                            ? "expert pool grow deferred: engine lost its idle window while opening "
+                              "a StateImage capture slot"
+                            : "expert pool grow requires a reservable StateImage capture slot; no "
+                              "host-backed droppable or unreferenced DeviceOnly checkpoint replica "
+                              "(idle tail cleanup pending)");
+                }
             }
             // A controller pool step (headroom growth or a miss-score revert) can arrive while
             // whole-step decode graphs / static host seats still pin the old pool windows. The

@@ -215,6 +215,22 @@ int main() {
           "any non-zero/non-auto value is the forced A/B gate");
     set_env_value("NINFER_STATE_PROFILE_QSA", nullptr);
 
+    // task-96: profile-active small-state EC headroom floor defaults to 1400 MiB (LOW+550);
+    // NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB=0 explicitly restores the mode band (opt-out).
+    set_env_value("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB", nullptr);
+    check(qsa_state_profile_headroom_floor_mib() == 1400.0,
+          "unset QSA headroom floor defaults to 1400 MiB");
+    set_env_value("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB", "0");
+    check(qsa_state_profile_headroom_floor_mib() == 0.0,
+          "NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB=0 opts out");
+    set_env_value("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB", "1500");
+    check(qsa_state_profile_headroom_floor_mib() == 1500.0,
+          "explicit positive QSA headroom floor is honoured");
+    set_env_value("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB", "bogus");
+    check(qsa_state_profile_headroom_floor_mib() == 1400.0,
+          "invalid QSA headroom floor falls back to the 1400 MiB default");
+    set_env_value("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB", nullptr);
+
     // task-87: state_lanes 1 and 2 share one small-state band/target; 3+ is construction.
     check(qsa_state_profile_band(0) == QsaStateProfileBand::Unknown &&
               qsa_state_profile_band(1) == QsaStateProfileBand::Small &&

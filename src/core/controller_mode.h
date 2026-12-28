@@ -393,6 +393,19 @@ qsa_state_profile_target(ControllerMode mode, std::uint32_t state_base_slots,
     return 1;
 }
 
+// task-96: steady-free floor for EC headroom growth while the QSA small-state profile is active.
+// Default 1400 MiB (LOW + 550) prevents discretionary EC growth from eating the WDDM margin during
+// the large QSA profile; explicit "0" opts out (mode band only). It never shrinks EC and is
+// cleared at state>=3 restore / Stable / profile off. Invalid/negative values use the default.
+[[nodiscard]] inline double qsa_state_profile_headroom_floor_mib() noexcept {
+    const char* value = std::getenv("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB");
+    if (value == nullptr || *value == '\0') return 1400.0;
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (end == value || *end != '\0' || !(parsed >= 0.0)) return 1400.0;
+    return parsed;
+}
+
 [[nodiscard]] inline constexpr bool
 qsa_state_profile_mode_enabled(ControllerMode mode, int env_override) noexcept {
     if (env_override == 0) return false;
