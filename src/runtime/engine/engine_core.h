@@ -2080,10 +2080,17 @@ private:
                     // frontier capture buys nothing on the critical path and only delays the first
                     // token. NINFER_CAPTURE_PROMPT_FRONTIER=0 skips it; the finish-time publish is
                     // untouched, so cross-process reuse still gets its record.
-                    if (terminal_in_batch || !capture_prompt_frontier_) {
+                    if (terminal_in_batch || !capture_prompt_frontier_ ||
+                        state_grow_priority_) {
                         instance_.program->skip_capture(*request->sequence);
                         request->model_state = post_capture_state;
-                        if (!terminal_in_batch) {
+                        if (!terminal_in_batch && state_grow_priority_) {
+                            std::fprintf(stderr,
+                                         "[state-slot-major] capture skipped for state-grow "
+                                         "priority | frontier %u | optional prefix cache\n",
+                                         request->base_plan->summary().prompt_tokens);
+                            std::fflush(stderr);
+                        } else if (!terminal_in_batch) {
                             std::fprintf(stderr,
                                          "[ckpt] prompt-frontier capture skipped | frontier %u | "
                                          "finish-time publish keeps the record\n",
@@ -2254,6 +2261,12 @@ private:
         if (progress.capture_ready) {
             if (progress.complete || progress.pending) {
                 throw std::logic_error("prefill capture offer overlaps prompt completion");
+            }
+            if (state_grow_priority_) {
+                instance_.program->skip_capture(*request->sequence);
+                request->model_state        = EngineRequestState::Prefill;
+                request->capture_pending    = false;
+                return;
             }
             reserve_active_capture(request, EngineRequestState::Prefill);
             return;
@@ -3914,46 +3927,251 @@ public:
     }
 
     // The worker's own scheduling point: apply a parked pool target while idle. Runs OUTSIDE
+    // task-85: break the admission/context wait that blocked state growth. The caller already
+    // holds resize_mutex_, execution_mutex_ (try-lock) and queue_mutex_, and has proved queued
+    // state demand needs target > active. Apply only safe actions:
+    //   * AdmissionDecision / semantic CaptureDecisions are bookkeeping cursors: reset, keep the
+    //     request queued, re-arm admission for after the grow.
+    //   * A Capture context transaction is optional prefix-cache work: abort it through the
+    //     Program's capture-only abort seam, then skip that capture and let the resident request
+    //     continue (prefix-cache entry may be dropped).
+    //   * A non-capture Context transaction or materializing admission is in flight: it is not
+    //     canceled; new admission/capture is deferred while it reaches its next safe boundary.
+    //   * Paused snapshots are not executing and no longer block the grow.
+    // Log the exact blockers on every state/reason change (and at most once per second).
+    [[nodiscard]] bool resolve_state_grow_priority_blockers(
+        std::uint32_t active, std::uint32_t target_slots) {
+        const bool admission_decision_held = admission_decision_.has_value();
+        const bool capture_decisions_held =
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); });
+        bool capture_pending = false;
+        for (const auto& request : slots_) {
+            if (request && request->capture_pending) { capture_pending = true; break; }
+        }
+        const bool has_context_transaction = instance_.program->has_context_transaction();
+        const bool capture_owner = context_owner_ && context_owner_->capture_pending;
+        const bool capture_transaction =
+            has_context_transaction && capture_owner && !materializing_;
+        const bool other_context_transaction =
+            has_context_transaction && !capture_transaction;
+        const bool materializing = materializing_.has_value();
+        auto plan = models::text_arch::execution::plan_state_grow_priority(
+            /*target_exceeds_active=*/true, admission_decision_held, capture_transaction,
+            other_context_transaction, materializing, capture_pending,
+            capture_decisions_held, /*can_abort_capture_transaction=*/capture_transaction);
+        if (!plan.wanted) { return false; }
+
+        bool abort_failed = false;
+        if (plan.cancel_admission_decision && admission_decision_) {
+            const std::uint64_t request_id =
+                admission_decision_->request ? admission_decision_->request->id : 0U;
+            admission_decision_.reset();
+            request_admission_check();
+            std::fprintf(stderr,
+                         "[state-slot-major] admission-pre grow priority: released held "
+                         "admission decision for req=%llu (request remains queued)\n",
+                         static_cast<unsigned long long>(request_id));
+            std::fflush(stderr);
+        }
+        if (plan.cancel_capture_decisions) {
+            std::uint32_t cleared = 0;
+            for (auto& decision : capture_decisions_) {
+                if (decision) {
+                    decision.reset();
+                    ++cleared;
+                }
+            }
+            if (cleared != 0) {
+                request_admission_check();
+                std::fprintf(stderr,
+                             "[state-slot-major] admission-pre grow priority: cleared %u "
+                             "pending semantic capture decision(s); captures can be retried "
+                             "after state growth\n",
+                             cleared);
+                std::fflush(stderr);
+            }
+        }
+        if (plan.abort_capture_transaction) {
+            const bool aborted = instance_.program->abort_active_capture_transaction();
+            if (aborted) {
+                context_owner_.reset();
+                std::fprintf(stderr,
+                             "[state-slot-major] admission-pre grow priority: aborted active "
+                             "capture transaction; optional prefix capture deferred/skipped "
+                             "(request continues)\n");
+                std::fflush(stderr);
+            } else {
+                abort_failed = true;
+            }
+        }
+        if (plan.skip_capture_pending && !abort_failed) {
+            std::uint32_t skipped = 0;
+            for (auto& request : slots_) {
+                if (!request || !request->capture_pending) { continue; }
+                if (request->sequence) {
+                    instance_.program->skip_capture(*request->sequence);
+                }
+                request->capture_pending = false;
+                request->model_state = request->post_capture_state;
+                ++skipped;
+            }
+            if (skipped != 0) {
+                request_admission_check();
+                std::fprintf(stderr,
+                             "[state-slot-major] admission-pre grow priority: deferred/skipped "
+                             "optional capture_pending on %u resident lane(s) (prefix-cache "
+                             "entries may be dropped; requests continue)\n",
+                             skipped);
+                std::fflush(stderr);
+            }
+        }
+
+        bool residual_capture_pending = false;
+        for (const auto& request : slots_) {
+            if (request && request->capture_pending) { residual_capture_pending = true; break; }
+        }
+        const bool residual_decision = admission_decision_.has_value();
+        const bool residual_capture_decisions =
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); });
+        const bool residual_context_transaction =
+            instance_.program->has_context_transaction();
+        const bool residual_context_owner = context_owner_ != nullptr;
+        const bool residual_materializing = materializing_.has_value();
+        const bool ready = plan.proceed && !abort_failed && !residual_decision &&
+                           !residual_capture_decisions && !residual_capture_pending &&
+                           !residual_context_transaction && !residual_context_owner &&
+                           !residual_materializing;
+        if (!ready) {
+            std::string reason;
+            const auto add_reason = [&](const char* text) {
+                if (!reason.empty()) { reason += "+"; }
+                reason += text;
+            };
+            if (abort_failed) { add_reason("capture_abort_failed"); }
+            if (residual_context_transaction) { add_reason("context_transaction"); }
+            if (residual_context_owner && !residual_context_transaction) {
+                add_reason("context_owner");
+            }
+            if (residual_materializing) { add_reason("materializing"); }
+            if (residual_capture_pending) { add_reason("capture_pending"); }
+            if (residual_decision) { add_reason("admission_decision"); }
+            if (residual_capture_decisions) { add_reason("capture_decisions"); }
+            if (reason.empty()) { add_reason(plan.proceed ? "not_ready" : "waiting_transaction"); }
+            state_grow_priority_ = true;
+            const auto now = monotonic_ms();
+            if (reason != state_grow_blocked_reason_ ||
+                now >= state_grow_blocked_log_ms_ + 1000) {
+                std::fprintf(
+                    stderr,
+                    "[state-slot-major] admission-pre grow blocked: active=%u target=%u "
+                    "queued=%zu resident=%u paused=%zu admission_decision=%u "
+                    "capture_decisions=%u context_owner=%u context_tx=%u capture_pending=%u "
+                    "materializing=%u reason=%s (admission/capture deferred; retry at next "
+                    "quiescent pass)\n",
+                    active, target_slots, pending_.size(),
+                    static_cast<unsigned>(resident_empty() ? 0 : 1), paused_.size(),
+                    admission_decision_.has_value() ? 1U : 0U,
+                    std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                                [](const auto& decision) { return decision.has_value(); })
+                        ? 1U
+                        : 0U,
+                    context_owner_ ? 1U : 0U,
+                    instance_.program->has_context_transaction() ? 1U : 0U,
+                    residual_capture_pending ? 1U : 0U,
+                    materializing_.has_value() ? 1U : 0U, reason.c_str());
+                std::fflush(stderr);
+                state_grow_blocked_reason_ = reason;
+                state_grow_blocked_log_ms_ = now;
+            }
+            return false;
+        }
+        state_grow_blocked_reason_.clear();
+        state_grow_blocked_log_ms_ = 0;
+        return true;
+    }
+
     // task-39: quiescent admission-pre window (no executing unit, no resident/context
     // transaction, pending queue allowed). Compute demand from the actual queue, grow the opt-in
     // state image slots before admitting, then let the normal scheduler probe admission.
     [[nodiscard]] bool try_resize_state_images_before_admission() {
-        if (!instance_.program || !instance_.program->state_image_elastic_enabled()) { return false; }
+        if (!instance_.program || !instance_.program->state_image_elastic_enabled()) {
+            state_grow_priority_ = false;
+            return false;
+        }
         // Memory ownership belongs to the WDDM governor while pressure is active and to the
         // recovery state machine until the pre-pressure geometry is restored. State-slot growth
         // grows device state; letting it run during that window would fight the saved recovery
         // baseline and can keep the restore plan from ever settling.
-        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return false; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) {
+            state_grow_priority_ = false;
+            return false;
+        }
         std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
         if (!execution.try_lock()) { return false; }
         std::unique_lock queue(queue_mutex_);
-        const bool holding_decision =
-            admission_decision_.has_value() || context_owner_ != nullptr ||
-            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
-                        [](const auto& decision) { return decision.has_value(); });
-        const bool capture_pending =
-            std::any_of(slots_.begin(), slots_.end(), [](const auto& request) {
-                return request && request->capture_pending;
-            });
-        if (pending_.empty() || !paused_.empty() ||
-            instance_.program->has_context_transaction() || holding_decision ||
-            static_cast<bool>(materializing_) || capture_pending) {
+        if (pending_.empty()) {
+            state_grow_priority_ = false;
             return false;
         }
         const auto active = instance_.program->state_image_active_base_slots();
         const auto max_slots = instance_.program->state_image_max_base_slots();
         const bool state_ec_dynamic = state_ec_dynamic_eligible_;
-        if (!state_ec_dynamic && !resident_empty()) { return false; }
+        if (!state_ec_dynamic && !resident_empty()) {
+            state_grow_priority_ = false;
+            return false;
+        }
         if (state_ec_dynamic && !resident_empty() &&
             !instance_.program->state_image_active_resize_preserves_decode_graphs()) {
+            state_grow_priority_ = false;
             return false;
         }
         const auto demand_max_slots =
             state_ec_dynamic ? std::min(max_slots, max_concurrency_) : max_slots;
-        if (active == 0 || demand_max_slots == 0 || active >= demand_max_slots) { return false; }
+        if (active == 0 || demand_max_slots == 0 || active >= demand_max_slots) {
+            state_grow_priority_ = false;
+            return false;
+        }
         const auto mode = static_cast<ninfer::ControllerMode>(
             models::text_arch::execution::policy_controller().mode);
+        // task-85: compute the queued target BEFORE the old "no held decision/capture" gate.
+        // Host-backed checkpoint replicas will be dropped by the normal grow path; subtract
+        // them from the preliminary occupancy so they do not fake a state demand. Device-only
+        // retained checkpoints and resident lanes stay counted.
+        const std::uint32_t occupied_now =
+            instance_.program->state_image_device_occupied_base_slots();
+        const std::uint32_t droppable_host =
+            state_ec_dynamic
+                ? instance_.program->state_image_droppable_checkpoint_device_replicas()
+                : 0U;
+        const std::uint32_t occupied_after_host_drop =
+            occupied_now > droppable_host ? occupied_now - droppable_host : 0U;
+        const auto priority_demand =
+            state_ec_dynamic
+                ? models::text_arch::execution::state_ec_active_admission_demand(
+                      demand_max_slots, active, occupied_after_host_drop,
+                      static_cast<std::uint32_t>(pending_.size()))
+                : models::text_arch::execution::admission_pre_state_image_demand(
+                      max_slots, active, static_cast<std::uint32_t>(pending_.size()),
+                      wddm_governor_active_);
+        const auto priority_target =
+            models::text_arch::execution::state_image_slot_target(priority_demand, mode);
+        if (priority_target <= active) {
+            state_grow_priority_ = false;
+            return false;
+        }
+        // A grow is genuinely wanted for queued demand. Defer admission starts and resolve any
+        // pending decision/capture/context wait before doing the need-based EC trade.
+        state_grow_priority_ = true;
+        if (!resolve_state_grow_priority_blockers(active, priority_target)) {
+            return false;
+        }
+        if (pending_.empty()) {
+            state_grow_priority_ = false;
+            return false;
+        }
         if (state_ec_dynamic) {
             // task-74: host-backed checkpoint Device replicas are unreferenced cache; dropping
             // them first (Host authoritative) frees real StateImage slots for the queued
@@ -3981,7 +4199,10 @@ public:
                       wddm_governor_active_);
         const auto target_slots =
             models::text_arch::execution::state_image_slot_target(demand, mode);
-        if (target_slots <= active) { return false; }
+        if (target_slots <= active) {
+            state_grow_priority_ = false;
+            return false;
+        }
         if (state_ec_dynamic) {
             // Protect the post-grow free budget for the demand that triggered this grow until
             // it drains. Low-concurrency idle samples clear this and can still grow EC.
@@ -3995,7 +4216,10 @@ public:
             instance_.program->trim_cuda_graph_memory_for_idle();
         }
         std::size_t free_bytes = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            state_grow_priority_ = false;
+            return false;
+        }
 
         std::size_t plan_reserve = 0;
         models::text_arch::execution::StateImageElasticPlan plan;
@@ -4013,7 +4237,10 @@ public:
                 demand, mode, instance_.program->state_image_bytes_per_base_slot(),
                 free_bytes, /*qsa_releasable_bytes=*/0U, /*expert_releasable_bytes=*/0U,
                 plan_reserve);
-            if (!plan.grow) { return false; }
+            if (!plan.grow) {
+                state_grow_priority_ = false;
+                return false;
+            }
         } else {
             // task-72 need-based EC reclaim. Target state T comes from the real queued demand;
             // release only the measured deficit and allow EC to go below its startup baseline.
@@ -4057,6 +4284,7 @@ public:
                              static_cast<unsigned long long>(need_bytes), free_bytes,
                              plan_reserve, state_ec_pool_floor_mb);
                 std::fflush(stderr);
+                state_grow_priority_ = false;
                 return false;
             }
             // Graph release is deferred-recapture: resize EC without recapturing, grow state,
@@ -4064,7 +4292,10 @@ public:
             // available for the capture dry run even when all old slots were retained).
             bool graphs_released_for_reclaim = false;
             for (int attempt = 0; attempt < 3; ++attempt) {
-                if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                    state_grow_priority_ = false;
+                    return false;
+                }
                 const double current_pool_mb =
                     static_cast<double>(instance_.expert_pool_capacity() >> 20);
                 double target_pool_mb =
@@ -4099,6 +4330,7 @@ public:
                 if (target_pool_mb >= current_pool_mb - 0.5) { break; }
                 if (!graphs_released_for_reclaim) {
                     if (!instance_.program->release_decode_graphs_for_memory()) {
+                        state_grow_priority_ = false;
                         return false;
                     }
                     instance_.expert_pool_pinned = false;
@@ -4156,10 +4388,14 @@ public:
                                  active, target_slots,
                                  pending_.size());
                     std::fflush(stderr);
+                    state_grow_priority_ = false;
                     return false;
                 }
             }
-            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return false; }
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                state_grow_priority_ = false;
+                return false;
+            }
             plan = models::text_arch::execution::plan_state_image_elastic(
                 demand, mode, slot_bytes, free_bytes, /*qsa_releasable_bytes=*/0U,
                 /*expert_releasable_bytes=*/0U, plan_reserve);
@@ -4169,6 +4405,7 @@ public:
                     instance_.expert_pool_pinned =
                         instance_.program->recapture_decode_graphs_for_memory();
                 }
+                state_grow_priority_ = false;
                 return false;
             }
         }
@@ -4193,10 +4430,14 @@ public:
                              plan.bytes_needed, free_bytes, plan_reserve, plan.bytes_free);
             }
             std::fflush(stderr);
+            state_grow_priority_ = false;
             return false;
         }
         device_.synchronize();
-        if (!instance_.program->release_decode_graphs_for_memory()) { return false; }
+        if (!instance_.program->release_decode_graphs_for_memory()) {
+            state_grow_priority_ = false;
+            return false;
+        }
         models::text_arch::execution::discard_layer_graph_captures();
         const bool resized = instance_.program->resize_state_image_slots(plan.target_slots);
         if (resized) {
@@ -4215,7 +4456,12 @@ public:
             }
             models::text_arch::execution::policy_controller().reset_prefill_merge_epoch(
                 "state-image admission-pre grow");
+            state_grow_priority_ = false;
+            state_grow_blocked_reason_.clear();
+            state_grow_blocked_log_ms_ = 0;
+            request_admission_check();
         }
+        if (!resized) { state_grow_priority_ = false; }
         std::fprintf(stderr,
                      "[state-slot-major] admission-pre grow active=%u->%u queued=%u free=%zu "
                      "reserve=%zu qsa_release=%zu expert_release=%zu\n",
@@ -5992,6 +6238,10 @@ private:
                     refused_lane = true;
                     break;
                 }
+                // task-85: queued state growth owns the next capacity change; do not open a pause
+                // context transaction that would block the grow and recreate the interlock.
+                // Resident units that already reserved continue to execute.
+                if (state_grow_priority_) { break; }
                 scheduler_.require_progress(request->id);
                 if (pause_resident(lane) || pause_reclaim_victim()) { return; }
                 throw std::logic_error("progress owner cannot obtain its legal unit");
@@ -6995,7 +7245,8 @@ private:
                 auto boundary = begin_host_phase();
                 (void)expire_pending_requests();
                 executed = progress_context_transaction(boundary);
-                if (!instance_.program->has_context_transaction()) {
+                if (!state_grow_priority_ &&
+                    !instance_.program->has_context_transaction()) {
                     for (const auto& request : slots_) {
                         if (request && request->capture_pending) {
                             reserve_active_capture(request, request->post_capture_state);
@@ -7032,7 +7283,7 @@ private:
                     admission_decision_.reset();
                     request_admission_check();
                 }
-                if (!recovering && scheduler_.progress_owner()) {
+                if (!state_grow_priority_ && !recovering && scheduler_.progress_owner()) {
                     (void)try_admit_one(true);
                     executed |= progress_context_transaction(boundary);
                 }
@@ -7098,7 +7349,7 @@ private:
                 }
                 // A failed restore leaves spare resources available to fresh requests.
                 // An in-flight restoration/reclaim keeps its own candidate until settled.
-                if (!scheduler_.progress_owner() &&
+                if (!state_grow_priority_ && !scheduler_.progress_owner() &&
                     (!admission_decision_ || !admission_decision_->restoring)) {
                     if (!admission_decision_ && consume_admission_check()) {
                         ++admission_generation_;
@@ -7606,7 +7857,12 @@ private:
                         // reports as "how far the rebuild has got".
                         request->recovery.frontier = progress.frontier;
                         if (progress.capture_ready) {
-                            reserve_active_capture(request, EngineRequestState::Replay);
+                            if (state_grow_priority_) {
+                                instance_.program->skip_capture(*request->sequence);
+                                request->capture_pending = false;
+                            } else {
+                                reserve_active_capture(request, EngineRequestState::Replay);
+                            }
                         }
                         if (progress.complete) {
                             ++cumulative_stats_.replay_restores;
@@ -7679,6 +7935,14 @@ private:
     // StateImage slot. Rebuild the families at the next full idle window; worker-thread owned.
     bool pool_graph_recapture_pending_ = false;
     std::uint64_t pool_graph_recapture_retry_at_ms_ = 0;
+    // task-85: queued state demand is waiting on a grow blocked by an admission decision,
+    // capture/context transaction or materializing admission. While set, the worker defers new
+    // admission/capture attempts and lets an in-flight transaction reach its safe boundary so
+    // the quiescent active-state grow can run; cleared when the grow succeeds or no demand
+    // needs state slots. Worker-thread owned.
+    bool state_grow_priority_ = false;
+    std::string state_grow_blocked_reason_;
+    std::uint64_t state_grow_blocked_log_ms_ = 0;
     // task-58/66: generic runtime state<->EC dynamic (worker-thread owned). Any model with an
     // elastic StateImage store and any C>=2 is eligible; C=1 and non-elastic stores are no-ops.
     // Auto/Performance may idle-shrink one tail slot per step down to1, credit the state bytes

@@ -986,6 +986,106 @@ int main() {
         }
     }
 
+    // ---- task-85: queued state growth breaks an admission/context wait without losing work ----
+    {
+        // The observed stuck shape: C8 active2, 2 resident lanes, 3 waiting, with a held
+        // AdmissionDecision (the waiting request cannot bind the missing state slots).
+        const auto demand = execution::state_ec_active_admission_demand(8U, 2U, 2U, 3U);
+        const auto target = execution::state_image_slot_target(
+            demand, ControllerMode::Auto);
+        require(target == 5U,
+                "task-85 state2+2resident+3waiting did not target state5");
+        const auto held = execution::plan_state_grow_priority(
+            target > 2U,
+            /*admission_decision_held=*/true,
+            /*capture_transaction_active=*/false,
+            /*other_context_transaction_active=*/false,
+            /*materializing=*/false,
+            /*capture_pending=*/false,
+            /*capture_decisions_held=*/false,
+            /*can_abort_capture_transaction=*/false);
+        require(held.wanted && held.cancel_admission_decision && held.proceed &&
+                    held.defer_admission && !held.wait_for_context_transaction,
+                "task-85 held AdmissionDecision did not yield growth priority");
+        // The same shape with the cancellation cursor gone can proceed immediately; this is the
+        // state after task-85 releases the decision (request stays in pending_).
+        const auto after_release = execution::plan_state_grow_priority(
+            target > 2U, false, false, false, false, false, false, false);
+        require(after_release.wanted && after_release.proceed &&
+                    !after_release.cancel_admission_decision,
+                "task-85 state grow did not proceed after releasing the decision");
+
+        // A non-capture context transaction (pause/bind) is in flight: do not corrupt it; defer
+        // new admission and retry at the next safe boundary. Once it completes growth proceeds
+        // (no permanent wait).
+        const auto waiting_tx = execution::plan_state_grow_priority(
+            true, true, false, /*other_context_transaction_active=*/true, false,
+            /*capture_pending=*/true, /*capture_decisions_held=*/true, false);
+        require(waiting_tx.wanted && waiting_tx.wait_for_context_transaction &&
+                    !waiting_tx.proceed && waiting_tx.defer_admission &&
+                    waiting_tx.cancel_admission_decision,
+                "task-85 non-capture context transaction was not deferred safely");
+        const auto tx_done = execution::plan_state_grow_priority(
+            true, false, false, false, false, false, false, false);
+        require(tx_done.proceed, "task-85 context-complete retry did not proceed");
+
+        // Long prompt-frontier capture transaction: abort only the capture, skip the optional
+        // prefix capture, clear pending capture decisions, and proceed to state growth. The
+        // resident request is not canceled.
+        const auto capture_tx = execution::plan_state_grow_priority(
+            true, /*admission_decision_held=*/true,
+            /*capture_transaction_active=*/true,
+            /*other_context_transaction_active=*/false, /*materializing=*/false,
+            /*capture_pending=*/true, /*capture_decisions_held=*/true,
+            /*can_abort_capture_transaction=*/true);
+        require(capture_tx.wanted && capture_tx.abort_capture_transaction &&
+                    capture_tx.skip_capture_pending && capture_tx.cancel_admission_decision &&
+                    capture_tx.cancel_capture_decisions && capture_tx.proceed,
+                "task-85 active capture transaction did not yield to queued growth");
+        const auto no_abort = execution::plan_state_grow_priority(
+            true, false, true, false, false, true, false, false);
+        require(no_abort.wait_for_context_transaction && !no_abort.proceed,
+                "task-85 non-abortable capture transaction must wait for completion");
+        const auto pending_capture = execution::plan_state_grow_priority(
+            true, false, false, false, false, /*capture_pending=*/true, false, false);
+        require(pending_capture.skip_capture_pending && pending_capture.proceed,
+                "task-85 capture_pending without active tx was not safely deferred");
+        const auto materializing = execution::plan_state_grow_priority(
+            true, false, false, false, /*materializing=*/true, false, false, false);
+        require(materializing.wait_for_materializing && !materializing.proceed &&
+                    materializing.defer_admission,
+                "task-85 materializing admission was not allowed to reach its boundary");
+        const auto materialize_done = execution::plan_state_grow_priority(
+            true, false, false, false, false, false, false, false);
+        require(materialize_done.proceed,
+                "task-85 materialize-complete retry did not proceed");
+        // Paused snapshots are not executing; they are not a blocker in this policy.
+        // (paused_ is intentionally absent from plan_state_grow_priority inputs.)
+        // Generic any-C: C4/C6/C8 all need growth for active2+2resident+3waiting.
+        for (const std::uint32_t c : {4U, 6U, 8U}) {
+            const auto d = execution::state_ec_active_admission_demand(c, 2U, 2U, 3U);
+            const auto t = execution::state_image_slot_target(d, ControllerMode::Auto);
+            const auto p = execution::plan_state_grow_priority(
+                t > 2U, true, false, false, false, false, false, false);
+            require(t > 2U && p.wanted && p.cancel_admission_decision && p.proceed,
+                    "task-85 generic-C queued growth priority failed");
+        }
+        // Stable keeps target<=active, so even a held decision does not start active growth.
+        const auto stable_target = execution::state_image_slot_target(
+            execution::state_ec_active_admission_demand(8U, 2U, 2U, 3U),
+            ControllerMode::Stable);
+        const auto stable_plan = execution::plan_state_grow_priority(
+            stable_target > 2U, true, false, false, false, false, false, false);
+        require(stable_target <= 2U && !stable_plan.wanted && !stable_plan.proceed,
+                "task-85 Stable unexpectedly started active state growth");
+        // No queued excess means no cancellation/deferral: normal admission is untouched.
+        const auto no_need = execution::plan_state_grow_priority(
+            false, true, true, true, true, true, true, true);
+        require(!no_need.wanted && !no_need.cancel_admission_decision &&
+                    !no_need.defer_admission && !no_need.proceed,
+                "task-85 no-excess path touched admission/capture state");
+    }
+
     // ---- task-58: retuning the expert_pool_mb ceiling keeps live value/applier ----
     {
         const double credited = execution::state_ec_dynamic_pool_ceiling_mb(

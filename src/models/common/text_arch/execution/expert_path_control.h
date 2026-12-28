@@ -407,6 +407,61 @@ inline constexpr std::uint64_t kStateEcActiveShrinkDelayMs = 20000ULL;
            !materializing_lane && !capture_pending;
 }
 
+// task-85: queued state growth must win over an admission/context wait at the quiescent worker
+// point. A queued request can hold an AdmissionDecision while it cannot bind its missing state
+// slot; an active capture transaction (long prompt-frontier capture) can also hold ContextOwner.
+// If target > active:
+//   * cancel a held AdmissionDecision / semantic CaptureDecisions (pure bookkeeping, request stays
+//     queued and is re-offered after the grow);
+//   * abort a Capture context transaction when the Program supports it, then skip that optional
+//     capture so the resident request continues (prefix-cache entry may be dropped);
+//   * a non-capture context transaction or materializing admission is already in flight and is
+//     allowed to finish at the next worker boundary; new admission/capture is deferred meanwhile;
+//   * paused snapshots are not executing and do not block the grow.
+// `proceed` means all known blockers can be cleared by the actions above before the grow.
+struct StateGrowPriorityPlan {
+    bool wanted = false;
+    bool cancel_admission_decision = false;
+    bool cancel_capture_decisions = false;
+    bool abort_capture_transaction = false;
+    bool skip_capture_pending = false;
+    bool wait_for_context_transaction = false;
+    bool wait_for_materializing = false;
+    bool proceed = false;
+    bool defer_admission = false;
+};
+
+[[nodiscard]] inline StateGrowPriorityPlan plan_state_grow_priority(
+    bool target_exceeds_active, bool admission_decision_held,
+    bool capture_transaction_active, bool other_context_transaction_active,
+    bool materializing, bool capture_pending, bool capture_decisions_held,
+    bool can_abort_capture_transaction) noexcept {
+    StateGrowPriorityPlan plan;
+    if (!target_exceeds_active) { return plan; }
+    plan.wanted = true;
+    plan.defer_admission = true;
+    plan.cancel_admission_decision = admission_decision_held;
+    plan.cancel_capture_decisions = capture_decisions_held;
+    if (capture_transaction_active) {
+        if (!can_abort_capture_transaction) {
+            plan.wait_for_context_transaction = true;
+            return plan;
+        }
+        plan.abort_capture_transaction = true;
+        plan.skip_capture_pending = true;
+    } else if (other_context_transaction_active) {
+        plan.wait_for_context_transaction = true;
+        return plan;
+    }
+    if (materializing) {
+        plan.wait_for_materializing = true;
+        return plan;
+    }
+    if (capture_pending) { plan.skip_capture_pending = true; }
+    plan.proceed = true;
+    return plan;
+}
+
 // Credit is the state-image bytes actually released relative to the mapped high-water mark.
 // That works for every startup slot count/layout: true-C startup has high_water=C, while a C4
 // low near startup state1 only earns credit after it has really grown (high_water updated to

@@ -482,8 +482,16 @@ void ProgramImpl::abort_context() noexcept {
     } catch (...) { std::terminate(); }
 }
 
-} // namespace ninfer::models::text_arch::detail
+bool ProgramImpl::abort_active_capture_transaction() noexcept {
+    if (!context_transaction_ ||
+        context_transaction_->kind != ContextOperationKind::Capture) {
+        return false;
+    }
+    abort_context();
+    return !context_transaction_.has_value();
+}
 
+} // namespace ninfer::models::text_arch::detail
 
 
 

@@ -483,6 +483,10 @@ bool Program::recovery_pending(SequenceHandle sequence) const noexcept {
 
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
 
+bool Program::abort_active_capture_transaction() noexcept {
+    return impl_->abort_active_capture_transaction();
+}
+
 void Program::context_transaction_timing(std::uint64_t counts[4], double total_ms[4],
                                          double max_ms[4]) const noexcept {
     const auto* timing = impl_->transaction_timing();

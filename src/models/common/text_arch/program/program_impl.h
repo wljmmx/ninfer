@@ -533,6 +533,10 @@ public:
     [[nodiscard]] bool has_context_transaction() const noexcept {
         return context_transaction_.has_value();
     }
+    // task-85: abort only a Capture context transaction at a quiescent worker point so queued
+    // state growth is not blocked by a long optional prompt-frontier capture. Bind/Pause/Demote
+    // transactions are not cancelable through this seam.
+    [[nodiscard]] bool abort_active_capture_transaction() noexcept;
 
     // P0-3: admission refuses while a context transaction is engaged, and the engine cannot tell
     // from the outside whether a lane is held back by one slow transaction or by transactions

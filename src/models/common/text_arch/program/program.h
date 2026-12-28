@@ -777,6 +777,8 @@ public:
                   std::uint32_t resume_tokens   = 1);
     [[nodiscard]] bool start_capture(SequenceHandle sequence);
     [[nodiscard]] bool capture_is_input(SequenceHandle sequence) const;
+    // task-85: cancel only an in-flight Capture transaction; false for other/no transaction.
+    [[nodiscard]] bool abort_active_capture_transaction() noexcept;
     [[nodiscard]] std::optional<CapturePreparation> prepare_capture(SequenceHandle sequence);
     void skip_capture(SequenceHandle sequence);
     // Finite physical actions, each including every optional holder needed for its release.
