@@ -19,7 +19,6 @@
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
-#include "runtime/engine/recapture_host_gate.h"
 #include "runtime/engine/worker_thread_policy.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
@@ -1409,35 +1408,6 @@ private:
         const double free_mib = static_cast<double>(free_bytes) / 1048576.0;
         wddm_free_mib_ = free_mib;
         models::text_arch::execution::policy_controller().note_resize_device_free_mib(free_mib);
-    }
-
-    // task-90: host-physical preflight for graph recapture. The recapture warm/capture run
-    // allocates host staging structures while the host context may already hold ~25 GiB of
-    // lazy-pinned pages; keep kHostAdmissionReserveBytes (4 GiB) available before releasing
-    // graphs or retrying a deferred recapture. Unknown platforms (UINT64_MAX) do not refuse.
-    [[nodiscard]] static bool recapture_host_headroom_ok(
-        std::uint64_t* available_out = nullptr) noexcept {
-        const std::uint64_t available = available_physical_bytes();
-        if (available_out != nullptr) { *available_out = available; }
-        return recapture_host_headroom_ok_for(available, kHostAdmissionReserveBytes);
-    }
-
-    // Rate-limited (5 s) log for a host-reserve recapture deferral; returns true when logged.
-    bool log_recapture_host_deferred(const char* where, std::uint64_t available_bytes,
-                                     std::uint64_t reserve_bytes, const char* extra) {
-        const std::uint64_t now = monotonic_ms();
-        if (recapture_host_defer_log_ms_ != 0 &&
-            now >= recapture_host_defer_log_ms_ &&
-            now - recapture_host_defer_log_ms_ < 5000) {
-            return false;
-        }
-        recapture_host_defer_log_ms_ = now;
-        std::fprintf(stderr,
-                     "[ctl] %s deferred: host available %.0f MiB below recapture reserve %.0f MiB%s\n",
-                     where, static_cast<double>(available_bytes) / 1048576.0,
-                     static_cast<double>(reserve_bytes) / 1048576.0, extra != nullptr ? extra : "");
-        std::fflush(stderr);
-        return true;
     }
 
     void note_kv_residency_wait(const std::shared_ptr<Request>& request,
@@ -4246,23 +4216,6 @@ public:
             !instance_.program->state_image_elastic_enabled() ||
             instance_.program->state_image_recapture_slot_available();
         const bool defer_recapture = !capture_slot_available;
-        // task-90: this growth releases the whole-step graphs and recaptures under the new pool
-        // geometry (immediately, or deferred to idle when every StateImage capture slot is
-        // occupied). Never create that host-low window: if available physical memory is below
-        // the recapture reserve, keep the parked target and leave the graphs/EC untouched so a
-        // later quiescent point can apply it once host memory is back above the reserve.
-        std::uint64_t host_available = 0;
-        if (!recapture_host_headroom_ok(&host_available)) {
-            char extra[160];
-            std::snprintf(extra, sizeof(extra),
-                          " (current=%.0f target=%.0f MiB, recapture=%s; graphs kept, target "
-                          "kept parked)",
-                          current_mb, target_mb,
-                          defer_recapture ? "deferred" : "immediate");
-            log_recapture_host_deferred("expert pool active headroom resize", host_available,
-                                        kHostAdmissionReserveBytes, extra);
-            return false;
-        }
         try {
             device_.synchronize();
             // allow_graph_release=true releases graph families whose expert offsets bake the
@@ -4379,18 +4332,12 @@ public:
         }
         const auto now = monotonic_ms();
         if (now < pool_graph_recapture_retry_at_ms_) { return; }
-        // task-90: host reserve preflight BEFORE the resize/recapture attempt. Keep the pending
-        // bit and retry in 5 s instead of recapturing under host pressure; since
-        // Program::recapture_decode_graphs_for_memory is never entered, this is a deferral and
-        // is not counted as a recapture failure.
-        std::uint64_t host_available = 0;
-        if (!recapture_host_headroom_ok(&host_available)) {
-            pool_graph_recapture_retry_at_ms_ = now + 5000;
-            log_recapture_host_deferred("deferred pool-graph recapture", host_available,
-                                        kHostAdmissionReserveBytes,
-                                        " (pending kept, retry in 5 s)");
-            return;
-        }
+        // task-91: host availability is diagnostic only, never a refusal. Normal host
+        // arena/pinned-context usage leaves ~1.8-2.1 GiB available, so the task-90 4 GiB
+        // reserve gate deferred every recapture and left the engine permanently eager. The
+        // task-89 "bad allocation" was StateImage capture-slot exhaustion (handled below), not
+        // host physical OOM. Keep the real value in the defer/attempt logs.
+        const std::uint64_t host_available = available_physical_bytes();
         // task-90: deferred recapture needs a reservable StateImage capture slot. After a burst,
         // completed requests' unreferenced DeviceOnly checkpoints (or host-backed device
         // replicas) can fill every base device image; the idle branch never runs the busy-path
@@ -4469,7 +4416,6 @@ public:
                                              /*drop_retained_context=*/false);
             if (!instance_.program->decode_graphs_released()) {
                 pool_graph_recapture_pending_ = false;
-                recapture_host_defer_log_ms_ = 0;
                 std::fprintf(stderr,
                              "[ctl] deferred pool-graph recapture completed at idle "
                              "(capacity %.0f MiB)\n",
@@ -5415,27 +5361,6 @@ public:
         if (mb <= 0.0) { return; }
         const double from_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         const auto target    = static_cast<std::uint64_t>(mb) << 20;
-        // task-90: a pending growth releases the whole-step graphs and recaptures them under the
-        // new geometry. Do not start that host-low window: drop this parked growth (the slow dial
-        // re-parks it on a later window) and leave EC/graphs untouched. Shrinks (WDDM pressure)
-        // are safety and are not gated here.
-        if (instance_.program != nullptr && target > instance_.expert_pool_capacity() &&
-            !wddm_governor_active_) {
-            std::uint64_t host_available = 0;
-            if (!recapture_host_headroom_ok(&host_available)) {
-                char extra[160];
-                std::snprintf(extra, sizeof(extra),
-                              " (current=%.0f target=%.0f MiB; parked growth dropped, dial "
-                              "re-parks later, graphs kept)",
-                              from_mb, mb);
-                log_recapture_host_deferred("expert pool headroom resize", host_available,
-                                            kHostAdmissionReserveBytes, extra);
-                models::text_arch::execution::param_bus().note_value("expert_pool_mb", from_mb);
-                models::text_arch::execution::policy_controller()
-                    .note_pool_headroom_target_stale();
-                return;
-            }
-        }
         try {
             // task-68: a pool growth releases the whole-step graphs and recaptures them under the
             // new geometry. Recapture needs at least one real Device StateImage slot for its dry
@@ -8560,7 +8485,6 @@ private:
     // StateImage slot. Rebuild the families at the next full idle window; worker-thread owned.
     bool pool_graph_recapture_pending_ = false;
     std::uint64_t pool_graph_recapture_retry_at_ms_ = 0;
-    std::uint64_t recapture_host_defer_log_ms_ = 0;
     // task-85: queued state demand is waiting on a grow blocked by an admission decision,
     // capture/context transaction or materializing admission. While set, the worker defers new
     // admission/capture attempts and lets an in-flight transaction reach its safe boundary so

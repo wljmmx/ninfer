@@ -9,7 +9,6 @@
 #include "core/controller_recipe.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/param_bus.h"
-#include "runtime/engine/recapture_host_gate.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
 #include "runtime/engine/worker_thread_policy.h"
 
@@ -579,30 +578,16 @@ int main() {
                 "task-90 worker flag is thread_local and does not leak to other threads");
     }
 
-    // task-90: host-physical preflight for graph recapture/deferred retry. Keep the 4 GiB host
-    // admission reserve available; an unknown platform reading (UINT64_MAX) must not refuse.
-    {
-        using ninfer::runtime::recapture_host_headroom_ok_for;
-        constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-        constexpr std::uint64_t kReserve = 4ULL * kGiB;
-        require(recapture_host_headroom_ok_for(UINT64_MAX, kReserve),
-                "task-90 host preflight: unknown available memory must not refuse");
-        require(recapture_host_headroom_ok_for(kReserve, kReserve),
-                "task-90 host preflight: exactly the 4 GiB reserve passes");
-        require(recapture_host_headroom_ok_for(8ULL * kGiB, kReserve),
-                "task-90 host preflight: above the reserve passes");
-        require(!recapture_host_headroom_ok_for(kReserve - 1ULL, kReserve),
-                "task-90 host preflight: one byte below the 4 GiB reserve refuses");
-        require(!recapture_host_headroom_ok_for(1321ULL * 1024ULL * 1024ULL, kReserve),
-                "task-90 host preflight: the task-89 ~1321 MiB host-low sample would refuse");
-        // Capture-slot availability (StateImageStore) used by the deferred retry gate:
-        // full device set with no droppable host-backed checkpoint replica cannot reserve.
-        require(!state_image_recapture_can_reserve(4, 4, 0),
-                "task-90 capture-slot gate: occupied==capacity with no droppable replica refuses");
-        require(state_image_recapture_can_reserve(4, 4, 1) &&
-                    state_image_recapture_can_reserve(3, 4, 0),
-                "task-90 capture-slot gate: a droppable replica or a free slot allows recapture");
-    }
+    // task-91: the task-90 4 GiB host-physical reserve gate was removed (normal host
+    // arena/pinned usage leaves ~1.8-2.1 GiB available and it deferred every recapture). Host
+    // availability is diagnostic only now; the real task-89 bad-allocation fix is the
+    // StateImage capture-slot gate below. Full device set with no droppable host-backed
+    // checkpoint replica cannot reserve; a droppable replica or a free slot can.
+    require(!state_image_recapture_can_reserve(4, 4, 0),
+            "task-91 capture-slot gate: occupied==capacity with no droppable replica refuses");
+    require(state_image_recapture_can_reserve(4, 4, 1) &&
+                state_image_recapture_can_reserve(3, 4, 0),
+            "task-91 capture-slot gate: a droppable replica or a free slot allows recapture");
 
     // task-90: recapture RAII suspends both slow dials. The eager warm/capture dry run must not
     // start a dial epoch, print a verdict, advance the ledger or park an EC/KV target; the

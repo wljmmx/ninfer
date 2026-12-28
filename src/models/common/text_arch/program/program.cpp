@@ -601,25 +601,18 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
     if (!impl_->decode_graphs_released && has_captured_family) {
         return true; // already captured for the current plan
     }
-    // task-90: unified host reserve preflight for every runtime recapture caller (QSA/state-image
-    // resizes, expert-pool growth, WDDM recovery, hot-set/vision recapture and the deferred idle
-    // retry). Recapture warm/capture allocates host staging structures while the host context may
-    // already hold ~25 GiB; below the 4 GiB reserve, defer (return false, graphs stay released
-    // and the caller/retry path owns the backoff) rather than risk a host bad_alloc. The engine
-    // logs the detailed defer reason on its deferred-retry/active-growth paths; this is the
-    // common safety net for the remaining recapture call sites.
-    std::uint64_t host_available = 0;
-    if (!::ninfer::runtime::recapture_host_headroom_ok_now(
-            ::ninfer::runtime::kRecaptureHostReserveBytes, &host_available)) {
-        std::fprintf(stderr,
-                     "[wddm-governor] decode graph recapture deferred: host available %.0f MiB "
-                     "below recapture reserve %.0f MiB (graphs stay eager; caller retries)\n",
-                     static_cast<double>(host_available) / 1048576.0,
-                     static_cast<double>(::ninfer::runtime::kRecaptureHostReserveBytes) /
-                         1048576.0);
-        std::fflush(stderr);
-        return false;
-    }
+    // task-91: host availability is diagnostic only, never a refusal. The task-90 4 GiB reserve
+    // gate was too strict: normal host arena/pinned-context usage leaves ~1.8-2.1 GiB available,
+    // so it deferred every recapture and left the engine permanently eager. The task-89 bad
+    // allocation was StateImage capture-slot exhaustion (reserve_reset -> explicit bad_alloc),
+    // handled by EngineCore::try_recapture_deferred_pool_graphs_idle's slot gate/cleanup. Keep
+    // the real host available value visible here and on the engine's deferred-retry logs.
+    std::uint64_t host_available = ::ninfer::runtime::host_available_physical_bytes();
+    std::fprintf(stderr,
+                 "[wddm-governor] decode graph recapture host available %.0f MiB (diagnostic; "
+                 "StateImage capture-slot gate owns deferral)\n",
+                 static_cast<double>(host_available) / 1048576.0);
+    std::fflush(stderr);
     // task-90: the eager warm/capture dry run below executes the host split path and reaches
     // slow_pool_step()/slow_kv_step() through split_path_window(). Those are synthetic shapes,
     // not traffic: suspend the policy dials so they neither judge/ledger/park EC/KV targets nor

@@ -1,13 +1,14 @@
 #pragma once
 
-// task-90: host-physical preflight for graph recapture / deferred recapture retries.
+// task-91: host-physical diagnostic helper only.
 //
-// Graph recapture warm runs allocate host staging/checkpoint/graph-metadata buffers while the
-// host context may already hold ~25 GiB of lazily pinned pages (and 4x long prompts may keep
-// large LMCache/state sidecars). Before releasing graphs or retrying a deferred recapture, keep
-// at least the 4 GiB host admission reserve available. UINT64_MAX means the platform cannot
-// report available physical memory and must not refuse (same convention as
-// EngineCore::available_physical_bytes()). Pure host logic so tests can drive every branch.
+// task-90 briefly gated graph recapture on a 4 GiB available-physical reserve. Real runs show the
+// host arena / pinned host context normally leave only ~1.8-2.1 GiB available, so that gate
+// deferred every recapture and left the engine permanently eager. The task-89 bad allocation was
+// StateImage capture-slot exhaustion (`StateImageStore::reserve_reset` returning nullopt ->
+// explicit `throw std::bad_alloc()` in graphs.cpp), not host physical OOM. The slot gate/cleanup
+// in EngineCore::try_recapture_deferred_pool_graphs_idle owns the real fix; host availability is
+// kept as a diagnostic (never a refusal). Unknown platforms return UINT64_MAX.
 
 #include <cstdint>
 
@@ -17,17 +18,6 @@
 
 namespace ninfer::runtime {
 
-// Same value as EngineCore::kHostAdmissionReserveBytes: the host admission headroom that must
-// remain available for the KV/state/checkpoint path. Kept here so model-layer recapture can run
-// the same preflight without depending on EngineCore.
-inline constexpr std::uint64_t kRecaptureHostReserveBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-
-[[nodiscard]] inline constexpr bool
-recapture_host_headroom_ok_for(std::uint64_t available_bytes,
-                               std::uint64_t reserve_bytes) noexcept {
-    return available_bytes == UINT64_MAX || available_bytes >= reserve_bytes;
-}
-
 [[nodiscard]] inline std::uint64_t host_available_physical_bytes() noexcept {
 #ifdef _WIN32
     MEMORYSTATUSEX status{};
@@ -35,14 +25,6 @@ recapture_host_headroom_ok_for(std::uint64_t available_bytes,
     if (::GlobalMemoryStatusEx(&status) != 0) { return status.ullAvailPhys; }
 #endif
     return UINT64_MAX;
-}
-
-[[nodiscard]] inline bool recapture_host_headroom_ok_now(
-    std::uint64_t reserve_bytes = kRecaptureHostReserveBytes,
-    std::uint64_t* available_out = nullptr) noexcept {
-    const std::uint64_t available = host_available_physical_bytes();
-    if (available_out != nullptr) { *available_out = available; }
-    return recapture_host_headroom_ok_for(available, reserve_bytes);
 }
 
 } // namespace ninfer::runtime
