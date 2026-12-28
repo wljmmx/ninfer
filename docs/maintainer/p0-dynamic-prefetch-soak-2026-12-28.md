@@ -127,3 +127,28 @@ trial 环境让 R2 轮进入 no-swap 分支，动态控制器开始按实测 cov
   `docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md`。
 - 已知未修复（仅影响显式 opt-in 实验）：释放 replan 触发的 pivot refused；低命中 1 轮释放 +
   backoff 8 的完整闭环未在 P0 观测到。默认运行不会进入该路径。
+
+## 8. P2 发布与 live 验证（2026-12-28）
+
+- 代码/文档提交：`58ffa49283f3a9f1e341252cc0c575957cf0f9e6`（`feat(prefetch): default-off automatic
+  region trials after P0 soak`）；仓库 `qsa-host-tier-batch-pager` 分支。
+- 构建（`build-win/apps`，全部 rc0）：`ninfer.exe` sha256
+  `48cfa0471e24e798a9c45e9e2c4fac869b40995f3d7497c930e70c79a5396925`、`ninfer-serve.exe`
+  `3e5e772089b7e3017970f6b50047de99621d740230b1addaef7a7c15d768f7b1`、`ninfer-perplexity.exe`
+  `958106ebf2363554a613b175039027e8a6efa0d44b56948c911093afb10dbe9d`。
+- 门禁（`round7_gates.txt`）：base 7 臂 24-id/PPL 逐位同前（PPL `0.161607/1.175399`）；precision
+  `0.163670/1.177825`；e2 `0.161579/1.175366`，全部 rc0。控制台三套测试通过（含新增默认关闭原因与
+  rate-sized 释放原因中文化断言）。
+- 启动检查（build-win，`[ctl] prefetch:` 日志）：默认环境 `region=0 … decision=auto-off
+  reason="automatic prefetch trials disabled after P0 soak …"`；`NINFER_PREFETCH_SLOTS=8`
+  `region=8 slot(s)/bank … decision=env-override`，显式覆盖仍生效。
+- 发布（`R:\infer-a3b-release-20261224-final7`，旧文件备份 `.temp/release-backup-round7`）：三个 exe
+  已替换；`console/console.html` sha256 `9af50ceddca1cf74d404e45b18fa87e84304abcfb47ba64ad660f027edbad7f4`、
+  `console/README.md` `6ffa74e493d14a7e354c87fc97863806a08e61c7159f0ff8fee61f37136ffd8d`、
+  测试 `e4002fef…`、`docs/p0-dynamic-prefetch-soak-2026-12-28.md` `69269e04…`；
+  `manifest.json` 新增 `task192`、更新 `consoleUi` 与 `liveLaunch`，`SHA256SUMS.txt` 113 项重建。
+- live 恢复：通过 release console（PID 122348）`/api/launch` 启动，引擎 **PID 130408**；`/health`
+  ok；smoke HTTP 200（29 prompt / 14 completion / finish=stop / 0.72s）；页面 200 且包含新中文原因
+  “自动预取试探已在 P0 标定后关闭”。live 状态：phase=profiled、coverage=0.6761、round=1 swap、
+  prefetch `decision=auto-off`、`region_slots_per_bank=0`、reason 为默认关闭文本；staging
+  `budget-denied`（free VRAM 892 MiB < arena 200 + reserve 978，环境既有）。
