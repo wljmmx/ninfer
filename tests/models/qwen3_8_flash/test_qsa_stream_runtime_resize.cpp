@@ -150,6 +150,22 @@ int main() {
         const auto keep2 = runtime.resize_capacity(0, target_window * 2);
         check(keep2.slots == target_slots && keep2.window_blocks_min == target_window * 2,
               "zero slots keeps the current slots");
+        // task-92/R1: a window-only resize (slots unchanged) must also put the device residency
+        // map back to cold, so no block can be served from device slots uploaded against the old
+        // window layout; the preserved/flushed host window stays authoritative.
+        if (cudaMemcpy(page_table.data(), layer.state->map().page_table,
+                       page_table.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost) !=
+                cudaSuccess ||
+            cudaMemcpy(slot_block.data(), layer.state->map().slot_block,
+                       slot_block.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost) !=
+                cudaSuccess) {
+            std::fprintf(stderr, "QSA stream runtime resize: window-only state readback failed\n");
+            return 1;
+        }
+        for (std::int32_t entry : page_table)
+            check(entry == -1, "window-only resize page table is cold");
+        for (std::int32_t entry : slot_block)
+            check(entry == -1, "window-only resize slot block is cold");
 
         // Invalid slot targets are refused and leave the capacity unchanged.
         for (const std::int32_t bad : {-1, static_cast<std::int32_t>(n_blocks) + 1}) {

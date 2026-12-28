@@ -345,6 +345,17 @@ struct QsaStateProfileTarget {
     std::uint64_t window_blocks = 0;
 };
 
+// task-92: a real change of the streamed-QSA slots or host-tier window invalidates the retained
+// checkpoint/prefix geometry epoch (EngineCore releases retained contexts before the resize).
+// Identical target geometry (e.g. a recapture-only call) does not.
+[[nodiscard]] inline constexpr bool
+qsa_geometry_changed(std::int32_t current_slots, std::uint64_t current_window_min,
+                     std::uint64_t current_window_max, std::int32_t target_slots,
+                     std::uint64_t target_window_blocks) noexcept {
+    return current_slots != target_slots || current_window_min != target_window_blocks ||
+           current_window_max != target_window_blocks;
+}
+
 [[nodiscard]] inline constexpr QsaStateProfileTarget
 qsa_state_profile_target(ControllerMode mode, std::uint32_t state_base_slots,
                          std::uint32_t loop_capacity, std::uint64_t blocks_per_row,

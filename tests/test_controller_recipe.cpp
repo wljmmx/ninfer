@@ -175,6 +175,14 @@ int main() {
     check(loop_off_state1_target.slots == 32768 &&
               loop_off_state1_target.window_blocks == 65536,
           "loop-off state1 target uses the effective 1-row geometry");
+    // task-92: any actual slots/window change invalidates the retained-checkpoint QSA geometry
+    // epoch; an identical target (recapture-only) does not.
+    check(qsa_geometry_changed(16384, 32768, 32768, 32768, 131072) &&
+              qsa_geometry_changed(32768, 32768, 32768, 16384, 32768) &&
+              qsa_geometry_changed(32768, 131072, 131072, 32768, 32768) &&
+              !qsa_geometry_changed(16384, 131072, 131072, 16384, 131072) &&
+              !qsa_geometry_changed(32768, 131072, 131072, 32768, 131072),
+          "QSA geometry change detects slots/window changes and ignores identical geometry");
 
     // task-87: tri-state operator channel and default-on per mode. Unset/auto = Auto+Performance
     // on, Stable conservative; "0" opts out everywhere; any other value forces on (A/B, incl.

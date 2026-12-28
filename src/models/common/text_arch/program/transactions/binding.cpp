@@ -1336,6 +1336,18 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
         if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
             throw std::runtime_error("tier streamed-QSA index restore copy failed");
         }
+        // task-92: the host row (K/V blocks + index planes) was just overwritten from the
+        // checkpoint, but the device residency map may still contain hits for this row from a
+        // previous request on the same lane (state-profile/tier restore binds whatever lane is
+        // free). A hit would read the old device-slot payload instead of the restored host blocks
+        // and produce repeated output / repeated thinking / garbled tokens. Put the map cold and
+        // synchronise exactly like the local-loop and tier-loop restore branches below, so the
+        // suffix prefill re-uploads the restored host authority. This path covers both imported
+        // tier/LMCache single-row records and the local `source_qsa_stream_blocks` fallback.
+        stream->reset_replay_state(device.transfer_stream);
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+            throw std::runtime_error("tier streamed-QSA replay reset failed");
+        }
         if (std::getenv("NINFER_TIER_PLE_PROBE") != nullptr) {
             std::fprintf(stderr,
                          "[tier-stream] restore lane=%u row=%d blocks=%u kv=%zu index=%zu\n",

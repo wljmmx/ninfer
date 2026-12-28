@@ -2644,13 +2644,41 @@ public:
             if (outstanding_.load(std::memory_order_acquire) != 0) {
                 resize_accepted_inflight_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (drop_retained_context) {
+            const auto current_qsa = instance_.program->qsa_stream_capacity();
+            const std::uint64_t clamped_window =
+                current_qsa.n_blocks != 0
+                    ? std::min<std::uint64_t>(target_window_blocks, current_qsa.n_blocks)
+                    : target_window_blocks;
+            const bool qsa_geometry_change =
+                current_qsa.enabled &&
+                ninfer::qsa_geometry_changed(
+                    current_qsa.slots_after, current_qsa.window_blocks_after_min,
+                    current_qsa.window_blocks_after_max, target_slots, clamped_window);
+            if (drop_retained_context || qsa_geometry_change) {
                 // A prefix captured under the old graph execution must not be resumed by the
                 // eager path after this transition; dropping it mirrors the expert-pool shrink.
+                // task-92/R3: ANY actual QSA slots/window change (state-profile grow/restore,
+                // WDDM pressure/recovery, mode-change window cap) invalidates the retained
+                // checkpoint geometry epoch, so release retained context/prefix/checkpoints even
+                // when the caller passed drop_retained_context=false. LMCache external records
+                // remain compatible because their host-authoritative row blocks are restored into
+                // the newly bound row with a cold device map (binding.cpp single-row reset).
                 resources_.release_all(*instance_.program);
-                std::fprintf(stderr,
-                             "[wddm-governor] retained context/prefix cache released at idle "
-                             "before QSA host-tier resize\n");
+                if (qsa_geometry_change) {
+                    std::fprintf(stderr,
+                                 "[wddm-governor] retained context/prefix cache released at idle "
+                                 "before QSA geometry change (slots %d -> %d, window %llu -> %llu; "
+                                 "retained checkpoint epoch invalidated, LMCache row records remain "
+                                 "restorable)\n",
+                                 current_qsa.slots_after, target_slots,
+                                 static_cast<unsigned long long>(
+                                     current_qsa.window_blocks_after_min),
+                                 static_cast<unsigned long long>(clamped_window));
+                } else {
+                    std::fprintf(stderr,
+                                 "[wddm-governor] retained context/prefix cache released at idle "
+                                 "before QSA host-tier resize\n");
+                }
                 std::fflush(stderr);
             }
             if (!instance_.program->release_decode_graphs_for_memory()) {

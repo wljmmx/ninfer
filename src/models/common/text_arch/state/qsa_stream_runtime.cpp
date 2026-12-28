@@ -452,7 +452,8 @@ QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_wind
     // resized windows, so the runtime never holds two slot geometries under one n_slots_.
     const std::int32_t old_slots = n_slots_;
     std::vector<std::uint32_t> swapped_layers;
-    if (new_slots != 0 && new_slots != old_slots) {
+    const bool slots_changed = new_slots != 0 && new_slots != old_slots;
+    if (slots_changed) {
         swapped_layers.reserve(layer_count);
         try {
             for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(layer_count); ++i) {
@@ -488,6 +489,14 @@ QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_wind
             throw;
         }
         n_slots_ = new_slots;
+    } else if (!resized_windows.empty()) {
+        // task-92/R1: a window-only resize leaves the device slot capacity unchanged, but the
+        // host window's pinned-slot layout changed. The device residency map must not keep
+        // serving blocks from slots uploaded against the old window layout: put every layer's
+        // map back to cold (the post-resize cudaDeviceSynchronize below makes the reset visible).
+        // The host window/backing preserved and flushed by resize_window stays authoritative; the
+        // resolver re-uploads on demand.
+        reset_replay_state(nullptr);
     }
     // KvStreamDeviceState's constructor resets its map on the default stream; make that visible
     // before any streamed op can run against the rebuilt state (same reason as the ctor's fence).

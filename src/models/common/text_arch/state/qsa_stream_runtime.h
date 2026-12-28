@@ -96,10 +96,12 @@ public:
     // current count). Needs the idle contract: no kernel may reference the old window/slots and
     // the caller must have released captured graphs that baked the old device pointers. This
     // method synchronizes the device before replacing anything, preserves all mapped window bytes
-    // (see KvStreamHostTier::resize_window), and rebuilds the device residency state cold; the
-    // next resolver step re-uploads from the host authority. On failure the already-applied
-    // window steps are rolled back to their previous size where possible and the exception is
-    // rethrown; the slot count changes only after every layer's new state was allocated.
+    // (see KvStreamHostTier::resize_window), and makes the device residency state cold - both when
+    // the slot count changes (fresh KvStreamDeviceState per layer) and on a window-only resize
+    // (task-92: reset every layer's map so no old-window device mapping can be reused); the next
+    // resolver step re-uploads from the host authority. On failure the already-applied window
+    // steps are rolled back to their previous size where possible and the exception is rethrown;
+    // the slot count changes only after every layer's new state was allocated.
     [[nodiscard]] CapacitySnapshot resize_capacity(std::int32_t new_slots,
                                                     std::uint64_t new_window_blocks);
 
