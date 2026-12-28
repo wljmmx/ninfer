@@ -23,7 +23,7 @@ for (const id of ['ctrlStateCard', 's-recipe-state', 's-recipe-gate', 's-recipe-
 // sub-objects) must be part of the Hot-set state card, with stable ids.
 const STRATA_IDS = ['s-strata-mode', 's-strata-config', 's-strata-heat', 's-strata-round',
   's-strata-candidates', 's-strata-swaps', 's-strata-budget', 's-strata-cooldown',
-  's-strata-prompt', 's-strata-prefetch', 's-strata-ring', 's-strata-upload',
+  's-strata-prompt', 's-strata-prefetch', 's-strata-ring', 's-strata-prediction', 's-strata-upload',
   's-strata-last', 's-strata-fallback'];
 const STAGING_IDS = ['s-staging-env', 's-staging-status', 's-staging-arena',
   's-staging-copies', 's-staging-budget', 's-staging-reason'];
@@ -323,9 +323,18 @@ const strataSample = {
   round: 5, heat_cells: 12, heat_total: 34.5,
   candidates: 30, victims: 12, swaps_total: 8, swaps_last: 2, swap_budget_last: 64,
   deferred: 3, cooldown_protected: 4, saturated: true,
+  state_lanes: 7, running_peak: 1, lanes_source: 'state-image',
   prompt_warm: { enabled: false, samples: 7, layers: 32, applied: 0 },
-  prefetch: { region_slots_per_bank: 8, routes: 120, hits: 96, hit_rate: 0.8 },
-  ring: { pred_ring_armed: true, ring_slots: 64, depth: 4 },
+  prefetch: { region_slots_per_bank: 8, lanes: 7, routes: 120, hits: 96, hit_rate: 0.8,
+              plan_armed: true, plan_cutoff_layers: 2, plan_delta_per_layer: 11,
+              plan_slots_per_bank: 8, plan_lanes: 7, plan_reason: 'cost model',
+              decision: 'auto-off', reason: 'profile cold share 0.0013 below auto threshold 0.0500',
+              source: 'off', source_decision: 'auto-off', source_reason: 'no prediction region carved' },
+  ring: { pred_ring_armed: true, ring_slots: 64, depth: 4,
+          pred_ring_decision: 'auto-off', pred_ring_reason: 'no prediction region/source selected',
+          expert_ring_decision: 'auto-off', expert_ring_reason: 'known short-prompt defect',
+          device_admit_ring_decision: 'auto-off', device_admit_ring_reason: 'experimental',
+          ring2_decision: 'auto-off', ring2_reason: 'experimental' },
   upload: { pool_mib: 512.5, uploads: 12, fill_ahead_outstanding: 2, async_upload: true },
   fallback: true, fallback_reason: 'heat below min_heat',
   last_action: 'swap', last_action_ms: 123, last_round_ms: 4.25,
@@ -347,14 +356,17 @@ assert.equal(el('s-strata-heat').textContent, 'heat_cells=12 · heat_total=34.5'
 assert.equal(el('s-strata-round').textContent, 'round=5');
 assert.equal(el('s-strata-candidates').textContent, 'candidates=30 · victims=12');
 assert.equal(el('s-strata-swaps').textContent, 'total=8 · last=2 · budget_last=64 · deferred=3');
-assert.equal(el('s-strata-budget').textContent, 'swap_budget=192 · budget_last=64 · saturated=on');
+assert.equal(el('s-strata-budget').textContent,
+  'swap_budget=192 · budget_last=64 · saturated=on · lanes=7(state-image)');
 assert.equal(el('s-strata-cooldown').textContent, 'cooldown_protected=4');
 assert.equal(el('s-strata-prompt').textContent,
   'enabled=off（默认关） · samples=7 · layers=32 · applied=0');
 assert.equal(el('s-strata-prefetch').textContent,
-  'region_slots=8 · routes=120 · hits=96 · hit_rate=80.0%');
+  'region_slots=8 · lanes=7 · plan=armed(cutoff=2,delta=11,slots=8,lanes=7) · routes=120 · hits=96 · hit_rate=80.0%');
 assert.equal(el('s-strata-ring').textContent,
   'pred_ring_armed=on · ring_slots=64 · depth=4');
+assert.equal(el('s-strata-prediction').textContent,
+  'prefetch=auto-off (profile cold share 0.0013 below auto threshold 0.0500) · source=off · pred_ring=auto-off · expert_ring=auto-off · ring2=auto-off');
 assert.equal(el('s-strata-upload').textContent,
   'pool=512.5 MiB · uploads=12 · fill_ahead=2 · async=on');
 assert.equal(el('s-strata-last').textContent,
@@ -398,6 +410,8 @@ assert.equal(el('s-strata-prompt').textContent,
 assert.equal(el('s-strata-prefetch').textContent,
   'region_slots=— · routes=— · hits=— · hit_rate=—');
 assert.equal(el('s-strata-ring').textContent, 'pred_ring_armed=— · ring_slots=— · depth=—');
+assert.equal(el('s-strata-prediction').textContent,
+  'prefetch=— (—) · source=— · pred_ring=— · expert_ring=— · ring2=—');
 assert.equal(el('s-strata-upload').textContent, 'pool=— · uploads=— · fill_ahead=— · async=—');
 assert.equal(el('s-strata-last').textContent,
   'last_action=— · last_action_ms=— · last_round_ms=—');

@@ -108,13 +108,25 @@ The card is rendered from `GET /api/control/state` (a verbatim proxy of the engi
   `applied`, `profiles` (discovered explicit-profile names), `env_locked`, `env_lock_reason`.
 * **Strata R1/R2 heat policy** (`recipe.hot_set.strata`): `enabled`/`mode` (`round-boundary`,
    `fixed-profile`, `off`)/`reason`, config (`admit_margin`, `min_heat`, `cooldown_rounds`,
-   `swap_budget`, `decay`, `prompt_weight`, `prompt_max_add`), heat table (`round`, `heat_cells`,
+   `swap_budget`, `decay`, `prompt_weight`, `prompt_max_add`), `state_lanes`/`running_peak`/
+   `lanes_source` (swap budget follows the current dynamic StateImage seat count; the running
+   peak is only the fallback when no elastic state store exists), heat table (`round`, `heat_cells`,
    `heat_total`), each round's funnel (`candidates`, `victims`, `swaps_total`, `swaps_last`,
    `swap_budget_last`, `deferred`, `cooldown_protected`, `saturated`, `fallback`,
    `fallback_reason`), `prompt_warm` (`enabled` default false, `samples`, `layers`, `applied`),
-   and the reused infrastructure snapshot (`prefetch` region slots/routes/hits/hit_rate, `ring`
-   pred_ring_armed/ring_slots/depth, `upload` pool_mib/uploads/fill_ahead_outstanding/
-   async_upload), plus `last_action`, `last_action_ms`, `last_round_ms`.
+   and the reused infrastructure + controller-decision snapshot:
+   - `prefetch`: `region_slots_per_bank`, `lanes`, `routes`/`hits`/`hit_rate`, plus the controller
+     decision (`decision` = auto-on/auto-off/env-override, `reason`, `cold_share_estimate`,
+     `source` = prev/residual/off with `source_decision`/`source_reason`) and the runtime plan
+     (`plan_armed`, `plan_slots_per_bank`, `plan_cutoff_layers`, `plan_delta_per_layer`,
+     `plan_lanes`, `plan_reason`), which is recomputed every layer from the current dynamic
+     StateImage lane count and the measured/estimated cold share.
+   - `ring`: `pred_ring_armed`/`ring_slots`/`depth`, plus `pred_ring_decision`/`_reason`,
+     `expert_ring_decision`/`_reason`, `device_admit_ring_decision`/`_reason`,
+     `ring2_decision`/`_reason`. Experimental rings stay auto-off with their correctness/cost reason;
+     environment variables remain explicit overrides.
+   - `upload`: `pool_mib`/`uploads`/`fill_ahead_outstanding`/`async_upload`.
+   - `last_action`, `last_action_ms`, `last_round_ms`.
 * **Prefill host staging** (`recipe.hot_set.staging`): `env` (off/on/auto), `enabled`,
    `status` (disabled/active/refused/budget-denied), `reason`, persistent arena bytes/MiB and
    peak, cumulative staged bytes/experts/layers/copies, `refused`, `budget_denied`, last layer

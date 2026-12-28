@@ -4,6 +4,7 @@
 #include "core/controller_recipe.h"
 #include "core/expert_heat_policy.h"
 #include "core/expert_profile_policy.h"
+#include "core/prediction_policy.h"
 #include "core/runtime_policy_observation.h"
 #include "core/lmcache_policy_state.h"
 #include "models/common/text_arch/ple/row_reader.h"
@@ -54,6 +55,7 @@ Json strata_json() {
     const auto selection = expert_profile_selection();
     const auto cfg = heat_policy::config_from_env();
     const auto obs = strata_heat_observation();
+    const auto prediction = prediction_policy_observation();
     const bool enabled = selection.adaptive && cfg.enabled;
     std::string mode;
     std::string reason;
@@ -73,6 +75,9 @@ Json strata_json() {
         reason = obs.last_action.empty() || obs.last_action == "idle"
                      ? "awaiting first idle window"
                      : ("last_action=" + obs.last_action);
+        if (selection.env_locked && selection.policy == "fixed-env") {
+            reason = "profile-seeded; " + reason;
+        }
     }
     Json out = Json::object();
     out["enabled"] = enabled;
@@ -96,17 +101,46 @@ Json strata_json() {
     out["deferred"] = obs.deferred;
     out["cooldown_protected"] = obs.cooldown_protected;
     out["saturated"] = obs.saturated;
+    out["state_lanes"] = obs.state_lanes;
+    out["running_peak"] = obs.running_peak;
+    out["lanes_source"] = obs.lanes_source;
     out["prompt_warm"] = Json{{"enabled", cfg.prompt_warm},
                               {"samples", obs.prompt_samples},
                               {"layers", obs.prompt_layers},
                               {"applied", obs.prompt_applied}};
-    out["prefetch"] = Json{{"region_slots_per_bank", obs.prefetch_region_slots_per_bank},
+    const std::uint64_t region_slots =
+        obs.prefetch_region_slots_per_bank != 0
+            ? obs.prefetch_region_slots_per_bank
+            : static_cast<std::uint64_t>(prediction.prefetch_region_slots);
+    out["prefetch"] = Json{{"region_slots_per_bank", region_slots},
+                           {"lanes", obs.prefetch_lanes != 0 ? obs.prefetch_lanes
+                                                             : prediction.active_lanes},
+                           {"decision", prediction.prefetch_decision},
+                           {"reason", prediction.prefetch_reason},
+                           {"cold_share_estimate", prediction.cold_share_estimate},
+                           {"source", prediction.source},
+                           {"source_decision", prediction.source_decision},
+                           {"source_reason", prediction.source_reason},
+                           {"plan_armed", prediction.plan_armed},
+                           {"plan_slots_per_bank", prediction.plan_slots_per_bank},
+                           {"plan_cutoff_layers", prediction.plan_cutoff_layers},
+                           {"plan_delta_per_layer", prediction.plan_delta_per_layer},
+                           {"plan_lanes", prediction.plan_lanes},
+                           {"plan_reason", prediction.plan_reason},
                            {"routes", obs.prefetch_routes},
                            {"hits", obs.prefetch_hits},
                            {"hit_rate", obs.prefetch_hit_rate}};
     out["ring"] = Json{{"pred_ring_armed", obs.pred_ring_armed},
                        {"ring_slots", obs.ring_slots},
-                       {"depth", obs.ring_depth}};
+                       {"depth", obs.ring_depth},
+                       {"pred_ring_decision", prediction.pred_ring_decision},
+                       {"pred_ring_reason", prediction.pred_ring_reason},
+                       {"expert_ring_decision", prediction.expert_ring_decision},
+                       {"expert_ring_reason", prediction.expert_ring_reason},
+                       {"device_admit_ring_decision", prediction.device_admit_ring_decision},
+                       {"device_admit_ring_reason", prediction.device_admit_ring_reason},
+                       {"ring2_decision", prediction.ring2_decision},
+                       {"ring2_reason", prediction.ring2_reason}};
     out["upload"] = Json{{"pool_mib", obs.upload_pool_mib},
                          {"uploads", obs.uploads},
                          {"fill_ahead_outstanding", obs.fill_ahead_outstanding},

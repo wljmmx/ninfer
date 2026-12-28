@@ -11,6 +11,7 @@
 #include "core/vmm_pool.h"
 #include "core/device_scope.h"
 #include "core/transfer.h"
+#include "core/prediction_policy.h"
 #include "core/weight_bank.h"
 
 #include <algorithm>
@@ -2346,8 +2347,7 @@ std::vector<std::uint64_t> bank_generation;
         // after seeding failed by construction on an 8 GiB pool (106 slots/bank, 39 free in total,
         // 8 x 40 needed), so it is taken here and the hot seed is shortened by the same amount.
         std::uint32_t ring_per_bank = 0;
-        if (const char* enabled = std::getenv("NINFER_RING_DEVICE_ADMIT");
-            enabled != nullptr && *enabled != '\0' && std::strtol(enabled, nullptr, 10) != 0) {
+        if (ninfer::prediction_device_admit_ring_selected()) {
             ring_per_bank = 8;
             if (const char* value = std::getenv("NINFER_RING_SLOTS");
                 value != nullptr && *value != '\0') {
@@ -4858,8 +4858,7 @@ static void ring_probe(std::span<const ExpertFileBank> files, const ExpertCacheR
 // (`banks[i].entry_bytes`) - so this builds it straight from them. The probe still owns the inside-
 // out rate measurement; when it runs first, `ring` is non-null here and this returns immediately.
 void ExpertCache::Impl::setup_ring() {
-    const char* env = std::getenv("NINFER_RING2");
-    if (env == nullptr || *env == '\0' || std::strcmp(env, "0") == 0) { return; }
+    if (!ninfer::prediction_ring2_selected()) { return; }
     if (ring != nullptr || files.empty()) { return; }
     auto& runs = ring_runs;
     runs.clear();
@@ -7381,6 +7380,14 @@ std::uint32_t ExpertCache::bank_count() const noexcept {
 }
 
 std::uint32_t ExpertCache::slots_per_bank() const noexcept {
+    if (!impl_->per_bank_layout) {
+        // One shared slot space: every bank draws from the same list and the hint was already
+        // clamped to the per-bank share when the pool was built. `bank_slot_live` is only populated
+        // for the per-bank layout, so the old loop returned 0 here and the runtime prefetch plan
+        // read "no slots" even when a region had been carved.
+        return static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(impl_->slot_capacity(), impl_->slots_live));
+    }
     std::uint32_t widest = 0;
     for (const auto live : impl_->bank_slot_live) { widest = std::max(widest, live); }
     return widest;

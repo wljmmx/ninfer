@@ -11,6 +11,8 @@
 #include "ops/loop/loop_adapter.hpp"
 #include "ops/moe/ggml/ggml_experts.h"
 #include "core/expert_route_adaptive.h"
+#include "core/dynamic_state_lanes.h"
+#include "core/prediction_policy.h"
 #include "core/expert_profile_policy.h"
 #include "ops/linear/ggml/ggml_linear.h"
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
@@ -76,8 +78,9 @@ RouterProbeBuffer& router_probe_buffer() {
 // buffer has to exist for either switch. Only the probe prints, and only the probe pays the extra
 // read-back of the real routes.
 bool router_predict_enabled() {
-    static const bool enabled = std::getenv("NINFER_PREFETCH_PREDICT") != nullptr;
-    return enabled;
+    const char* v = std::getenv("NINFER_PREFETCH_PREDICT");
+    if (v != nullptr && *v != '\0') { return std::strtol(v, nullptr, 10) != 0; }
+    return ninfer::prediction_residual_auto();
 }
 
 // port (sm_89): where a split token goes, node by node, on both sides of the PCIe lane.
@@ -1208,11 +1211,9 @@ private:
 // VRAM prediction region built on it measured 0.9% of placements ever routed). Scoring forward is
 // also the cheaper question: the residual exists either way, and only the router rows differ.
 bool predict_enabled() {
-    static const bool value = [] {
-        const char* v = std::getenv("NINFER_PREFETCH_PREDICT");
-        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
-    }();
-    return value;
+    const char* v = std::getenv("NINFER_PREFETCH_PREDICT");
+    if (v != nullptr && *v != '\0') { return std::strtol(v, nullptr, 10) != 0; }
+    return ninfer::prediction_residual_auto();
 }
 
 // P2: which signal names the experts to prefetch. One spelling, one default:
@@ -1227,16 +1228,16 @@ bool predict_enabled() {
 enum class PrefetchSignal { Residual, Previous, Mtp, Unknown };
 
 PrefetchSignal prefetch_signal() {
-    static const auto value = [] {
-        const char* v = std::getenv("NINFER_PREFETCH_SIGNAL");
-        if (v == nullptr || *v == '\0') { return PrefetchSignal::Residual; }
-        if (std::strcmp(v, "residual") == 0) { return PrefetchSignal::Residual; }
-        if (std::strcmp(v, "prev") == 0) { return PrefetchSignal::Previous; }
-        if (std::strcmp(v, "draft") == 0) { return PrefetchSignal::Residual; }
-        if (std::strcmp(v, "mtp") == 0) { return PrefetchSignal::Mtp; }
-        return PrefetchSignal::Unknown;
-    }();
-    return value;
+    const char* v = std::getenv("NINFER_PREFETCH_SIGNAL");
+    if (v == nullptr || *v == '\0') {
+        return ninfer::prediction_history_auto() ? PrefetchSignal::Previous
+                                                 : PrefetchSignal::Residual;
+    }
+    if (std::strcmp(v, "residual") == 0) { return PrefetchSignal::Residual; }
+    if (std::strcmp(v, "prev") == 0) { return PrefetchSignal::Previous; }
+    if (std::strcmp(v, "draft") == 0) { return PrefetchSignal::Residual; }
+    if (std::strcmp(v, "mtp") == 0) { return PrefetchSignal::Mtp; }
+    return PrefetchSignal::Unknown;
 }
 
 // V13 P3m: the prefill plan. A chunk's routes for the next layer are exactly the next layer's
@@ -1352,11 +1353,7 @@ void predict_next_layer(const Tensor& residual, const RoutedMoeParameters& next,
     // P1: the ring. The ids stay on the Device, an entry is written there (moe_pred_ring_write), and the
     // host drains it behind the layer's own route synchronise - so the hand-off costs one kernel and no
     // host wait. The S3 forms below stay as the A/B arms.
-    static const bool ring_form = [] {
-        const char* v = std::getenv("NINFER_PRED_RING");
-        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
-    }();
-    if (ring_form && next.stream->pred_ring_armed()) {
+    if (next.stream->pred_ring_armed()) {
         const auto source_bank = source != nullptr ? source->bank_index() : 0xffffffffu;
         if (!next.stream->pred_ring_write(static_cast<const std::int32_t*>(guess_ids.data),
                                           guess_count, source_bank, source_bank,
@@ -1366,14 +1363,16 @@ void predict_next_layer(const Tensor& residual, const RoutedMoeParameters& next,
                              routed.top_k, tokens);
                 std::fflush(stderr);
             }
+            // A controller-selected ring must never silently drop the prediction; fall through to
+            // the Device hand-off arm when this entry cannot be written.
+        } else {
+            if (trace) {
+                std::fprintf(stderr, "[pred] bank -> next stream, top_k=%d tokens=%d ring entry\n",
+                             routed.top_k, tokens);
+                std::fflush(stderr);
+            }
             return;
         }
-        if (trace) {
-            std::fprintf(stderr, "[pred] bank -> next stream, top_k=%d tokens=%d ring entry\n",
-                         routed.top_k, tokens);
-            std::fflush(stderr);
-        }
-        return;
     }
     // S3-1: the ids stay where they were produced. Reading them back needs a `cudaStreamSynchronize`
     // per layer, which waits for the whole layer to drain and stops the host running ahead - the
@@ -2973,7 +2972,7 @@ void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParamete
             // nothing, and the decisions below say so instead of paying for it.
             signals.staging_reachable   = false;
             signals.freeze_active       = moe.stream->frozen();
-            signals.lanes               = 1;
+            signals.lanes = static_cast<int>(ninfer::current_dynamic_state_lanes());
             signals.top_k               = top_k;
             signals.runs_per_layer      = static_cast<int>(moe.stream->runs());
             signals.pool_slots_per_bank = static_cast<int>(moe.stream->pool_slots_per_bank());
@@ -4001,7 +4000,14 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // all zeros on a 57-token prompt (the 4K prefill measured 1.15k with the same binary), so
             // the ring path has a short-prompt defect that has to be fixed before it can ship as the
             // default. Strict opt-in until then.
-            static const bool expert_ring = std::getenv("NINFER_EXPERT_RING") != nullptr;
+            static const int expert_ring_env = [] {
+                const char* v = std::getenv("NINFER_EXPERT_RING");
+                if (v == nullptr || *v == '\0') { return -1; }
+                return std::strcmp(v, "0") == 0 ? 0 : 1;
+            }();
+            const bool expert_ring = expert_ring_env >= 0
+                                         ? (expert_ring_env != 0)
+                                         : ninfer::prediction_expert_ring_auto();
             std::unique_ptr<ops::detail::ggml::MoeStreamWorkspace> ring_ws;
             std::int32_t* ring_bitmap_dev = nullptr;
             int ring_issued = 0;

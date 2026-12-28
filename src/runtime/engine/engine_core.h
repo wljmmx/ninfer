@@ -5390,10 +5390,18 @@ public:
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
         const auto idle_t0 = std::chrono::steady_clock::now();
-        const std::uint32_t active_lane_peak = std::max<std::uint32_t>(
-            1, adaptive_active_lane_peak_.exchange(0, std::memory_order_acq_rel));
+        const std::uint32_t running_peak =
+            adaptive_active_lane_peak_.exchange(0, std::memory_order_acq_rel);
+        // R2 follows the controller's CURRENT dynamic StateImage lane count, not the configured
+        // C4/C8 ceiling and not a fixed constant. The running-request peak is only the fallback
+        // for paths without an elastic state-image store.
+        const std::uint32_t state_lanes = instance_.program->state_image_active_base_slots();
+        const bool lanes_from_state = state_lanes != 0;
+        const std::uint32_t active_lanes =
+            lanes_from_state ? state_lanes : std::max<std::uint32_t>(1U, running_peak);
         const bool changed = instance_.apply_adaptive_hot_set_state_machine(
-            bucket, now_ms, static_cast<int>(active_lane_peak));
+            bucket, now_ms, static_cast<int>(active_lanes), static_cast<int>(running_peak),
+            lanes_from_state);
         const auto idle_t1 = std::chrono::steady_clock::now();
         if (!changed) {
             if (q4x_diag) {

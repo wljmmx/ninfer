@@ -711,6 +711,7 @@ th.c,td.c{text-align:center}
         <div class="row"><span>prompt_warm enabled（默认关）/ samples / layers / applied</span><b id="s-strata-prompt">—</b></div>
         <div class="row"><span>prefetch region slots / routes / hits / hit_rate</span><b id="s-strata-prefetch">—</b></div>
         <div class="row"><span>ring pred_ring_armed / ring slots / depth</span><b id="s-strata-ring">—</b></div>
+        <div class="row"><span>prefetch / pred_ring / expert_ring controller decision</span><b id="s-strata-prediction">—</b></div>
         <div class="row"><span>upload pool / uploads / fill-ahead / async</span><b id="s-strata-upload">—</b></div>
         <div class="row"><span>last_action / last_action_ms / last_round_ms</span><b id="s-strata-last">—</b></div>
         <div class="row"><span>fallback / fallback_reason</span><b id="s-strata-fallback">—</b></div>
@@ -1182,7 +1183,7 @@ function recipeDynamicText(R, hs){
    Values are engine-reported only; the console never estimates them locally. */
 const STRATA_FIELD_IDS = ['s-strata-mode', 's-strata-config', 's-strata-heat', 's-strata-round',
   's-strata-candidates', 's-strata-swaps', 's-strata-budget', 's-strata-cooldown',
-  's-strata-prompt', 's-strata-prefetch', 's-strata-ring', 's-strata-upload',
+  's-strata-prompt', 's-strata-prefetch', 's-strata-ring', 's-strata-prediction', 's-strata-upload',
   's-strata-last', 's-strata-fallback'];
 const STAGING_FIELD_IDS = ['s-staging-env', 's-staging-status', 's-staging-arena',
   's-staging-copies', 's-staging-budget', 's-staging-reason'];
@@ -1243,19 +1244,35 @@ function strataView(hs){
       ' · deferred=' + strataNumber(S.deferred),
     's-strata-budget': 'swap_budget=' + strataNumber(cfg.swap_budget) +
       ' · budget_last=' + strataNumber(S.swap_budget_last) +
-      ' · saturated=' + strataBoolOrDash(S.saturated),
+      ' · saturated=' + strataBoolOrDash(S.saturated) +
+      ((S.state_lanes == null && S.lanes_source == null) ? '' :
+        ' · lanes=' + strataNumber(S.state_lanes) +
+        (S.lanes_source ? '(' + strataReason(S.lanes_source) + ')' : '')),
     's-strata-cooldown': 'cooldown_protected=' + strataNumber(S.cooldown_protected),
     's-strata-prompt': 'enabled=' + (promptOn ? 'on' : 'off（默认关）') +
       ' · samples=' + strataNumber(pw && pw.samples) +
       ' · layers=' + strataNumber(pw && pw.layers) +
       ' · applied=' + strataNumber(pw && pw.applied),
     's-strata-prefetch': 'region_slots=' + strataNumber(pf && pf.region_slots_per_bank) +
+      ((pf && pf.lanes != null) ? ' · lanes=' + strataNumber(pf.lanes) : '') +
+      ((pf && pf.region_slots_per_bank > 0 && pf.plan_armed != null) ?
+        ' · plan=' + (pf.plan_armed ? 'armed' : 'disarmed') +
+        '(cutoff=' + strataNumber(pf.plan_cutoff_layers) +
+        ',delta=' + strataNumber(pf.plan_delta_per_layer) +
+        ',slots=' + strataNumber(pf.plan_slots_per_bank) +
+        ',lanes=' + strataNumber(pf.plan_lanes) + ')' : '') +
       ' · routes=' + strataNumber(pf && pf.routes) +
       ' · hits=' + strataNumber(pf && pf.hits) +
       ' · hit_rate=' + strataRatePct(pf && pf.hit_rate),
     's-strata-ring': 'pred_ring_armed=' + strataBoolOrDash(ring && ring.pred_ring_armed) +
       ' · ring_slots=' + strataNumber(ring && ring.ring_slots) +
       ' · depth=' + strataNumber(ring && ring.depth),
+    's-strata-prediction': 'prefetch=' + strataEnum(pf && pf.decision) +
+      ' (' + strataReason(pf && pf.reason) + ')' +
+      ' · source=' + strataEnum(pf && pf.source) +
+      ' · pred_ring=' + strataEnum(ring && ring.pred_ring_decision) +
+      ' · expert_ring=' + strataEnum(ring && ring.expert_ring_decision) +
+      ' · ring2=' + strataEnum(ring && ring.ring2_decision),
     's-strata-upload': 'pool=' + strataMiB(up && up.pool_mib) +
       ' · uploads=' + strataNumber(up && up.uploads) +
       ' · fill_ahead=' + strataNumber(up && up.fill_ahead_outstanding) +

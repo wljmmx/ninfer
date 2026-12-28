@@ -155,7 +155,9 @@ struct ModelInstance {
     // bootstrap dynamic -> learning -> enable static seats -> profiled -> rebuild/fallback.
     bool apply_adaptive_hot_set_state_machine(const std::string& bucket,
                                               std::uint64_t now_ms,
-                                              int active_lanes_hint = 1);
+                                              int active_lanes_hint = 1,
+                                              int running_peak_hint = 0,
+                                              bool lanes_from_dynamic_state = false);
     bool apply_expert_profile_runtime_request(
         const ninfer::ExpertProfileRuntimeRequest& request, const std::string& bucket,
         std::uint64_t now_ms);

@@ -10,6 +10,8 @@
 #include "core/expert_route_adaptive.h"
 #include "core/expert_heat_policy.h"
 #include "core/runtime_policy_observation.h"
+#include "core/dynamic_state_lanes.h"
+#include "core/prediction_policy.h"
 #include "core/expert_cache.h"
 #include "core/expert_stage_stats.h"
 #include "core/memory_budget.h"
@@ -714,16 +716,69 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         using namespace models::text_arch::execution;
         PrefetchSignals signals;
         signals.top_k       = static_cast<int>(routed_top_k);
-        signals.runs_per_layer =
-            streams.empty() ? 1 : static_cast<int>(requirements.banks.size() / streams.size());
-        signals.pool_slots_per_bank = entry != 0 ? static_cast<int>(capacity / entry) : 0;
+        const auto banks_total = static_cast<std::uint32_t>(requirements.banks.size());
+        signals.runs_per_layer = streams.empty() || banks_total == 0
+                                     ? 1
+                                     : static_cast<int>(banks_total /
+                                                        static_cast<std::uint32_t>(streams.size()));
+        // `signals.pool_slots_per_bank` is a PER-BANK window (the cache clamps the region to a
+        // quarter of it). Replicate ExpertCache's slot-width pricing: align the widest bank
+        // image to the cache block, then give every bank an equal byte share. capacity/entry alone
+        // prices the widest bank without that block padding and overstated the seat count.
+        bool plane_banked = false;
+        for (const auto& bank : requirements.banks) {
+            if (bank.high.bytes != 0 || bank.scales.bytes != 0 || bank.down_high.bytes != 0 ||
+                bank.down_scales.bytes != 0) {
+                plane_banked = true;
+                break;
+            }
+        }
+        const std::uint64_t block = plane_banked ? std::uint64_t{128} * 1024 : std::uint64_t{4} * 1024;
+        const std::uint64_t cache_slot_bytes =
+            (requirements.max_entry_bytes + block - 1) / block * block;
+        const std::uint64_t per_bank_slots =
+            cache_slot_bytes != 0 && banks_total != 0
+                ? capacity / (cache_slot_bytes * banks_total)
+                : 0;
+        signals.pool_slots_per_bank = static_cast<int>(per_bank_slots);
         signals.layers              = static_cast<int>(streams.size());
         const auto asked = [](const char* name) {
             const char* value = std::getenv(name);
             return value != nullptr && *value != '\0' && value[0] != '0';
         };
-        signals.staging_reachable = asked("NINFER_PREFETCH_MODE") || asked("NINFER_PRED_RING") ||
-                                    asked("NINFER_PREFETCH_SIGNAL");
+        const auto asked_off = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value != nullptr &&
+                   (std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0);
+        };
+        const bool explicit_force =
+            asked("NINFER_PREFETCH_MODE") || asked("NINFER_PRED_RING") ||
+            asked("NINFER_PREFETCH_SIGNAL") || asked("NINFER_PREFETCH_PREDICT") ||
+            (std::getenv("NINFER_PREFETCH_SLOTS") != nullptr &&
+             std::strtoul(std::getenv("NINFER_PREFETCH_SLOTS"), nullptr, 10) != 0);
+        const bool auto_opt_out =
+            asked_off("NINFER_PREFETCH") || asked_off("NINFER_PREFETCH_AUTO");
+        // Controller estimate of the active seat profile's cold share. No profile / malformed
+        // profile means "unknown", which is not evidence and therefore keeps the region off.
+        double profile_cold_estimate = -1.0;
+        const auto selected_profile = ninfer::expert_profile_selection().profile;
+        if (selected_profile.size() > 4 &&
+            selected_profile.compare(selected_profile.size() - 4, 4, ".bin") == 0 &&
+            signals.pool_slots_per_bank > 0 && banks_total != 0) {
+            profile_cold_estimate = ninfer::estimate_profile_cold_share(
+                selected_profile, banks_total, static_cast<std::uint32_t>(signals.pool_slots_per_bank));
+        }
+        ninfer::note_prediction_cold_prior(profile_cold_estimate);
+        const bool split_form = signals.runs_per_layer > 1;
+        const bool auto_eligible =
+            !explicit_force && !auto_opt_out && split_form &&
+            profile_cold_estimate >= ninfer::kAutoPrefetchMinColdShare;
+        signals.staging_reachable = explicit_force || auto_eligible;
+        if (auto_eligible) { signals.cold_share = profile_cold_estimate; }
+        // The region is carved before the dynamic StateImage store exists; size the static carve
+        // for the configured lane ceiling here. The runtime plan below re-reads the CURRENT
+        // dynamic state count every layer, so demand/cutoff follow grow/shrink at run time.
+        signals.lanes = std::max(1U, options.max_concurrency);
         note_prefetch_signals(signals);
         const auto sizing = decide_prefetch_slots();
         // P1.2/P2.2: the region is zero when the plan asked for nothing, and that is the only reason
@@ -733,7 +788,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // the carve follows decision 5 like any other line - which means "nothing asked to stage" is
         // still zero, twice over: `staging_reachable` gates the ask, and the size is the model's
         // geometry times the measured rate.
-        region_slots = core::device_prefetch_consumer_present()
+        region_slots = (signals.staging_reachable && core::device_prefetch_consumer_present())
                            ? static_cast<std::uint32_t>(sizing.slots_per_bank)
                            : 0;
         // NINFER_PREFETCH_SLOTS was the escape hatch that used to carve a region with no consumer
@@ -758,11 +813,97 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                          slots, region_slots);
             std::fflush(stderr);
         }
+        std::string prefetch_decision;
+        std::string prefetch_reason;
+        if (explicit_force) {
+            prefetch_decision = "env-override";
+            prefetch_reason = "explicit NINFER_PREFETCH*/PRED_RING/PREFETCH_SIGNAL override";
+        } else if (auto_opt_out) {
+            prefetch_decision = "auto-off";
+            prefetch_reason = "NINFER_PREFETCH=0 / NINFER_PREFETCH_AUTO=0 opt-out";
+        } else if (!split_form) {
+            prefetch_decision = "auto-off";
+            prefetch_reason = "fused form has no host route-history source";
+        } else if (profile_cold_estimate < 0.0) {
+            prefetch_decision = "auto-off";
+            prefetch_reason = "no seat profile/cold-share evidence";
+        } else if (profile_cold_estimate < ninfer::kAutoPrefetchMinColdShare) {
+            prefetch_decision = "auto-off";
+            prefetch_reason = "profile cold share " + std::to_string(profile_cold_estimate) +
+                              " below auto threshold " +
+                              std::to_string(ninfer::kAutoPrefetchMinColdShare);
+        } else if (region_slots == 0) {
+            prefetch_decision = "auto-off";
+            prefetch_reason = "cost model sized 0 slots for cold share " +
+                              std::to_string(profile_cold_estimate);
+        } else {
+            prefetch_decision = "auto-on";
+            prefetch_reason = "split form + profile cold share " +
+                              std::to_string(profile_cold_estimate) +
+                              " >= auto threshold " +
+                              std::to_string(ninfer::kAutoPrefetchMinColdShare);
+        }
+        bool history_auto = false, residual_auto = false, pred_ring_auto = false;
+        std::string source = "off", source_decision = "auto-off", source_reason;
+        bool pred_ring_enabled = false;
+        std::string pred_ring_decision = "auto-off", pred_ring_reason;
+        if (region_slots == 0) {
+            source_reason = "no prediction region carved";
+            pred_ring_reason = "no prediction region/source selected";
+        } else if (explicit_force) {
+            const char* sig = std::getenv("NINFER_PREFETCH_SIGNAL");
+            source = (sig != nullptr && std::strcmp(sig, "prev") == 0)
+                         ? "prev"
+                         : ((asked("NINFER_PREFETCH_PREDICT") || asked("NINFER_PRED_RING"))
+                                ? "residual"
+                                : "off");
+            source_decision = "env-override";
+            source_reason = "explicit environment override";
+            pred_ring_enabled = asked("NINFER_PRED_RING");
+            pred_ring_decision = "env-override";
+            pred_ring_reason = pred_ring_enabled ? "NINFER_PRED_RING override"
+                                                 : "NINFER_PRED_RING not set; ring not armed";
+        } else {
+            // Auto: the split form keeps the previous step's host route history per stream, so the
+            // controller can stage predictions with zero extra router kernel. That source does not
+            // need the device hand-off ring; pred_ring stays off by the same decision.
+            history_auto = true;
+            source = "prev";
+            source_decision = "auto-on";
+            source_reason = "controller selected previous-step host history (split form; no extra kernel)";
+            pred_ring_enabled = false;
+            pred_ring_decision = "auto-off";
+            pred_ring_reason = "source=prev uses host history; device hand-off ring not required";
+        }
+        ninfer::note_prediction_auto_flags(history_auto, residual_auto, pred_ring_auto);
+        ninfer::mutate_prediction_policy_observation([&](auto& obs) {
+            obs.prefetch_region_enabled = region_slots != 0;
+            obs.prefetch_region_slots = region_slots;
+            obs.cold_share_estimate = profile_cold_estimate;
+            obs.active_lanes = ninfer::current_dynamic_state_lanes();
+            obs.prefetch_decision = prefetch_decision;
+            obs.prefetch_reason = prefetch_reason;
+            obs.source = source;
+            obs.source_decision = source_decision;
+            obs.source_reason = source_reason;
+            obs.pred_ring_enabled = pred_ring_enabled;
+            obs.pred_ring_decision = pred_ring_decision;
+            obs.pred_ring_reason = pred_ring_reason;
+            obs.expert_ring_enabled = ninfer::prediction_expert_ring_auto();
+            obs.expert_ring_decision = "auto-off";
+            obs.device_admit_ring_enabled = ninfer::prediction_device_admit_ring_auto();
+            obs.device_admit_ring_decision = "auto-off";
+            obs.ring2_enabled = ninfer::prediction_ring2_auto();
+            obs.ring2_decision = "auto-off";
+        });
         std::fprintf(stderr,
                      "[ctl] prefetch: region=%u slot(s)/bank reason=%d (top_k=%d pool=%u/bank "
-                     "runs=%d layers=%d staging=%d) - carved from the routed set, not extra memory\n",
+                     "runs=%d layers=%d lanes=%d staging=%d) decision=%s cold_est=%.4f "
+                     "source=%s reason=\"%s\" - carved from the routed set, not extra memory\n",
                      region_slots, sizing.reason, signals.top_k, signals.pool_slots_per_bank,
-                     signals.runs_per_layer, signals.layers, int(signals.staging_reachable));
+                     signals.runs_per_layer, signals.layers, signals.lanes,
+                     int(signals.staging_reachable), prefetch_decision.c_str(),
+                     profile_cold_estimate, source.c_str(), prefetch_reason.c_str());
         std::fflush(stderr);
     }
     requirements.config.prefetch_slots_per_bank = region_slots;
@@ -1856,7 +1997,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             std::fflush(stderr);
         }
         // V13-AM: the RAM copy is complete before the first token; the ring reads it, never the file.
-        if (std::getenv("NINFER_RING2") != nullptr) {
+        if (ninfer::prediction_ring2_selected()) {
             const auto fill_begin = Clock::now();
             std::uint64_t rows = 0, addressed = 0;
             std::vector<std::int32_t> complement;
@@ -3670,7 +3811,9 @@ bool ModelInstance::apply_expert_profile_runtime_request(
 
 bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& bucket,
                                                           std::uint64_t now_ms,
-                                                          int active_lanes_hint) {
+                                                          int active_lanes_hint,
+                                                          int running_peak_hint,
+                                                          bool lanes_from_dynamic_state) {
     const auto runtime_request = ninfer::take_expert_profile_runtime_request();
     if (runtime_request.sequence != 0) {
         return apply_expert_profile_runtime_request(runtime_request, bucket, now_ms);
@@ -3686,13 +3829,22 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     }
     if (selection.phase == "fixed" || selection.phase == "off" ||
         selection.phase == "not-applicable") {
-        return false; // explicit profile / POLICY=off is an override
+        return false; // explicit POLICY=off / adaptive opt-out is an override
     }
-    // Strata R1/R2: the heat policy is the adaptive path's ranking/admission rule. It is enabled by
-    // default when the adaptive state machine owns placement; NINFER_HEAT_POLICY=0 restores the
-    // legacy full-replan rule. Fixed/env-locked profiles never reach here (phase fixed returns above).
+    // Strata R1/R2: the heat policy is the adaptive path's ranking/admission rule. A fixed profile
+    // file is a seed for this same controller path (the loader marks named fixed profiles as
+    // profiled when the heat policy is auto); NINFER_HEAT_POLICY=0 restores the legacy rule.
     const auto heat_cfg = ninfer::heat_policy::config_from_env();
     const bool heat_path = selection.adaptive && heat_cfg.enabled;
+    if (heat_path) {
+        ninfer::mutate_strata_heat_observation([&](auto& obs) {
+            obs.state_lanes = static_cast<std::uint32_t>(std::max(0, active_lanes_hint));
+            obs.running_peak = static_cast<std::uint32_t>(std::max(0, running_peak_hint));
+            obs.prefetch_lanes = ninfer::current_dynamic_state_lanes();
+            obs.lanes_source = lanes_from_dynamic_state ? "state-image"
+                                                        : "running-peak-fallback";
+        });
+    }
     auto& host = *expert_host_residency;
     const std::uint32_t banks = host.static_profile_bank_count();
     if (banks == 0) return false;
@@ -4046,6 +4198,9 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             obs.uploads = uploads;
             obs.fill_ahead_outstanding = fill_ahead;
             obs.async_upload = upload_stream;
+        });
+        ninfer::mutate_prediction_policy_observation([&](auto& prediction) {
+            prediction.active_lanes = ninfer::current_dynamic_state_lanes();
         });
     };
     bool heat_prompt_consumed = false;
@@ -5454,6 +5609,8 @@ void apply_family_decode_defaults(EngineOptions& options,
             selection.mode = controller_mode_name(controller_mode());
             const bool adaptive_explicit =
                 std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr;
+            const bool adaptive_explicit_off =
+                adaptive_explicit && std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") == 0;
             const char* policy_env = std::getenv("NINFER_EXPERT_PROFILE_POLICY");
             const char* named = std::getenv("NINFER_EXPERT_PROFILE");
             const bool policy_off =
@@ -5471,15 +5628,23 @@ void apply_family_decode_defaults(EngineOptions& options,
             // Do not materialise the default into the environment: apply_family_decode_defaults is
             // called more than once, and a defaulted env var would look like an operator lock on
             // the second call (q4native hot_set returned 409 on every POST at maxctx8192).
+            const auto heat_cfg = ninfer::heat_policy::config_from_env();
+            const bool heat_auto_seed = heat_cfg.enabled && !policy_off && !adaptive_explicit_off;
             selection.adaptive =
                 adaptive_explicit
                     ? (std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0)
-                    : (!selection.env_locked && !policy_off);
+                    : ((!selection.env_locked && !policy_off) ||
+                       ((named != nullptr && *named != '\0') && heat_auto_seed));
             if (named != nullptr && *named != '\0') {
                 selection.profile = named;
                 selection.policy = "fixed-env";
-                selection.phase = "fixed";
-                selection.reason = "explicit NINFER_EXPERT_PROFILE wins";
+                if (selection.adaptive) {
+                    selection.phase = "profiled";
+                    selection.reason = "explicit NINFER_EXPERT_PROFILE seed; controller heat policy active";
+                } else {
+                    selection.phase = "fixed";
+                    selection.reason = "explicit NINFER_EXPERT_PROFILE wins";
+                }
             } else if (policy_off || !selection.adaptive) {
                 selection.policy = policy_off ? "off" : "disabled";
                 selection.phase = "fixed";
@@ -5772,6 +5937,9 @@ void apply_family_decode_defaults(EngineOptions& options,
         selection.mode = controller_mode_name(controller_mode());
         const bool adaptive_env_explicit =
             std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr;
+        const bool adaptive_env_off =
+            adaptive_env_explicit &&
+            std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") == 0;
         const bool hot_set_variant =
             selection.variant == "q4native" || selection.variant == "precision" ||
             selection.variant == "e2" || selection.variant == "qwen4exp-iq3" ||
@@ -5794,10 +5962,13 @@ void apply_family_decode_defaults(EngineOptions& options,
         // dynamic placement and route collection is enabled for q4native/precision.
         // Same rule: remember the default in selection.adaptive, not in the environment. A
         // second defaults pass must not misclassify our own default as an explicit startup lock.
+        const auto heat_cfg = ninfer::heat_policy::config_from_env();
+        const bool heat_auto_seed =
+            heat_cfg.enabled && hot_set_variant && !policy_off && !adaptive_env_off;
         selection.adaptive =
             adaptive_env_explicit
                 ? (std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0)
-                : (named == nullptr && !policy_off && hot_set_variant);
+                : ((named == nullptr && !policy_off && hot_set_variant) || heat_auto_seed);
         if (!hot_set_variant) {
             selection.policy = "not-applicable";
             selection.phase = "fixed";
@@ -5806,8 +5977,13 @@ void apply_family_decode_defaults(EngineOptions& options,
         } else if (named != nullptr && *named != '\0') {
             profile = named;
             selection.policy = "fixed-env";
-            selection.phase = "fixed";
-            selection.reason = "explicit NINFER_EXPERT_PROFILE wins";
+            if (selection.adaptive) {
+                selection.phase = "profiled";
+                selection.reason = "explicit NINFER_EXPERT_PROFILE seed; controller heat policy active";
+            } else {
+                selection.phase = "fixed";
+                selection.reason = "explicit NINFER_EXPERT_PROFILE wins";
+            }
         } else if (policy_off) {
             profile = discover_expert_profile(artifact);
             selection.policy = "off";

@@ -31,6 +31,12 @@ struct StrataHeatObservation {
     std::uint64_t deferred = 0;
     std::uint64_t cooldown_protected = 0;
     bool saturated = false;
+    // Current dynamic StateImage lanes used for the swap budget (the controller's live state
+    // count), the running-request peak seen in the window, and where the lane value came from.
+    std::uint32_t state_lanes = 0;
+    std::uint32_t running_peak = 0;
+    std::uint32_t prefetch_lanes = 0;
+    std::string lanes_source;
     std::uint64_t prompt_samples = 0;
     std::uint64_t prompt_layers = 0;
     std::uint64_t prompt_applied = 0;

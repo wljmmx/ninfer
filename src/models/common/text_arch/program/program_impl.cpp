@@ -14,6 +14,7 @@
 #include "models/common/text_arch/execution/linear.h"
 #include "core/startup.h"
 #include "core/device.h"
+#include "core/dynamic_state_lanes.h"
 #include "core/transfer.h"
 #include "ninfer/ops/target_logprobs.h"
 #include "ninfer/ops/logits_topk.h"
@@ -1652,9 +1653,15 @@ bool ProgramImpl::state_image_elastic_enabled() const noexcept {
 }
 
 std::uint32_t ProgramImpl::state_image_active_base_slots() const noexcept {
-    if (!state_images || !state_slot_major_arena) { return 0U; }
+    if (!state_images || !state_slot_major_arena) {
+        ninfer::note_dynamic_state_lanes(0U);
+        return 0U;
+    }
     const auto passes = state_slot_major_arena->layout().loop_passes;
-    return passes == 0 ? 0U : static_cast<std::uint32_t>(state_images->slot_count()) / passes;
+    const auto active =
+        passes == 0 ? 0U : static_cast<std::uint32_t>(state_images->slot_count()) / passes;
+    ninfer::note_dynamic_state_lanes(active);
+    return active;
 }
 
 std::uint32_t ProgramImpl::state_image_max_base_slots() const noexcept {

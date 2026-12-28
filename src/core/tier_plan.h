@@ -85,21 +85,16 @@ struct KvSpillView {
     std::string reread  = "none";
 };
 
-// Is there a consumer for a Device prefetch region? NO - and this predicate says so, because the
-// comment it used to carry was false and misled the next reader (it claimed `ops::moe_prefetch_select`
-// supplied the Device-side placement; that op exists only in comments - `grep prefetch_select` finds
-// expert_cache.h:190 and this file, nothing in any .cpp/.cu).
+// Is there a consumer for a Device prefetch region? YES: ops::moe_prefetch_select
+// (include/ninfer/ops/moe.h, src/ops/moe/kernels/cuda/prefetch_select.cu, built in
+// src/ops/moe/sources.cmake) resolves predicted ids against the placement mirror, and
+// ExpertStream::stage_predicted_device + prefetch_fill_apply adopt its (expert, region) pairs via
+// ExpertCache::adopt_prefetch_placements. The old false predicate was written before that op and
+// its caller landed and made every prefetch-size decision, including an explicit override, zero.
 //
-// What exists is the pool-side API (ExpertCache::configure_ring / set_prefetch_experts /
-// adopt_prefetch_placements / export_prefetch_slots), and the independent VRAM ring the pin probe
-// measures. Neither is consumed by the MoE: the ring buffer is probe-local (allocated and freed inside
-// expert_pin_probe), and the pool region is never carved because nothing sizes it.
-//
-// The single-VRAM-ring decision: the independent buffer is the one ring. A pool region would be a
-// second copy of the same bytes in the same VRAM, so the region line stays at zero and this predicate
-// stays false until the MoE entry takes its expert bytes from the ring. Flipping it back to true
-// before that would put a size on a region with no reader.
-inline constexpr bool device_prefetch_consumer_present() noexcept { return false; }
+// Whether a region is actually carved is still a separate controller decision (cold evidence or an
+// explicit override); this predicate only says that a carved region has a real reader.
+inline constexpr bool device_prefetch_consumer_present() noexcept { return true; }
 
 // The reason string the Device prefetch line carries when it is zero, so "the policy took nothing"
 // and "nobody asked for a region" cannot be read the same way. Kept beside the predicate it explains.

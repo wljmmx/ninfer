@@ -448,6 +448,10 @@ struct CpuLayerLegVerdict {
 struct PrefetchSizingQuery {
     int    top_k               = 0;
     int    pool_slots_per_bank = 0;
+    // Current dynamic StateImage lane count (not the configured C ceiling). One layer's routed
+    // union scales with the lanes that are actually active, so the per-layer cold delta and the
+    // region sizing scale with it too.
+    int    lanes               = 1;
     double cold_share          = -1.0; // 1 - residency; <0 unknown
     double hit_rate            = -1.0; // [pf-region] hits/calls; <0 unknown
     bool   staging_reachable   = false;
@@ -471,18 +475,20 @@ struct PrefetchSizing {
     PrefetchSizing out;
     if (!query.staging_reachable || query.top_k <= 0 || query.pool_slots_per_bank <= 0) { return out; }
     const int ceiling = prefetch_slot_ceiling(query.pool_slots_per_bank);
-    int want          = 2 * query.top_k;
+    const int lanes   = std::max(1, query.lanes);
+    const int prior   = 2 * query.top_k * lanes;
+    int want          = prior;
     out.reason        = 1;
     if (query.cold_share >= 0.0) {
         want       = static_cast<int>(query.cold_share * static_cast<double>(want) + 0.5);
         out.reason = 2;
     }
-    if (query.hit_rate >= 0.0) {
-        // Only the slots that the measured hit rate will actually serve are worth holding.
-        want       = static_cast<int>(query.cold_share > 0.0
-                                          ? query.hit_rate * query.cold_share *
-                                                static_cast<double>(2 * query.top_k) + 0.5
-                                          : static_cast<double>(want));
+    if (query.hit_rate > 0.0 && query.cold_share > 0.0) {
+        // Only the slots that the measured hit rate will actually serve are worth holding. A
+        // measured 0% is not evidence yet: before the first hit this would shrink the region to
+        // zero and the plan would never stage anything, so a zero stays on the cold-share size.
+        want       = static_cast<int>(query.hit_rate * query.cold_share *
+                                          static_cast<double>(prior) + 0.5);
         out.reason = 3;
     }
     out.slots_per_bank = std::min(std::max(want, 0), ceiling);
@@ -542,6 +548,7 @@ inline void note_prefetch_signals(const PrefetchSignals& signals) { prefetch_sig
     PrefetchSizingQuery query;
     query.top_k               = signals.top_k;
     query.pool_slots_per_bank = signals.pool_slots_per_bank;
+    query.lanes               = std::max(1, signals.lanes);
     query.cold_share = signals.cold_share >= 0.0
                            ? signals.cold_share * std::max(0.0, 1.0 - std::max(0.0, signals.cpu_share))
                            : -1.0;
@@ -571,6 +578,7 @@ inline void note_prefetch_signals(const PrefetchSignals& signals) { prefetch_sig
 // ahead; a 2-slot region has cutoff 0 and stays shut.
 struct PrefetchPlan {
     int         slots_per_bank  = 0;  // decision 5's answer
+    int         lanes           = 1;  // current dynamic StateImage lanes used for the demand
     int         delta_per_layer = 0;  // one bank's expected cold delta (demand above)
     int         cutoff          = 0;  // layers ahead the region may be filled for
     bool        armed           = false;
@@ -598,6 +606,7 @@ struct PrefetchPlan {
     PrefetchPlan plan;
     plan.slots_per_bank = sizing.slots_per_bank;
     plan.reason         = sizing.reason;
+    plan.lanes          = std::max(1, signals.lanes);
     const int forced    = prefetch_slots_forced();
     if (forced > 0) {
         plan.slots_per_bank = forced;
@@ -616,12 +625,14 @@ struct PrefetchPlan {
         return plan;
     }
     if (plan.slots_per_bank <= 0) {
-        plan.why = "no slots";
+        plan.why = sizing.reason == 3 ? "rate-sized to 0" : "no slots";
         return plan;
     }
     const double cold = signals.cold_share >= 0.0 ? signals.cold_share : 1.0;
-    plan.delta_per_layer =
-        std::max(1, static_cast<int>(cold * static_cast<double>(signals.top_k) + 0.5));
+    plan.delta_per_layer = std::max(
+        1, static_cast<int>(cold * static_cast<double>(signals.top_k) *
+                                static_cast<double>(plan.lanes) +
+                            0.5));
     const int affordable = plan.slots_per_bank / plan.delta_per_layer;
     int budget = signals.max_layers_ahead > 0
                      ? signals.max_layers_ahead

@@ -10,6 +10,8 @@
 #include "core/expert_route_adaptive.h"
 #include "core/memory_budget.h"
 #include "core/runtime_policy_observation.h"
+#include "core/dynamic_state_lanes.h"
+#include "core/prediction_policy.h"
 #include "core/transfer.h"
 #include "ninfer/ops/moe.h"
 
@@ -1983,6 +1985,14 @@ std::size_t ExpertStream::queue_prefetch_fill(std::span<const std::uint32_t> exp
 PrefetchPlan ExpertStream::prefetch_plan() const {
     PrefetchSignals signals;
     signals.cold_share = residency_rate(); // 1 - residency: the share a prediction would have to add
+    if (signals.cold_share < 0.0) {
+        // The static-seat (fixed-profile seed) path does not sample the dynamic pool's residency
+        // here. Fall back to the controller's seat-profile cold-share estimate so the plan still
+        // has a real prior instead of defaulting to 100% cold (which computed cutoff 0 and never
+        // armed an auto-enabled region).
+        const double prior = ninfer::prediction_cold_prior();
+        if (prior >= 0.0) { signals.cold_share = prior; }
+    }
     // The region's own rate, from the population the panel counts (routes examined), not the warm
     // tier's ask count - that one is zero on this path and would leave the rate permanently unknown.
     signals.hit_rate = prefetch_route_samples_ == 0
@@ -1997,7 +2007,9 @@ PrefetchPlan ExpertStream::prefetch_plan() const {
     signals.staging_reachable =
         cache_ != nullptr && cache_->prefetch_slots_per_bank() != 0 && prefetch_vram_mode();
     signals.freeze_active       = frozen_;
-    signals.lanes               = 1;
+    // The region's demand follows the controller's current dynamic StateImage lane count
+    // (state grow/shrink), never a configured C ceiling or a hardcoded 1.
+    signals.lanes = static_cast<int>(ninfer::current_dynamic_state_lanes());
     // The model's routing width, not this guess's width: a prefill guess is tens of ids and a decode
     // guess is ten, and the region's demand must not change with the prompt length.
     signals.top_k               = static_cast<int>(top_k_);
@@ -2011,7 +2023,27 @@ PrefetchPlan ExpertStream::prefetch_plan() const {
     // C3 asks for - a caller-chosen number here would be the magic constant the cutoff exists to avoid.
     signals.max_layers_ahead = 0;
     note_prefetch_signals(signals);
-    return decide_prefetch_plan();
+    const auto plan = decide_prefetch_plan();
+    // Publish the runtime plan only when it changes (lanes/cutoff/slots move with the dynamic state
+    // store and the measured rate); the hot path stays a thread-local compare.
+    static thread_local PrefetchPlan last_plan;
+    static thread_local bool have_last = false;
+    if (!have_last || plan.armed != last_plan.armed ||
+        plan.slots_per_bank != last_plan.slots_per_bank || plan.cutoff != last_plan.cutoff ||
+        plan.delta_per_layer != last_plan.delta_per_layer || plan.lanes != last_plan.lanes ||
+        std::strcmp(plan.why, last_plan.why) != 0) {
+        ninfer::mutate_prediction_policy_observation([&](auto& obs) {
+            obs.plan_armed = plan.armed;
+            obs.plan_slots_per_bank = plan.slots_per_bank;
+            obs.plan_cutoff_layers = plan.cutoff;
+            obs.plan_delta_per_layer = plan.delta_per_layer;
+            obs.plan_lanes = plan.lanes;
+            obs.plan_reason = plan.why;
+        });
+        last_plan = plan;
+        have_last = true;
+    }
+    return plan;
 }
 
 void ExpertStream::stage_predicted(cudaStream_t stream) {
@@ -2135,14 +2167,14 @@ void ExpertStream::stage_predicted(cudaStream_t stream) {
         if (pf_ctl_reports_++ % 64 == 0) {
             std::fprintf(stderr,
                          "[pf-ctl] cutoff=%d armed=%s slots=%d reason=%s | form=%s%s "
-                         "armed_by=%s region=%u/bank | cold=%.1f%% hit=%.1f%% "
+                         "armed_by=%s region=%u/bank | lanes=%d cold=%.1f%% hit=%.1f%% "
                          "cpu=%.1f%% delta=%d layer(s)=%d ring=%d top_k=%d\n",
                          plan.cutoff, plan.armed ? "Y" : "N", plan.slots_per_bank, plan.why,
                          prefetch_form_name(form),
                          prefetch_region_form_defaulted() ? "(default)" : "(explicit)",
                          std::getenv("NINFER_PREFETCH_SLOTS") != nullptr ? "env" : "controller",
                          cache_ != nullptr ? cache_->prefetch_slots_per_bank() : 0U,
-                         port.cold_share >= 0.0 ? 100.0 * port.cold_share : -1.0,
+                         plan.lanes, port.cold_share >= 0.0 ? 100.0 * port.cold_share : -1.0,
                          port.hit_rate >= 0.0 ? 100.0 * port.hit_rate : -1.0,
                          port.cpu_share >= 0.0 ? 100.0 * port.cpu_share : -1.0,
                          plan.delta_per_layer, port.layers, port.ring_depth, port.top_k);
@@ -2498,11 +2530,9 @@ void ExpertStream::prefetch_fill_apply() {
 // the gate's numbers cannot move because of this file.
 namespace {
 bool pred_ring_switched() {
-    static const bool value = [] {
-        const char* v = std::getenv("NINFER_PRED_RING");
-        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
-    }();
-    return value;
+    const char* v = std::getenv("NINFER_PRED_RING");
+    if (v != nullptr && *v != '\0') { return std::strtol(v, nullptr, 10) != 0; }
+    return ninfer::prediction_pred_ring_auto();
 }
 // The prediction region's FORM. One variable used to answer two different questions - which stripe a
 // demand fill lands in (fill / warm) and whether the region stages at all (vram) - and "unset" meant
@@ -2559,11 +2589,9 @@ bool prefetch_vram_mode() { return prefetch_region_form() == PrefetchForm::Vram;
 // this artifact (see predict_next_layer in ffn.cpp) and parses here only so the two sites agree on the
 // spelling instead of one silently treating it as the default.
 bool history_signal_switched() {
-    static const bool value = [] {
-        const char* v = std::getenv("NINFER_PREFETCH_SIGNAL");
-        return v != nullptr && std::strcmp(v, "prev") == 0;
-    }();
-    return value;
+    const char* v = std::getenv("NINFER_PREFETCH_SIGNAL");
+    if (v != nullptr && *v != '\0') { return std::strcmp(v, "prev") == 0; }
+    return ninfer::prediction_history_auto();
 }
 } // namespace
 
