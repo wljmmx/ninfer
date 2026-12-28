@@ -33,10 +33,10 @@ The current engine requires v3 artifacts. Existing official v2 downloads can be
 [upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
 the weights again.
 
-## RTX 4090 release — 2026-12-28 (v1.2.0-rtx4090)
+## RTX 4090 release — 2026-12-28 (v1.2.1-rtx4090)
 
 The Windows RTX 4090 release folder (`R:\infer-a3b-release-20261224-final7`) is updated in place
-for the [v1.2.0-rtx4090 GitHub release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
+for the [v1.2.1-rtx4090 GitHub release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090)
 (`manifest.json` and `SHA256SUMS.txt` are attached; the folder carries the matching binaries,
 console and docs). It builds on the v1.1.0-rtx4090 final7 line summarized below.
 
@@ -106,6 +106,12 @@ console and docs). It builds on the v1.1.0-rtx4090 final7 line summarized below.
   `NINFER_PREFETCH_SLOTS=8` → `region=8 … decision=env-override`. Release manifest/task192 and
   113-item `SHA256SUMS.txt` are attached to the GitHub release; live restore smoke returned
   HTTP 200 and `/health` ok.
+- **v1.2.1 fix:** four-stream/loop models no longer feed the `4*hidden` state-image
+  continuation frame to `sample_from_hidden` as if it were the `hidden`-wide head sample. An
+  exact-frontier prefix hit on such a frame (for example a repeated `max_tokens=1` prompt) could
+  fail with `sample_from_hidden requires BF16 [hidden,1]` and leave the worker unavailable. The
+  exact-frontier source is declined for four-stream frames so admission falls back to the next
+  candidate or an ordinary prefill; single-stream zero-suffix reuse is unchanged.
 - Honest residuals: the explicit `NINFER_PREFETCH_DYNAMIC=1` release replan can still refuse a
   pivot; under the soak's heavy swap cadence WDDM logged `decode graph recapture failed: bad
   allocation` (pre-existing, region was 0); the soak used fixed multi-turn fixtures and its
@@ -144,7 +150,7 @@ experiment opt-outs.
 
 ## Recent changes (2026-12-26 → 2026-12-28)
 
-The `v1.2.0-rtx4090` line adds, on top of `v1.1.0-rtx4090`:
+The `v1.2.1-rtx4090` line adds, on top of `v1.1.0-rtx4090`:
 
 - **Controller/hot-set:** Strata R1/R2 heat table and idle-boundary heat-density swaps; named
   profiles become initial seeds; R2 uses the current StateImage lanes and resident coverage;
@@ -163,7 +169,7 @@ The `v1.2.0-rtx4090` line adds, on top of `v1.1.0-rtx4090`:
   wiring audit; explicit environment overrides remain opt-in.
 - **Release artifacts:** `manifest.json` (`task192`), `SHA256SUMS.txt` and the updated console
   docs are in the local release folder and attached to the
-  [v1.2.0-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090).
+  [v1.2.1-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090).
 
 
 ## Quick start
@@ -510,7 +516,7 @@ capacities remain fixed for the process lifetime.
 - [Resource scheduling and context cache](docs/maintainer/resource-scheduling-and-context-cache.md)
 - [Console and control workspace](tools/console/README.md)
 - [P0 dynamic-prefetch soak report](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md)
-- [v1.2.0-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
+- [v1.2.1-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090)
 - [Serve TTFT benchmark](tools/bench/ttft/)
 - [CLI examples](examples/cli/)
 - [中文说明：KV 缓存与显存](docs/zh-CN/kv-cache-and-eviction.md)

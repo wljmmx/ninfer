@@ -29,10 +29,10 @@ CLI 或 OpenAI / Anthropic 兼容的 HTTP API 处理文本、图像与视频提�
 当前引擎要求 v3 工件。既有的官方 v2 下载可以在本地
 [升级](docs/weight-conversion.md#upgrade-an-existing-v2-artifact)，无需重新下载权重。
 
-## RTX 4090 发布 — 2026-12-28（v1.2.0-rtx4090）
+## RTX 4090 发布 — 2026-12-28（v1.2.1-rtx4090）
 
 Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已为
-[v1.2.0-rtx4090 GitHub 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
+[v1.2.1-rtx4090 GitHub 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090)
 原地更新（GitHub 附件为 `manifest.json` 与 `SHA256SUMS.txt`；目录内包含匹配的二进制、控制台与文档）。
 它建立在下方 v1.1.0-rtx4090 final7 线之上。
 
@@ -88,6 +88,11 @@ Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已为
   reason="automatic prefetch trials disabled after P0 soak …"`；显式
   `NINFER_PREFETCH_SLOTS=8` → `region=8 … decision=env-override`。GitHub release 附
   manifest（含 task192）与 113 项 `SHA256SUMS.txt`；live 恢复 smoke HTTP 200、`/health` ok。
+- **v1.2.1 修复：** 四流/loop 模型不再把 `4*hidden` 宽的状态镜像延续帧当成 `hidden` 宽的
+  head 采样 hidden 传给 `sample_from_hidden`。此前的精确 frontier 前缀命中（例如重复的
+  `max_tokens=1` prompt）会报 `sample_from_hidden requires BF16 [hidden,1]`，并让 worker 进入
+  不可用状态。现在四流帧的精确 frontier 复用会被拒绝，回退到下一候选或正常 prefill；单流模型
+  的零后缀复用保持不变。
 - 如实保留：显式 `NINFER_PREFETCH_DYNAMIC=1` 实验的释放 replan 仍可能拒绝 pivot；长稳高换座
   节奏下出现既有的 WDDM 低显存 `decode graph recapture failed: bad allocation`（当时 region=0）；
   长稳使用固定多轮测试对话，顺序两臂的运行漂移大于 2%，无法证明 ≤2% 回归；SLRU、S/D 温区、
@@ -121,7 +126,7 @@ Windows RTX 4090 线之前已从源码提交 `a8624ce79` 原地更新。这些�
 
 ## 近期更新（2026-12-26 → 2026-12-28）
 
-`v1.2.0-rtx4090` 在 `v1.1.0-rtx4090` 之上新增：
+`v1.2.1-rtx4090` 在 `v1.1.0-rtx4090` 之上新增：
 
 - **控制器/热集**：Strata R1/R2 热度表与空闲边界热度密度换座；命名 profile 变为初始种子；R2 使用
   当前 StateImage 车道与当前驻留覆盖率；DFlash2 verify 宽度计入路由样本。
@@ -136,7 +141,7 @@ Windows RTX 4090 线之前已从源码提交 `a8624ce79` 原地更新。这些�
 - **预测/环**：动态预取区域运行期 resize（P0 后默认关闭）、35B 专家环 H2048 几何修复、
   grouped-H2048 与 ring2 复测结论、V8–V13 接线审计；显式环境覆盖继续 opt-in。
 - **发布产物**：`manifest.json`（含 task192）、`SHA256SUMS.txt` 与更新后的控制台文档位于本地
-  release 目录，并附加到 [v1.2.0-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)。
+  release 目录，并附加到 [v1.2.1-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090)。
 
 
 ## 快速开始
@@ -453,7 +458,7 @@ Main Text KV 池大小；`auto` 在启动期按权重之后剩余的内存解析
 - [资源调度与上下文缓存](docs/maintainer/resource-scheduling-and-context-cache.md)
 - [控制台与控制工作区](tools/console/README.md)
 - [P0 动态预取长稳报告](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md)
-- [v1.2.0-rtx4090 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
+- [v1.2.1-rtx4090 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090)
 - [Serve TTFT 基准](tools/bench/ttft/)
 - [CLI 示例](examples/cli/)
 - [中文说明：KV 缓存与显存](docs/zh-CN/kv-cache-and-eviction.md)

@@ -195,6 +195,18 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                             (resume && checkpoint(*source).frontier > resume->frontier()))))) {
         return {.source_valid = false};
     }
+    // A four-stream residual model stores its continuation frame as [count*hidden] in the state
+    // image, while the zero-suffix reuse path samples that tail as if it were the head's
+    // `hidden`-wide sample. With a loop adapter (T>=2) the two widths differ (4*2048 vs 2048), and
+    // an exact-frontier checkpoint (e.g. a repeated max_tokens=1 request) dies in sample_from_hidden
+    // and poisons the worker. Decline the exact-frontier source here so admission falls back to
+    // the next candidate or an ordinary prefill; single-stream models keep zero-suffix reuse.
+    if (!own_snapshot && !resume && source &&
+        checkpoint(*source).frontier == base.summary().prompt_tokens && state_images != nullptr &&
+        state_images->host_layout().spec.hidden !=
+            execution::dimension(parameters.model.config().text.hidden_size)) {
+        return {.source_valid = false};
+    }
     // port (sm_89): Q54. With no in-process source and no resumable state, the prompt may still be in
     // the third tier. The import enters HERE and not as a checkpoint candidate: the caller never sees
     // it, the resource manager never counts it, and nothing about it has to look like a record to be
