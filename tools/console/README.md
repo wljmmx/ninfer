@@ -284,7 +284,8 @@ The same unified q4native 262k scene also defaults `NINFER_PREFILL_HOST_STAGE=1`
 host-alias experts are copied into a bounded persistent device scratch arena (~248 MiB on the
 35B q4native geometry) so wide prefill chunks do not read ~162-196 MiB/layer through the mapped
 host alias. The engine enforces a process-wide arena budget (default 384 MiB) and a free-VRAM
-reserve (default 512 MiB) before allocating, and NINFER_PREFILL_HOST_STAGE=0/off (page
+reserve (default 978 MiB = WDDM low 850 + 128) before allocating, so the arena can never be the
+allocation that leaves free memory in the WDDM low band; NINFER_PREFILL_HOST_STAGE=0/off (page
 console_env or operator env) opts out. The legacy tuned preset keeps its own prefill recipe and
 does not enable this default.
 

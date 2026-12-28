@@ -4783,7 +4783,10 @@ std::uint64_t prefill_stage_env_mib(const char* name, std::uint64_t fallback) {
 
 void prefill_stage_note_limits() {
     const std::uint64_t budget_mib = prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_BUDGET_MIB", 384);
-    const std::uint64_t reserve_mib = prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 512);
+    // WDDM low band is 850 MiB by default; keep a 128 MiB margin above it after the arena is
+    // allocated, so the staging arena can never be the allocation that pushes free to the low band.
+    const std::uint64_t reserve_mib =
+        prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 978);
     ninfer::mutate_prefill_stage_observation([&](ninfer::PrefillStageObservation& obs) {
         obs.budget_bytes = budget_mib << 20;
         obs.reserve_mib = reserve_mib;
@@ -4832,7 +4835,7 @@ bool prefill_host_stage_ensure(PrefillHostStageArena& arena, std::size_t need,
         const std::uint64_t budget_mib =
             prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_BUDGET_MIB", 384);
         const std::uint64_t reserve_mib =
-            prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 512);
+            prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 978);
         prefill_stage_note_limits();
         const std::size_t used = g_prefill_stage_reserved_bytes.load(std::memory_order_acquire);
         if (budget_mib != 0 && used + capacity > (budget_mib << 20)) {
