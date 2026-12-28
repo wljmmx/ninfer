@@ -1713,7 +1713,7 @@ function renderHotSetSummary(hs){
   const conf = (typeof hs.confidence === 'number' && isFinite(hs.confidence)) ? hsPct(hs.confidence, 1) : '—';
   stateText('h-kpi-coverage-sub', '基线 ' + base + ' · 置信度 ' + conf +
     (hs.route_samples != null ? ' · 路由采样 ' + hsNum(hs.route_samples) : ''));
-  hsTitle('h-kpi-coverage', '当前座位集合覆盖最新路由/热度分布的比例；100% 表示当前窗口无冷路由');
+  hsTitle('h-kpi-coverage', '当前座位集合覆盖最新路由/热度分布的比例（与选座同源）；100% 表示当前窗口无冷路由，不等同于独立在线命中率');
 
   if (S){
     stateText('h-kpi-swaps', hsNum(S.swaps_last) + ' / ' + hsNum(S.swap_budget_last));
