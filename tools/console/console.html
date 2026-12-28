@@ -301,18 +301,35 @@ th.c,td.c{text-align:center}
   #iRuntimeCard .metric{font-size:26px}
   #cacheKvCard .kvbox .t{font-size:10.5px;text-transform:none;letter-spacing:.02em}
   #cacheKvCard .kvbox .v{font-size:13.5px}
+  #cacheKvCard .kv{grid-template-columns:1fr;gap:6px}
+  #cacheKvCard .kvbox{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;align-items:center;padding:7px 10px}
+  #cacheKvCard .kvbox .t{grid-column:1}
+  #cacheKvCard .kvbox .v{grid-column:2;justify-self:end;text-align:right;font-size:13px;white-space:nowrap}
+  #cacheKvCard .kvbox .sub{grid-column:1 / -1;font-size:10.5px}
   .inner-card{background:rgba(21,33,49,.45);border:1px solid rgba(45,64,86,.55);border-radius:11px;padding:12px 14px}
   .inner-card h3{font-size:12.5px}
   .reqdiv{font-size:10.5px}
   .feed div{font-size:11px}
   .pagefoot{font-size:10.5px}
+  #instTopGrid .card{min-height:132px}
+  .perf-res-grid{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr) minmax(0,0.9fr);align-items:stretch;margin-top:0}
+  #perfResourceGrid > .card{height:100%;min-width:0}
+  #cacheKvCard{display:flex;flex-direction:column}
+  #cacheKvCard > .note{margin-top:auto;padding-top:8px}
+  .hs-last{display:flex;flex-direction:column;align-items:flex-end;gap:3px;white-space:normal;text-align:right}
+  .hs-live{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+  #h-kpi-gate{margin-top:2px;color:var(--muted)}
   @media (max-width:1180px){
-    .g5{grid-template-columns:repeat(3,minmax(0,1fr))}
+    #instTopGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .perf-res-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+    #perfResourceGrid #instPerfCard{grid-column:1 / -1}
     .hs-body{grid-template-columns:1fr}
   }
   @media (max-width:760px){
     .wrap{padding:12px 12px 80px}
     .g5,.g2,.g3,.g4,.g6{grid-template-columns:1fr}
+    .perf-res-grid{grid-template-columns:1fr}
+    #perfResourceGrid #instPerfCard{grid-column:auto}
     .hs-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
     .decision-row{grid-template-columns:1fr 80px}
     .decision-detail,.decision-reason{grid-column:1 / -1}
@@ -619,55 +636,49 @@ th.c,td.c{text-align:center}
   </div>
   <div class="alertbar hidden" id="i-health-alert" role="alert"></div>
 
-  <!-- 核心 KPI：第一眼只需要看这 5 个 -->
-  <div class="grid g5" id="instTopGrid">
+  <!-- 核心 KPI：4 个运行指标（显存余量归入运行资源） -->
+  <div class="grid g4" id="instTopGrid">
     <div class="card kpi-card kpi-decode">
-      <h3>生成速度 <span class="en">Decode</span><span class="r">30 秒平均</span></h3>
+      <h3>Decode <span class="r">30s avg</span></h3>
       <div class="metric" id="i-dec">—<small>tok/s</small></div>
       <div class="sub" id="i-dec-sub">—</div>
       <svg class="spark" id="sp-idec"></svg>
     </div>
 
     <div class="card kpi-card kpi-prefill">
-      <h3>预填充速度 <span class="en">Prefill</span><span class="r">30 秒平均</span></h3>
+      <h3>Prefill <span class="r">30s avg</span></h3>
       <div class="metric" id="i-pre">—<small>tok/s</small></div>
       <div class="sub" id="i-pre-sub">—</div>
       <svg class="spark" id="sp-ipre"></svg>
     </div>
 
     <div class="card kpi-card kpi-ttft">
-      <h3>首字延迟 <span class="en">TTFT</span></h3>
+      <h3>TTFT</h3>
       <div class="metric" id="i-ttft">—<small>ms</small></div>
       <div class="kpi-rowline"><span>P50 / P99</span><b id="i-ttft2">—</b></div>
-      <div class="kpi-rowline" title="视觉前缀复用默认开启；NINFER_VISION_PREFIX_REUSE=0 可回退"><span title="reused_prompt_tokens / prompt_tokens（引擎自报）">前缀命中</span><b id="i-kvh">—</b></div>
+      <div class="kpi-rowline" title="视觉前缀复用默认开启；NINFER_VISION_PREFIX_REUSE=0 可回退"><span title="reused_prompt_tokens / prompt_tokens（引擎自报）">Prefix hit</span><b id="i-kvh">—</b></div>
       <svg class="spark" id="sp-ittft"></svg>
     </div>
 
     <div class="card kpi-card kpi-running">
-      <h3>并发与排队 <span class="en">Concurrency</span></h3>
+      <h3>Concurrency</h3>
       <div class="metric" id="i-kpi-running">—</div>
       <div class="sub" id="i-kpi-running-sub">—</div>
       <div class="bar"><i id="i-kpi-running-bar" style="width:0;background:var(--cyan)"></i></div>
-      <div class="kpi-foot">运行中 / 可用并发 · 等待队列</div>
-    </div>
-
-    <div class="card kpi-card kpi-vram">
-      <h3>显存余量 <span class="en">VRAM</span></h3>
-      <div class="metric" id="i-kpi-free">—</div>
-      <div class="sub" id="i-kpi-free-sub">—</div>
-      <div class="kpi-foot">WDDM 低水位保护 · 专家池占用</div>
+      <div class="kpi-foot">running / available · queue</div>
     </div>
   </div>
 
-  <!-- 性能趋势：保留原有双 Y 轴吞吐图 -->
-  <h2 class="sec">性能趋势</h2>
+  <!-- 性能趋势与运行资源同排 -->
+  <h2 class="sec">性能与运行资源</h2>
+  <div class="grid perf-res-grid" id="perfResourceGrid">
   <div class="card" id="instPerfCard">
     <h3>生成 / 预填充吞吐 <span class="r" id="instWinLbl">近 180 s · 每个实例独立保留</span></h3>
     <div class="sub" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
       <span style="color:var(--accent)">左轴 · 生成速度（Decode）<span id="instDecRange" style="color:var(--dim)"></span></span>
       <span style="color:var(--good)">右轴 · 预填充速度（Prefill）<span id="instPreRange" style="color:var(--dim)"></span></span>
     </div>
-    <div class="chartwrap"><svg class="chart" id="instPerfChart" viewBox="0 0 920 240" preserveAspectRatio="none" style="height:280px"></svg></div>
+    <div class="chartwrap"><svg class="chart" id="instPerfChart" viewBox="0 0 920 240" preserveAspectRatio="none" style="height:220px"></svg></div>
     <div class="readout" id="instPerfHover"></div>
     <div class="legend" id="instPerfLegend"></div>
     <div class="controls">
@@ -690,9 +701,6 @@ th.c,td.c{text-align:center}
     <div class="note">同一张图双 Y 轴：左轴只画生成、右轴只画预填充，各自独立 max；带 = 5 秒窗口内逐秒采样的 min–max，不是置信区间；断档不插值。</div>
   </div>
 
-  <!-- 运行资源 -->
-  <h2 class="sec">运行资源</h2>
-  <div class="grid g2" id="resourceGrid">
     <div class="card" id="iRuntimeCard">
       <h3>动态资源 / 并发槽位 <span class="r" id="i-rt-stamp">runtime 未发布</span></h3>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -711,6 +719,7 @@ th.c,td.c{text-align:center}
       <div class="row"><span>等待队列</span><b id="i-rt-wait">—</b></div>
       <div class="row"><span>专家池 <span class="en">Expert pool</span></span><b id="i-rt-ec">—</b></div>
       <div class="row"><span>QSA 流槽位 / 窗口</span><b id="i-rt-qsa">—</b></div>
+      <div class="row"><span>显存余量</span><b id="i-rt-free">—</b></div>
       <div class="row"><span>WDDM 显存管理</span><b id="i-rt-wddm">—</b></div>
       <div class="note">数据源：/control/state.runtime（1 秒刷新）；无 runtime 字段时显示 —。</div>
     </div>
@@ -759,7 +768,10 @@ th.c,td.c{text-align:center}
         <h3>热集运行状态 <span class="tag na" id="h-kpi-state-tag">—</span><span class="tag na" id="h-kpi-phase">—</span><span class="tag na" id="h-kpi-seed">—</span></h3>
         <div class="sub">Strata R1/R2 热集策略 · 换座预算与预取按当前动态 State 席位数计算 · 引擎自报</div>
       </div>
-      <div class="hs-last">最近动作 <b id="h-kpi-last">—</b></div>
+      <div class="hs-last">
+        <span>最近动作 <b id="h-kpi-last">—</b></span>
+        <span class="hs-live" id="h-kpi-stamp">—</span>
+      </div>
     </div>
     <div class="hs-kpis">
       <div class="kpi-mini">
@@ -825,11 +837,12 @@ th.c,td.c{text-align:center}
       </div>
     </div>
     <div class="note">数值来自引擎 recipe.hot_set.strata / .staging 与 /control/state.runtime；冷份额、命中率与运行时计划均为引擎自报。完整原始字段见下方“高级诊断”。</div>
+    <div class="note" id="h-kpi-gate">—</div>
   </div>
 
   <!-- 策略与控制器 -->
   <h2 class="sec">策略与控制器</h2>
-  <div class="grid g2" id="policyGrid">
+  <div id="policyGrid">
     <div class="card">
       <h3>生效策略 <span class="r">由控制器模式决定</span></h3>
       <div class="row"><span>控制器模式</span><b id="p-mode">—</b></div>
@@ -845,34 +858,34 @@ th.c,td.c{text-align:center}
       </details>
       <div class="note">环境变量只是初值；运行期策略唯一拥有者是控制器，控制台只选模式、看读数。</div>
     </div>
-    <details class="card fold" id="policyAdvancedCard">
-      <summary><span class="fold-title">策略诊断</span><span class="fold-hint">温区四段 / 控制器判据（点击展开）</span></summary>
-      <div class="fold-inner">
-        <div class="grid g2">
-          <div class="inner-card">
-            <h3>温区四段 <span class="r">S/D/C/P · 独立预算</span></h3>
-            <div class="wband" id="wband"></div>
-            <div class="wlegend" id="wlegend"></div>
-            <div class="row" style="margin-top:8px"><span>模式</span><b id="w-mode">—</b></div>
-            <div class="row"><span>冻结状态</span><b id="w-fz">—</b></div>
-            <div class="row"><span>covers_all / pool_unready</span><b id="w-cov">—</b></div>
-          </div>
-          <div class="inner-card">
-            <h3>控制器决策 <span class="r">判据读数与最近动作</span></h3>
-            <div class="row"><span>并发</span><b id="d-conc" style="font-size:11px">—</b></div>
-            <div class="row"><span>冻结</span><b id="d-freeze" style="font-size:11px">—</b></div>
-            <div class="row"><span>预取</span><b id="d-pf" style="font-size:11px">—</b></div>
-            <div class="row"><span>CUDA Graph</span><b id="d-graph" style="font-size:11px">—</b></div>
-            <div class="row"><span>SLO 准入</span><b>引擎未发布</b></div>
-            <div class="feed" id="d-feed" style="max-height:120px" aria-live="polite"></div>
-          </div>
-        </div>
-      </div>
-    </details>
   </div>
 
   <!-- 高级诊断：全部原始引擎字段默认折叠 -->
   <h2 class="sec">高级诊断</h2>
+  <details class="card fold" id="policyAdvancedCard">
+    <summary><span class="fold-title">策略诊断</span><span class="fold-hint">温区四段 / 控制器判据（点击展开）</span></summary>
+    <div class="fold-inner">
+      <div class="grid g2">
+        <div class="inner-card">
+          <h3>温区四段 <span class="r">S/D/C/P · 独立预算</span></h3>
+          <div class="wband" id="wband"></div>
+          <div class="wlegend" id="wlegend"></div>
+          <div class="row" style="margin-top:8px"><span>模式</span><b id="w-mode">—</b></div>
+          <div class="row"><span>冻结状态</span><b id="w-fz">—</b></div>
+          <div class="row"><span>covers_all / pool_unready</span><b id="w-cov">—</b></div>
+        </div>
+        <div class="inner-card">
+          <h3>控制器决策 <span class="r">判据读数与最近动作</span></h3>
+          <div class="row"><span>并发</span><b id="d-conc" style="font-size:11px">—</b></div>
+          <div class="row"><span>冻结</span><b id="d-freeze" style="font-size:11px">—</b></div>
+          <div class="row"><span>预取</span><b id="d-pf" style="font-size:11px">—</b></div>
+          <div class="row"><span>CUDA Graph</span><b id="d-graph" style="font-size:11px">—</b></div>
+          <div class="row"><span>SLO 准入</span><b>引擎未发布</b></div>
+          <div class="feed" id="d-feed" style="max-height:120px" aria-live="polite"></div>
+        </div>
+      </div>
+    </div>
+  </details>
   <details class="card fold" id="ctrlStateCard">
     <summary><span class="fold-title">配方 / 热集状态机 / WDDM 原始字段</span><span class="fold-hint">引擎键名原样展示，含运行期热集操作（点击展开）</span><span class="r" id="s-driven">等待 /control/state</span></summary>
     <div class="fold-inner">
@@ -1345,9 +1358,9 @@ function rateCompactText(kind, digits, opts){
   const cw = cum.window_seconds;
   return '15s ' + fmtRateNumber(r15[key], digits) +
     ' · 5s ' + fmtRateNumber(r[key], digits) +
-    ' · 累计 ' + fmtRateNumber(cum[key], digits) +
+    (opts.en ? ' · cum ' : ' · 累计 ') + fmtRateNumber(cum[key], digits) +
     (opts.unit === false ? '' : ' tok/s') +
-    (opts.span !== false && cw != null ? '（' + fmtRateSpan(cw) + '）' : '');
+    (opts.span !== false && cw != null ? (opts.en ? ' (' + fmtRateSpan(cw) + ')' : '（' + fmtRateSpan(cw) + '）') : '');
 }
 /* Last completed request uses the request-done ACTIVE-WORK denominators, never the service
    interval wall averages above: prefill = computed_prefill_tokens/prefill_seconds;
@@ -1609,7 +1622,8 @@ function hsLanesSourceZh(v){
 }
 function hsActionZh(v){
   return ({swap:'已换座', install:'已安装热集', idle:'空闲', relearn:'重新学习',
-           reprofile:'重新画像', fallback:'回退动态', adaptive:'自适应', bootstrap:'引导'})[v] || v || '—';
+           reprofile:'重新画像', fallback:'回退动态', adaptive:'自适应', bootstrap:'引导',
+           'no-swap':'无需换座', 'no-op':'无动作', skip:'跳过'})[v] || v || '—';
 }
 function hsStagingZh(v){
   return ({active:'启用中', disabled:'已关闭', refused:'已拒绝（保护阈值）',
@@ -1617,6 +1631,16 @@ function hsStagingZh(v){
 }
 function hsPct(v, digits){
   return (typeof v === 'number' && isFinite(v) && v >= 0) ? (v * 100).toFixed(digits == null ? 1 : digits) + '%' : '—';
+}
+function hsNum(v){
+  return (typeof v === 'number' && isFinite(v)) ? Math.round(v).toLocaleString('en-US') : '—';
+}
+function hsBytes(v){
+  if (typeof v !== 'number' || !isFinite(v)) return '—';
+  const gib = v / 1073741824;
+  if (gib >= 1024) return (gib / 1024).toFixed(2) + ' TiB';
+  if (gib >= 1) return gib.toFixed(2) + ' GiB';
+  return (v / 1048576).toFixed(1) + ' MiB';
 }
 function hsReasonZh(s){
   if (typeof s !== 'string' || !s) return '—';
@@ -1665,6 +1689,15 @@ function renderHotSetSummary(hs){
   const G = (hs && typeof hs === 'object') ? strataAsObject(hs.staging) : null;
   const pf = S ? (strataAsObject(S.prefetch) || {}) : {};
   const ring = S ? (strataAsObject(S.ring) || {}) : {};
+  const stateAt = ENGINE.controlStateAt ? new Date(ENGINE.controlStateAt).toLocaleTimeString() : '—';
+  const stale = !!ENGINE.controlStateError || !ENGINE.controlStateAt || (Date.now() - ENGINE.controlStateAt > 5000);
+  const stamp = document.getElementById('h-kpi-stamp');
+  if (stamp){
+    stamp.textContent = ENGINE.controlStateError
+      ? ('控制面不可用 · 最后 ' + stateAt)
+      : ('热集数据 ' + stateAt + (stale ? ' · 滞后' : ' · 实时'));
+    stamp.style.color = stale ? 'var(--warn)' : '';
+  }
   const blankIds = ['h-kpi-coverage','h-kpi-swaps','h-kpi-lanes','h-kpi-round','h-kpi-last',
     'h-staging-status','h-staging-detail','h-staging-reason'];
   if (!hs){
@@ -1677,6 +1710,7 @@ function renderHotSetSummary(hs){
     }
     for (const id of ['h-kpi-coverage-sub','h-kpi-swaps-sub','h-kpi-lanes-sub','h-kpi-round-sub'])
       stateText(id, '—');
+    stateText('h-kpi-gate', '等待引擎上报 recipe.hot_set。');
     const bar = document.getElementById('h-kpi-coverage-bar');
     if (bar) bar.style.width = '0%';
     return;
@@ -1704,11 +1738,11 @@ function renderHotSetSummary(hs){
   stateText('h-kpi-coverage-sub', '基线 ' + base + ' · 置信度 ' + conf);
 
   if (S){
-    stateText('h-kpi-swaps', strataNumber(S.swaps_last) + ' / ' + strataNumber(S.swap_budget_last));
-    stateText('h-kpi-swaps-sub', '累计 ' + strataNumber(S.swaps_total) + ' · 延期 ' +
-      strataNumber(S.deferred) + ' · 保护 ' + strataNumber(S.cooldown_protected));
+    stateText('h-kpi-swaps', hsNum(S.swaps_last) + ' / ' + hsNum(S.swap_budget_last));
+    stateText('h-kpi-swaps-sub', '累计 ' + hsNum(S.swaps_total) + ' · 延期 ' +
+      hsNum(S.deferred) + ' · 保护 ' + hsNum(S.cooldown_protected));
     stateText('h-kpi-round', S.round == null ? '—' : ('第 ' + S.round + ' 轮'));
-    stateText('h-kpi-round-sub', '候选 ' + strataNumber(S.candidates) + ' · 淘汰 ' + strataNumber(S.victims));
+    stateText('h-kpi-round-sub', '候选 ' + hsNum(S.candidates) + ' · 淘汰 ' + hsNum(S.victims));
     stateText('h-kpi-last', hsActionZh(S.last_action) +
       (S.last_round_ms != null ? ' · 耗时 ' + Number(S.last_round_ms).toFixed(2) + ' ms' : ''));
   } else {
@@ -1786,8 +1820,8 @@ function renderHotSetSummary(hs){
       strataMiB(G.arena_mib, G.arena_bytes) + ' / 峰值 ' + strataMiB(G.peak_arena_mib, G.peak_arena_bytes);
     stateText('h-staging-detail', '预算 ' + (G.budget_mib == null ? '—' : G.budget_mib + ' MiB') +
       ' · 显存保留 ' + (G.reserve_mib == null ? '—' : G.reserve_mib + ' MiB') +
-      ' · 已暂存 ' + strataBytesMiB(G.staged_bytes_total) +
-      ' · 拒绝 ' + strataNumber(G.refused) + ' / 超预算 ' + strataNumber(G.budget_denied));
+      ' · 已暂存 ' + hsBytes(G.staged_bytes_total) +
+      ' · 拒绝 ' + hsNum(G.refused) + ' / 超预算 ' + hsNum(G.budget_denied));
     stateText('h-staging-reason', hsReasonZh(G.reason));
     hsTitle('h-staging-status', 'env=' + G.env + ' · enabled=' + G.enabled + ' · status=' + G.status);
   } else {
@@ -1795,6 +1829,14 @@ function renderHotSetSummary(hs){
     stateText('h-staging-detail', '—');
     stateText('h-staging-reason', '—');
   }
+  if (ENGINE.controlStateError) stateText('h-kpi-gate', '控制面数据不可用：' + ENGINE.controlStateError);
+  else if (rt.running_requests != null && rt.running_requests > 0)
+    stateText('h-kpi-gate', '当前有 ' + hsNum(rt.running_requests) + ' 个请求进行中' +
+      (hs.route_samples != null ? '（路由采样 ' + hsNum(hs.route_samples) + '）' : '') +
+      '；热集轮次只在空闲边界推进，数值暂时不变属正常。');
+  else if (hs.pending) stateText('h-kpi-gate', '待应用动作 ' + (hs.pending_action || '—') + '；将在空闲边界生效。');
+  else if (S) stateText('h-kpi-gate', '当前空闲，热集轮次可推进。');
+  else stateText('h-kpi-gate', '等待引擎上报 Strata 热集状态。');
 }
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
@@ -1959,42 +2001,51 @@ function syncLoopSelect(){
   sel.value = loopModeValue(L);
   txt.textContent = loopStateText(L);
 }
+let controlStateInFlight = false;
 async function refreshLoopState(){
+  // Dedicated 1 Hz poll below AND the engine poll's call both land here; the in-flight guard
+  // keeps one request per tick so the hot-set summary never stalls on an overlapping fetch.
+  if (controlStateInFlight) return;
+  controlStateInFlight = true;
   try {
-    const r = await fetch('/api/control/state', {cache:'no-store'});
-    if (!r.ok){
-      ENGINE.controlStateError = 'HTTP ' + r.status;
+    try {
+      const r = await fetch('/api/control/state', {cache:'no-store'});
+      if (!r.ok){
+        ENGINE.controlStateError = 'HTTP ' + r.status;
+        renderControlState();
+        return;
+      }
+      const j = await r.json();
+      if (!j || j.ok === false){
+        ENGINE.controlStateError = (j && (j.error || j.detail)) || 'bad state payload';
+        renderControlState();
+        return;
+      }
+      ENGINE.controlStateError = '';
+      ENGINE.controlState = j;
+      ENGINE.controlStateAt = Date.now();
+      if (j.controller){
+        ENGINE.control = j.controller;
+        if (ENGINE.info) ENGINE.info.controller = j.controller;
+        const k = modeKey(j.controller.requested_mode || j.controller.mode);
+        if (MODES[k] && k !== ctlMode){ ctlMode = k; syncModeButtons(); }
+      }
+      if (j.recipe) ENGINE.recipe = j.recipe;
+      ENGINE.runtime = (j.runtime && typeof j.runtime === 'object') ? j.runtime : null;
+      if (j && Object.prototype.hasOwnProperty.call(j, 'loop')){
+        // 每次以最新 /control/state 为准，允许 loaded=true→false→true（引擎重启/自动加载）。
+        ENGINE.loop = j.loop || null;
+        if (ENGINE.info) ENGINE.info.loop = ENGINE.loop;
+      }
+      syncLoopSelect();
       renderControlState();
-      return;
-    }
-    const j = await r.json();
-    if (!j || j.ok === false){
-      ENGINE.controlStateError = (j && (j.error || j.detail)) || 'bad state payload';
+      if (typeof renderRuntimePanel === 'function') renderRuntimePanel(ENGINE.runtime);
+    } catch (e) {
+      ENGINE.controlStateError = e.message || 'unreachable';
       renderControlState();
-      return;
     }
-    ENGINE.controlStateError = '';
-    ENGINE.controlState = j;
-    ENGINE.controlStateAt = Date.now();
-    if (j.controller){
-      ENGINE.control = j.controller;
-      if (ENGINE.info) ENGINE.info.controller = j.controller;
-      const k = modeKey(j.controller.requested_mode || j.controller.mode);
-      if (MODES[k] && k !== ctlMode){ ctlMode = k; syncModeButtons(); }
-    }
-    if (j.recipe) ENGINE.recipe = j.recipe;
-    ENGINE.runtime = (j.runtime && typeof j.runtime === 'object') ? j.runtime : null;
-    if (j && Object.prototype.hasOwnProperty.call(j, 'loop')){
-      // 每次以最新 /control/state 为准，允许 loaded=true→false→true（引擎重启/自动加载）。
-      ENGINE.loop = j.loop || null;
-      if (ENGINE.info) ENGINE.info.loop = ENGINE.loop;
-    }
-    syncLoopSelect();
-    renderControlState();
-    if (typeof renderRuntimePanel === 'function') renderRuntimePanel(ENGINE.runtime);
-  } catch (e) {
-    ENGINE.controlStateError = e.message || 'unreachable';
-    renderControlState();
+  } finally {
+    controlStateInFlight = false;
   }
 }
 async function setLoopDepth(value){
@@ -2843,10 +2894,7 @@ function runtimeWddmView(rt){
 function runtimeWddmText(rt){
   const w = runtimeWddmView(rt);
   if (!w) return '—';
-  const bits = [];
-  if (w.active != null) bits.push(w.active ? '显存压力' : '正常');
-  if (w.free != null) bits.push('空闲 ' + (w.free >= 0 ? w.free.toFixed(1) + ' MiB' : '—'));
-  return bits.length ? bits.join(' · ') : '—';
+  return w.active != null ? (w.active ? '显存压力' : '正常') : '—';
 }
 function runtimeQsaText(rt){
   const slots = runtimeNum(rt, 'qsa_stream_slots');
@@ -2892,22 +2940,22 @@ function renderRuntimePanel(rt){
   setText('i-rt-qsa', qsa);
   setText('i-rt-wddm', runtimeWddmText(data));
   // 顶部 KPI：并发/排队 与 显存余量（使用真实分母，不画伪利用率）
-  const cap = avail != null ? avail : conf;
+  const cap = conf != null ? conf : avail;
   setText('i-kpi-running', running == null ? '—' : (fmtInt(running) + ' / ' + fmtInt(cap)));
   setText('i-kpi-running-sub', (data == null || (running == null && prefilling == null && decodeReady == null && waiting == null))
-    ? '—' : ('等待 ' + fmtInt(waiting) + ' · 预填充 ' + fmtInt(prefilling) + ' · 待解码 ' + fmtInt(decodeReady)));
+    ? '—' : ('avail ' + fmtInt(avail) + ' · waiting ' + fmtInt(waiting) + ' · prefill ' + fmtInt(prefilling) + ' · decode ' + fmtInt(decodeReady)));
   const runBar = $('i-kpi-running-bar');
   if (runBar) runBar.style.width = (running != null && cap != null && cap > 0)
     ? Math.max(0, Math.min(100, running / cap * 100)).toFixed(0) + '%' : '0%';
   const free = runtimeNum(data, 'free_mib');
+  const freeShown = (free != null && free >= 0) ? free : null;
   const wv = runtimeWddmView(data);
-  const freeEl = $('i-kpi-free');
-  if (freeEl){
-    freeEl.innerHTML = free == null ? '—' : (fmtInt(free) + '<small>MiB</small>');
-    freeEl.style.color = ((wv && wv.active) || (free != null && free < 978)) ? 'var(--warn)' : '';
+  const rtFree = $('i-rt-free');
+  if (rtFree){
+    rtFree.textContent = freeShown == null ? '—'
+      : (freeShown.toLocaleString('en-US', {minimumFractionDigits: 1, maximumFractionDigits: 1}) + ' MiB');
+    rtFree.style.color = ((wv && wv.active) || (freeShown != null && freeShown < 978)) ? 'var(--warn)' : '';
   }
-  setText('i-kpi-free-sub', data == null ? '—'
-    : ((wv && wv.active ? '显存压力' : 'WDDM 正常') + ' · 专家池 ' + (ec == null ? '—' : fmtInt(ec) + ' MiB')));
   // Compact copies in the KV / cache card (runtime-owned real values only).
   setText('i-kv-qsa', qsa);
   setText('i-kv-state', (stateActive == null && stateMax == null) ? '—' : (fmtInt(stateActive) + ' / ' + fmtInt(stateMax)));
@@ -2955,19 +3003,19 @@ function renderInstanceLive(){
   $('i-stop').classList.add('hidden');
 
   $('i-dec').innerHTML = fmtNum(d, 1) + '<small>tok/s</small>';
-  $('i-dec-sub').textContent = rateCompactText('decode', 1);
+  $('i-dec-sub').textContent = rateCompactText('decode', 1, {en:true});
   $('i-dec-sub').title = rateBasisText('decode', 1) + ' · 累计 ' + fmtInt(rt.committed_decode_tokens) + ' tok · ' + fmtInt(rt.decode_rounds) + ' 轮';
   $('i-pre').innerHTML = fmtNum(p, 0) + '<small>tok/s</small>';
-  $('i-pre-sub').textContent = rateCompactText('prefill', 0);
+  $('i-pre-sub').textContent = rateCompactText('prefill', 0, {en:true});
   $('i-pre-sub').title = rateBasisText('prefill', 0) + ' · 累计 ' + fmtInt(rt.computed_prefill_tokens) + ' tok · chunk ' + fmtInt(m.prefill_chunk);
   $('i-last-req').textContent = lastCompletedText(ENGINE.events);
   $('i-ttft').innerHTML = fmtNum(ttftShown, 0) + '<small>ms</small>';
   const q = inst.ttftBins;
   $('i-ttft2').textContent = (q && q.count)
-    ? (fmtMs(binsQuantile(q, 0.5)) + ' / ' + fmtMs(binsQuantile(q, 0.99)) + ' · ' + q.count + ' 样本')
-    : '暂无首 token 样本';
+    ? (fmtMs(binsQuantile(q, 0.5)) + ' / ' + fmtMs(binsQuantile(q, 0.99)) + ' · ' + q.count + ' samples')
+    : 'no samples';
   const reused = rt.reused_prompt_tokens || 0, prompt = rt.prompt_tokens || 0;
-  $('i-kvh').textContent = prompt ? (fmtInt(reused) + '/' + fmtInt(prompt) + ' token 复用 · ' + (reused / prompt * 100).toFixed(0) + '%') : '暂无样本';
+  $('i-kvh').textContent = prompt ? (fmtInt(reused) + '/' + fmtInt(prompt) + ' reused · ' + (reused / prompt * 100).toFixed(0) + '%') : 'no samples';
 
   spark($('sp-idec'), inst.series.decode.slice(-60).map(x => x[0]), '#4c9aff');
   spark($('sp-ipre'), inst.series.prefill.slice(-60).map(x => x[0]), '#3fb950');
@@ -3835,6 +3883,7 @@ pollGpu();
 setInterval(pollGpu, 1000);
 pollEngine();
 setInterval(pollEngine, 1000);
+setInterval(refreshLoopState, 1000);
 $('clock').textContent = new Date().toLocaleTimeString();
 </script>
 <script>

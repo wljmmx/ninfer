@@ -100,25 +100,32 @@ PPL or the hash gates.
 1. **实例状态条**：模型/实例选择、服务状态、控制模式（请求模式 → 生效模式；未确认时标明
    “启动初值”）、端口/运行时长。监控代理在线与引擎可服务分开表达；引擎未就绪时
    `/health`/状态机异常会触发首屏红色告警条（`i-health-alert`），不再只藏在小号“未就绪”标签里。
-2. **5 个核心 KPI**（`#instTopGrid`）：生成速度 Decode（30 秒均值）、预填充速度 Prefill
-   （30 秒均值）、首字延迟 TTFT（P50/P99 + 前缀命中）、并发与排队（运行中 / 可用并发 +
-   等待/预填充/待解码）、显存余量（当前空闲 MiB + WDDM 状态 + 专家池）。Decode/Prefill 的
-   固定 130/620 归一化伪进度条已移除，只保留真实序列 sparkline 与统计口径说明。
-3. **性能趋势**：双 Y 轴生成/预填充吞吐图；其余旧序列（upload/cover/prefetch/publish/spill/
-   capt/miss 已停报）不再污染“更多曲线”，该图默认折叠，仅保留真实上报的首字延迟 TTFT。
-4. **运行资源**：动态资源/并发槽位与缓存/KV 两卡；QSA/State/专家池在缓存卡内收进
-   “运行池指标”折叠，避免与运行资源卡重复；LMCache L1 标为“内存缓存”并显示使用率；
-   旧 ExpertStream 指标收进折叠说明。
-5. **热集与预取摘要**（`#hotSetSummaryCard`，新增中文摘要层）：热集运行中/已关闭/未上报、
+2. **4 个核心 KPI**（`#instTopGrid`，`grid g4`）：`Decode`（30s avg）、`Prefill`（30s avg）、
+   `TTFT`（P50/P99 + Prefix hit）、`Concurrency`（running / configured + avail/waiting/prefill/decode）。
+   顶部这一行按用户要求保持简洁英文；显存余量不再是独立 KPI，已并入运行资源卡的 `显存余量`
+   行（`i-rt-free`，低于 978 MiB 或 WDDM 压力时数值标黄），WDDM 状态仍在同一卡展示。
+   Decode/Prefill 的固定 130/620 归一化伪进度条已移除，只保留真实序列 sparkline。
+3. **性能趋势与运行资源同排**（`#perfResourceGrid`）：左为紧凑双 Y 轴生成/预填充吞吐图
+   （220px），中为 `动态资源 / 并发槽位`，右为 `缓存与 KV`，三卡等高对齐；<=1180px 时
+   吞吐图独占一行、两张资源卡两列；<=760px 全部单列。其余旧序列
+   （upload/cover/prefetch/publish/spill/capt/miss 已停报）不再污染“更多曲线”，该图默认折叠，
+   仅保留真实上报的首字延迟 TTFT。
+4. **运行资源**：`iRuntimeCard` 展示并发/State 席位、运行/预填充/待解码、等待、专家池、QSA、
+   显存余量与 WDDM；`cacheKvCard` 的 KV 设备/KV 主机/LMCache L1 改为标签左、数值右的紧凑行，
+   避免窄列换行；QSA/State/专家池在缓存卡内收进“运行池指标”折叠，避免与运行资源卡重复；
+   LMCache L1 标为“内存缓存”并显示使用率；旧 ExpertStream 指标收进折叠说明。
+5. **热集与预取摘要**（`#hotSetSummaryCard`，中文摘要层）：热集运行中/已关闭/未上报、
    阶段、画像种子/自适应、覆盖率/基线/置信度、本轮换座/预算/延期/保护、当前 State 席位/
    来源/运行峰值、轮次/候选/淘汰；预取区域、预测源、pred_ring、expert_ring、
    device-admit/ring2 的自动决策、区域/计划/命中与中文原因；Host staging 状态、暂存区/
-   峰值、预算/显存保留/已暂存/拒绝。英文枚举与原因在摘要中翻译为中文，原始值放 tooltip 与
-   下方高级诊断。
-6. **策略与控制器**：生效策略只保留有真实数据的模式、并发 C、冻结、加速路径（投机后端/
-   草稿 tokens）和 CUDA Graph；旧架构占位行（放置/路径/二级缓存/温区四段/控制器判据）收进
-   折叠的“策略诊断”。
-7. **高级诊断**：`ctrlStateCard` 与 `strataCard` 改为默认折叠的 `<details>`，仍原样展示
+   峰值、预算/显存保留/已暂存/拒绝。摘要头部显示 `热集数据 HH:MM:SS · 实时`（控制面失败/
+   超过 5 秒未更新时显示滞后/不可用）；底部 `h-kpi-gate` 明确说明当前是空闲可推进热集轮次，
+   还是“有 N 个请求进行中（路由采样 X）；热集轮次只在空闲边界推进，数值暂时不变属正常”。
+   控制面使用独立的 1 Hz 轮询（`setInterval(refreshLoopState, 1000)`，同时与引擎轮询共用
+   in-flight guard，避免重叠请求）。`last_action=no-swap` 显示为“无需换座”。
+6. **策略与控制器**：生效策略（模式、并发 C、冻结策略、加速路径 DFlash2/草稿 tokens、
+   CUDA Graph）为整行单卡；温区四段/控制器判据等旧架构诊断收进高级诊断的“策略诊断”折叠卡。
+7. **高级诊断**：策略诊断、`ctrlStateCard` 与 `strataCard` 均为默认折叠的 `<details>`，仍原样展示
    recipe / hot_set / WDDM / Strata / staging 的引擎键名与运行期热集写控件，稳定 DOM id 不变，
    便于对照 API 与排查。
 8. **状态与空值语义**：`auto-off` 表示控制器判定关闭（不是故障）；`未上报` 表示源缺失；
@@ -126,7 +133,7 @@ PPL or the hash gates.
    不再误显示为 `-100.0%`。`last_switch_ms`/`last_action_ms` 原值只在诊断层出现，摘要展示
    人类可读的最近动作与轮耗时。
 
-新增的摘要元素（`h-kpi-*`、`h-dec-*`、`h-staging-*`、`i-kpi-*`、`i-health-alert`）全部只读
+新增的摘要元素（`h-kpi-*`、`h-dec-*`、`h-staging-*`、`i-kpi-*`、`i-rt-free`、`i-health-alert`）全部只读
 引擎自报，不在控制台本地估算。`tools/console/test_console_control_state.mjs` 覆盖中文摘要、
 折叠结构、点击/写入契约与 `hit_rate=-1` 回归。支持 `?tab=inst#inst` 直接打开模型页便于
 截图与排查。

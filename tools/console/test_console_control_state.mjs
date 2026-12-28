@@ -110,8 +110,14 @@ for (const id of ['instTopGrid', 'i-rt-stamp', 'i-rt-slots', 'i-rt-slots-bar', '
 for (const id of ['c-cover', 'c-cover-bar', 'c-miss', 'c-pub', 'c-spill', 'c-pfu',
   'i-static', 'i-nomiss', 'i-cap', 'i-fail'])
   assert.doesNotMatch(html, new RegExp(`id="${id}"`), `retired empty metric id ${id} must be gone`);
-assert.match(instHtml, /<div class="grid g5" id="instTopGrid">/);
-assert.match(html, /\.g5\{grid-template-columns:repeat\(5,minmax\(0,1fr\)\)\}/);
+assert.match(instHtml, /<div class="grid g4" id="instTopGrid">/);
+assert.match(html, /\.g4\{grid-template-columns:repeat\(4,1fr\)\}/);
+assert.match(instHtml, /<h3>Decode /);
+assert.match(instHtml, /<h3>Prefill /);
+assert.match(instHtml, /<h3>TTFT<\/h3>/);
+assert.match(instHtml, /<h3>Concurrency<\/h3>/);
+assert.doesNotMatch(html, /id="i-kpi-free"/, 'VRAM must live in the runtime resources card, not as a top KPI');
+assert.doesNotMatch(instHtml, /kpi-vram/, 'VRAM KPI card must be removed from the top row');
 const rtCardAt = instHtml.indexOf('id="iRuntimeCard"');
 assert.ok(rtCardAt > instHtml.indexOf('id="i-ttft"') &&
   rtCardAt < instHtml.indexOf('id="iLastCompletedCard"'),
@@ -123,7 +129,7 @@ assert.match(instHtml, /旧 ExpertStream 指标/);
 // UI optimization contract (task UI): Chinese-first KPI hierarchy, service-unavailable banner,
 // a dedicated hot-set summary card, and the raw engine fields folded into <details> diagnostics.
 for (const id of ['instHeadCard', 'i-health-alert', 'i-kpi-running', 'i-kpi-running-sub',
-  'i-kpi-running-bar', 'i-kpi-free', 'i-kpi-free-sub', 'i-mode-el', 'hotSetSummaryCard',
+  'i-kpi-running-bar', 'i-rt-free', 'i-mode-el', 'hotSetSummaryCard', 'h-kpi-stamp', 'h-kpi-gate',
   'h-kpi-state-tag', 'h-kpi-phase', 'h-kpi-coverage', 'h-kpi-swaps', 'h-kpi-lanes', 'h-kpi-round',
   'h-dec-prefetch', 'h-dec-source', 'h-dec-predring', 'h-dec-expertring', 'h-dec-otherrings',
   'h-staging-status', 'h-staging-detail', 'policyAdvancedCard', 'otherMetricsCard', 'logCard'])
@@ -160,8 +166,10 @@ for (const id of ['instPerfChart', 'instPerfHover', 'instPerfLegend', 'instChart
 for (const id of ['instDecChart', 'instPreChart', 'instDecHover', 'instPreHover',
   'instDecLegend', 'instPreLegend'])
   assert.doesNotMatch(html, new RegExp(`id="${id}"`), `old split chart id ${id} must be gone`);
-assert.match(instHtml, /id="instPerfChart"[^>]*viewBox="0 0 920 240"[^>]*style="height:280px"/,
+assert.match(instHtml, /id="instPerfChart"[^>]*viewBox="0 0 920 240"[^>]*style="height:220px"/,
   'merged throughput chart must be compact');
+assert.match(instHtml, /id="perfResourceGrid"/, 'performance chart and runtime resources share one row');
+assert.match(html, /\.perf-res-grid\{[^}]*grid-template-columns:minmax\(0,1\.35fr\) minmax\(0,1fr\) minmax\(0,0\.9fr\)/);
 assert.match(instHtml, /id="instChart"[^>]*viewBox="0 0 920 200"[^>]*style="height:200px"/,
   'other-metrics chart must be shorter');
 assert.match(html, /const OTHER_SERIES = \['ttft'\];/);
@@ -412,6 +420,9 @@ assert.equal(el('h-kpi-lanes-sub').textContent, '来源 动态 State 席位 · �
 assert.equal(el('h-kpi-round').textContent, '第 5 轮');
 assert.equal(el('h-kpi-round-sub').textContent, '候选 30 · 淘汰 12');
 assert.equal(el('h-kpi-last').textContent, '已换座 · 耗时 4.25 ms');
+assert.match(el('h-kpi-stamp').textContent, /^热集数据 .+ · 实时$/);
+assert.equal(el('h-kpi-gate').textContent,
+  '当前有 2 个请求进行中（路由采样 1,600）；热集轮次只在空闲边界推进，数值暂时不变属正常。');
 assert.equal(el('h-dec-prefetch').textContent, '自动关闭');
 assert.equal(el('h-dec-prefetch-detail').textContent,
   '区域 8 槽/bank · 7 通道 · 计划已投入（截止 2 层 / 增量 11） · 命中 96 / 120（80.00%）');
@@ -501,11 +512,13 @@ assert.equal(rateBasisText('prefill', 0),
 assert.equal(rateCompactText('decode', 1), '15s 120.0 · 5s 111.2 · 累计 100.0 tok/s（3.0 min）');
 assert.equal(rateCompactText('prefill', 0), '15s 900 · 5s 819 · 累计 700 tok/s（3.0 min）');
 assert.equal(rateCompactText('decode', 1, {unit:false, span:false}), '15s 120.0 · 5s 111.2 · 累计 100.0');
+assert.equal(rateCompactText('decode', 1, {en:true}), '15s 120.0 · 5s 111.2 · cum 100.0 tok/s (3.0 min)');
+assert.equal(rateCompactText('prefill', 0, {en:true}), '15s 900 · 5s 819 · cum 700 tok/s (3.0 min)');
 assert.ok(rateCompactText('decode', 1).length * 2 < rateBasisText('decode', 1).length, 'visible sub-line is much shorter');
 assert.match(html, /\$\('f-dec-sub'\)\.textContent = rateCompactText\('decode', 1, \{unit:false, span:false\}\)/);
 assert.match(html, /\$\('f-pre-sub'\)\.textContent = rateCompactText\('prefill', 0, \{unit:false, span:false\}\)/);
-assert.match(html, /\$\('i-dec-sub'\)\.textContent = rateCompactText\('decode', 1\)/);
-assert.match(html, /\$\('i-pre-sub'\)\.textContent = rateCompactText\('prefill', 0\)/);
+assert.match(html, /\$\('i-dec-sub'\)\.textContent = rateCompactText\('decode', 1, \{en:true\}\)/);
+assert.match(html, /\$\('i-pre-sub'\)\.textContent = rateCompactText\('prefill', 0, \{en:true\}\)/);
 assert.equal(lastCompletedText([]), '最近完成请求：—（尚无 request_completed 事件）');
 const lm = lastCompletedText([
   { kind: 'first_token', request_id: 7, timestamp_unix_ms: 100, details: { ttft_seconds: 2.1 } },
@@ -772,7 +785,10 @@ assert.equal(rtEl('i-rt-requests').textContent, '2 / 1 / 1');
 assert.equal(rtEl('i-rt-wait').textContent, '3');
 assert.equal(rtEl('i-rt-ec').textContent, '14,000 MiB');
 assert.equal(rtEl('i-rt-qsa').textContent, '已启用 · 49,152 / 32');
-assert.equal(rtEl('i-rt-wddm').textContent, '显存压力 · 空闲 1234.5 MiB');
+assert.equal(rtEl('i-rt-wddm').textContent, '显存压力');
+assert.equal(rtEl('i-rt-free').textContent, '1,234.5 MiB');
+assert.equal(rtEl('i-kpi-running').textContent, '2 / 4');
+assert.equal(rtEl('i-kpi-running-sub').textContent, 'avail 2 · waiting 3 · prefill 1 · decode 1');
 assert.equal(rtEl('i-kv-qsa').textContent, '已启用 · 49,152 / 32');
 assert.equal(rtEl('i-kv-state').textContent, '3 / 4');
 assert.equal(rtEl('i-kv-ec').textContent, '14,000 MiB');
@@ -781,12 +797,14 @@ assert.equal(rtEl('i-kv-ec').textContent, '14,000 MiB');
 rtPanel.renderRuntimePanel({ ...runtimeSample, qsa_stream_enabled: false, qsa_stream_slots: 0,
   qsa_stream_window_blocks: 0, free_mib: -1, wddm_active: false });
 assert.equal(rtEl('i-rt-qsa').textContent, '未启用 · 0 / 0');
-assert.equal(rtEl('i-rt-wddm').textContent, '正常 · 空闲 —');
+assert.equal(rtEl('i-rt-wddm').textContent, '正常');
+assert.equal(rtEl('i-rt-free').textContent, '—');
 // Missing runtime (old engine / failed state fetch) is a safe, complete fallback.
 rtPanel.renderRuntimePanel(null);
 assert.equal(rtEl('i-rt-stamp').textContent, 'runtime 未发布');
 for (const id of ['i-rt-slots', 'i-rt-state-active', 'i-rt-state-max', 'i-rt-conc',
-  'i-rt-requests', 'i-rt-wait', 'i-rt-ec', 'i-rt-qsa', 'i-rt-wddm',
+  'i-rt-requests', 'i-rt-wait', 'i-rt-ec', 'i-rt-qsa', 'i-rt-free', 'i-rt-wddm',
+  'i-kpi-running', 'i-kpi-running-sub',
   'i-kv-qsa', 'i-kv-state', 'i-kv-ec'])
   assert.equal(rtEl(id).textContent, '—', `runtime fallback ${id}`);
 assert.equal(rtEl('i-rt-slots-bar').style.width, '0%');
