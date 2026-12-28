@@ -110,10 +110,11 @@ PPL or the hash gates.
    吞吐图独占一行、两张资源卡两列；<=760px 全部单列。其余旧序列
    （upload/cover/prefetch/publish/spill/capt/miss 已停报）不再污染“更多曲线”，该图默认折叠，
    仅保留真实上报的首字延迟 TTFT。
-4. **运行资源**：`iRuntimeCard` 展示并发/State 席位、运行/预填充/待解码、等待、专家池、QSA、
-   显存余量与 WDDM；`cacheKvCard` 的 KV 设备/KV 主机/LMCache L1 改为标签左、数值右的紧凑行，
-   避免窄列换行；QSA/State/专家池在缓存卡内收进“运行池指标”折叠，避免与运行资源卡重复；
-   LMCache L1 标为“内存缓存”并显示使用率；旧 ExpertStream 指标收进折叠说明。
+4. **运行资源与缓存（单一窗口）**：顶部 `Concurrency` 是唯一并发/排队窗口；`iRuntimeCard` 已合并
+   原 `cacheKvCard`，不再有“动态资源 / 并发槽位”第二窗口，也不再重复 running/prefill/decode、
+   available/C 等并发字段。卡内上半部展示 State 基础席位、专家池、QSA 流槽位/窗口、显存余量、
+   WDDM 状态；下半部 KV 设备/KV 主机/LMCache L1 用标签左、数值右的紧凑行（LMCache L1 标为
+   “内存缓存”并显示使用率）；旧 ExpertStream 指标收进折叠说明。
 5. **热集与预取摘要**（`#hotSetSummaryCard`，中文摘要层）：热集运行中/已关闭/未上报、
    阶段、画像种子/自适应、覆盖率/基线/置信度、本轮换座/预算/延期/保护、当前 State 席位/
    来源/运行峰值、轮次/候选/淘汰；预取区域、预测源、pred_ring、expert_ring、
@@ -137,6 +138,28 @@ PPL or the hash gates.
 引擎自报，不在控制台本地估算。`tools/console/test_console_control_state.mjs` 覆盖中文摘要、
 折叠结构、点击/写入契约与 `hit_rate=-1` 回归。支持 `?tab=inst#inst` 直接打开模型页便于
 截图与排查。
+
+### 预测 / 预取 / 环的自动判定口径
+
+- **覆盖率 100% 的含义**：`coverage` 是当前实际座位集合对最新路由/热度分布的加权覆盖率，
+  不是硬编码值；`baseline_coverage` 是安装当前 profile 时的覆盖率，`route_samples` 是样本量。
+  live 实测 `baseline_coverage=63.2%`，经 R2 的 64 次专家换入后当前覆盖率为 100%，
+  表示当前采样窗口内所有路由都命中热集，因此没有冷路由可预测；流量分布改变时会重新下降。
+- **预取区域**：区域 carve 发生在 pool 构造期，运行期不能 resize，因此自动开启只看启动时
+  活跃 profile 的冷份额（`estimate_profile_cold_share >= 5%`）；live profile 冷份额仅 0.13%，
+  且当前覆盖率 100%，所以 `region=0 / auto-off`。预测源与 pred_ring 依赖区域，区域为 0 时
+  自动关闭。合成弱 profile（冷份额 19.8%）实测会自动 carve 25 槽/bank 并选择上步路由历史源；
+  运行时 plan 再按当前动态 state 席位数和实测命中率（数百万路由样本）收缩，命中率约 0.1%
+  时变为 `rate-sized to 0`。这属于数据驱动的自动决策，不是单轮拍脑袋关闭。
+- **专家环（`NINFER_EXPERT_RING`）**：35B ring 路径原先用硬编码 H2560 构造分组表，而 35B
+  hidden=2048；已改为按 `shape_kind(routed)` 选择 H2048。live-like serve 配置下 A/B
+  （`NINFER_GGML_GROUPED_H2048=1`，ring on/off）输出完全一致，诊断日志确认
+  `streaming ring enabled: shape=H2048 ... columns=4096`。但 35B grouped-H2048 路径本身仍是
+  opt-in 且未做性能验收，所以专家环继续默认关闭，显式
+  `NINFER_EXPERT_RING=1 NINFER_GGML_GROUPED_H2048=1` 才启用。
+- **ring2（`NINFER_RING2`）**：两层 VRAM ring 已接在 ExpertStream 的第三寻址腿
+  （`ring_view_on_`），并非“未接线”；它需要固定的主机补集和较大 VRAM 环，历史测量未取得
+  稳定净收益且成本高，因此默认关闭，`NINFER_RING2=1` 作为显式实验开关。
 
 ## Control state, recipe, hot-set and WDDM (the "控制器 / 配方 / Hot-set / WDDM" card)
 

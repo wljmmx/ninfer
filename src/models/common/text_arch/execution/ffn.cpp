@@ -3996,10 +3996,13 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // segment call runs the EXISTING layer-end reduce (defer=false), which is what
             // the plan's "contrib 与 reduce 完全不动" requires. The hook's captures live at
             // function scope - storing block-local ones crashed every run (ledger 144).
-            // Ledger 279: NOT defaulted. Turning this on unconditionally regressed the 24-id gate to
-            // all zeros on a 57-token prompt (the 4K prefill measured 1.15k with the same binary), so
-            // the ring path has a short-prompt defect that has to be fixed before it can ship as the
-            // default. Strict opt-in until then.
+            // Ledger 279: the ring path used to build its grouped tables with a hard-coded H2560
+            // shape, which is wrong for the 35B (H2048) artifact. The tables now use
+            // shape_kind(routed); the serve-config A/B (ring on/off with
+            // NINFER_GGML_GROUPED_H2048=1) produces identical outputs with the ring active. It stays
+            // opt-in on 35B because row_block_applies requires NINFER_GGML_GROUPED_H2048=1 and that
+            // grouped path is not performance-qualified; NINFER_EXPERT_RING=1 + grouped env is the
+            // explicit experiment override.
             static const int expert_ring_env = [] {
                 const char* v = std::getenv("NINFER_EXPERT_RING");
                 if (v == nullptr || *v == '\0') { return -1; }
@@ -4008,6 +4011,16 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             const bool expert_ring = expert_ring_env >= 0
                                          ? (expert_ring_env != 0)
                                          : ninfer::prediction_expert_ring_auto();
+            static bool ring_env_reported = false;
+            if (!ring_env_reported && expert_ring_env >= 0) {
+                ring_env_reported = true;
+                std::fprintf(stderr,
+                             "[expert-ring] env=%d columns=%d top_k=%d experts=%d hidden=%d "
+                             "intermediate=%d\n",
+                             expert_ring_env, columns, top_k, routed.experts, routed.ffn.hidden,
+                             routed.ffn.intermediate);
+                std::fflush(stderr);
+            }
             std::unique_ptr<ops::detail::ggml::MoeStreamWorkspace> ring_ws;
             std::int32_t* ring_bitmap_dev = nullptr;
             int ring_issued = 0;
@@ -4034,12 +4047,30 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                         ninfer::ops::detail::moe_cuda::groupwise_int::GroupedPlan plan;
                         plan.columns = block;
                         const ops::ExpertRoutes ring_routes{routes.ids, routes.coefficients};
+                        // The ring's grouped tables must use the artifact's actual 35B geometry
+                        // (H2048), not the legacy H2560 constant. With H2560 the stream kernel
+                        // read tables built for the wrong hidden width and the short-prompt
+                        // 24-id gate came back all zeros (ledger 279).
+                        const auto ring_shape =
+                            ninfer::ops::detail::moe_cuda::shape_kind(routed);
+                        static bool ring_announced = false;
+                        if (!ring_announced) {
+                            ring_announced = true;
+                            std::fprintf(stderr,
+                                         "[expert-ring] streaming ring enabled: shape=%s "
+                                         "hidden=%d intermediate=%d experts=%d top_k=%d columns=%d\n",
+                                         ring_shape ==
+                                                 ninfer::ops::detail::moe_cuda::ShapeKind::H2048
+                                             ? "H2048"
+                                             : "H2560",
+                                         routed.ffn.hidden, routed.ffn.intermediate,
+                                         routed.experts, top_k, columns);
+                            std::fflush(stderr);
+                        }
                         ninfer::ops::detail::moe_cuda::groupwise_int::launch_group_count_scan(
-                            ring_routes, {}, plan, ninfer::ops::detail::moe_cuda::ShapeKind::H2560,
-                            groups, execution, nullptr);
+                            ring_routes, {}, plan, ring_shape, groups, execution, nullptr);
                         ninfer::ops::detail::moe_cuda::groupwise_int::launch_group_index(
-                            ring_routes, ninfer::ops::detail::moe_cuda::ShapeKind::H2560, groups,
-                            execution);
+                            ring_routes, ring_shape, groups, execution);
                     }
                     ring_ws->tables_grouped = true;
                     ring_ws->ready = ring_bitmap_dev;
@@ -4082,6 +4113,16 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                 *ring_ws, false);
                             ++ring_issued;
                         });
+                } else {
+                    static bool ring_zero_reported = false;
+                    if (!ring_zero_reported) {
+                        ring_zero_reported = true;
+                        std::fprintf(stderr,
+                                     "[expert-ring] workspace bytes=0 (ring not engaged): "
+                                     "columns=%d top_k=%d experts=%d\n",
+                                     columns, top_k, routed.experts);
+                        std::fflush(stderr);
+                    }
                 }
             }
             // NINFER_PREFILL_SEGMENTED=1 (default off): two masked GEMMs instead of one. The

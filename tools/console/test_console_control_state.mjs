@@ -88,7 +88,7 @@ assert.ok(fleetStart > 0 && instStart > fleetStart && footerStart > instStart, '
 const fleetHtml = html.slice(fleetStart, instStart);
 const instHtml = html.slice(instStart, footerStart);
 for (const id of ['ctrlStateCard', 's-recipe-state', 's-loop-active', 'hsProfileSelect',
-  's-hs-phase', 'p-mode', 'p-graph', 'i-last-req', 'iRuntimeCard', 'cacheKvCard'])
+  's-hs-phase', 'p-mode', 'p-graph', 'i-last-req', 'iRuntimeCard'])
   assert.match(instHtml, new RegExp(`id="${id}"`), `model-owned element ${id} missing from model pane`);
 for (const id of [...STRATA_IDS, ...STAGING_IDS])
   assert.match(instHtml, new RegExp(`id="${id}"`), `strata/staging element ${id} missing from model pane`);
@@ -103,10 +103,14 @@ for (const id of [...STRATA_IDS, ...STAGING_IDS])
   assert.match(strataCardHtml, new RegExp(`id="${id}"`), `strata/staging element ${id} not in strataCard`);
 // Runtime / concurrency panel (top row, beside TTFT/KV) and the reworked KV card: real runtime
 // values + a single N/A line for the retired ExpertStream metrics.
-for (const id of ['instTopGrid', 'i-rt-stamp', 'i-rt-slots', 'i-rt-slots-bar', 'i-rt-state-active',
-  'i-rt-state-max', 'i-rt-conc', 'i-rt-requests', 'i-rt-wait', 'i-rt-ec', 'i-rt-qsa', 'i-rt-wddm',
-  'i-kv-qsa', 'i-kv-state', 'i-kv-ec', 'i-legacy-na'])
+for (const id of ['instTopGrid', 'i-rt-stamp', 'i-rt-state-active', 'i-rt-state-max', 'i-rt-ec',
+  'i-rt-qsa', 'i-rt-free', 'i-rt-wddm', 'kv-dev', 'kv-host', 'kv-disk', 'i-legacy-na'])
   assert.match(instHtml, new RegExp(`id="${id}"`), `runtime element ${id} missing`);
+// One concurrency view only: the old dynamic-resource / concurrency-slot card is merged into
+// the single runtime-resource card and its duplicate KV/QSA/State/EC ids are gone.
+for (const id of ['cacheKvCard', 'i-rt-slots', 'i-rt-slots-bar', 'i-rt-conc', 'i-rt-requests',
+  'i-rt-wait', 'i-kv-qsa', 'i-kv-state', 'i-kv-ec'])
+  assert.doesNotMatch(html, new RegExp(`id="${id}"`), `duplicate runtime element ${id} must be gone`);
 for (const id of ['c-cover', 'c-cover-bar', 'c-miss', 'c-pub', 'c-spill', 'c-pfu',
   'i-static', 'i-nomiss', 'i-cap', 'i-fail'])
   assert.doesNotMatch(html, new RegExp(`id="${id}"`), `retired empty metric id ${id} must be gone`);
@@ -122,9 +126,9 @@ const rtCardAt = instHtml.indexOf('id="iRuntimeCard"');
 assert.ok(rtCardAt > instHtml.indexOf('id="i-ttft"') &&
   rtCardAt < instHtml.indexOf('id="iLastCompletedCard"'),
   'dynamic resource card must sit beside TTFT/KV in the same top row');
-assert.match(instHtml, /动态资源 \/ 并发槽位/);
-assert.match(instHtml, /可用并发槽位/);
-assert.match(instHtml, /state base slots/);
+assert.match(instHtml, /运行资源与缓存/);
+assert.match(instHtml, /State 基础席位/);
+assert.match(instHtml, /显存余量/);
 assert.match(instHtml, /旧 ExpertStream 指标/);
 // UI optimization contract (task UI): Chinese-first KPI hierarchy, service-unavailable banner,
 // a dedicated hot-set summary card, and the raw engine fields folded into <details> diagnostics.
@@ -167,10 +171,10 @@ for (const id of ['instPerfChart', 'instPerfHover', 'instPerfLegend', 'instChart
 for (const id of ['instDecChart', 'instPreChart', 'instDecHover', 'instPreHover',
   'instDecLegend', 'instPreLegend'])
   assert.doesNotMatch(html, new RegExp(`id="${id}"`), `old split chart id ${id} must be gone`);
-assert.match(instHtml, /id="instPerfChart"[^>]*viewBox="0 0 920 240"[^>]*style="height:220px"/,
+assert.match(instHtml, /id="instPerfChart"[^>]*viewBox="0 0 920 240"[^>]*style="height:240px"/,
   'merged throughput chart must be compact');
 assert.match(instHtml, /id="perfResourceGrid"/, 'performance chart and runtime resources share one row');
-assert.match(html, /\.perf-res-grid\{[^}]*grid-template-columns:minmax\(0,1\.35fr\) minmax\(0,1fr\) minmax\(0,0\.9fr\)/);
+assert.match(html, /\.perf-res-grid\{[^}]*grid-template-columns:minmax\(0,1\.55fr\) minmax\(0,1fr\)/);
 assert.match(instHtml, /id="instChart"[^>]*viewBox="0 0 920 200"[^>]*style="height:200px"/,
   'other-metrics chart must be shorter');
 assert.match(html, /const OTHER_SERIES = \['ttft'\];/);
@@ -413,7 +417,7 @@ assert.equal(el('h-kpi-state-tag').textContent, '热集运行中');
 assert.equal(el('h-kpi-phase').textContent, '已画像');
 assert.equal(el('h-kpi-seed').textContent, '自适应热集');
 assert.equal(el('h-kpi-coverage').textContent, '90.6%');
-assert.equal(el('h-kpi-coverage-sub').textContent, '基线 80.0% · 置信度 93.0%');
+assert.equal(el('h-kpi-coverage-sub').textContent, '基线 80.0% · 置信度 93.0% · 路由采样 1,600');
 assert.equal(el('h-kpi-swaps').textContent, '2 / 64');
 assert.equal(el('h-kpi-swaps-sub').textContent, '累计 8 · 延期 3 · 保护 4');
 assert.equal(el('h-kpi-lanes').textContent, '7');
@@ -778,22 +782,14 @@ const runtimeSample = {
 };
 rtPanel.renderRuntimePanel(runtimeSample);
 assert.match(rtEl('i-rt-stamp').textContent, /^runtime · /);
-assert.equal(rtEl('i-rt-slots').textContent, '2 / 4');
-assert.equal(rtEl('i-rt-slots-bar').style.width, '50%');
 assert.equal(rtEl('i-rt-state-active').textContent, '3');
 assert.equal(rtEl('i-rt-state-max').textContent, '4');
-assert.equal(rtEl('i-rt-conc').textContent, '4');
-assert.equal(rtEl('i-rt-requests').textContent, '2 / 1 / 1');
-assert.equal(rtEl('i-rt-wait').textContent, '3');
 assert.equal(rtEl('i-rt-ec').textContent, '14,000 MiB');
 assert.equal(rtEl('i-rt-qsa').textContent, '已启用 · 49,152 / 32');
 assert.equal(rtEl('i-rt-wddm').textContent, '显存压力');
 assert.equal(rtEl('i-rt-free').textContent, '1,234.5 MiB');
 assert.equal(rtEl('i-kpi-running').textContent, '2 / 4');
 assert.equal(rtEl('i-kpi-running-sub').textContent, 'avail 2 · waiting 3 · prefill 1 · decode 1');
-assert.equal(rtEl('i-kv-qsa').textContent, '已启用 · 49,152 / 32');
-assert.equal(rtEl('i-kv-state').textContent, '3 / 4');
-assert.equal(rtEl('i-kv-ec').textContent, '14,000 MiB');
 // qsa_stream_enabled=false still shows the raw zero counters with an off marker; free_mib=-1
 // is treated as "no sample" rather than negative MiB.
 rtPanel.renderRuntimePanel({ ...runtimeSample, qsa_stream_enabled: false, qsa_stream_slots: 0,
@@ -804,18 +800,14 @@ assert.equal(rtEl('i-rt-free').textContent, '—');
 // Missing runtime (old engine / failed state fetch) is a safe, complete fallback.
 rtPanel.renderRuntimePanel(null);
 assert.equal(rtEl('i-rt-stamp').textContent, 'runtime 未发布');
-for (const id of ['i-rt-slots', 'i-rt-state-active', 'i-rt-state-max', 'i-rt-conc',
-  'i-rt-requests', 'i-rt-wait', 'i-rt-ec', 'i-rt-qsa', 'i-rt-free', 'i-rt-wddm',
-  'i-kpi-running', 'i-kpi-running-sub',
-  'i-kv-qsa', 'i-kv-state', 'i-kv-ec'])
+for (const id of ['i-rt-state-active', 'i-rt-state-max', 'i-rt-ec', 'i-rt-qsa', 'i-rt-free',
+  'i-rt-wddm', 'i-kpi-running', 'i-kpi-running-sub'])
   assert.equal(rtEl(id).textContent, '—', `runtime fallback ${id}`);
-assert.equal(rtEl('i-rt-slots-bar').style.width, '0%');
 rtPanel.renderRuntimePanel({});
 assert.equal(rtEl('i-rt-stamp').textContent, 'runtime 未发布');
 // Partial runtime keeps missing fields as — instead of throwing / inventing numbers.
 rtPanel.renderRuntimePanel({ configured_concurrency: 4, available_concurrency_slots: 4 });
-assert.equal(rtEl('i-rt-slots').textContent, '4 / 4');
-assert.equal(rtEl('i-rt-requests').textContent, '—');
+assert.match(rtEl('i-rt-stamp').textContent, /^runtime · /);
 assert.equal(rtEl('i-rt-ec').textContent, '—');
 assert.equal(rtEl('i-rt-qsa').textContent, '—');
 

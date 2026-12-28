@@ -95,8 +95,9 @@ struct PredictionPolicyObservation {
     bool expert_ring_enabled = false;
     std::string expert_ring_decision = "auto-off";
     std::string expert_ring_reason =
-        "inactive: known short-prompt correctness defect (ledger 279); env NINFER_EXPERT_RING is the "
-        "explicit experiment override";
+        "inactive: 35B expert ring needs the opt-in grouped-H2048 path; H2048 geometry fix verified "
+        "in A/B (outputs equal), performance not qualified; env NINFER_EXPERT_RING=1 + "
+        "NINFER_GGML_GROUPED_H2048=1 is the explicit override";
     bool device_admit_ring_enabled = false;
     std::string device_admit_ring_decision = "auto-off";
     std::string device_admit_ring_reason =
@@ -104,7 +105,8 @@ struct PredictionPolicyObservation {
     bool ring2_enabled = false;
     std::string ring2_decision = "auto-off";
     std::string ring2_reason =
-        "inactive: experimental two-layer VRAM ring is not wired for this path";
+        "inactive: experimental two-layer VRAM ring; needs pinned host complement and heavy VRAM; "
+        "no measured net win on this scene; env NINFER_RING2=1 is the explicit experiment";
 };
 
 namespace prediction_policy_detail {
