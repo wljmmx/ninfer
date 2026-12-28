@@ -4,6 +4,7 @@
 // logic, and the startup env writer lives in model_instance.cpp's integration path.
 
 #include "core/controller_recipe.h"
+#include "runtime/engine/wddm_pressure_recovery.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -174,6 +175,210 @@ int main() {
     check(loop_off_state1_target.slots == 32768 &&
               loop_off_state1_target.window_blocks == 65536,
           "loop-off state1 target uses the effective 1-row geometry");
+
+    // task-87: tri-state operator channel and default-on per mode. Unset/auto = Auto+Performance
+    // on, Stable conservative; "0" opts out everywhere; any other value forces on (A/B, incl.
+    // Stable). The env is read at call time, so repeated host checks exercise every state.
+    set_env_value("NINFER_STATE_PROFILE_QSA", nullptr);
+    check(qsa_state_profile_env_override() == -1,
+          "unset NINFER_STATE_PROFILE_QSA is the default tri-state");
+    check(qsa_state_profile_mode_enabled(ControllerMode::Auto, -1) &&
+              qsa_state_profile_mode_enabled(ControllerMode::Performance, -1) &&
+              !qsa_state_profile_mode_enabled(ControllerMode::Stable, -1),
+          "default: Auto/Performance enable the state profile, Stable stays conservative");
+    set_env_value("NINFER_STATE_PROFILE_QSA", "auto");
+    check(qsa_state_profile_env_override() == -1 &&
+              !qsa_state_profile_mode_enabled(ControllerMode::Stable, -1),
+          "explicit auto equals the default gate");
+    set_env_value("NINFER_STATE_PROFILE_QSA", "0");
+    check(qsa_state_profile_env_override() == 0 &&
+              !qsa_state_profile_mode_enabled(ControllerMode::Auto, 0) &&
+              !qsa_state_profile_mode_enabled(ControllerMode::Performance, 0) &&
+              !qsa_state_profile_mode_enabled(ControllerMode::Stable, 0),
+          "NINFER_STATE_PROFILE_QSA=0 opts out for every mode");
+    set_env_value("NINFER_STATE_PROFILE_QSA", "1");
+    check(qsa_state_profile_env_override() == 1 &&
+              qsa_state_profile_mode_enabled(ControllerMode::Auto, 1) &&
+              qsa_state_profile_mode_enabled(ControllerMode::Performance, 1) &&
+              qsa_state_profile_mode_enabled(ControllerMode::Stable, 1),
+          "NINFER_STATE_PROFILE_QSA=1 forces the profile for every mode (A/B incl. Stable)");
+    set_env_value("NINFER_STATE_PROFILE_QSA", "yes");
+    check(qsa_state_profile_env_override() == 1,
+          "any non-zero/non-auto value is the forced A/B gate");
+    set_env_value("NINFER_STATE_PROFILE_QSA", nullptr);
+
+    // task-87: state_lanes 1 and 2 share one small-state band/target; 3+ is construction.
+    check(qsa_state_profile_band(0) == QsaStateProfileBand::Unknown &&
+              qsa_state_profile_band(1) == QsaStateProfileBand::Small &&
+              qsa_state_profile_band(2) == QsaStateProfileBand::Small &&
+              qsa_state_profile_band(3) == QsaStateProfileBand::Construction &&
+              qsa_state_profile_band(8) == QsaStateProfileBand::Construction,
+          "state-profile bands: 1..2 small, 3.. construction, 0 unknown");
+    check(std::strcmp(qsa_state_profile_band_name(QsaStateProfileBand::Small), "small(1..2)") == 0 &&
+              std::strcmp(qsa_state_profile_band_name(QsaStateProfileBand::Construction),
+                          "construction(3..)") == 0 &&
+              std::strcmp(qsa_state_profile_band_name(QsaStateProfileBand::Unknown),
+                          "unknown") == 0,
+          "state-profile band names are the log vocabulary");
+    check(qsa_state_profile_same_band(1, 2) && !qsa_state_profile_same_band(2, 3) &&
+              !qsa_state_profile_same_band(0, 1) && qsa_state_profile_same_band(3, 8),
+          "state_lanes 1 and 2 are the same state-profile band; 3+ is another band");
+    const auto small1 = qsa_state_profile_target_for(ControllerMode::Auto, 1, 2, 65536,
+                                                     1048576, 16384, 32768);
+    const auto small2 = qsa_state_profile_target_for(ControllerMode::Auto, 2, 2, 65536,
+                                                     1048576, 16384, 32768);
+    const auto construction3 = qsa_state_profile_target_for(ControllerMode::Auto, 3, 2, 65536,
+                                                            1048576, 16384, 32768);
+    const auto construction8 = qsa_state_profile_target_for(ControllerMode::Auto, 8, 2, 65536,
+                                                            1048576, 16384, 32768);
+    check(small1.slots == 32768 && small1.window_blocks == 131072 &&
+              small2.slots == 32768 && small2.window_blocks == 131072 &&
+              small1.slots == small2.slots && small1.window_blocks == small2.window_blocks,
+          "state1 and state2 share the same QSA target (32768/131072)");
+    // Even with loop capacity 1 the 1..2 band is one target (the C2-equivalent rows); state1
+    // must not get a smaller 65536 window that would bounce when the next request reaches 2.
+    const auto loop_off1 = qsa_state_profile_target_for(ControllerMode::Auto, 1, 1, 65536,
+                                                        1048576, 16384, 32768);
+    const auto loop_off2 = qsa_state_profile_target_for(ControllerMode::Auto, 2, 1, 65536,
+                                                        1048576, 16384, 32768);
+    check(loop_off1.slots == 32768 && loop_off1.window_blocks == 131072 &&
+              loop_off1.slots == loop_off2.slots &&
+              loop_off1.window_blocks == loop_off2.window_blocks,
+          "loop-off state1/state2 also share one target (C2-equivalent rows)");
+    check(construction3.slots == 16384 && construction3.window_blocks == 32768 &&
+              construction8.slots == 16384 && construction8.window_blocks == 32768,
+          "state>=3 restores the construction profile (16384/32768, QSA16K C4 knee)");
+    const auto fallback = qsa_state_profile_target_for(ControllerMode::Auto, 0, 2, 65536,
+                                                       1048576, 16384, 32768);
+    check(fallback.slots == 16384 && fallback.window_blocks == 32768,
+          "no ladder target (state 0/non-elastic) falls back to the construction geometry");
+
+    // task-87: exponential failure backoff 5 -> 10 -> 20 -> 40 -> 60 (capped).
+    check(qsa_state_profile_retry_delay_ms(0) == 5000 &&
+              qsa_state_profile_retry_delay_ms(1) == 5000 &&
+              qsa_state_profile_retry_delay_ms(2) == 10000 &&
+              qsa_state_profile_retry_delay_ms(3) == 20000 &&
+              qsa_state_profile_retry_delay_ms(4) == 40000 &&
+              qsa_state_profile_retry_delay_ms(5) == 60000 &&
+              qsa_state_profile_retry_delay_ms(6) == 60000 &&
+              qsa_state_profile_retry_delay_ms(99) == 60000,
+          "state-profile failure backoff is 5/10/20/40/60 s capped");
+
+    // task-87: gate priority (ownership -> timing -> capture/idle -> headroom).
+    {
+        using ninfer::QsaStateProfileDefer;
+        using ninfer::QsaStateProfileGate;
+        const auto decide = [](QsaStateProfileGate g) { return qsa_state_profile_gate(g); };
+        QsaStateProfileGate base;
+        base.enabled = true;
+        base.eligible = true;
+        check(decide(QsaStateProfileGate{}) == QsaStateProfileDefer::Disabled,
+              "gate: disabled");
+        check(decide(base) == QsaStateProfileDefer::None,
+              "gate: enabled+eligible idle non-growth passes");
+        auto g = base;
+        g.already_at_target = true;
+        check(decide(g) == QsaStateProfileDefer::AlreadyAtTarget, "gate: already-at-target");
+        g = base;
+        g.wddm_active = g.wddm_recovery = g.pending_resize = g.settling = g.capturing =
+            g.idle = false;
+        g.retry_ok = false;
+        g.device_headroom_ok = false;
+        check(decide(g) == QsaStateProfileDefer::RetryBackoff, "gate: retry backoff");
+        g = base;
+        g.wddm_active = true;
+        g.wddm_recovery = true;
+        g.pending_resize = true;
+        g.settling = true;
+        g.growth = true;
+        g.cooldown_ok = false;
+        g.capturing = true;
+        g.idle = false;
+        g.device_headroom_ok = false;
+        g.host_headroom_ok = false;
+        check(decide(g) == QsaStateProfileDefer::WddmActive,
+              "gate: WDDM active wins over every other blocker");
+        g = base;
+        g.wddm_recovery = true;
+        g.pending_resize = true;
+        g.settling = true;
+        g.capturing = true;
+        g.idle = false;
+        check(decide(g) == QsaStateProfileDefer::WddmRecovery,
+              "gate: WDDM recovery wins over pending/settling/capture");
+        g = base;
+        g.pending_resize = true;
+        g.settling = true;
+        g.capturing = true;
+        g.idle = false;
+        check(decide(g) == QsaStateProfileDefer::PendingResize,
+              "gate: another parked QSA resize owns the executor");
+        g = base;
+        g.settling = true;
+        g.capturing = true;
+        g.idle = false;
+        check(decide(g) == QsaStateProfileDefer::Settling,
+              "gate: settling/hysteresis wins over capture/idle");
+        g = base;
+        g.growth = true;
+        g.cooldown_ok = false;
+        g.capturing = true;
+        g.idle = false;
+        check(decide(g) == QsaStateProfileDefer::Cooldown, "gate: growth cooldown");
+        g = base;
+        g.growth = false;
+        g.cooldown_ok = false;
+        check(decide(g) == QsaStateProfileDefer::None,
+              "gate: cooldown applies to growth only; restore/shrink may run");
+        g = base;
+        g.capturing = true;
+        g.idle = false;
+        check(decide(g) == QsaStateProfileDefer::Capturing,
+              "gate: capturing wins over non-idle");
+        g = base;
+        g.idle = false;
+        g.device_headroom_ok = false;
+        g.host_headroom_ok = false;
+        check(decide(g) == QsaStateProfileDefer::NonIdle, "gate: non-idle wins over headroom");
+        g = base;
+        g.device_headroom_ok = false;
+        g.host_headroom_ok = false;
+        check(decide(g) == QsaStateProfileDefer::DeviceHeadroom,
+              "gate: device headroom refused before host");
+        g = base;
+        g.device_headroom_ok = true;
+        g.host_headroom_ok = false;
+        check(decide(g) == QsaStateProfileDefer::HostHeadroom, "gate: host headroom refused");
+        g = base;
+        g.growth = true;
+        g.cooldown_ok = true;
+        check(decide(g) == QsaStateProfileDefer::None, "gate: settled growth passes");
+        check(std::strcmp(qsa_state_profile_defer_name(QsaStateProfileDefer::WddmActive),
+                          "wddm-active") == 0 &&
+                  std::strcmp(qsa_state_profile_defer_name(QsaStateProfileDefer::Cooldown),
+                              "cooldown") == 0 &&
+                  std::strcmp(qsa_state_profile_defer_name(QsaStateProfileDefer::DeviceHeadroom),
+                              "device-headroom") == 0 &&
+                  std::strcmp(qsa_state_profile_defer_name(QsaStateProfileDefer::HostHeadroom),
+                              "host-headroom") == 0 &&
+                  std::strcmp(qsa_state_profile_defer_name(QsaStateProfileDefer::None),
+                              "none") == 0,
+              "state-profile defer reasons are the log vocabulary");
+    }
+
+    // task-87/88: WDDM pressure slot target must honor the observed-residency target too. A
+    // state-profile baseline 32768 (construction 16384, C8 rows) pressures to 16384, not 8192.
+    check(ninfer::runtime::wddm_pressure_qsa_slots_target_for(8192, 16384, 32768) == 16384 &&
+              ninfer::runtime::wddm_pressure_qsa_slots_target_for(24576, 14166, 28332) ==
+                  24576 &&
+              ninfer::runtime::wddm_pressure_qsa_slots_target_for(24576, 24576, 24576) ==
+                  24576 &&
+              ninfer::runtime::wddm_pressure_qsa_slots_target_for(14166, 14166, 24576) ==
+                  14166 &&
+              ninfer::runtime::wddm_pressure_qsa_slots_target_for(8192, 16384, 16384) ==
+                  16384 &&
+              ninfer::runtime::wddm_pressure_qsa_slots_target_for(0, 0, 32768) == 32768,
+          "pressure slots target: state-profile baseline 32768 -> 16384; observed trade preserved");
 
     // 2026-12-26 q4native C4/262k long-context QSA matrix (132k prompt, EC14000): 16K is the knee
     // for all three modes (24K only +2.9% Perf / +1.2% Stable, no Auto gain, for ~170 MiB). Only

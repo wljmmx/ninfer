@@ -412,19 +412,10 @@ QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_wind
         std::fprintf(stderr, "[qsa-stream] resize debug free_before=%.1f MiB\n", free_mib());
     }
 
-    // Allocate every replacement device state before touching the live one. A failure here leaves
-    // the runtime exactly as it was.
-    std::vector<std::unique_ptr<ops::detail::qsa::KvStreamDeviceState>> new_states;
-    if (new_slots != 0 && new_slots != n_slots_) {
-        new_states.reserve(layer_count);
-        for (std::size_t i = 0; i < layer_count; ++i) {
-            new_states.push_back(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
-                static_cast<std::int32_t>(n_blocks_), new_slots, block_bytes_));
-        }
-    }
-
     // Window rebuilds are individually atomic but the runtime is not: if layer k fails, put the
     // earlier layers back to their previous window so the layer set never holds two policies.
+    // Windows are rebuilt before the device states: a pinned-host allocation does not enter
+    // cudaMemGetInfo, and a failed window step then leaves the device slot pool untouched.
     std::vector<std::pair<std::uint32_t, std::uint64_t>> resized_windows;
     if (new_window_blocks != 0) {
         try {
@@ -453,8 +444,49 @@ QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_wind
         std::fprintf(stderr, "[qsa-stream] resize debug free_after_window=%.1f MiB\n", free_mib());
     }
 
-    if (!new_states.empty()) {
-        for (std::size_t i = 0; i < layer_count; ++i) layers_[i]->state = std::move(new_states[i]);
+    // task-87: replace the device-slot states ONE LAYER AT A TIME (allocate the new state, swap,
+    // destroy the old state immediately). The cudaMemGetInfo peak is then the net slot delta plus
+    // one old layer instead of the whole new slot pool (16384->32768: ~374 MiB instead of 1020 MiB).
+    // A failure on layer k rolls the already-swapped layers back to the old slot count (cold,
+    // rebuilt states; the resize already discards the residency map by design) and restores the
+    // resized windows, so the runtime never holds two slot geometries under one n_slots_.
+    const std::int32_t old_slots = n_slots_;
+    std::vector<std::uint32_t> swapped_layers;
+    if (new_slots != 0 && new_slots != old_slots) {
+        swapped_layers.reserve(layer_count);
+        try {
+            for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(layer_count); ++i) {
+                auto replacement = std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
+                    static_cast<std::int32_t>(n_blocks_), new_slots, block_bytes_);
+                layers_[i]->state = std::move(replacement); // destroys the layer's old state here
+                swapped_layers.push_back(i);
+            }
+        } catch (...) {
+            for (auto it = swapped_layers.rbegin(); it != swapped_layers.rend(); ++it) {
+                try {
+                    // Release the larger replacement first so the smaller old geometry can be
+                    // rebuilt under the same OOM: holding both would repeat the failed peak.
+                    layers_[*it]->state.reset();
+                    auto restored = std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
+                        static_cast<std::int32_t>(n_blocks_), old_slots, block_bytes_);
+                    layers_[*it]->state = std::move(restored);
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[qsa-stream] resize rollback failed on layer=%u to slots=%d\n",
+                                 *it, old_slots);
+                }
+            }
+            for (auto it = resized_windows.rbegin(); it != resized_windows.rend(); ++it) {
+                try {
+                    (void)layers_[it->first]->host_tier->resize_window(it->second);
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[qsa-stream] resize rollback failed on layer=%u to window=%llu\n",
+                                 it->first, static_cast<unsigned long long>(it->second));
+                }
+            }
+            throw;
+        }
         n_slots_ = new_slots;
     }
     // KvStreamDeviceState's constructor resets its map on the default stream; make that visible

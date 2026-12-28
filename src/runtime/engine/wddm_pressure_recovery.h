@@ -40,6 +40,20 @@ wddm_pressure_qsa_slots_target(std::int32_t construction_target,
     return construction_target < observed_slots ? construction_target : observed_slots;
 }
 
+// task-87: WDDM pressure target from both the construction and the observed-residency targets.
+// A state-profile small-state baseline (observed 32768 against construction 16384) is already
+// the C1/C2-equivalent geometry: its observed target is 16384, so the pressure step lands at
+// 16384 instead of over-shrinking to the construction target alone (8192 = 1/4 of the baseline).
+// The observed baseline is never exceeded (28332/49152 keeps 24576).
+[[nodiscard]] constexpr std::int32_t
+wddm_pressure_qsa_slots_target_for(std::int32_t construction_target,
+                                   std::int32_t observed_target,
+                                   std::int32_t observed_slots) noexcept {
+    const std::int32_t target =
+        construction_target > observed_target ? construction_target : observed_target;
+    return wddm_pressure_qsa_slots_target(target, observed_slots);
+}
+
 // What EngineCore must still put back. A step with `empty() == false` is executed at the worker's
 // next idle contract; the state machine itself performs no device work.
 struct WddmRestorePlan {

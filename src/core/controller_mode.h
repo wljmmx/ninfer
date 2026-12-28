@@ -366,6 +366,163 @@ qsa_state_profile_target(ControllerMode mode, std::uint32_t state_base_slots,
     return {.slots = slots, .window_blocks = window};
 }
 
+// task-87: state-profile QSA enablement. The environment is a tri-state operator channel:
+//   unset / "auto"  -> Auto/Performance on, Stable conservative (off)
+//   "0"             -> explicit opt-out for every mode
+//   any other value -> forced on for A/B (including Stable; the explicit operator experiment)
+// -1 = unset/default, 0 = off, 1 = forced.
+[[nodiscard]] inline int qsa_state_profile_env_override() noexcept {
+    const char* value = std::getenv("NINFER_STATE_PROFILE_QSA");
+    if (value == nullptr || *value == '\0') return -1;
+    if (value[0] == '0' && value[1] == '\0') return 0;
+    if (value[0] == 'a' && value[1] == 'u' && value[2] == 't' && value[3] == 'o' &&
+        value[4] == '\0') {
+        return -1;
+    }
+    return 1;
+}
+
+[[nodiscard]] inline constexpr bool
+qsa_state_profile_mode_enabled(ControllerMode mode, int env_override) noexcept {
+    if (env_override == 0) return false;
+    if (env_override > 0) return true;
+    return mode == ControllerMode::Auto || mode == ControllerMode::Performance;
+}
+
+// task-87: lanes 1..2 share one C1/C2-equivalent target, lanes 3.. share the construction
+// target. A resize applied at state_lanes=2 already covers state_lanes=1 (same band, same target).
+enum class QsaStateProfileBand : std::uint8_t { Unknown = 0, Small = 1, Construction = 2 };
+
+[[nodiscard]] inline constexpr QsaStateProfileBand
+qsa_state_profile_band(std::uint32_t state_base_slots) noexcept {
+    if (state_base_slots == 0) return QsaStateProfileBand::Unknown;
+    return state_base_slots <= 2 ? QsaStateProfileBand::Small
+                                 : QsaStateProfileBand::Construction;
+}
+
+[[nodiscard]] inline constexpr const char* qsa_state_profile_band_name(
+    QsaStateProfileBand band) noexcept {
+    switch (band) {
+    case QsaStateProfileBand::Small: return "small(1..2)";
+    case QsaStateProfileBand::Construction: return "construction(3..)";
+    default: break;
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline constexpr bool qsa_state_profile_same_band(std::uint32_t a,
+                                                                std::uint32_t b) noexcept {
+    return qsa_state_profile_band(a) != QsaStateProfileBand::Unknown &&
+           qsa_state_profile_band(a) == qsa_state_profile_band(b);
+}
+
+// task-87: target resolution with the construction fallback made explicit: lanes 1..2 use the
+// small-state ladder; lanes 3+ (or missing ladder) restore the construction profile.
+[[nodiscard]] inline constexpr QsaStateProfileTarget
+qsa_state_profile_target_for(ControllerMode mode, std::uint32_t state_base_slots,
+                             std::uint32_t loop_capacity, std::uint64_t blocks_per_row,
+                             std::uint64_t n_blocks, std::int32_t construction_slots,
+                             std::uint64_t construction_window_blocks) noexcept {
+    // task-87: lanes 1 and 2 are one state-profile band with ONE target, so an idle apply parked
+    // at state_lanes=2 also covers a following state_lanes=1 (and a loop-off state1 gets the same
+    // C2-equivalent geometry instead of a smaller 65536 window that would bounce on 1<->2).
+    const std::uint32_t band_slots =
+        (state_base_slots >= 1U && state_base_slots <= 2U) ? 2U : state_base_slots;
+    const auto ladder = qsa_state_profile_target(mode, band_slots, loop_capacity,
+                                                 blocks_per_row, n_blocks);
+    if (ladder.slots > 0 && ladder.window_blocks > 0) return ladder;
+    return {.slots = construction_slots, .window_blocks = construction_window_blocks};
+}
+
+// task-87: bounded retry backoff after a refused/failed state-profile QSA resize:
+// 5s, 10s, 20s, 40s, 60s, 60s, ... (argument = consecutive failure count, >= 1).
+[[nodiscard]] inline constexpr std::uint64_t
+qsa_state_profile_retry_delay_ms(std::uint32_t consecutive_failures) noexcept {
+    const std::uint32_t exponent =
+        consecutive_failures <= 1U
+            ? 0U
+            : (consecutive_failures - 1U < 5U ? consecutive_failures - 1U : 5U);
+    const std::uint64_t delay = 5000ULL << exponent;
+    return delay > 60000ULL ? 60000ULL : delay;
+}
+
+// task-87: pure gate for a live state-profile QSA resize. EngineCore fills the snapshot from the
+// worker state and this returns the stable defer reason (or None). Priority is the safety order:
+// ownership (WDDM/recovery, a parked pressure resize) first, then timing (settle/retry/cooldown,
+// growth only), then capture/idle, then the device/host headroom prechecks.
+enum class QsaStateProfileDefer : std::uint8_t {
+    None = 0,
+    Disabled,
+    NotEligible,
+    AlreadyAtTarget,
+    WddmActive,
+    WddmRecovery,
+    PendingResize,
+    Settling,
+    RetryBackoff,
+    Cooldown,
+    Capturing,
+    NonIdle,
+    DeviceHeadroom,
+    HostHeadroom,
+};
+
+[[nodiscard]] inline constexpr const char* qsa_state_profile_defer_name(
+    QsaStateProfileDefer reason) noexcept {
+    switch (reason) {
+    case QsaStateProfileDefer::None: return "none";
+    case QsaStateProfileDefer::Disabled: return "disabled";
+    case QsaStateProfileDefer::NotEligible: return "not-eligible";
+    case QsaStateProfileDefer::AlreadyAtTarget: return "already-at-target";
+    case QsaStateProfileDefer::WddmActive: return "wddm-active";
+    case QsaStateProfileDefer::WddmRecovery: return "wddm-recovery";
+    case QsaStateProfileDefer::PendingResize: return "pending-resize";
+    case QsaStateProfileDefer::Settling: return "settling";
+    case QsaStateProfileDefer::RetryBackoff: return "retry-backoff";
+    case QsaStateProfileDefer::Cooldown: return "cooldown";
+    case QsaStateProfileDefer::Capturing: return "capturing";
+    case QsaStateProfileDefer::NonIdle: return "non-idle";
+    case QsaStateProfileDefer::DeviceHeadroom: return "device-headroom";
+    case QsaStateProfileDefer::HostHeadroom: return "host-headroom";
+    }
+    return "unknown";
+}
+
+struct QsaStateProfileGate {
+    bool enabled = false;
+    bool eligible = false;
+    bool already_at_target = false;
+    bool wddm_active = false;
+    bool wddm_recovery = false;
+    bool pending_resize = false;
+    bool settling = false;      // small-band residency not yet stable for the settle window
+    bool retry_ok = true;
+    bool growth = false;        // enlarges device slots or pinned window
+    bool cooldown_ok = true;    // growth-only cooldown after a previous growth / WDDM bounce
+    bool capturing = false;
+    bool idle = true;
+    bool device_headroom_ok = true;
+    bool host_headroom_ok = true;
+};
+
+[[nodiscard]] inline constexpr QsaStateProfileDefer
+qsa_state_profile_gate(const QsaStateProfileGate& gate) noexcept {
+    if (!gate.enabled) return QsaStateProfileDefer::Disabled;
+    if (!gate.eligible) return QsaStateProfileDefer::NotEligible;
+    if (gate.already_at_target) return QsaStateProfileDefer::AlreadyAtTarget;
+    if (gate.wddm_active) return QsaStateProfileDefer::WddmActive;
+    if (gate.wddm_recovery) return QsaStateProfileDefer::WddmRecovery;
+    if (gate.pending_resize) return QsaStateProfileDefer::PendingResize;
+    if (gate.settling) return QsaStateProfileDefer::Settling;
+    if (!gate.retry_ok) return QsaStateProfileDefer::RetryBackoff;
+    if (gate.growth && !gate.cooldown_ok) return QsaStateProfileDefer::Cooldown;
+    if (gate.capturing) return QsaStateProfileDefer::Capturing;
+    if (!gate.idle) return QsaStateProfileDefer::NonIdle;
+    if (!gate.device_headroom_ok) return QsaStateProfileDefer::DeviceHeadroom;
+    if (!gate.host_headroom_ok) return QsaStateProfileDefer::HostHeadroom;
+    return QsaStateProfileDefer::None;
+}
+
 // Streamed-QSA storage is a deployment-scene decision, not an operator-only env switch.
 //   stable       only at the 262k default ceiling and above; when the Device can no longer hold
 //                the context, the predictable host-backed streamed layout is the fallback.
