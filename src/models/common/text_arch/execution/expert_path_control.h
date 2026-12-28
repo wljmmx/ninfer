@@ -1710,6 +1710,18 @@ public:
     // low-concurrency credits can still grow EC (task-68's credit-outstanding pause was
     // removed), while the full-state burst cannot consume the reserve before its state8 trough.
     bool pool_headroom_burst_hold = false;
+    // task-90: state-profile QSA headroom coordination, enforced at pool_headroom_policy() so
+    // BOTH slow dial paths (host-split slow_pool_step and worker-loop slow_pool_headroom_step)
+    // and try_active_expert_pool_headroom_growth honour it:
+    //   pool_headroom_hold      hard pause of EC headroom growth while a state-profile grow is
+    //                           pending (bounded by the engine; never shrinks the existing EC).
+    //   pool_headroom_floor_mib optional raised band floor while the QSA small-state profile is
+    //                           active (0 = off; NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB).
+    //   dials_suspended         true inside Program's recapture warm/capture dry runs: slow
+    //                           dials return before any verdict, ledger entry or park.
+    bool pool_headroom_hold = false;
+    double pool_headroom_floor_mib = 0.0;
+    bool dials_suspended = false;
 
     // 13.4 - the KV half of the L1 slow dial. Same lifecycle as the pool dial (one step per
     // period, one decision window between verdicts, the 3% tps rail, exponential park after a
@@ -1769,7 +1781,21 @@ public:
     // the shared 1.1-1.2 GiB measured band. Disarmed until the governor has published a HIGH mark;
     // Stable and a missing/high-invalid mark return allow_growth=false.
     [[nodiscard]] PoolHeadroomPolicy pool_headroom_policy() const noexcept {
-        return pool_headroom_policy_for(mode, signals.device_high_mib);
+        // task-90: recapture dry runs and a pending state-profile grow must not consume free
+        // bytes; the existing EC pool is never shrunk (no EC/QSA trade).
+        if (dials_suspended) { return {}; }
+        PoolHeadroomPolicy policy = pool_headroom_policy_for(mode, signals.device_high_mib);
+        if (!policy.allow_growth) { return policy; }
+        if (pool_headroom_hold || pool_headroom_burst_hold) {
+            policy.allow_growth = false;
+            return policy;
+        }
+        if (pool_headroom_floor_mib > 0.0 && pool_headroom_floor_mib > policy.low_mib) {
+            const double width = policy.high_mib - policy.low_mib;
+            policy.low_mib = pool_headroom_floor_mib;
+            policy.high_mib = policy.low_mib + width;
+        }
+        return policy;
     }
 
     // Called on the engine worker after the governor's WDDM-pressure shrink has been applied
@@ -1888,6 +1914,48 @@ public:
         return pool_headroom_burst_hold;
     }
 
+    // task-90: state-profile reservation hold. Set by the engine worker while a small-state QSA
+    // profile growth is pending; cleared at target, on state>=3 restore, Stable/disabled or when
+    // the bounded hold expires. It only suppresses EC growth; it never shrinks the pool.
+    void set_pool_headroom_hold(bool held) noexcept {
+        if (pool_headroom_hold == held) { return; }
+        pool_headroom_hold = held;
+        std::fprintf(stderr,
+                     "[ctl] pool headroom hold %s (state-profile QSA; existing EC not shrunk)\n",
+                     held ? "on (reserved for pending profile growth)"
+                          : "off (profile target reached/disabled/expired; growth resumes)");
+        std::fflush(stderr);
+    }
+
+    [[nodiscard]] bool pool_headroom_is_held() const noexcept {
+        return pool_headroom_hold || pool_headroom_burst_hold;
+    }
+
+    // task-90: optional steady-free floor while the QSA small-state profile is active. Raises
+    // the mode band's floor (keeping its width) so the slow dial cannot plan EC growth below it;
+    // 0 restores the mode's original band. Never shrinks EC and never lowers the WDDM HI safety
+    // floor already baked into the mode band.
+    void set_pool_headroom_floor_mib(double floor_mib) noexcept {
+        if (!(floor_mib > 0.0)) { floor_mib = 0.0; }
+        if (std::abs(pool_headroom_floor_mib - floor_mib) < 0.5) { return; }
+        const double previous = pool_headroom_floor_mib;
+        pool_headroom_floor_mib = floor_mib;
+        std::fprintf(stderr,
+                     "[ctl] pool headroom floor %.0f -> %.0f MiB (state-profile QSA small-state; "
+                     "band restores to the mode default when construction/off)\n",
+                     previous, floor_mib);
+        std::fflush(stderr);
+    }
+
+    [[nodiscard]] bool dials_are_suspended() const noexcept { return dials_suspended; }
+
+    // task-90: publish a fresh post-resize control sample to the slow dials. The 200 ms WDDM tick
+    // may still carry the pre-resize free (e.g. 1663.8 MiB before a +340 MiB QSA growth); planning
+    // from it over-grows EC and eats the profile's WDDM margin. Negative = no sample, keep old.
+    void note_resize_device_free_mib(double free_mib) noexcept {
+        if (free_mib >= 0.0) { signals.device_free_mib = free_mib; }
+    }
+
 
     // task-27: a pool step is parked but its idle window kept being deferred by host upload
     // leases. Do not let the dial's verdict clock expire on a capacity the engine has not
@@ -1923,6 +1991,13 @@ public:
     }
 
     void slow_pool_step() {
+        // task-90: Program's recapture warm/capture is a synthetic dry run, not traffic. Do not
+        // print verdicts, advance the ledger or park any pool target from it.
+        if (dials_suspended) { return; }
+        // task-90: hard reservation hold for a pending state-profile QSA grow. Return before the
+        // headroom block and BEFORE the legacy miss-cost fallback (allow_growth=false alone would
+        // fall through to the legacy direction, which must not fire from a hold).
+        if (pool_headroom_hold) { return; }
         auto& bus  = param_bus();
         auto& dial = pool_dial;
         if (!bus.has_applier("expert_pool_mb")) { return; } // no engine worker on this thread
@@ -2269,6 +2344,8 @@ public:
     }
 
     void slow_kv_step() {
+        // task-90: same dry-run suspension as slow_pool_step (no verdict/ledger/park).
+        if (dials_suspended) { return; }
         auto& bus  = param_bus();
         auto& dial = kv_dial;
         if (!bus.has_applier("kv_pages")) { return; }
@@ -2834,5 +2911,22 @@ inline PolicyController& policy_controller() {
     static thread_local PolicyController state;
     return state;
 }
+
+// task-90: RAII seam for Program's runtime graph recapture. The eager warm/capture dry run calls
+// the host split path, which reaches slow_pool_step()/slow_kv_step() through split_path_window();
+// those are synthetic shapes, so the slow dials must not judge, ledger or park targets from them
+// (and must not touch queue_mutex_ from inside the idle-resize contract). Restores the previous
+// flag so a nested or already-suspended caller is preserved.
+struct ScopedPolicyDialsSuspend {
+    PolicyController* controller = nullptr;
+    bool previous = false;
+    explicit ScopedPolicyDialsSuspend(PolicyController& c) noexcept
+        : controller(&c), previous(c.dials_are_suspended()) {
+        c.dials_suspended = true;
+    }
+    ~ScopedPolicyDialsSuspend() noexcept { controller->dials_suspended = previous; }
+    ScopedPolicyDialsSuspend(const ScopedPolicyDialsSuspend&) = delete;
+    ScopedPolicyDialsSuspend& operator=(const ScopedPolicyDialsSuspend&) = delete;
+};
 
 } // namespace ninfer::models::text_arch::execution

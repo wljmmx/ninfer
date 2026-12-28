@@ -5,7 +5,9 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/state/decoder_state.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/expert_stream.h"
+#include "runtime/engine/recapture_host_gate.h"
 #include "ops/loop/loop_adapter.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -599,6 +601,30 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
     if (!impl_->decode_graphs_released && has_captured_family) {
         return true; // already captured for the current plan
     }
+    // task-90: unified host reserve preflight for every runtime recapture caller (QSA/state-image
+    // resizes, expert-pool growth, WDDM recovery, hot-set/vision recapture and the deferred idle
+    // retry). Recapture warm/capture allocates host staging structures while the host context may
+    // already hold ~25 GiB; below the 4 GiB reserve, defer (return false, graphs stay released
+    // and the caller/retry path owns the backoff) rather than risk a host bad_alloc. The engine
+    // logs the detailed defer reason on its deferred-retry/active-growth paths; this is the
+    // common safety net for the remaining recapture call sites.
+    std::uint64_t host_available = 0;
+    if (!::ninfer::runtime::recapture_host_headroom_ok_now(
+            ::ninfer::runtime::kRecaptureHostReserveBytes, &host_available)) {
+        std::fprintf(stderr,
+                     "[wddm-governor] decode graph recapture deferred: host available %.0f MiB "
+                     "below recapture reserve %.0f MiB (graphs stay eager; caller retries)\n",
+                     static_cast<double>(host_available) / 1048576.0,
+                     static_cast<double>(::ninfer::runtime::kRecaptureHostReserveBytes) /
+                         1048576.0);
+        std::fflush(stderr);
+        return false;
+    }
+    // task-90: the eager warm/capture dry run below executes the host split path and reaches
+    // slow_pool_step()/slow_kv_step() through split_path_window(). Those are synthetic shapes,
+    // not traffic: suspend the policy dials so they neither judge/ledger/park EC/KV targets nor
+    // re-enter the engine queue lock while this recapture runs inside the idle-resize contract.
+    const execution::ScopedPolicyDialsSuspend dials_suspend(execution::policy_controller());
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
     const auto clear_family = [&](detail::DecodeGraphFamily& family) {
         family.topologies.clear();

@@ -19,6 +19,8 @@
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
+#include "runtime/engine/recapture_host_gate.h"
+#include "runtime/engine/worker_thread_policy.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
 #include "models/common/text_arch/program/program.h"
@@ -1395,6 +1397,49 @@ private:
         return UINT64_MAX;
     }
 
+    // task-90: after an idle resize successfully changed the live geometry, refresh the
+    // controller/worker free sample immediately. The 200 ms WDDM tick could otherwise leave a
+    // pre-resize sample in signals.device_free_mib; the host-split slow dial (slow_pool_step),
+    // which runs inside model execution, would plan EC growth from that stale (higher) free and
+    // eat the QSA profile's margin (task-89: 1324.8 post-QSA free, EC parked from a stale
+    // 1663.8 sample to 14055.8, free trough 889).
+    void refresh_device_free_sample_after_resize() noexcept {
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) { return; }
+        const double free_mib = static_cast<double>(free_bytes) / 1048576.0;
+        wddm_free_mib_ = free_mib;
+        models::text_arch::execution::policy_controller().note_resize_device_free_mib(free_mib);
+    }
+
+    // task-90: host-physical preflight for graph recapture. The recapture warm/capture run
+    // allocates host staging structures while the host context may already hold ~25 GiB of
+    // lazy-pinned pages; keep kHostAdmissionReserveBytes (4 GiB) available before releasing
+    // graphs or retrying a deferred recapture. Unknown platforms (UINT64_MAX) do not refuse.
+    [[nodiscard]] static bool recapture_host_headroom_ok(
+        std::uint64_t* available_out = nullptr) noexcept {
+        const std::uint64_t available = available_physical_bytes();
+        if (available_out != nullptr) { *available_out = available; }
+        return recapture_host_headroom_ok_for(available, kHostAdmissionReserveBytes);
+    }
+
+    // Rate-limited (5 s) log for a host-reserve recapture deferral; returns true when logged.
+    bool log_recapture_host_deferred(const char* where, std::uint64_t available_bytes,
+                                     std::uint64_t reserve_bytes, const char* extra) {
+        const std::uint64_t now = monotonic_ms();
+        if (recapture_host_defer_log_ms_ != 0 &&
+            now >= recapture_host_defer_log_ms_ &&
+            now - recapture_host_defer_log_ms_ < 5000) {
+            return false;
+        }
+        recapture_host_defer_log_ms_ = now;
+        std::fprintf(stderr,
+                     "[ctl] %s deferred: host available %.0f MiB below recapture reserve %.0f MiB%s\n",
+                     where, static_cast<double>(available_bytes) / 1048576.0,
+                     static_cast<double>(reserve_bytes) / 1048576.0, extra != nullptr ? extra : "");
+        std::fflush(stderr);
+        return true;
+    }
+
     void note_kv_residency_wait(const std::shared_ptr<Request>& request,
                                 std::uint32_t prompt_tokens, std::uint32_t request_tokens,
                                 const models::text_arch::Program::KvResidencyBudget& budget) {
@@ -2580,7 +2625,14 @@ public:
             }
             models::text_arch::execution::discard_layer_graph_captures();
             const bool resized = instance_.program->resize_state_image_slots(target_base_slots);
-            if (resized) { (void)instance_.program->recapture_decode_graphs_for_memory(); }
+            if (resized) {
+                const bool graphed =
+                    instance_.program->recapture_decode_graphs_for_memory();
+                note_recapture_pending_if_released(graphed);
+                // task-90: the StateImage shrink/grow changed device occupancy (144 MiB per base
+                // slot); publish the post-recapture control free to the slow dial immediately.
+                refresh_device_free_sample_after_resize();
+            }
             return resized;
         }
     }
@@ -2648,7 +2700,13 @@ public:
                 // Rebuild the whole-step families under the new QSA window/slot pointers. The
                 // recapture also rebuilds the permanent host-leg partition before recording; the
                 // captured bodies still name the released QSA state, so never reuse them.
-                (void)instance_.program->recapture_decode_graphs_for_memory();
+                const bool graphed =
+                    instance_.program->recapture_decode_graphs_for_memory();
+                note_recapture_pending_if_released(graphed);
+                // task-90: QSA slots/window resize changed the device footprint; refresh the
+                // worker/governor and policy-controller free samples after the recapture so the
+                // next slow-dial plan (worker loop or host split path) never uses pre-resize free.
+                refresh_device_free_sample_after_resize();
             }
             return report;
         }
@@ -2793,6 +2851,11 @@ public:
             std::size_t qsa_free_bytes = 0, qsa_total_bytes = 0;
             if (cudaMemGetInfo(&qsa_free_bytes, &qsa_total_bytes) == cudaSuccess) {
                 wddm_free_mib_ = static_cast<double>(qsa_free_bytes) / 1048576.0;
+                // task-90: keep the policy controller's free signal in step with the post-resize
+                // sample (state-profile apply and WDDM pressure/recovery all go through here or
+                // resize_qsa_stream_capacity_checked's own refresh).
+                models::text_arch::execution::policy_controller().note_resize_device_free_mib(
+                    wddm_free_mib_);
             }
             std::fprintf(stderr,
                          "[ctl] qsa host tier slots %d -> %d, window %llu -> %llu, "
@@ -2839,6 +2902,19 @@ public:
         const unsigned long long parsed = std::strtoull(value, &end, 10);
         if (end == value || *end != '\0') return fallback;
         return static_cast<std::uint64_t>(parsed);
+    }
+
+    // task-90: optional steady-free floor while the QSA small-state profile is active. Default 0
+    // (off: the stale-free refresh is the primary fix); set e.g. 1400 to keep the Auto band at
+    // [1400..1500] for the lifetime of the active profile. Restored to 0 on state>=3 restore,
+    // Stable/disabled or WDDM suspend by the sync guard below.
+    [[nodiscard]] double state_profile_qsa_headroom_floor_mib() const noexcept {
+        const char* value = std::getenv("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB");
+        if (value == nullptr || *value == '\0') return 0.0;
+        char* end = nullptr;
+        const double parsed = std::strtod(value, &end);
+        if (end == value || *end != '\0' || !(parsed > 0.0)) return 0.0;
+        return parsed;
     }
 
     [[nodiscard]] std::uint32_t state_profile_qsa_loop_capacity() const noexcept {
@@ -3025,7 +3101,25 @@ public:
 
     void request_state_profile_qsa_resize() {
         state_profile_qsa_hold_headroom_ = false;
-        const auto mode = models::text_arch::execution::policy_controller().mode;
+        auto& controller = models::text_arch::execution::policy_controller();
+        // task-90: sync the EC-headroom reservation (hold while a profile grow is pending, optional
+        // floor while the large small-state profile is active) into the PolicyController's
+        // pool_headroom_policy() choke point on every exit. That covers the host-split slow dial
+        // (slow_pool_step, runs inside model execution) as well as the worker-loop headroom step
+        // and the active parked-growth apply; the existing EC pool is never shrunk.
+        struct HeadroomPolicySync {
+            models::text_arch::execution::PolicyController& controller;
+            bool hold = false;
+            double floor_mib = 0.0;
+            explicit HeadroomPolicySync(
+                models::text_arch::execution::PolicyController& c) noexcept
+                : controller(c) {}
+            ~HeadroomPolicySync() noexcept {
+                controller.set_pool_headroom_hold(hold);
+                controller.set_pool_headroom_floor_mib(floor_mib);
+            }
+        } headroom_sync{controller};
+        const auto mode = controller.mode;
         const bool enabled = state_profile_qsa_enabled_for(mode);
         const std::uint64_t now = monotonic_ms();
         const bool wddm_suspended = wddm_governor_active_ || wddm_recovery_.recovery_pending();
@@ -3074,6 +3168,12 @@ public:
             state_profile_qsa_pending_.store(false, std::memory_order_release);
             state_profile_qsa_log_at_target(lanes, target_slots, target_window);
             state_profile_qsa_hold_since_ms_ = 0;
+            // task-90: optional floor only for the active small-state profile (not for the
+            // construction profile at state>=3, and cleared while WDDM pressure/recovery owns
+            // memory). Pending growth keeps the hard hold instead.
+            if (lanes <= 2 && !wddm_suspended) {
+                headroom_sync.floor_mib = state_profile_qsa_headroom_floor_mib();
+            }
             return;
         }
         const bool growth = state_profile_qsa_growth_required(
@@ -3093,6 +3193,7 @@ public:
         } else {
             state_profile_qsa_hold_since_ms_ = 0;
         }
+        headroom_sync.hold = state_profile_qsa_hold_headroom_;
         ninfer::QsaStateProfileGate gate;
         gate.enabled = true;
         gate.eligible = true;
@@ -3207,6 +3308,11 @@ public:
             double post_free_mib = -1.0;
             if (cudaMemGetInfo(&post_free_bytes, &post_total_bytes) == cudaSuccess) {
                 post_free_mib = static_cast<double>(post_free_bytes) / 1048576.0;
+                // task-90: publish the settled post-resize free immediately; the host-split slow
+                // dial shares this signal and must not plan from the pre-QSA-growth sample.
+                wddm_free_mib_ = post_free_mib;
+                models::text_arch::execution::policy_controller().note_resize_device_free_mib(
+                    post_free_mib);
             }
             std::string parked_note;
             if (state_profile_qsa_parked_lanes_ != 0 &&
@@ -3431,7 +3537,7 @@ public:
         }
         pending_pool_resize_lease_retries_ = 0;
         pending_pool_resize_mb_.store(value, std::memory_order_release);
-        {
+        if (park_resize_needs_queue_mutex()) {
             // Take the lock so a worker sitting in the wait predicate cannot miss the store
             // between its check and its sleep (the notify alone would be a race).
             std::lock_guard lock(queue_mutex_);
@@ -3448,7 +3554,7 @@ public:
         pending_kv_pages_.store(value > 0.0 ? static_cast<double>(static_cast<std::uint32_t>(value))
                                            : 0.0,
                                 std::memory_order_release);
-        {
+        if (park_resize_needs_queue_mutex()) {
             std::lock_guard lock(queue_mutex_);
         }
         queue_cv_.notify_all();
@@ -4140,6 +4246,23 @@ public:
             !instance_.program->state_image_elastic_enabled() ||
             instance_.program->state_image_recapture_slot_available();
         const bool defer_recapture = !capture_slot_available;
+        // task-90: this growth releases the whole-step graphs and recaptures under the new pool
+        // geometry (immediately, or deferred to idle when every StateImage capture slot is
+        // occupied). Never create that host-low window: if available physical memory is below
+        // the recapture reserve, keep the parked target and leave the graphs/EC untouched so a
+        // later quiescent point can apply it once host memory is back above the reserve.
+        std::uint64_t host_available = 0;
+        if (!recapture_host_headroom_ok(&host_available)) {
+            char extra[160];
+            std::snprintf(extra, sizeof(extra),
+                          " (current=%.0f target=%.0f MiB, recapture=%s; graphs kept, target "
+                          "kept parked)",
+                          current_mb, target_mb,
+                          defer_recapture ? "deferred" : "immediate");
+            log_recapture_host_deferred("expert pool active headroom resize", host_available,
+                                        kHostAdmissionReserveBytes, extra);
+            return false;
+        }
         try {
             device_.synchronize();
             // allow_graph_release=true releases graph families whose expert offsets bake the
@@ -4225,6 +4348,28 @@ public:
     // under the already-resized pool geometry without changing capacity (the static helper's
     // target==before recapture-only path). Retry with a small backoff if capture resources are
     // still unavailable; never block or interrupt a request.
+    [[nodiscard]] bool pool_graph_recapture_due() const noexcept {
+        // task-90: pending-but-backing-off must not make the idle wait predicate permanently
+        // true (that spin-waits the worker until the retry time); only a due retry counts as
+        // idle work here. The timed wait (state_ec_dynamic_eligible_ is always true when this
+        // pending bit is set) re-evaluates it.
+        return pool_graph_recapture_pending_ &&
+               monotonic_ms() >= pool_graph_recapture_retry_at_ms_;
+    }
+
+    // task-90: if an immediate recapture after a QSA/StateImage resize (or a host-preflight
+    // refusal) left the whole-step graphs released, hand the retry to the same idle deferred
+    // recapture path: it owns the host reserve + StateImage slot checks, checkpoint-slot
+    // cleanup and 5 s backoff, so the engine cannot remain eager forever after a transient
+    // host-low/program-gate refusal.
+    void note_recapture_pending_if_released(bool graphed) noexcept {
+        if (!graphed && instance_.program != nullptr &&
+            instance_.program->decode_graphs_released()) {
+            pool_graph_recapture_pending_ = true;
+            pool_graph_recapture_retry_at_ms_ = 0;
+        }
+    }
+
     void try_recapture_deferred_pool_graphs_idle() {
         if (!pool_graph_recapture_pending_ || instance_.program == nullptr) { return; }
         if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return; }
@@ -4234,22 +4379,107 @@ public:
         }
         const auto now = monotonic_ms();
         if (now < pool_graph_recapture_retry_at_ms_) { return; }
+        // task-90: host reserve preflight BEFORE the resize/recapture attempt. Keep the pending
+        // bit and retry in 5 s instead of recapturing under host pressure; since
+        // Program::recapture_decode_graphs_for_memory is never entered, this is a deferral and
+        // is not counted as a recapture failure.
+        std::uint64_t host_available = 0;
+        if (!recapture_host_headroom_ok(&host_available)) {
+            pool_graph_recapture_retry_at_ms_ = now + 5000;
+            log_recapture_host_deferred("deferred pool-graph recapture", host_available,
+                                        kHostAdmissionReserveBytes,
+                                        " (pending kept, retry in 5 s)");
+            return;
+        }
+        // task-90: deferred recapture needs a reservable StateImage capture slot. After a burst,
+        // completed requests' unreferenced DeviceOnly checkpoints (or host-backed device
+        // replicas) can fill every base device image; the idle branch never runs the busy-path
+        // low-slot hygiene, so the old retry reached prepare_graphs -> reserve_reset -> explicit
+        // std::bad_alloc (task-89 C4/off). Drop only unreferenced/unpinned checkpoint device
+        // replicas (never an active lane or pinned prefix); if no slot can be freed, keep the
+        // pending bit and retry with backoff instead of calling recapture.
+        bool recapture_idle_lost = false;
+        const auto open_capture_slot = [&]() -> bool {
+            if (instance_.program->state_image_recapture_slot_available()) { return true; }
+            // Same idle-contract locks as the resize entries: no submission can reach the state
+            // store while checkpoint device replicas are released.
+            std::lock_guard serialize(resize_mutex_);
+            std::unique_lock execution(execution_mutex_, std::defer_lock);
+            if (!execution.try_lock()) {
+                recapture_idle_lost = true;
+                return false;
+            }
+            std::unique_lock queue(queue_mutex_);
+            if (!idle_state_held().idle) {
+                recapture_idle_lost = true;
+                return false;
+            }
+            if (!instance_.program->state_image_recapture_slot_available()) {
+                const std::uint32_t host_dropped =
+                    instance_.program->drop_checkpoint_state_image_device_replicas(1U);
+                const std::uint32_t device_only_dropped =
+                    host_dropped == 0U
+                        ? instance_.program->drop_unreferenced_device_only_state_checkpoints(
+                              std::numeric_limits<std::uint32_t>::max())
+                        : 0U;
+                if (host_dropped + device_only_dropped != 0U) {
+                    std::fprintf(stderr,
+                                 "[ctl] deferred pool-graph recapture: released %u host-backed + "
+                                 "%u unreferenced DeviceOnly StateImage checkpoint replica(s) to "
+                                 "open a capture slot\n",
+                                 host_dropped, device_only_dropped);
+                    std::fflush(stderr);
+                }
+            }
+            return instance_.program->state_image_recapture_slot_available();
+        };
+        if (!open_capture_slot()) {
+            pool_graph_recapture_retry_at_ms_ = now + 5000;
+            if (recapture_idle_lost) {
+                std::fprintf(stderr,
+                             "[ctl] deferred pool-graph recapture deferred: engine lost its idle "
+                             "window (pending kept, retry in 5 s)\n");
+                std::fflush(stderr);
+                return;
+            }
+            std::fprintf(stderr,
+                         "[ctl] deferred pool-graph recapture deferred: no reservable StateImage "
+                         "capture slot (active=%u/%u device_occupied=%u host_droppable=%u "
+                         "host_available=%.0f MiB; pending kept, retry in 5 s)\n",
+                         instance_.program->state_image_active_base_slots(),
+                         instance_.program->state_image_max_base_slots(),
+                         instance_.program->state_image_device_occupied_base_slots(),
+                         instance_.program->state_image_droppable_checkpoint_device_replicas(),
+                         static_cast<double>(host_available) / 1048576.0);
+            std::fflush(stderr);
+            return;
+        }
         try {
             const auto current = instance_.expert_pool_capacity();
+            std::fprintf(stderr,
+                         "[ctl] deferred pool-graph recapture starting: capacity %.0f MiB, host "
+                         "available %.0f MiB, StateImage active=%u/%u device_occupied=%u\n",
+                         static_cast<double>(current >> 20),
+                         static_cast<double>(host_available) / 1048576.0,
+                         instance_.program->state_image_active_base_slots(),
+                         instance_.program->state_image_max_base_slots(),
+                         instance_.program->state_image_device_occupied_base_slots());
+            std::fflush(stderr);
             (void)resize_expert_pool_checked(current, /*allow_graph_release=*/true,
                                              /*drop_retained_context=*/false);
             if (!instance_.program->decode_graphs_released()) {
                 pool_graph_recapture_pending_ = false;
+                recapture_host_defer_log_ms_ = 0;
                 std::fprintf(stderr,
                              "[ctl] deferred pool-graph recapture completed at idle "
                              "(capacity %.0f MiB)\n",
                              static_cast<double>(current >> 20));
                 std::fflush(stderr);
             } else {
-                pool_graph_recapture_retry_at_ms_ = now + 1000;
+                pool_graph_recapture_retry_at_ms_ = now + 5000;
             }
         } catch (const std::exception& error) {
-            pool_graph_recapture_retry_at_ms_ = now + 1000;
+            pool_graph_recapture_retry_at_ms_ = now + 5000;
             std::fprintf(stderr,
                          "[ctl] deferred pool-graph recapture deferred: %s\n", error.what());
             std::fflush(stderr);
@@ -4776,6 +5006,7 @@ public:
             // does not enter the dynamic split path's in-capture stream synchronise.
             const bool recaptured =
                 instance_.program->recapture_decode_graphs_for_memory();
+            note_recapture_pending_if_released(recaptured);
             if (state_ec_dynamic) { instance_.expert_pool_pinned = recaptured; }
             if (state_ec_dynamic) {
                 state_ec_last_state_change_ms_ = monotonic_ms();
@@ -5151,6 +5382,7 @@ public:
         instance_.program->repivot_experts_for_pool_resize();
         const auto idle_t4 = std::chrono::steady_clock::now();
         const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+        note_recapture_pending_if_released(graphed);
         const auto idle_t5 = std::chrono::steady_clock::now();
         instance_.expert_pool_pinned = graphed;
         if (q4x_diag) {
@@ -5183,6 +5415,27 @@ public:
         if (mb <= 0.0) { return; }
         const double from_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         const auto target    = static_cast<std::uint64_t>(mb) << 20;
+        // task-90: a pending growth releases the whole-step graphs and recaptures them under the
+        // new geometry. Do not start that host-low window: drop this parked growth (the slow dial
+        // re-parks it on a later window) and leave EC/graphs untouched. Shrinks (WDDM pressure)
+        // are safety and are not gated here.
+        if (instance_.program != nullptr && target > instance_.expert_pool_capacity() &&
+            !wddm_governor_active_) {
+            std::uint64_t host_available = 0;
+            if (!recapture_host_headroom_ok(&host_available)) {
+                char extra[160];
+                std::snprintf(extra, sizeof(extra),
+                              " (current=%.0f target=%.0f MiB; parked growth dropped, dial "
+                              "re-parks later, graphs kept)",
+                              from_mb, mb);
+                log_recapture_host_deferred("expert pool headroom resize", host_available,
+                                            kHostAdmissionReserveBytes, extra);
+                models::text_arch::execution::param_bus().note_value("expert_pool_mb", from_mb);
+                models::text_arch::execution::policy_controller()
+                    .note_pool_headroom_target_stale();
+                return;
+            }
+        }
         try {
             // task-68: a pool growth releases the whole-step graphs and recaptures them under the
             // new geometry. Recapture needs at least one real Device StateImage slot for its dry
@@ -5210,6 +5463,14 @@ public:
                                            /*drop_retained_context=*/wddm_governor_active_);
             const double after_mb = static_cast<double>(after >> 20);
             pending_pool_resize_lease_retries_ = 0;
+            // task-90: if the resize left the whole-step graphs released (for example a
+            // host-reserve refusal in Program::recapture...), hand recovery to the deferred
+            // idle retry instead of leaving the engine eager forever. WDDM pressure/recovery is
+            // excluded by try_recapture_deferred while that state machine owns the geometry.
+            if (instance_.program != nullptr && instance_.program->decode_graphs_released()) {
+                pool_graph_recapture_pending_ = true;
+                pool_graph_recapture_retry_at_ms_ = 0;
+            }
             // A moved layout invalidates every captured layer graph - the baked offset-table
             // addresses are the exact illegal-address trap expert_cache.cpp's resize note
             // describes - so they are dropped here and the next layer captures fresh.
@@ -7277,6 +7538,11 @@ private:
     }
 
     void worker_loop() noexcept {
+        // task-90: mark this thread as the engine worker for the lifetime of the loop. The
+        // park_* helpers skip the wait-predicate queue_mutex_ handshake on this thread (the slow
+        // dial runs here inside model execution / an idle-resize recapture that already owns
+        // queue_mutex_); external callers keep the lock + notify.
+        ScopedEngineWorkerThread worker_thread_scope;
         // v8 9.3 + 12.2: register this engine's concurrency executor on the parameter bus. The bus
         // is thread-local, and this worker thread is the thread that both runs the model (whose
         // PolicyController decides) and schedules lanes (whose count is the parameter), so the
@@ -7502,7 +7768,7 @@ private:
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                                vision_recapture_pending_.load(std::memory_order_acquire) ||
                                control_pending_.load(std::memory_order_acquire) ||
-                               pool_graph_recapture_pending_ ||
+                               pool_graph_recapture_due() ||
                                ninfer::expert_profile_runtime_pending();
                     };
                     if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
@@ -7543,7 +7809,7 @@ private:
                              state_profile_qsa_pending_.load(std::memory_order_acquire) ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                              vision_recapture_pending_.load(std::memory_order_acquire) ||
-                             pool_graph_recapture_pending_ ||
+                             pool_graph_recapture_due() ||
                              wddm_recovery_due ||
                              state_ec_idle_shrink_due(monotonic_ms()) ||
                              ninfer::expert_route_adaptive_enabled() ||
@@ -8294,6 +8560,7 @@ private:
     // StateImage slot. Rebuild the families at the next full idle window; worker-thread owned.
     bool pool_graph_recapture_pending_ = false;
     std::uint64_t pool_graph_recapture_retry_at_ms_ = 0;
+    std::uint64_t recapture_host_defer_log_ms_ = 0;
     // task-85: queued state demand is waiting on a grow blocked by an admission decision,
     // capture/context transaction or materializing admission. While set, the worker defers new
     // admission/capture attempts and lets an in-flight transaction reach its safe boundary so

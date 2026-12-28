@@ -9,12 +9,16 @@
 #include "core/controller_recipe.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/param_bus.h"
+#include "runtime/engine/recapture_host_gate.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
+#include "runtime/engine/worker_thread_policy.h"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <thread>
 
 namespace {
 
@@ -539,6 +543,243 @@ int main() {
         require(ninfer::controller_recipe_pool_growth_ceiling_mb(c8_low, 1, 15999.0, 14000.0) ==
                     15999.0,
                 "task-44 C8 low (state1) was clamped");
+    }
+
+    // task-90: worker-thread park policy. park_expert_pool_resize/park_kv_resize_pages take
+    // queue_mutex_ as a handshake with a *sleeping* worker; on the worker itself (the slow dial
+    // runs there inside model execution and inside an idle-resize recapture that already owns
+    // queue_mutex_) that re-lock throws EDEADLK (task-89 recapture failure). The thread-local
+    // guard makes the handshake skip exactly on the worker thread; external threads keep it.
+    {
+        using ninfer::runtime::ScopedEngineWorkerThread;
+        using ninfer::runtime::park_resize_needs_queue_mutex;
+        require(park_resize_needs_queue_mutex(),
+                "task-90 external thread must keep the queue lock+notify handshake");
+        std::mutex queue;
+        bool skipped_inside_worker = false;
+        {
+            std::lock_guard<std::mutex> outer(queue); // simulate an idle-resize holding queue_mutex_
+            ScopedEngineWorkerThread worker_thread;
+            require(!park_resize_needs_queue_mutex(),
+                    "task-90 worker thread must skip the queue lock handshake");
+            if (park_resize_needs_queue_mutex()) { std::lock_guard<std::mutex> inner(queue); }
+            skipped_inside_worker = !park_resize_needs_queue_mutex();
+        }
+        require(skipped_inside_worker && park_resize_needs_queue_mutex(),
+                "task-90 worker recapture path must not re-lock queue_mutex_; external restored");
+        bool other_thread_skips = false;
+        std::thread t([&] {
+            std::lock_guard<std::mutex> outer(queue);
+            ScopedEngineWorkerThread guard;
+            if (!park_resize_needs_queue_mutex()) { skipped_inside_worker = true; }
+            other_thread_skips = !park_resize_needs_queue_mutex();
+        });
+        t.join();
+        require(other_thread_skips && park_resize_needs_queue_mutex(),
+                "task-90 worker flag is thread_local and does not leak to other threads");
+    }
+
+    // task-90: host-physical preflight for graph recapture/deferred retry. Keep the 4 GiB host
+    // admission reserve available; an unknown platform reading (UINT64_MAX) must not refuse.
+    {
+        using ninfer::runtime::recapture_host_headroom_ok_for;
+        constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        constexpr std::uint64_t kReserve = 4ULL * kGiB;
+        require(recapture_host_headroom_ok_for(UINT64_MAX, kReserve),
+                "task-90 host preflight: unknown available memory must not refuse");
+        require(recapture_host_headroom_ok_for(kReserve, kReserve),
+                "task-90 host preflight: exactly the 4 GiB reserve passes");
+        require(recapture_host_headroom_ok_for(8ULL * kGiB, kReserve),
+                "task-90 host preflight: above the reserve passes");
+        require(!recapture_host_headroom_ok_for(kReserve - 1ULL, kReserve),
+                "task-90 host preflight: one byte below the 4 GiB reserve refuses");
+        require(!recapture_host_headroom_ok_for(1321ULL * 1024ULL * 1024ULL, kReserve),
+                "task-90 host preflight: the task-89 ~1321 MiB host-low sample would refuse");
+        // Capture-slot availability (StateImageStore) used by the deferred retry gate:
+        // full device set with no droppable host-backed checkpoint replica cannot reserve.
+        require(!state_image_recapture_can_reserve(4, 4, 0),
+                "task-90 capture-slot gate: occupied==capacity with no droppable replica refuses");
+        require(state_image_recapture_can_reserve(4, 4, 1) &&
+                    state_image_recapture_can_reserve(3, 4, 0),
+                "task-90 capture-slot gate: a droppable replica or a free slot allows recapture");
+    }
+
+    // task-90: recapture RAII suspends both slow dials. The eager warm/capture dry run must not
+    // start a dial epoch, print a verdict, advance the ledger or park an EC/KV target; the
+    // previous flag is restored on scope exit (nested guards preserve it) and the dials work again.
+    {
+        using ninfer::models::text_arch::execution::ScopedPolicyDialsSuspend;
+        double pool = 14000.0;
+        attach_pool(pool, 15999.0);
+        double kv = 2048.0;
+        param_bus().attach_applier("kv_pages", kv, 512.0, 4096.0,
+                                   [&kv](double value) {
+                                       kv = static_cast<double>(value);
+                                       return true;
+                                   });
+        PolicyController c;
+        configure(c, ControllerMode::Auto);
+        c.signals.in_prefill = false;
+        c.observe_device_pressure(false, 1663.8, 1100.0);
+        fake_now = {};
+        {
+            ScopedPolicyDialsSuspend suspend(c);
+            require(c.dials_are_suspended(), "task-90 recapture RAII suspends the policy dials");
+            {
+                ScopedPolicyDialsSuspend nested(c);
+                require(c.dials_are_suspended(),
+                        "task-90 nested recapture suspension stays active");
+            }
+            require(c.dials_are_suspended(),
+                    "task-90 nested guard restores the previous (still suspended) value");
+            window(c); // slow_pool_step returns before the epoch starts
+            fake_now += std::chrono::seconds{61};
+            window(c);
+            c.slow_kv_step();
+            require(pool == 14000.0 && kv == 2048.0 && !c.pool_dial.started &&
+                        !c.pool_dial.in_flight && c.pool_dial.headroom_steps == 0 &&
+                        !c.kv_dial.started && c.kv_dial.steps == 0,
+                    "task-90 suspended slow_pool_step/slow_kv_step do not ledger or park");
+        }
+        require(!c.dials_are_suspended(),
+                "task-90 recapture RAII restores the dials when the scope exits");
+        fake_now = {};
+        window(c); // dial epoch starts with the dials restored
+        fake_now += std::chrono::seconds{61};
+        window(c);
+        require(pool > 14000.0 && c.pool_dial.in_flight && c.pool_dial.headroom_steps == 0,
+                "task-90 dials work again after the recapture scope exits");
+    }
+
+    // task-90: state-profile EC headroom hold is enforced in pool_headroom_policy(), so BOTH the
+    // host-split slow_pool_step (model execution) and the worker-loop slow_pool_headroom_step see
+    // allow_growth=false; it never shrinks EC and does not fall through to the legacy miss-cost
+    // direction. Releasing the hold restores the normal band and growth.
+    {
+        double pool = 13693.5;
+        attach_pool(pool, 15999.0);
+        PolicyController c;
+        configure(c, ControllerMode::Auto);
+        c.signals.in_prefill = false;
+        c.observe_device_pressure(false, 1663.8, 1100.0);
+        c.set_pool_headroom_hold(true);
+        require(c.pool_headroom_is_held() && !c.pool_headroom_policy().allow_growth,
+                "task-90 hold disables headroom growth at the policy choke point");
+        fake_now = {};
+        window(c); // would start the epoch without the hold
+        fake_now += std::chrono::seconds{61};
+        window(c);
+        require(pool == 13693.5 && !c.pool_dial.started && !c.pool_dial.in_flight &&
+                    c.pool_dial.headroom_steps == 0,
+                "task-90 hold blocks the host-split slow_pool_step from parking EC growth");
+        c.slow_pool_headroom_step();
+        fake_now += std::chrono::seconds{61};
+        c.slow_pool_headroom_step();
+        require(pool == 13693.5 && !c.pool_dial.in_flight,
+                "task-90 hold blocks the worker-loop headroom step");
+        c.set_pool_headroom_hold(false);
+        require(c.pool_headroom_policy().allow_growth,
+                "task-90 hold release restores allow_growth at the choke point");
+        c.slow_pool_headroom_step(); // starts the observation epoch
+        fake_now += std::chrono::seconds{61};
+        c.slow_pool_headroom_step();
+        require(pool > 13693.5 && c.pool_dial.in_flight,
+                "task-90 EC growth resumes normally after the hold is released");
+    }
+
+    // task-90: optional small-state profile floor raises the Auto band [1200..1300] to
+    // [1400..1500] (trigger 1564); 0 restores the original band; Performance is already 1400/1500
+    // and Stable never grows. The floor never shrinks EC and is not applied while dials are
+    // suspended.
+    {
+        PolicyController f;
+        configure(f, ControllerMode::Auto);
+        f.observe_device_pressure(false, 1100.0, 1100.0);
+        auto band = f.pool_headroom_policy();
+        require(band.low_mib == 1200.0 && band.high_mib == 1300.0 &&
+                    band.trigger_mib() == 1364.0,
+                "task-90 base Auto band is unchanged before the floor");
+        f.set_pool_headroom_floor_mib(1400.0);
+        band = f.pool_headroom_policy();
+        require(band.allow_growth && band.low_mib == 1400.0 && band.high_mib == 1500.0 &&
+                    band.trigger_mib() == 1564.0,
+                "task-90 floor 1400 raises the Auto band to [1400..1500] keeping its width");
+        require(!plan_pool_headroom_growth(band, 1500.0, 13693.5, 15999.0).grow &&
+                    !plan_pool_headroom_growth(band, 1563.0, 13693.5, 15999.0).grow,
+                "task-90 floor refuses growth at/below the raised trigger");
+        const auto floor_step = plan_pool_headroom_growth(band, 1663.8, 13693.5, 15999.0);
+        require(floor_step.grow && floor_step.step_mb == 163.0 &&
+                    floor_step.target_mb == 13856.0,
+                "task-90 floor lands growth at the raised high edge (1663.8 -> step 163)");
+        f.set_pool_headroom_floor_mib(0.0);
+        band = f.pool_headroom_policy();
+        require(band.low_mib == 1200.0 && band.high_mib == 1300.0 &&
+                    band.trigger_mib() == 1364.0,
+                "task-90 floor 0 restores the original Auto band");
+        PolicyController st;
+        configure(st, ControllerMode::Stable);
+        st.observe_device_pressure(false, 1100.0, 1100.0);
+        st.set_pool_headroom_floor_mib(1400.0);
+        require(!st.pool_headroom_policy().allow_growth,
+                "task-90 floor never enables EC growth in Stable");
+        PolicyController pf;
+        configure(pf, ControllerMode::Performance);
+        pf.observe_device_pressure(false, 1100.0, 1100.0);
+        pf.set_pool_headroom_floor_mib(1400.0);
+        const auto pband = pf.pool_headroom_policy();
+        require(pband.low_mib == 1400.0 && pband.high_mib == 1500.0,
+                "task-90 Performance band is already [1400..1500]; floor leaves it unchanged");
+        PolicyController susp;
+        configure(susp, ControllerMode::Auto);
+        susp.observe_device_pressure(false, 1100.0, 1100.0);
+        susp.set_pool_headroom_floor_mib(1400.0);
+        const ninfer::models::text_arch::execution::ScopedPolicyDialsSuspend guard(susp);
+        require(!susp.pool_headroom_policy().allow_growth,
+                "task-90 suspended dials report no growth even with a floor");
+    }
+
+    // task-90: post-resize free refresh. The task-89 default arm grew EC from a stale pre-QSA
+    // sample (1663.8) after the QSA growth had already left 1324.8; publishing the fresh sample
+    // via note_resize_device_free_mib blocks both the worker-loop and host-split slow dials.
+    {
+        double stale_pool = 13693.5;
+        attach_pool(stale_pool, 15999.0);
+        PolicyController stale;
+        configure(stale, ControllerMode::Auto);
+        stale.observe_device_pressure(false, 1663.8, 1100.0);
+        fake_now = {};
+        stale.slow_pool_headroom_step(); // starts the observation epoch
+        fake_now += std::chrono::seconds{61};
+        stale.slow_pool_headroom_step();
+        require(stale_pool > 13693.5 && stale.pool_dial.in_flight,
+                "task-90 control: stale pre-resize free sample still over-grows EC");
+        double fresh_pool = 13693.5;
+        attach_pool(fresh_pool, 15999.0);
+        PolicyController fresh;
+        configure(fresh, ControllerMode::Auto);
+        fresh.observe_device_pressure(false, 1663.8, 1100.0);
+        fake_now = {};
+        fresh.slow_pool_headroom_step();
+        fresh.note_resize_device_free_mib(1324.8); // post-QSA-growth sample
+        fake_now += std::chrono::seconds{61};
+        fresh.slow_pool_headroom_step();
+        require(fresh_pool == 13693.5 && !fresh.pool_dial.in_flight &&
+                    fresh.pool_dial.headroom_steps == 0,
+                "task-90 fresh post-resize free blocks the worker-loop over-growth");
+        double host_pool = 13693.5;
+        attach_pool(host_pool, 15999.0);
+        PolicyController host;
+        configure(host, ControllerMode::Auto);
+        host.signals.in_prefill = false;
+        host.observe_device_pressure(false, 1663.8, 1100.0);
+        fake_now = {};
+        window(host); // host-split host_pool dial epoch starts
+        host.note_resize_device_free_mib(1324.8);
+        fake_now += std::chrono::seconds{61};
+        window(host);
+        require(host_pool == 13693.5 && !host.pool_dial.in_flight &&
+                    host.pool_dial.headroom_steps == 0,
+                "task-90 fresh post-resize free blocks the host-split slow_pool_step");
     }
 
     if (failures != 0) {
