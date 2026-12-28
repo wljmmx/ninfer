@@ -456,6 +456,26 @@ renderControlState();
 assert.match(el('s-strata-prefetch').textContent, /hit_rate=—/);
 assert.doesNotMatch(el('s-strata-prefetch').textContent, /-100\.0%/);
 assert.match(el('h-dec-prefetch-detail').textContent, /暂无样本/);
+// Dynamic prefetch region: the controller's runtime enable/disable reasons must render in Chinese.
+globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
+  strata: { ...strataSample, prefetch: { ...strataSample.prefetch,
+    decision: 'auto-on', region_slots_per_bank: 6, lanes: 1, plan_armed: true,
+    plan_cutoff_layers: 2, plan_slots_per_bank: 6, plan_lanes: 1, plan_reason: 'cost model',
+    reason: 'dynamic hot-set cold share 0.368136 >= auto threshold 0.05; region resized 0 -> 6 slot(s)/bank from measured seat coverage',
+    source: 'prev', source_decision: 'auto-on',
+    source_reason: 'controller selected previous-step host history (dynamic prefetch region)' } } } };
+renderControlState();
+assert.equal(el('h-dec-prefetch-reason').textContent,
+  '动态热集冷份额 36.8% ≥ 自动阈值 5%；按实测座位覆盖将区域 0 → 6 槽/bank');
+assert.equal(el('h-dec-source-reason').textContent, '控制器按动态冷份额选择上一步主机路由历史');
+globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
+  strata: { ...strataSample, prefetch: { ...strataSample.prefetch,
+    decision: 'auto-off', region_slots_per_bank: 0,
+    reason: 'region released to 0 slot(s)/bank at idle boundary: measured prefetch hit rate below 0.5% over >=4096 routes',
+    source: 'off', source_decision: 'auto-off', source_reason: 'no prediction region carved' } } } };
+renderControlState();
+assert.equal(el('h-dec-prefetch-reason').textContent,
+  '≥4096 路由样本实测命中率低于 0.5%，释放区域到 0 槽/bank');
 
 // Missing strata/staging (old engine or gate off): no exception, every new row reads "—".
 delete state.recipe.hot_set.strata;

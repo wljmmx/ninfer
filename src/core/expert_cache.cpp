@@ -2615,6 +2615,166 @@ std::vector<std::uint64_t> bank_generation;
         return count;
     }
 
+    // Idle-boundary resize of the prediction region. The region is still a slice of each bank's
+    // own pool run (never extra memory); this only changes how many seats that slice holds and
+    // which free-list / resident experts own the boundary seats. Region indices below the new
+    // size keep their meaning, so the Device mirror can be incrementally republished from the
+    // bumped prefetch generation. See ExpertCache::reconfigure_prefetch_region().
+    std::uint32_t reconfigure_prefetch(std::uint32_t requested,
+                                       const std::vector<std::vector<std::uint32_t>>* keep_per_bank) {
+        if (banks.empty() || slot_cap == 0) { return prefetch_per_bank; }
+        for (const auto& bank : banks) {
+            if (bank.resident) { return prefetch_per_bank; }
+        }
+        const std::uint32_t ceiling =
+            std::max<std::uint32_t>(1, static_cast<std::uint32_t>(slot_cap / 4));
+        requested = std::min(requested, ceiling);
+        const std::uint32_t current = prefetch_per_bank;
+        if (requested == current) { return current; }
+        if (requested > current) {
+            // Uniform growth: every bank must be able to provide the same number of extra seats.
+            std::uint32_t can_grow = requested - current;
+            const auto evictable_outside_keep = [&](std::size_t b) -> std::uint32_t {
+                std::uint32_t evictable = 0;
+                if (keep_per_bank != nullptr && b < keep_per_bank->size()) {
+                    std::vector<std::uint8_t> keep(slot_of[b].size(), 0);
+                    const auto& listed = (*keep_per_bank)[b];
+                    for (const auto e : listed) {
+                        if (e < keep.size()) { keep[e] = 1; }
+                    }
+                    for (std::size_t e = 0; e < slot_of[b].size(); ++e) {
+                        const auto slot = slot_of[b][e];
+                        if (slot == kAbsentSlot || prefetch_slot(slot) || ring_slot(slot) || keep[e]) {
+                            continue;
+                        }
+                        ++evictable;
+                    }
+                }
+                return evictable;
+            };
+            if (per_bank_layout) {
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    const auto& fl = free_list(static_cast<std::uint32_t>(b));
+                    can_grow = std::min<std::uint32_t>(
+                        can_grow, static_cast<std::uint32_t>(fl.size()) + evictable_outside_keep(b));
+                }
+            } else {
+                // Shared slot space: every bank draws from the same free list, so the supply is the
+                // shared free slots plus the residents all banks can give up outside their keep sets.
+                std::uint32_t evictable_total = 0;
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    evictable_total += evictable_outside_keep(b);
+                }
+                const std::uint64_t supply =
+                    static_cast<std::uint64_t>(free_slots.size()) + evictable_total;
+                can_grow = std::min<std::uint32_t>(
+                    can_grow, static_cast<std::uint32_t>(supply / banks.size()));
+            }
+            if (can_grow == 0) { return current; }
+            requested = current + can_grow;
+        }
+        if (current == 0 && requested > 0) {
+            prefetch_owner.assign(banks.size(), {});
+            prefetch_cursor.assign(banks.size(), 0);
+            prefetch_gen.resize(banks.size(), 0);
+            prefetch_slots.assign(banks.size(), {});
+        }
+        if (slot_role.size() < slots_max) { slot_role.resize(slots_max, kRoleNone); }
+        if (requested < current) {
+            for (std::size_t b = 0; b < banks.size(); ++b) {
+                auto& slots = prefetch_slots[b];
+                auto& owner = prefetch_owner[b];
+                for (std::uint32_t idx = current; idx > requested; --idx) {
+                    const std::size_t r = idx - 1;
+                    if (r >= slots.size()) { continue; }
+                    const std::uint32_t slot = slots[r];
+                    const std::uint32_t old = r < owner.size() ? owner[r] : kAbsentSlot;
+                    if (old != kAbsentSlot && old < slot_of[b].size() &&
+                        slot_of[b][old] == slot) {
+                        slot_of[b][old]                       = kAbsentSlot;
+                        entries[first[b] + old].ready         = false;
+                        if (resident_count[b] != 0) { --resident_count[b]; }
+                        ++evictions;
+                    }
+                    if (slot < slot_role.size()) { slot_role[slot] = kRoleNone; }
+                    free_list(static_cast<std::uint32_t>(b)).push_back(slot);
+                    slots.pop_back();
+                    if (r < owner.size()) { owner.pop_back(); }
+                }
+                if (requested == 0) {
+                    slots.clear();
+                    owner.clear();
+                    prefetch_cursor[b] = 0;
+                } else if (prefetch_cursor[b] >= requested) {
+                    prefetch_cursor[b] %= requested;
+                }
+            }
+        } else {
+            const std::uint32_t add = requested - current;
+            for (std::size_t b = 0; b < banks.size(); ++b) {
+                auto& slots = prefetch_slots[b];
+                auto& owner = prefetch_owner[b];
+                auto& fl    = free_list(static_cast<std::uint32_t>(b));
+                if (fl.size() < add) {
+                    // Evict only residents outside the caller's keep set (the controller passes
+                    // the new top-held set computed from the live heat rows). Prefetch/ring slots
+                    // are not the hot set's to free and are left to their own owners.
+                    std::vector<std::uint8_t> keep(slot_of[b].size(), 0);
+                    const bool has_keep = keep_per_bank != nullptr && b < keep_per_bank->size();
+                    if (has_keep) {
+                        for (const auto e : (*keep_per_bank)[b]) {
+                            if (e < keep.size()) { keep[e] = 1; }
+                        }
+                    }
+                    for (std::size_t e = 0; e < slot_of[b].size() && fl.size() < add; ++e) {
+                        const auto slot = slot_of[b][e];
+                        if (slot == kAbsentSlot || prefetch_slot(slot) || ring_slot(slot)) {
+                            continue;
+                        }
+                        if (has_keep && keep[e]) { continue; }
+                        slot_of[b][e]                  = kAbsentSlot;
+                        entries[first[b] + e].ready    = false;
+                        if (resident_count[b] != 0) { --resident_count[b]; }
+                        ++evictions;
+                        fl.push_back(slot);
+                    }
+                }
+                for (std::uint32_t k = 0; k < add && !fl.empty(); ++k) {
+                    const std::uint32_t slot = fl.back();
+                    fl.pop_back();
+                    slot_role[slot] = kRolePrefetch;
+                    slots.push_back(slot);
+                    owner.push_back(kAbsentSlot);
+                }
+                if (prefetch_cursor[b] >= requested) { prefetch_cursor[b] = 0; }
+            }
+        }
+        prefetch_per_bank = requested;
+        required.erase(std::remove_if(required.begin(), required.end(),
+                                      [&](const ExpertCacheKey& key) {
+                                          return key.bank >= slot_of.size() ||
+                                                 key.expert >= slot_of[key.bank].size() ||
+                                                 slot_of[key.bank][key.expert] == kAbsentSlot;
+                                      }),
+                       required.end());
+        ++layout_generation;
+        const auto size = banks.size();
+        const auto grow = [size](std::vector<std::uint64_t>& generations) {
+            if (generations.size() < size) { generations.resize(size, 0); }
+            for (auto& generation : generations) { ++generation; }
+        };
+        grow(bank_generation);
+        grow(hot_gen);
+        grow(step_gen);
+        grow(prefetch_gen);
+        std::fprintf(stderr,
+                     "[prefetch-region] resize %u -> %u slot(s)/bank at idle boundary "
+                     "(pool=%llu slots/bank, region=%u)\n",
+                     current, requested, static_cast<unsigned long long>(slot_cap), requested);
+        std::fflush(stderr);
+        return prefetch_per_bank;
+    }
+
     // True when this global slot belongs to a bank's prediction region.
     [[nodiscard]] bool prefetch_slot(std::uint32_t slot) const noexcept {
         return slot < slot_role.size() && slot_role[slot] == kRolePrefetch;
@@ -6251,6 +6411,12 @@ std::uint32_t ExpertCache::prefetch_slots_per_bank() const noexcept {
     return impl_->prefetch_per_bank;
 }
 
+std::uint32_t ExpertCache::reconfigure_prefetch_region(
+    std::uint32_t slots_per_bank,
+    const std::vector<std::vector<std::uint32_t>>* keep_per_bank) {
+    return impl_->reconfigure_prefetch(slots_per_bank, keep_per_bank);
+}
+
 std::uint64_t ExpertCache::hot_generation(std::uint32_t bank) const noexcept {
     return bank < impl_->hot_gen.size() ? impl_->hot_gen[bank] : 0;
 }
@@ -7422,17 +7588,22 @@ std::uint64_t ExpertCache::windows() const noexcept {
 }
 std::uint32_t ExpertCache::resident_capacity() const noexcept {
     // One conservative answer for the whole pool, so a caller that budgets every bank alike cannot
-    // over-commit the narrowest one.
+    // over-commit the narrowest one. Seats owned by the prediction region are not the hot set's:
+    // the region was carved out of each bank's run, so the resident capacity is the remainder.
     if (impl_->per_bank_layout) {
         std::uint32_t narrowest = std::numeric_limits<std::uint32_t>::max();
         for (std::size_t b = 0; b < impl_->banks.size(); ++b) {
             if (impl_->banks[b].resident) { continue; }
-            narrowest = std::min(narrowest, impl_->bank_slot_live[b]);
+            const auto live = impl_->bank_slot_live[b];
+            const auto usable =
+                live > impl_->prefetch_per_bank ? live - impl_->prefetch_per_bank : 0U;
+            narrowest = std::min(narrowest, usable);
         }
         return narrowest == std::numeric_limits<std::uint32_t>::max() ? 0 : narrowest;
     }
-    return static_cast<std::uint32_t>(
+    const auto live = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(impl_->slots_live, impl_->slot_capacity()));
+    return live > impl_->prefetch_per_bank ? live - impl_->prefetch_per_bank : 0U;
 }
 
 std::uint32_t ExpertCache::resident_capacity(std::uint32_t bank) const noexcept {
@@ -7441,11 +7612,13 @@ std::uint32_t ExpertCache::resident_capacity(std::uint32_t bank) const noexcept 
     if (!impl_->per_bank_layout) {
         // One shared slot space: every bank draws from the same list, and the hint was already
         // clamped to the per-bank share when the pool was built, so the live floor is a guard only.
-        return static_cast<std::uint32_t>(
+        const auto live = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(impl_->slot_capacity(), impl_->slots_live));
+        return live > impl_->prefetch_per_bank ? live - impl_->prefetch_per_bank : 0U;
     }
     if (bank >= impl_->bank_slot_live.size()) { return 0; }
-    return impl_->bank_slot_live[bank];
+    const auto live = impl_->bank_slot_live[bank];
+    return live > impl_->prefetch_per_bank ? live - impl_->prefetch_per_bank : 0U;
 }
 
 std::uint32_t ExpertCache::seat_count(std::uint32_t bank) const noexcept {

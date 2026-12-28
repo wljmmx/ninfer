@@ -147,20 +147,26 @@ PPL or the hash gates.
   独立留出样本上的在线命中率；在线命中/未命中另由预取 `hits/routes` 与运行时未命中计数器观测。
   live 实测 `baseline_coverage=63.2%`，经 R2 的 64 次专家换入后当前覆盖率为 100%，
   表示当前采样窗口内所有路由都命中热集，因此没有冷路由可预测；流量分布改变时会重新下降。
-- **预取区域**：区域 carve 发生在 pool 构造期，运行期不能 resize，因此自动开启只看启动时
-  活跃 profile 的冷份额（`estimate_profile_cold_share >= 5%`）；live profile 冷份额仅 0.13%，
-  且当前覆盖率 100%，所以 `region=0 / auto-off`。预测源与 pred_ring 依赖区域，区域为 0 时
-  自动关闭。合成弱 profile（冷份额 19.8%）实测会自动 carve 25 槽/bank 并选择上步路由历史源；
-  运行时 plan 再按当前动态 state 席位数和实测命中率（数百万路由样本）收缩，命中率约 0.1%
-  时变为 `rate-sized to 0`。这属于数据驱动的自动决策，不是单轮拍脑袋关闭。
-  2026-12-28 复测：live 每次启动日志均为 `region=0 slot(s)/bank ... decision=auto-off
-  cold_est=0.0013 reason="profile cold share 0.001291 below auto threshold 0.050000"`；独立复算
-  固定 profile（120 banks × 256 experts，top-142 seats）冷份额 = 0.0012905366，各 bank 覆盖
-  98.125%–100%。区域并非代码常 0：显式 `NINFER_PREFETCH_SLOTS=8` 实测 carve `region=8`
-  （env-override，`[pf-ctl] armed=Y slots=8`）；弱 profile 冷份额 7.73% / 19.82% 实测自动
-  carve 10 / 25 槽每 bank（decision=auto-on，source=prev）。因此在 live 固定 profile 下
-  region 确实在进程生命周期内为 0；要改变只能换启动 profile（冷份额 ≥5%）或显式覆盖，
-  运行期不 resize 是现有设计的限制。
+- **预取区域（运行期动态开关/尺寸）**：构造期仍以启动 profile 冷份额 ≥5% 作为初始 carve
+  （`estimate_profile_cold_share`，live 固定 profile 复算 0.0012905366，启动 region=0），
+  但不再是“启动定死”。`apply_adaptive_hot_set_state_machine` 在每个空闲 R2 轮次用
+  `cold_now = 1 - coverage_now` 与运行中的 prefetch `hit_rate/routes` 喂给
+  `decide_prefetch_slots`，并在空闲边界调用 `ExpertCache::reconfigure_prefetch_region()`
+  （新增运行期 resize API）增/缩区域。
+  - 开启：连续 2 个空闲轮次 `cold_now ≥ 0.05`；尺寸按实际观察到的并发峰值 lanes（不是配置 C 上限）
+    和 `decide_prefetch_slots` 计算，上限 pool/4。增长先从 free list 拿座位，不足时只驱逐
+    新 top-held keep 集之外的 resident（keep 由 heat rows 计算）；静态 host 座位同步 replan +
+    materialize 新 device-held 集，避免 capture 内出现 upload wait。
+  - 关闭：覆盖恢复（`cold_now < 0.02` 连续 3 个空闲轮次）或实测 `hit_rate < 0.5%` 且
+    `routes ≥ 4096`（1 个空闲轮次即释放，并 backoff 8 轮）；缩小时清除 region-placed expert、
+    尾部槽归还 free list，region index 0..new-1 稳定并前移 generation。
+  - 2026-12-28 live-like q4native 实测：启动 region=0；连续 no-swap 轮次在 coverage=0.6319
+    （cold 36.8%）后自动 0→6 槽/bank，`[pf-ctl] cutoff=2 armed=Y slots=6`，hit_rate=0.0 /
+    routes=1,097,920；更早一轮 0→35→18→0 显示命中率 <0.05% 时自动关闭。显式
+    `NINFER_PREFETCH_SLOTS/MODE/PRED_RING` 仍跳过动态控制，优先按显式约定执行。
+  - 历史 V8/V12 与 V10：V10-48/49 已把预取 form/device placement 接通；V10 D-10 实测“把预取区调大”
+    8 槽命中 1.44%、16 槽 1.69%，却分别占 1440/2880 MiB（需覆盖冷读 66%），因此判死。必须
+    按证据小额试探、低命中立即关，而不是常开大区域；阈值/命中率均来自实测。
 - **专家环（`NINFER_EXPERT_RING`）**：35B ring 路径原先用硬编码 H2560 构造分组表，而 35B
   hidden=2048；已改为按 `shape_kind(routed)` 选择 H2048。live-like serve 配置下 A/B
   （`NINFER_GGML_GROUPED_H2048=1`，ring on/off）输出完全一致，诊断日志确认
@@ -192,6 +198,29 @@ PPL or the hash gates.
     72.6 掉到 6.4 tok/s；long/xlong 因退化严重中止。历史文档（v12 ledger 291/292、v13 handoff
     370–446 vs 804.6 tok/s、qsa-redesign 的 leafdev `no geometry`）只可作背景，旧数字已过时；
     当前实测支持继续默认关闭，`NINFER_RING2=1` 仅作显式实验，需先修好 ring 的显存预算/装机路径。
+
+### 历史 V8–V13 设计在当前代码的接线状态（2026-12-28 审计）
+
+- 原始设计在 `H:\TeleAgentWorks\35b-moe-plan-v8.html`（§2/§6/§13.2/§14）；V9
+  （`35b-moe-plan-v9.html`）T007/T008/T159 是对表，V10（`35b-moe-plan-v10.html`）§8/V10-43..56、
+  D-10..12 是预取/KV 增量，V11 只讲 QSA/Strata；V12/V13 是执行台账。
+- **三级流水**（SSD→RAM→VRAM，分区不是副本）：`host_expert_residency.h` + `ExpertCache` 的
+  router→host tier→artifact 路径已接线，是 host-tier 配方的默认架构；v13 §10 的 R1“池索引驻留”
+  （把 ring2 的 `[0, ring_first)` 永久预载）仍未做，ring2 仍实验关。
+- **SLRU 50/50**：只在 fused `ExpertStream::ensure()`（`expert_stream.cpp` 约 8136-8380）有实现；
+  35B 三分支走 `ensure_split()`，没有 SLRU。fused 里 `auto_slru_` 默认 true，但 `lanes_seen_`
+  只采 `tokens ≤ 8`，DFlash2 verify 宽度 13..104 不入样；且固定 profile 使 `frozen_=true`，
+  `if (frozen_) ... else if (slru_active)` 根本不进 SLRU；`tier_plan.h` 的 `slru_band_mb` 恒 0；
+  PLE 是 8-way LRU，不是 SLRU。另发现 SLRU seeding 的 protected 计数未同步（counter 可能下溢）。
+- **固定 S/D 温区四段**（S 冻结条带、D 共享工作集、C second-chance、P read-ahead，v8 §14）：
+  `host_expert_residency.h` 有实现，但 `expert_stream.cpp` 只在 `!split_banks_` 安装 static
+  quota；三分支 `freeze_split()` 只冻结池放置、不安装 S 条带（日志明说单 quota 无法匹配三 run
+  的不同补集）。second-chance 仅 `NINFER_HOST_FREEZE` 时默认 160/bank，否则 0（v8 Q53 实测约
+  −1%，无正收益）；live q4native 不设 HOST_FREEZE，故 S/D/C/P 都不在 live 生效。
+- **device-admit ring / staging**：`configure_ring()` 全树无调用者；ring 槽仅
+  `NINFER_RING_DEVICE_ADMIT` 显式 opt-in 时构造期预留；staging 预算只是启动 headroom，
+  没有独立 staging 缓存。结论：不是“全没接线”，但 live 35B split 路径只实际使用三级 host-tier
+  + 池 + 动态预取；SLRU、S/D 温区、ring2 都需要先移植/修复到 split 路径才能用于 live。
 
 ## Control state, recipe, hot-set and WDDM (the "控制器 / 配方 / Hot-set / WDDM" card)
 

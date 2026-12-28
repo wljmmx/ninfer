@@ -1625,11 +1625,22 @@ function hsReasonZh(s){
     return '画像冷份额 ' + hsPct(Number(m[1]), 2) + '，低于自动阈值 ' + hsPct(Number(m[2]), 0);
   if ((m = /^split form \+ profile cold share ([\d.]+) >= auto threshold ([\d.]+)/.exec(s)))
     return '拆分形态 · 画像冷份额 ' + hsPct(Number(m[1]), 1) + ' ≥ 自动阈值 ' + hsPct(Number(m[2]), 0);
-  if ((m = /^cost model sized 0 slots for cold share ([\d.]+)/.exec(s)))
+    if ((m = /^cost model sized 0 slots for cold share ([\d.]+)/.exec(s)))
     return '代价模型按冷份额 ' + hsPct(Number(m[1]), 1) + ' 计算为 0 个槽位';
+    if ((m = /^dynamic hot-set cold share ([\d.]+) >= auto threshold ([\d.]+); region resized (\d+) -> (\d+) slot\(s\)\/bank/.exec(s)))
+    return '动态热集冷份额 ' + hsPct(Number(m[1]), 1) + ' ≥ 自动阈值 ' + hsPct(Number(m[2]), 0) +
+      '；按实测座位覆盖将区域 ' + m[3] + ' → ' + m[4] + ' 槽/bank';
+    if ((m = /^region released to 0 slot\(s\)\/bank at idle boundary: (.*)$/.exec(s))) {
+      const why = m[1];
+      if (why.includes('coverage recovered')) return '连续 3 个空闲轮次覆盖率恢复，释放区域到 0 槽/bank';
+      if (why.includes('hit rate below 0.5%')) return '≥4096 路由样本实测命中率低于 0.5%，释放区域到 0 槽/bank';
+      if (why.includes('below threshold')) return '动态冷份额低于阈值，释放区域到 0 槽/bank';
+      return '空闲边界释放区域到 0 槽/bank';
+    }
   const map = {
     'no seat profile/cold-share evidence':'无座位画像或冷份额证据',
     'split form has no host route-history source':'当前形态没有主机路由历史源',
+    'controller selected previous-step host history (dynamic prefetch region)':'控制器按动态冷份额选择上一步主机路由历史',
     'NINFER_PREFETCH=0 / NINFER_PREFETCH_AUTO=0 opt-out':'已通过环境变量关闭',
     'explicit NINFER_PREFETCH*/PRED_RING/PREFETCH_SIGNAL override':'显式环境变量覆盖',
     'no prediction region carved':'未划分预取区域',

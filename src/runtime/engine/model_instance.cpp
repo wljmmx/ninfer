@@ -335,6 +335,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // one that happens to print). The pointers are the parameters' own shared objects, which
     // outlive the instance's streams (Parameters is a member of it).
     instance.expert_streams = streams;
+    instance.expert_top_k_ = routed_top_k;
     expert_debug("streams", streams.size());
     // port (sm_89): the streamed tier reads either the artifact or a retained Host replica.
     // port (sm_89): the cache keeps a raw pointer, so the source must outlive it - it lives on
@@ -3351,6 +3352,32 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(
             }
             if (!complement.empty()) host->ensure(ExpertBankId{b}, complement, nullptr);
         }
+        // Materialise the replanned device seat set in the cache before any graph recapture: a
+        // verify pass that routes to a newly promoted device seat must not hit an upload wait while
+        // the stream is capturing (the wait is illegal inside capture). The union of device held
+        // and the host static complement covers every expert, so a fully materialised device set
+        // leaves the capture with no upload leg at all.
+        if (adaptive_profile_rows_.size() ==
+            static_cast<std::size_t>(banks) * static_cast<std::size_t>(experts)) {
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const auto count = host->static_profile_expert_count(b);
+                const auto keep_n = std::min<std::uint32_t>(count, held_by_bank[b]);
+                if (keep_n == 0 || keep_n >= count) { continue; }
+                std::vector<std::uint32_t> order(count);
+                std::iota(order.begin(), order.end(), 0U);
+                const float* row =
+                    adaptive_profile_rows_.data() + static_cast<std::size_t>(b) * experts;
+                std::partial_sort(order.begin(), order.begin() + keep_n, order.end(),
+                                  [row](std::uint32_t a, std::uint32_t c) {
+                                      return row[a] > row[c];
+                                  });
+                std::vector<std::uint32_t> ids(order.begin(), order.begin() + keep_n);
+                const auto cache_bank =
+                    b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+                (void)expert_cache->preset_window(cache_bank, keep_n);
+                (void)expert_cache->set_resident_experts(cache_bank, ids, keep_n);
+            }
+        }
     } else {
         // Never leave the old static tables pointing at a resized pool. The dynamic host-tier
         // fallback is safe (and logged); the next text request will not silently reuse stale
@@ -4855,6 +4882,269 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         }
         return true;
     };
+    // ---- Dynamic prediction region -----------------------------------------------------------
+    // The region used to be sized once at ExpertCache construction from the startup profile's cold
+    // share; a run whose startup profile looked hot therefore never grew one even after the live
+    // hot set drifted. This keeps the same controller cost model but feeds it the measured coverage
+    // of the current seats at every idle R2 round and resizes the region here, at the idle boundary.
+    // Growth takes seats from the pool's free list first and, if needed, evicts the lowest-ranked
+    // residents outside the new top-held keep set; shrink returns trailing region slots to the free
+    // list so the hot set can use them again. Explicit prefetch overrides still win.
+    const auto maintain_dynamic_prefetch = [&](double coverage_now,
+                                               const std::vector<float>& rows) -> bool {
+        if (!expert_cache || expert_top_k_ == 0 || banks == 0) { return false; }
+        const auto asked = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value != nullptr && *value != '\0' && value[0] != '0';
+        };
+        const auto asked_off = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value != nullptr &&
+                   (std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0);
+        };
+        if (asked_off("NINFER_PREFETCH") || asked_off("NINFER_PREFETCH_AUTO")) { return false; }
+        if (asked("NINFER_PRED_RING") || asked("NINFER_PREFETCH_SIGNAL") ||
+            asked("NINFER_PREFETCH_PREDICT") || asked("NINFER_PREFETCH_MODE")) {
+            return false;
+        }
+        if (const char* slots = std::getenv("NINFER_PREFETCH_SLOTS");
+            slots != nullptr && *slots != '\0' && std::strtoul(slots, nullptr, 10) != 0) {
+            return false;
+        }
+        const double cold_now = std::clamp(1.0 - coverage_now, 0.0, 1.0);
+        if (!prefetch_cold_ema_valid_) {
+            prefetch_cold_ema_ = cold_now;
+            prefetch_cold_ema_valid_ = true;
+        } else {
+            prefetch_cold_ema_ = 0.5 * prefetch_cold_ema_ + 0.5 * cold_now;
+        }
+        std::uint64_t pref_routes = 0, pref_hits = 0;
+        for (auto* stream : expert_streams) {
+            if (stream == nullptr) { continue; }
+            pref_routes += stream->prefetch_route_samples_total();
+            pref_hits += stream->prefetch_hits_total();
+        }
+        const double hit_rate =
+            pref_routes != 0 ? static_cast<double>(pref_hits) / static_cast<double>(pref_routes)
+                             : -1.0;
+        const std::uint32_t current = expert_cache->prefetch_slots_per_bank();
+        // Size the probe by the lanes actually observed in this idle window, not the configured
+        // state-image ceiling: an idle boot with C8 configured has not run eight concurrent lanes
+        // yet, and charging the pool for eight lanes before the first request is a pure cost.
+        const int observed_peak = std::max(1, running_peak_hint);
+        const int lanes = std::max(1, std::min(active_lanes_hint, observed_peak));
+        models::text_arch::execution::PrefetchSizingQuery query;
+        query.top_k               = static_cast<int>(expert_top_k_);
+        query.pool_slots_per_bank = static_cast<int>(expert_cache->slots_per_bank());
+        query.lanes               = lanes;
+        query.cold_share          = prefetch_cold_ema_;
+        query.hit_rate            = hit_rate;
+        query.staging_reachable   = true;
+        const int cost_slots =
+            models::text_arch::execution::decide_prefetch_slots(query).slots_per_bank;
+        std::uint32_t desired = static_cast<std::uint32_t>(std::max(0, cost_slots));
+        constexpr double kEnableCold = 0.05; // same threshold as the construction-time auto gate
+        constexpr double kQuietCold  = 0.02;
+        constexpr std::uint64_t kLowHitRoutes = 4096;
+        if (cold_now >= kEnableCold) {
+            ++prefetch_cold_windows_;
+        } else {
+            prefetch_cold_windows_ = 0;
+        }
+        if (cold_now < kQuietCold) {
+            ++prefetch_quiet_windows_;
+        } else {
+            prefetch_quiet_windows_ = 0;
+        }
+        const bool hit_known = pref_routes >= kLowHitRoutes && hit_rate >= 0.0;
+        if (hit_known && hit_rate < 0.005) {
+            ++prefetch_lowhit_windows_;
+        } else {
+            prefetch_lowhit_windows_ = 0;
+        }
+        std::string release_reason;
+        if (current == 0) {
+            if (prefetch_enable_backoff_ > 0) {
+                --prefetch_enable_backoff_;
+                return false;
+            }
+            // Require two consecutive uncovered idle rounds: one round can be the transient just
+            // after a swap batch, and a region carved for that transient only taxes the hot set.
+            if (cold_now < kEnableCold || prefetch_cold_windows_ < 2) { return false; }
+            desired = std::max<std::uint32_t>(desired, 1);
+        } else {
+            if (prefetch_quiet_windows_ >= 3) {
+                desired = 0;
+                release_reason = "coverage recovered for 3 idle rounds";
+            } else if (prefetch_lowhit_windows_ >= 1) {
+                desired = 0;
+                release_reason = "measured prefetch hit rate below 0.5% over >=4096 routes";
+                prefetch_enable_backoff_ = 8; // do not immediately re-carve a region that missed
+                prefetch_lowhit_windows_ = 0;
+                prefetch_quiet_windows_ = 0;
+            } else if (prefetch_cold_ema_ < kQuietCold) {
+                desired = current; // hold through the quiet hysteresis window
+            } else if (desired > current && prefetch_cold_ema_ < kEnableCold) {
+                desired = current;
+            }
+        }
+        if (desired == current) { return false; }
+        const std::uint32_t pool = expert_cache->slots_per_bank();
+        desired = std::min(desired, std::max<std::uint32_t>(1, pool / 4));
+        // Replanning the host static seats refuses while any arena lease is in flight. The engine
+        // reaches this at an idle boundary, but the last request's DMA leases can trail by a few
+        // milliseconds; give them the same brief settle window the pool-resize path uses rather
+        // than failing the grow and immediately rolling it back.
+        for (int wait = 0; wait < 50 && host.slot_budget().in_flight != 0; ++wait) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (host.slot_budget().in_flight != 0) { return false; }
+        const bool have_rows =
+            rows.size() == static_cast<std::size_t>(banks) * static_cast<std::size_t>(experts);
+        std::vector<std::vector<std::uint32_t>> keep;
+        bool keep_ready = false;
+        if (desired > current && have_rows) {
+            const std::uint32_t grow = desired - current;
+            keep.resize(banks);
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const auto count = host.static_profile_expert_count(b);
+                if (count != experts) { continue; }
+                const auto cache_bank =
+                    b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+                const auto held_now = std::min<std::uint32_t>(
+                    count, expert_cache->resident_capacity(cache_bank));
+                const auto keep_n = held_now > grow ? held_now - grow : 0U;
+                std::vector<std::uint32_t> order(count);
+                std::iota(order.begin(), order.end(), 0U);
+                const float* row = rows.data() + static_cast<std::size_t>(b) * experts;
+                if (keep_n > 0) {
+                    std::partial_sort(order.begin(), order.begin() + keep_n, order.end(),
+                                      [row](std::uint32_t a, std::uint32_t c) {
+                                          return row[a] > row[c];
+                                      });
+                }
+                keep[b].assign(order.begin(), order.begin() + keep_n);
+            }
+            keep_ready = true;
+        }
+        const std::uint32_t before = current;
+        const std::uint32_t after =
+            expert_cache->reconfigure_prefetch_region(desired, keep_ready ? &keep : nullptr);
+        if (after == before) { return false; }
+        std::vector<std::uint32_t> new_held(banks, 0);
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const auto count = host.static_profile_expert_count(b);
+            const auto cache_bank =
+                b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+            new_held[b] =
+                std::min<std::uint32_t>(count, expert_cache->resident_capacity(cache_bank));
+        }
+        bool seat_ok = true;
+        if (have_rows) {
+            const bool static_form = use_static_seats && host.static_seats();
+            if (static_form) {
+                seat_ok = host.replan_static_seats_from_scores(rows, experts, new_held);
+                if (seat_ok) {
+                    held_by_bank = new_held;
+                    refresh_streams();
+                    preload_complement();
+                    // Materialise the newly replanned device seats in the cache so a capture does
+                    // not meet an expert upload wait while the stream is capturing.
+                    std::vector<std::uint32_t> order(experts);
+                    for (std::uint32_t b = 0; b < banks; ++b) {
+                        const auto count = host.static_profile_expert_count(b);
+                        const auto keep_n = std::min<std::uint32_t>(count, new_held[b]);
+                        if (keep_n == 0 || keep_n >= count) { continue; }
+                        std::iota(order.begin(), order.begin() + count, 0U);
+                        const float* row = rows.data() + static_cast<std::size_t>(b) * experts;
+                        std::partial_sort(order.begin(), order.begin() + keep_n, order.end(),
+                                          [row](std::uint32_t a, std::uint32_t c) {
+                                              return row[a] > row[c];
+                                          });
+                        std::vector<std::uint32_t> ids(order.begin(), order.begin() + keep_n);
+                        const auto cache_bank =
+                            b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+                        (void)expert_cache->preset_window(cache_bank, keep_n);
+                        (void)expert_cache->set_resident_experts(cache_bank, ids, keep_n);
+                    }
+                }
+            } else {
+                std::vector<std::uint32_t> order(experts);
+                bool any = false;
+                for (std::uint32_t b = 0; b < banks; ++b) {
+                    const auto count = host.static_profile_expert_count(b);
+                    const auto keep_n = std::min<std::uint32_t>(new_held[b], count);
+                    if (keep_n == 0 || keep_n >= count) { continue; }
+                    std::iota(order.begin(), order.begin() + count, 0U);
+                    const float* row = rows.data() + static_cast<std::size_t>(b) * experts;
+                    std::partial_sort(order.begin(), order.begin() + keep_n, order.end(),
+                                      [row](std::uint32_t a, std::uint32_t c) {
+                                          return row[a] > row[c];
+                                      });
+                    std::vector<std::uint32_t> ids(order.begin(), order.begin() + keep_n);
+                    const auto cache_bank =
+                        b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+                    (void)expert_cache->preset_window(cache_bank, keep_n);
+                    (void)expert_cache->set_resident_experts(cache_bank, ids, keep_n);
+                    any = true;
+                }
+                if (any) { held_by_bank = new_held; }
+            }
+        }
+        if (!seat_ok) {
+            (void)expert_cache->reconfigure_prefetch_region(before, nullptr);
+            return false;
+        }
+        const std::uint32_t region_now = expert_cache->prefetch_slots_per_bank();
+        ninfer::note_prediction_cold_prior(prefetch_cold_ema_);
+        ninfer::note_prediction_auto_flags(region_now != 0, false, false);
+        ninfer::mutate_prediction_policy_observation([&](auto& obs) {
+            obs.prefetch_region_enabled = region_now != 0;
+            obs.prefetch_region_slots = region_now;
+            obs.cold_share_estimate = prefetch_cold_ema_;
+            obs.active_lanes = ninfer::current_dynamic_state_lanes();
+            obs.prefetch_decision = region_now != 0 ? "auto-on" : "auto-off";
+            obs.prefetch_reason =
+                region_now != 0
+                    ? ("dynamic hot-set cold share " + std::to_string(prefetch_cold_ema_) +
+                       " >= auto threshold 0.05; region resized " + std::to_string(before) + " -> " +
+                       std::to_string(region_now) +
+                       " slot(s)/bank from measured seat coverage")
+                    : ("region released to 0 slot(s)/bank at idle boundary: " +
+                       (release_reason.empty() ? std::string("dynamic cold share fell below threshold")
+                                               : release_reason));
+            obs.source = region_now != 0 ? "prev" : "off";
+            obs.source_decision = region_now != 0 ? "auto-on" : "auto-off";
+            obs.source_reason =
+                region_now != 0
+                    ? "controller selected previous-step host history (dynamic prefetch region)"
+                    : "no prediction region carved";
+            obs.pred_ring_enabled = false;
+            obs.pred_ring_decision = "auto-off";
+            obs.pred_ring_reason =
+                region_now != 0
+                    ? "source=prev uses host history; device hand-off ring not required"
+                    : "no prediction region/source selected";
+            if (region_now == 0) {
+                obs.plan_armed = false;
+                obs.plan_slots_per_bank = 0;
+                obs.plan_cutoff_layers = 0;
+                obs.plan_delta_per_layer = 0;
+                obs.plan_reason = "not evaluated (no region carved)";
+            }
+        });
+        tier_plan.set(core::Budget::DevicePrefetch,
+                      static_cast<std::uint64_t>(region_now) * expert_cache->bank_count() *
+                          expert_cache->slot_bytes());
+        std::fprintf(stderr,
+                     "[prefetch-dyn] region %u -> %u slot(s)/bank | coverage=%.4f cold_ema=%.4f "
+                     "lanes=%d hit_rate=%.4f routes=%llu quiet=%u lowhit=%u\n",
+                     before, region_now, coverage_now, prefetch_cold_ema_, lanes, hit_rate,
+                     static_cast<unsigned long long>(pref_routes), prefetch_quiet_windows_,
+                     prefetch_lowhit_windows_);
+        std::fflush(stderr);
+        return true;
+    };
     if (selection.phase == "bootstrap" || selection.phase == "learning" ||
         selection.phase == "fallback_dynamic") {
         if (candidate_coverage < min_coverage) {
@@ -5044,8 +5334,9 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
                     "profiled", current_cov, selection.baseline_coverage, candidate_coverage,
                     selection.low_windows,
                     "heat policy: swap install failed; keeping current seats");
+                const bool region_changed = maintain_dynamic_prefetch(current_cov, next);
                 heat_publish_infra();
-                return false;
+                return region_changed;
             }
             // No applicable swap (or candidate coverage below the existing gate): keep the seats
             // and let the existing low-window / coverage-floor fallback decide whether to drop
@@ -5078,6 +5369,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
                     obs.last_action_ms = now_ms;
                     obs.last_round_ms = elapsed;
                 });
+                (void)maintain_dynamic_prefetch(current_cov, next);
                 heat_publish_infra();
                 std::fprintf(stderr,
                              "[hot-set] heat policy fallback_dynamic: coverage=%.4f floor=%.2f "
@@ -5102,8 +5394,9 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
                 obs.fallback = false;
                 obs.fallback_reason.clear();
             });
+            const bool region_changed = maintain_dynamic_prefetch(current_cov, next);
             heat_publish_infra();
-            return false;
+            return region_changed;
         }
         ninfer::mutate_strata_heat_observation([&](auto& obs) {
             obs.last_action = "geometry-fallback";

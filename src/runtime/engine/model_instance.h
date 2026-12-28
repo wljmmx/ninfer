@@ -87,6 +87,17 @@ struct ModelInstance {
     heat_policy::HeatTable heat_table_;
     heat_policy::CooldownTracker heat_cooldown_;
     bool heat_state_announced_ = false;
+    // Dynamic prediction-region controller state. The region used to be sized once at ExpertCache
+    // construction from the startup profile's cold share; these fields let the idle-boundary hot-set
+    // controller grow/shrink it as the live hot set drifts, using the measured coverage of the
+    // current seats (cold share = 1 - coverage) and the region's measured hit rate.
+    std::uint32_t expert_top_k_ = 0;
+    double prefetch_cold_ema_ = 0.0;
+    bool prefetch_cold_ema_valid_ = false;
+    std::uint32_t prefetch_cold_windows_ = 0;
+    std::uint32_t prefetch_quiet_windows_ = 0;
+    std::uint32_t prefetch_lowhit_windows_ = 0;
+    std::uint32_t prefetch_enable_backoff_ = 0;
     // HostExpertResidency bank order -> ExpertCache bank index (descs are built in stream/role
     // order; runtime seat planning must use the same bank's resident capacity).
     std::vector<std::uint32_t> host_bank_cache_indices_;

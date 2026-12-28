@@ -268,6 +268,16 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     std::uint32_t export_prefetch_slots(std::uint32_t bank, std::span<std::uint32_t> out) const;
     [[nodiscard]] bool prefetch_slot(std::uint32_t slot) const noexcept;
     [[nodiscard]] std::uint32_t prefetch_slots_per_bank() const noexcept;
+    // Idle-boundary resize of the prediction region. Unlike the construction-time carve, the
+    // controller may grow or shrink the region after seeing the live hot set change. Growth first
+    // takes free seats and, when `keep_per_bank` is supplied, evicts resident experts outside that
+    // keep set; shrink drops region-placed experts and returns the trailing region slots to each
+    // bank's free list. Region indices 0..new_size-1 stay stable across a resize; generations move
+    // so the Device mirrors and placement tables are republished. Only per-bank layouts can resize;
+    // other layouts return their current size. Call only at an idle boundary with no layer in flight.
+    std::uint32_t reconfigure_prefetch_region(
+        std::uint32_t slots_per_bank,
+        const std::vector<std::vector<std::uint32_t>>* keep_per_bank = nullptr);
     // The pool's own geometry, for a caller that has to clamp a region against the real window
     // instead of a guessed one: how many banks the cache was built with, and the widest live slot
     // run any of them backs. Read-only.
@@ -489,7 +499,6 @@ private:
 };
 
 } // namespace ninfer
-
 
 
 
