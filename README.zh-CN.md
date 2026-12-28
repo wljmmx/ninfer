@@ -9,7 +9,7 @@ NVIDIA GeForce RTX 5090（Blackwell，`sm_120a`）或 RTX 4090（Ada，`sm_89`�
 CLI 或 OpenAI / Anthropic 兼容的 HTTP API 处理文本、图像与视频提示。运行时刻意保持专一：
 一张 GPU、一个常驻模型、启动时固定的 1–8 条执行车道。
 
-官方工件共五个。快速开始示例使用 Qwen3.8-27B NVFP4；在 RTX 4090 上请改用 groupwise-int
+官方工件共七个。快速开始示例使用 Qwen3.8-27B NVFP4；在 RTX 4090 上请改用 groupwise-int
 工件（`qwen3_8_27b.ninfer`），因为 NVFP4 张量核路径仅限 Blackwell。
 
 | 模型 | 权重格式 | 工件 | 下载与模型卡 |
@@ -19,6 +19,8 @@ CLI 或 OpenAI / Anthropic 兼容的 HTTP API 处理文本、图像与视频提�
 | Qwen3.8-27B | `groupwise-int` | `qwen3_8_27b.ninfer` | [Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) |
 | Qwen3.8-27B | `nvfp4` | `qwen3_8_27b_nvfp4.ninfer` | [Qwen3.8-27B NVFP4](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) |
 | Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
+| Qwen3.8-Flash-Next | 原生 `q4/q5/q8` | `qwen3_8_flash_next_v5_e2.ninfer` | [Qwen3.8-Flash-Next 模型卡](model-cards/Qwen3.8-Flash-Next-NInfer/README.md) |
+| Qwen4-35B-A3B | GGUF `q4_k/q5_k/q6_k/q8_0` | `qwen4_35b_a3b.ninfer` (+ `.part-0001`) | [Qwen4-35B-A3B 模型卡](model-cards/Qwen4-35B-A3B-NInfer/README.md) |
 
 每个 v3 `.ninfer` 工件都携带模型配置、编码权重、逻辑绑定与前端资源；运行时结合已实现的模型
 与算子能力使用这些事实。你也可以[转换自己的权重](docs/weight-conversion.md)，复用官方配方
@@ -27,36 +29,73 @@ CLI 或 OpenAI / Anthropic 兼容的 HTTP API 处理文本、图像与视频提�
 当前引擎要求 v3 工件。既有的官方 v2 下载可以在本地
 [升级](docs/weight-conversion.md#upgrade-an-existing-v2-artifact)，无需重新下载权重。
 
-## RTX 4090 更新 — 2026-12-28（预取试探由实测关闭）
+## RTX 4090 发布 — 2026-12-28（v1.2.0-rtx4090）
 
-Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已从当前
-`qsa-host-tier-batch-pager` 线原地更新，叠加在下方 2026-12-25 final7 发布说明之上。
+Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已为
+[v1.2.0-rtx4090 GitHub 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
+原地更新（GitHub 附件为 `manifest.json` 与 `SHA256SUMS.txt`；目录内包含匹配的二进制、控制台与文档）。
+它建立在下方 v1.1.0-rtx4090 final7 线之上。
 
-- **预取区域试探按实测结果默认关闭。** P0 长稳在 live-like Qwen4-35B-A3B q4native 路径
-  （262k context、C8、DFlash2 k12、short/medium/long/xlong 混合并发突发）上发送了默认两臂
-  共 288 个请求（全部 HTTP 200；每个 R2 轮都是热集 swap，coverage 0.676→0.96，region 始终 0）
-  与强制无 swap 两臂共 224 个请求。打开试探控制器时，首次自动开启划走 **31 槽/bank**
-  （134 槽池的 23%，cold 24.4%）；实测命中率最高 **0.70%**（约 1,286 万路由样本），
-  coverage 反而 **0.7794→0.6954**，唯一完整运行在 region=31 下的配对周期略慢
-  （26.27→26.88 s），释放时的静态座位 replan 还产生了 34 次
-  `[pivot] refused: installed partition lost` 并让 speculative decode 退化为 eager。因此
-  自动试探（构造期自动 carve 与空闲轮次的动态开关/尺寸控制器）**默认关闭**；显式
-  `NINFER_PREFETCH_SLOTS=N` 仍是受支持的 carve 方式，`NINFER_PREFETCH_DYNAMIC=1` 仅作为
-  实验 opt-in。5% 冷份额门槛没有调低；不进入 P1（swap/fallback 轮维护）。
-- **热集 R2 与控制台展示。** live-like 服务运行 R2 热策略（每个空闲轮次最多 64 次专家交换），
-  coverage 按与选座同源的热表口径显示（基线 63.2% → 换座后 100%）；控制台把动态预取的
-  决策与释放原因中文化，[tools/console/README.md](tools/console/README.md) 记录了 V8–V13
-  接线审计（三级 host-tier 路径生效；SLRU 与 S/D 温区只在 fused 路径、live 35B 不启用；
-  ring2、专家环与 grouped-H2048 经复测后继续保持 opt-in）。
-- **验证与限制。** clean-env 下 q4native、precision、e2 的 24-id 与 PPL 门禁通过；控制台测试通过。
-  如实保留：显式 `NINFER_PREFETCH_DYNAMIC=1` 实验下的动态释放 replan 仍可能触发 pivot refused；
-  长稳中高换座节奏下出现既有的 WDDM 低显存图重捕获 `bad allocation`（当时 region=0）；长稳使用
-  固定多轮测试对话，且顺序两臂的运行漂移大于 2%，无法据此证明 ≤2% 回归。完整证据见
-  [P0 动态预取长稳报告](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md)。
+### 新增内容
 
-## RTX 4090 发布说明 — 2026-12-25（final7）
+- **Strata R1/R2 自适应热集进入默认控制器路径。** 命名的 `NINFER_EXPERT_PROFILE` 现在是初始座位
+  种子（`adaptive=true`、phase `profiled`），不再是冻结放置。空闲轮次边界上，控制器维护逐层衰减的
+  热度表，并按热度密度交换热集座位：候选/淘汰配对需通过 1.25× 迟滞余量与 `min_heat=2`，近期晋升
+  的座位有 2 轮冷却，每轮交换预算按活跃车道平滑（配置默认 192；C2–C3 上限 96，C4–C15 上限 64，
+  C16+ 上限 32）。R2 尺寸跟随当前动态 StateImage 车道数与当前驻留座位。`/control/state` 与控制台
+  里的 `coverage` 是当前座位对最新同一热度表的覆盖率（live-like q4native：基线 63.2% → 64 次交换
+  后 100%），不等同于独立在线命中率。
+- **Prefill host staging：有界且 opt-in。** `NINFER_PREFILL_HOST_STAGE` 把路由到的 host-alias 专家
+  拷入有界 device scratch arena（默认预算 384 MiB，`NINFER_PREFILL_HOST_STAGE_BUDGET_MIB`），同时
+  保留 978 MiB 空闲显存余量（`NINFER_PREFILL_HOST_STAGE_RESERVE_MIB`；WDDM LOW 850 + 128）；空闲
+  显存低于 arena + 余量时报 `budget-denied`，不冒险进入 WDDM 压力。本机 24 GB live-like 环境一直
+  处于 budget-denied（空闲约 892–1,015 MiB）。DFlash2 verify 宽度的路由计入自适应热度采样，不再
+  饿死 R2 表。
+- **QSA / StateImage 运行时弹性与恢复。** 状态驱动的 QSA 活跃表行与 QSA slots/window 配置在
+  Auto/Performance 默认开启（Stable 默认关闭，`=0` 可显式退出）；运行期 QSA resize、排队中的
+  state-grow 优先、活跃安全 StateImage 收缩/增长以及 WDDM 压力恢复都通过 idle executor 接线。
+  近期修复：单行 tier/LMCache 恢复与仅窗口 QSA resize 后的陈旧驻留重置、几何变化时丢弃保留上下文、
+  恢复重捕获前先打开 StateImage capture slot、QSA-profile expert-cache headroom 下界 1400。
+- **控制台模型页。** 中文优先的层级与折叠原始诊断：顶部唯一 `Concurrency` 并发窗口；合并的
+  “运行资源与缓存”卡片（expert pool / KV / QSA）；staging 预算与用量分行；热集
+  coverage/swaps/lanes/round 的紧凑 KPI；实时热集状态；动态预取/环决策与释放原因中文化。
+- **动态预取区域：P0 长稳 → 实测关闭（P2）。** 在 live-like Qwen4-35B-A3B q4native（262k、
+  C8、DFlash2 k12，short/medium/long/xlong 混合并发突发）上，P0 发送默认两臂 288 个请求、强制
+  无 swap 两臂 224 个请求、滞回 45 个请求；全部 HTTP 200、请求错误 0、`cached_tokens=0`。默认
+  两臂的所有 R2 轮都是 swap，coverage 0.676→0.96，region 始终 0。强制无 swap 臂中动态控制器
+  依次 `0 → 31 → 0 → 1` 槽/bank：首开 31 槽占 134 槽池的 23%（cold 24.4%），实测命中率在
+  1,286 万路由样本上最高 **0.70%**，coverage 反而 **0.7794 → 0.6954**，唯一完整 region=31
+  配对周期略慢（26.27→26.88 s），释放 replan 还产生 34 次
+  `[pivot] refused: installed partition lost` 并退化为 eager。因此自动试探（构造期自动 carve 与
+  空闲轮次动态开关/尺寸控制器）默认关闭：显式 `NINFER_PREFETCH_SLOTS=N` 仍是受支持方式，
+  `NINFER_PREFETCH_DYNAMIC=1` 仅作实验 opt-in。5% 冷份额门槛未调低，不进入 P1；低命中释放 +
+  backoff 的 opt-in 闭环仍未得到 P0 验证。证据见
+  [P0 长稳报告](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md) 与
+  [控制台说明](tools/console/README.md)。
+- **预测环与 grouped 路径保持 opt-in。** 35B 专家环已改用 H2048 routed 几何且 A/B 输出一致，
+  但性能未验收；grouped-H2048 不默认开启（live q4native 走原生 `q4_q5_h2048_i512_e256_k8`；
+  强制 precision GGML grouped 在 short/medium 上慢 2.5–15.4%）；ring2 在 q4native 上无几何，
+  在 precision 上因显存压力崩速；device-admit ring 无实测 live 收益。V8–V13 接线审计记录：
+  三级 host-tier 路径生效，而 SLRU 与 S/D/C/P 温区仅 fused 路径、live 35B 不启用。
 
-Windows RTX 4090 线已从源码提交 `a8624ce79` 原地更新。这些是**控制器与引擎拥有的基础能力**：
+### 验证与限制
+
+- clean-env 下 q4native base（7 臂）、precision、e2 的 24-id 与 PPL 门禁在 P2 后全部通过：base
+  24-id 为 `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`，
+  PPL `0.161607/1.175399`；precision PPL `0.163670/1.177825`；e2 PPL `0.161579/1.175366`。
+  控制台 state/loop/env 三套测试通过。
+- 启动检查：默认 `[ctl] prefetch: region=0 … decision=auto-off
+  reason="automatic prefetch trials disabled after P0 soak …"`；显式
+  `NINFER_PREFETCH_SLOTS=8` → `region=8 … decision=env-override`。GitHub release 附
+  manifest（含 task192）与 113 项 `SHA256SUMS.txt`；live 恢复 smoke HTTP 200、`/health` ok。
+- 如实保留：显式 `NINFER_PREFETCH_DYNAMIC=1` 实验的释放 replan 仍可能拒绝 pivot；长稳高换座
+  节奏下出现既有的 WDDM 低显存 `decode graph recapture failed: bad allocation`（当时 region=0）；
+  长稳使用固定多轮测试对话，顺序两臂的运行漂移大于 2%，无法证明 ≤2% 回归；SLRU、S/D 温区、
+  ring2、专家环、grouped-H2048 在 live 35B 上继续保持 opt-in 或未启用。
+
+### 基线发布 — v1.1.0-rtx4090（2026-12-25，final7）
+
+Windows RTX 4090 线之前已从源码提交 `a8624ce79` 原地更新。这些是**控制器与引擎拥有的基础能力**：
 没有环境变量功能配方，也没有按模型名单的 opt-in 列表；历史环境变量只保留为显式 `=0`
 实验关闭口。
 
@@ -76,45 +115,29 @@ Windows RTX 4090 线已从源码提交 `a8624ce79` 原地更新。这些是**控
   （9,329→8,832），C1 prefill +2.9%。q4native 自然服务在**没有任何 graph 环境变量**下：
   C1 wall **1.938 对 eager 2.111 s（−8.2%）**，C4 **7.081 对 7.796 s（−9.2%）**，token
   hash/acceptance 完全一致。
-- **验证与限制。** clean-env 三变体 24-id 与 PPL 门禁全部 rc0，构建与单元门禁通过。如实保留：
-  通用默认下 C4 warmed *bench* 比 eager 慢约 **3–4%**（自然 C4 并发为净胜）；precision 缺
-  host-leg/static-placement 先决条件，尚未自动捕获 Finish 图；首次 static-seat replan 后 decode
-  转 eager；QSA window 重建瞬时持有 old+new pinned 内存。完整证据见
-  [task133 发布报告](docs/maintainer/task133-controller-base-capabilities-release.md) 与
-  [release notes](docs/maintainer/qwen4-a3b-release-notes.md)。
+- **验证与限制。** clean-env 三变体 24-id 与 PPL 门禁全部 rc0，构建与单元门禁通过。
+  基线完整证据见 [task133 发布报告](docs/maintainer/task133-controller-base-capabilities-release.md)
+  与 [release notes](docs/maintainer/qwen4-a3b-release-notes.md)。
 
-## 近期更新
+## 近期更新（2026-12-26 → 2026-12-28）
 
-Windows RTX 4090 线现在同时提供**源码构建**与**可直接运行的发布目录**
-（`R:\infer`，`v1.0.0-rtx4090`，附带匹配的 `symbols\`）。当前构建（`ba33b85a`，2026-11-08）
-新增：
+`v1.2.0-rtx4090` 在 `v1.1.0-rtx4090` 之上新增：
 
-- **运行时控制器**。参数总线登记 22 个运行期参数（带边界与拒绝原因）；三个有实测支撑的
-  判据在线生效——并发（专家覆盖率低于 80% 且车道数大于 1 时串行化：8 GiB 档、四路 256
-  token 负载，中位 75.7 s 对 87.4 s）、预取（按 usefulness 判定，读前读实测为零即关闭）、
-  专家池慢调（每 60 s 最多 512 MiB 一格，3% 回退护栏，只在空闲窗口执行）。
-  `--controller-mode auto|stable|performance` 选择策略；serve 暴露 `/control/state`、
-  `/control/mode`、`/control/freeze`。整步图的开关规则仍归控制器（`PolicyController::want_graph`）：
-  本次只把"未测量"时的答案从"无实测收益→不开"翻成"→开"（实测收益小但非负，且被结构护栏跳过的
-  捕获不付代价），一旦有测量，判据仍是"每层可捕获且无需 host 取数"这条结构规则。构造期决策只是
-  消费该规则，本身仍是构造期常量；运行期该执行器如实登记为 no-executor，而不是假装可翻转。
-- **前缀复用有了索引**。KV tier 会持久化 frontier 记录，更长的请求可以恢复自己前缀里
-  最长的缓存点，而不再要求整段 prompt 完全相同：397+103 token 命中 397 点前缀
-  （TTFT 327 ms 对冷跑 3,957 ms），397+3,703 token 同样命中该点（1,781 ms 对 7,035 ms），
-  输出 token 与冷跑逐位一致。
-- **运行期池/KV 重分配通过负载验收**（繁忙时拒绝、空闲时零扰动）。KV 边沿在构造宽度内双向弹性，
-  控制器可驱动（L1 慢调 60s/格、3% 回退、只在空闲窗口）。首次验收留下的两个 open 均关闭：
-  queue→lane hand-off 不会再让 shrink 穿过 idle 判决（判决与变更多次共用 queue 锁；1000 次压测
-  尝试、引擎侧“带活请求接受”计数为 0）；降档往返不再发散（tier 用例钉死全驻留，专家落点不再是
-  数值变量）。过程中另修三个真实缺陷：已发布 offset 表未失效、增量发布基线被破坏、idle 双读被
-  统计相位穿透。
-- **q4 分档按实测收敛**。12 个 shape span 改用 sm_89 实测最优核（这些 span 上 −9%…−38%）；
-  其余梯子保留 5090 实测值。
-- **确定性不变**。默认 PPL `7.441868`、selector-off dump `636e38de95046781`、decode 哈希
-  `d093ac2070ab3292` 全部逐位保持。grouped-MoE 困惑度三点按纪律重录
-  （`7.108737 / 7.766837 / 6.469093`），因为默认 CPU 专家路径改为镜像设备侧舍入口径；
-  位移 0.11–0.17%，经 A/B 实测归因，不作为漂移接受。
-- **RTX 4090 基线**已用发布二进制 + `R:\model` 工件重测，并新增 Qwen3.6-35B-A3B。
+- **控制器/热集**：Strata R1/R2 热度表与空闲边界热度密度换座；命名 profile 变为初始种子；R2 使用
+  当前 StateImage 车道与当前驻留覆盖率；DFlash2 verify 宽度计入路由样本。
+- **Prefill/内存**：路由到的 host-alias 专家 staging 到有界 device scratch（opt-in；默认 384 MiB
+  arena、978 MiB 空闲显存余量）、route-union 溢出 device 座位借用、WDDM StateImage capture slot
+  处理、QSA 陈旧驻留修复。
+- **QSA/状态**：状态驱动 QSA 活跃行与 slots/window 默认（Auto/Performance；Stable 关闭；`=0` 退出）、
+  经 idle executor 的运行期 QSA/pool/state resize、排队 state-grow 优先、活跃安全 StateImage
+  收缩/增长与 WDDM 恢复。
+- **控制台**：中文优先模型页、唯一并发窗口、合并的运行资源与缓存卡片、staging 预算/用量分行、
+  紧凑 KPI 行、实时热集状态、折叠诊断与动态原因中文化。
+- **预测/环**：动态预取区域运行期 resize（P0 后默认关闭）、35B 专家环 H2048 几何修复、
+  grouped-H2048 与 ring2 复测结论、V8–V13 接线审计；显式环境覆盖继续 opt-in。
+- **发布产物**：`manifest.json`（含 task192）、`SHA256SUMS.txt` 与更新后的控制台文档位于本地
+  release 目录，并附加到 [v1.2.0-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)。
+
 
 ## 快速开始
 
@@ -169,8 +192,9 @@ MSVC 布局。两个预设都使用 `build/`（或 `build-win/`），并显式�
 与 Python 路径应写入被忽略的 `CMakeUserPresets.json`。
 详见[构建组织与配置](docs/maintainer/build-system.md)。
 
-没有安装目标，也不做二进制分发打包；从源码构建目录直接运行 NInfer。Python 工具独立于 CMake
-运行；独立的 HBM 探测工具有自己的[构建命令](tools/README.md#standalone-hbm-probe)。
+没有安装目标；可从源码构建目录直接运行 NInfer。Windows RTX 4090 发布目录
+（`R:\infer-a3b-release-20261224-final7`）是打包好的运行时；GitHub release 附
+`manifest.json` 与 `SHA256SUMS.txt` 供校验。Python 工具独立于 CMake 运行；独立的 HBM 探测工具有自己的[构建命令](tools/README.md#standalone-hbm-probe)。
 
 用 Hugging Face CLI 下载示例所需工件：
 
@@ -276,7 +300,7 @@ row-256 KV；Qwen3.6 使用 INT8 group-64 KV。
 
 ### RTX 4090（sm_89）基线
 
-使用发布二进制（`R:\infer\ninfer_bench.exe`）与 `R:\model` 工件，在单张 24 GB RTX 4090、
+使用发布二进制（`R:\infer-a3b-release-20261224-final7\infer_bench.exe`）与 `R:\model` 工件，在单张 24 GB RTX 4090、
 Windows 11、桌面共享该卡的条件下测量。Qwen3.8-27B 运行 MTP7/MTP4；Qwen3.6-35B-A3B 运行
 自己的 DFlash 草稿模型。MoE 行把专家池固定在 19,456 MiB（全驻留）：自动曲线池会让部分专家
 落到 CPU，实测单轮离散度可达 3.3 倍。DFlash 行达不到这个固定值——DFlash 的 KV 预留是 431 MiB，
@@ -397,11 +421,13 @@ docker run --rm \
 
 35B-A3B 目标额外支持 DFlash：文本与图像/视频 Vision 提示下草稿窗口一至十五。带 DFlash2
 伴生权重的 Qwen3.8-27B 工件支持 `--spec dflash2 --draft-tokens 7`，走同一 Text/Vision
-Engine 路径，草稿数 1..15，提案头可选完整或优化版本。
+Engine 路径，草稿数 1..15，提案头可选完整或优化版本。Qwen4-35B-A3B q4native 工件把
+DFlash2 与 MTP 合在同一个逻辑工件里（两个 part 文件）；推荐 `--spec dflash2 --draft-tokens 7`
+（支持 1..15；RTX 4090 live-like 服务实际使用 12 个 draft token），并走同一套控制器/热集/R2 路径。
 
 产品边界保持刻意小：
 
-- 每个 Engine 一张 RTX 5090 与一个常驻模型；
+- 每个 Engine 一张 RTX 5090 或 RTX 4090 与一个常驻模型；
 - 一至八条常驻执行车道，带边界 FIFO 入口；
 - 资源压力抢占，配合快照或 token 重放恢复；
 - 无优先级/QoS、权重卸载、多 GPU 或分布式服务；
@@ -425,6 +451,9 @@ Main Text KV 池大小；`auto` 在启动期按权重之后剩余的内存解析
 - [困惑度评测](docs/perplexity.md)
 - [权重转换与自定义配方](docs/weight-conversion.md)
 - [资源调度与上下文缓存](docs/maintainer/resource-scheduling-and-context-cache.md)
+- [控制台与控制工作区](tools/console/README.md)
+- [P0 动态预取长稳报告](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md)
+- [v1.2.0-rtx4090 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
 - [Serve TTFT 基准](tools/bench/ttft/)
 - [CLI 示例](examples/cli/)
 - [中文说明：KV 缓存与显存](docs/zh-CN/kv-cache-and-eviction.md)
@@ -446,11 +475,14 @@ NInfer 是个人兴趣项目。如果你觉得它有用并希望支持其持续�
 NInfer 以 [Apache License 2.0](LICENSE) 许可发布。
 
 已发布工件派生自 [Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B)、
-[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 与
-[Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)。Qwen3.6-27B NVFP4
+[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)、
+[Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)、
+[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) 与
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)。Qwen3.6-27B NVFP4
 工件还使用来自
 [rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm)
 的固定打包权重。Qwen3.8-27B NVFP4 工件还使用来自
 [unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) 的固定
-混合 FP8/NVFP4 权重。这些源仓库以 Apache-2.0 分发。内置依赖在 `third_party/` 下保留各自的
-许可证文件。
+混合 FP8/NVFP4 权重。Qwen4-35B-A3B 工件由 Unsloth 的 `Qwen4-35B-A3B-UD-Q4_K_XL` GGUF 转换
+与 RadixArk DFlash2 draft pack（`RadixArk/Qwen4-35B-A3B-Dflash2`）构成。这些源仓库以
+Apache-2.0 分发。内置依赖在 `third_party/` 下保留各自的许可证文件。

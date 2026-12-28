@@ -33,41 +33,88 @@ The current engine requires v3 artifacts. Existing official v2 downloads can be
 [upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
 the weights again.
 
-## RTX 4090 update — 2026-12-28 (prefetch trials closed by measurement)
+## RTX 4090 release — 2026-12-28 (v1.2.0-rtx4090)
 
 The Windows RTX 4090 release folder (`R:\infer-a3b-release-20261224-final7`) is updated in place
-from the current `qsa-host-tier-batch-pager` line, on top of the 2026-12-25 final7 report below.
+for the [v1.2.0-rtx4090 GitHub release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
+(`manifest.json` and `SHA256SUMS.txt` are attached; the folder carries the matching binaries,
+console and docs). It builds on the v1.1.0-rtx4090 final7 line summarized below.
 
-- **Prefetch-region trials are now default-off, by measurement.** A P0 soak on the live-like
-  Qwen4-35B-A3B q4native path (262k context, C8, DFlash2 k12; mixed short/medium/long/xlong
-  concurrent bursts) sent 288 default-arm requests (all HTTP 200; every R2 round was a hot-set
-  swap, coverage 0.676→0.96, region stayed 0) and 224 forced no-swap requests. With the trial
-  controller enabled, the first activation carved **31 slots/bank** (23% of the 134-slot pool) at
-  cold 24.4%; the measured hit rate peaked at **0.70%** (12.9M routed samples), coverage fell
-  **0.7794→0.6954**, the one matched cycle running with the region was slightly slower
-  (26.27→26.88 s), and the release replan produced 34 `[pivot] refused: installed partition lost`
-  lines and forced speculative decode eager. Automatic trials (construction-time carve and the
-  idle-round enable/resize controller) are therefore **off by default**; explicit
-  `NINFER_PREFETCH_SLOTS=N` remains the supported carve, and `NINFER_PREFETCH_DYNAMIC=1` is the
-  opt-in for experiments only. The 5% cold-share threshold was not lowered; P1 (swap/fallback
-  round maintenance) is not pursued.
-- **Hot-set R2 and console reporting.** Live-like serving runs the R2 heat-policy swaps (up to 64
-  expert exchanges per idle round) with the same-source heat coverage display (baseline 63.2%
-  → 100% after swaps); the console localizes dynamic prefetch decisions and release reasons in
-  Chinese, and [tools/console/README.md](tools/console/README.md) records the V8–V13 wiring audit
-  (three-tier host path active; SLRU and S/D temperature zones are fused-only and not enabled on
-  live 35B; ring2, expert ring and grouped-H2048 stay opt-in after their re-tests).
-- **Validation and limits.** Clean-environment 24-id and PPL gates pass for q4native, precision and
-  e2; console tests pass. Honest residuals: the dynamic release replan can still refuse a pivot
-  under the explicit `NINFER_PREFETCH_DYNAMIC=1` opt-in; WDDM low-VRAM graph recaptures logged
-  `bad allocation` under the soak's heavy swap cadence (pre-existing, region was 0); the soak uses
-  fixed multi-turn fixtures, and its sequential arms cannot resolve a 2% regression (run-order
-  spread was larger, in both directions). Full evidence:
-  [P0 dynamic-prefetch soak report](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md).
+### What is new
 
-## RTX 4090 release — 2026-12-25 (final7)
+- **Strata R1/R2 adaptive hot set in the default controller path.** A named
+  `NINFER_EXPERT_PROFILE` is now the initial seat seed (`adaptive=true`, phase `profiled`), not a
+  frozen placement. At idle round boundaries the controller maintains a decaying per-layer heat
+  table and swaps seats by heat density: candidate/victim pairs require a 1.25× hysteresis
+  margin and `min_heat=2`, recently promoted seats have a 2-round cooldown, and the per-round
+  swap budget is smoothed by active lanes (configured default 192; C2–C3 cap 96, C4–C15 cap 64,
+  C16+ cap 32). R2 follows the current dynamic StateImage lane count and the current resident
+  seats. `coverage` in `/control/state` and the console is the same-source heat coverage of the
+  current seats against the latest heat table (live-like q4native: baseline 63.2% → 100% after
+  64 exchanges); it is not an independent online hit rate.
+- **Prefill host staging, bounded and opt-in.** `NINFER_PREFILL_HOST_STAGE` copies routed
+  host-alias experts into a bounded device scratch arena (default budget 384 MiB;
+  `NINFER_PREFILL_HOST_STAGE_BUDGET_MIB`) while keeping a free-VRAM reserve of 978 MiB
+  (`NINFER_PREFILL_HOST_STAGE_RESERVE_MIB`; WDDM LOW 850 + 128). When free VRAM is below arena +
+  reserve it reports `budget-denied` instead of risking WDDM pressure; the 24 GB live-like host
+  here stayed budget-denied (≈892–1,015 MiB free). Verify-width routes are counted for adaptive
+  heat sampling so DFlash2 verify passes no longer starve the R2 table.
+- **QSA / StateImage elasticity and resilience.** State-driven QSA active-table rows and QSA
+  slots/window profiles are default-on for Auto/Performance (Stable off; explicit `=0` opt-out);
+  runtime QSA resize, queued state-grow priority, active-safe StateImage shrink/grow and WDDM
+  pressure recovery are wired through the idle executor. Recent fixes: stale residency reset on
+  single-row tier/LMCache restore and window-only QSA resize, retained contexts dropped on
+  geometry change, StateImage capture slots opened before recovery recapture, and the QSA-profile
+  expert-cache headroom floor at 1400.
+- **Console model page.** Chinese-first hierarchy with folded raw diagnostics: one top
+  `Concurrency` window; a merged “运行资源与缓存” card (expert pool / KV / QSA); separate staging
+  budget and usage rows; compact KPI row for hot-set coverage/swaps/lanes/round; live hot-set
+  status; and Chinese translations for dynamic prefetch/ring decisions and release reasons.
+- **Dynamic prefetch region: P0 soak → closed by measurement (P2).** On live-like
+  Qwen4-35B-A3B q4native (262k context, C8, DFlash2 k12, mixed short/medium/long/xlong concurrent
+  bursts) the P0 soak sent 288 default-arm requests, 224 forced no-swap requests and 45
+  hysteresis requests; all HTTP 200, zero request errors, `cached_tokens=0`. In the default arms
+  every R2 round was a swap, coverage moved 0.676→0.96 and the region stayed 0. In the forced
+  no-swap arm the controller carved `0 → 31 → 0 → 1` slots/bank: the first 31-slot carve took
+  23% of the 134-slot pool at cold 24.4%, the measured hit rate peaked at **0.70%** over 12.86M
+  routed samples, coverage fell **0.7794 → 0.6954**, the matched region=31 cycle was slightly
+  slower (26.27→26.88 s), and the release replan produced 34
+  `[pivot] refused: installed partition lost` lines with eager fallback. Automatic trials
+  (construction-time auto carve and the idle-round enable/resize controller) are therefore
+  **off by default**: explicit `NINFER_PREFETCH_SLOTS=N` remains the supported carve and
+  `NINFER_PREFETCH_DYNAMIC=1` is the experiment opt-in. The 5% cold-share threshold was not
+  lowered, P1 was not pursued, and the low-hit release + backoff close remains unverified in the
+  opt-in path. Evidence: [P0 soak report](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md)
+  and [console README](tools/console/README.md).
+- **Prediction rings and grouped paths stay opt-in.** The 35B expert ring now uses its H2048
+  routed geometry and A/B outputs match, but performance is not qualified; grouped-H2048 is not
+  default (live q4native runs native `q4_q5_h2048_i512_e256_k8`; forced precision GGML grouped
+  was 2.5–15.4% slower on short/medium); ring2 has no geometry on q4native and collapsed under
+  VRAM pressure on precision; device-admit ring has no measured live win. The V8–V13 wiring
+  audit records that the three-tier host path is active while SLRU and the S/D/C/P warm stripes
+  are fused-only and inactive on live 35B.
 
-The Windows RTX 4090 line has been updated in place from source commit `a8624ce79`. These are
+### Validation and limits
+
+- Clean-environment 24-id and PPL gates pass for q4native base (7 arms), precision and e2 after
+  P2: base 24-id
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  and PPL `0.161607/1.175399`; precision PPL `0.163670/1.177825`; e2 PPL `0.161579/1.175366`.
+  Console state/loop/env tests pass.
+- Startup checks: default `[ctl] prefetch: region=0 … decision=auto-off
+  reason="automatic prefetch trials disabled after P0 soak …"`; explicit
+  `NINFER_PREFETCH_SLOTS=8` → `region=8 … decision=env-override`. Release manifest/task192 and
+  113-item `SHA256SUMS.txt` are attached to the GitHub release; live restore smoke returned
+  HTTP 200 and `/health` ok.
+- Honest residuals: the explicit `NINFER_PREFETCH_DYNAMIC=1` release replan can still refuse a
+  pivot; under the soak's heavy swap cadence WDDM logged `decode graph recapture failed: bad
+  allocation` (pre-existing, region was 0); the soak used fixed multi-turn fixtures and its
+  sequential arms cannot resolve a 2% regression; SLRU, S/D warm zones, ring2, expert ring and
+  grouped-H2048 remain opt-in or inactive on live 35B.
+
+### Base release — v1.1.0-rtx4090 (2026-12-25, final7)
+
+The Windows RTX 4090 line had been updated in place from source commit `a8624ce79`. These are
 **controller/engine-owned base capabilities**: there is no environment-variable feature recipe,
 and no model-specific opt-in list. Historical environment names remain only as explicit `=0`
 experiment opt-outs.
@@ -88,57 +135,36 @@ experiment opt-outs.
   services, pool-node fusion and the merged MTP Round graph are engine defaults for every supported
   backend. The pool-admission kernel now evicts the lowest non-routed expert id to match eager
   placement; host-route fallback returned to the eager range (9,329→8,832) and C1 prefill gained
-  2.9%. With **no graph environment variables** on q4native natural serving: C1 wall **1.938 vs
-  eager 2.111 s (−8.2%)**, C4 **7.081 vs 7.796 s (−9.2%)**, token hashes/acceptance identical.
+  2.9%. With no graph environment variables on q4native natural serving: C1 wall 1.938 vs eager
+  2.111 s (−8.2%), C4 7.081 vs 7.796 s (−9.2%), token hashes/acceptance identical.
 - **Validation and limits.** Clean-environment 24-id and PPL gates pass for q4native, precision and
-  e2 (all rc0); build and unit gates pass. Honest residuals: C4 warmed *bench* with universal
-  defaults is **+3–4%** against eager (natural C4 concurrent is a win); precision lacks the
-  host-leg/static-placement prerequisites for Finish capture; the first static-seat replan switches
-  decode to eager, and a QSA window rebuild briefly holds old+new pinned memory. Full evidence:
+  e2 (all rc0); build and unit gates pass. Full evidence of the base line:
   [task133 release report](docs/maintainer/task133-controller-base-capabilities-release.md) and
   [release notes](docs/maintainer/qwen4-a3b-release-notes.md).
 
-## Recent changes
+## Recent changes (2026-12-26 → 2026-12-28)
 
-The Windows RTX 4090 line ships as a source build **and** a runnable release folder
-(`R:\infer`, `v1.0.0-rtx4090`, matching `symbols\`). What the current build
-(`ba33b85a`, 2026-11-08) adds:
+The `v1.2.0-rtx4090` line adds, on top of `v1.1.0-rtx4090`:
 
-- **Runtime controller.** A parameter bus registers 22 runtime parameters with bounds and
-  refusal reasons; three measured criteria run live — concurrency (expert coverage below 80%
-  with more than one lane serialises: 8 GiB profile, 75.7 s vs 87.4 s median over four
-  256-token lanes), prefetch (usefulness-gated; it switches off when read-ahead measures
-  zero), and an expert-pool slow dial (one 512 MiB step per 60 s, 3% revert rail, applied only
-  in an idle window). `--controller-mode auto|stable|performance` selects the policy and serve
-  exposes `/control/state`, `/control/mode`, `/control/freeze`. The whole-step graph rule belongs
-  to the controller (`PolicyController::want_graph`); this build flips only its unmeasured answer
-  from "no proven benefit -> off" to "-> on" (the measured gain is small but not negative, and a
-  capture the structural guard skips costs nothing), while the measured rule — every layer
-  capturable and host-free — still governs once data exists. The construction decision consumes
-  that rule and stays a construction-time const; at runtime the actuator is registered as
-  no-executor instead of being pretended.
-- **Prefix reuse has an index.** The KV tier persists frontier notes, so a longer request
-  restores its longest cached prefix instead of requiring an exact prompt: 397+103 tokens
-  reused a 397-token checkpoint (TTFT 327 ms vs 3,957 ms cold) and 397+3,703 tokens reused the
-  same point (1,781 ms vs 7,035 ms); output tokens identical to a cold run.
-- **Runtime pool/KV resize is load-accepted** (refused while busy, zero disturbance when idle).
-  The KV edge is elastic in both directions up to the construction width, and the controller can
-  drive it (L1 slow dial, 60 s/step, 3% revert, idle-window only). Both open items from the first
-  acceptance are closed: the queue→lane hand-off can no longer slip a shrink past the idle verdict
-  (verdict and mutation share the queue lock; 1,000 hammered attempts, zero engine-side accepts
-  with a live request), and a post-shrink round trip no longer diverges (the tier arms pin full
-  residency so expert placement stops being a numeric variable). Three more defects were fixed on
-  the way: stale published offset tables, the delta-publish baseline, and the idle-window double
-  read.
-- **Measured q4 span routing.** Twelve shape spans now run their measured sm_89 winners
-  (−9% … −38% on those spans); every other ladder keeps its 5090-measured values.
-- **Determinism unchanged.** Default PPL `7.441868`, selector-off dump `636e38de95046781` and
-  the decode hash `d093ac2070ab3292` stay bit-exact. The grouped-MoE perplexity points were
-  re-recorded (`7.108737 / 7.766837 / 6.469093`) because the default CPU expert path now
-  mirrors the device rounding regime: a measured 0.11–0.17% move, attributed by A/B, not
-  accepted as drift.
-- **RTX 4090 baselines** below are re-measured with the shipped release binaries and the
-  `R:\model` artifacts, and now cover Qwen3.6-35B-A3B as well as Qwen3.8-27B.
+- **Controller/hot-set:** Strata R1/R2 heat table and idle-boundary heat-density swaps; named
+  profiles become initial seeds; R2 uses the current StateImage lanes and resident coverage;
+  verify rows sampled for DFlash2 widths.
+- **Prefill/memory:** routed host-alias staging into bounded device scratch (opt-in; 384 MiB
+  arena default, 978 MiB free-VRAM reserve), route-union overflow device-seat loan, WDDM
+  StateImage capture-slot handling, QSA stale-residency fixes.
+- **QSA/state:** state-driven QSA active rows and slots/window defaults (Auto/Performance;
+  Stable off; `=0` opt-out), runtime QSA/pool/state resize through the idle executor, queued
+  state-growth priority, active-safe StateImage shrink/grow and WDDM recovery.
+- **Console:** Chinese-first model page, single Concurrency window, merged resource/cache card,
+  staging budget/usage split, compact KPI row, live hot-set status, folded diagnostics and
+  localized dynamic reasons.
+- **Prediction/rings:** dynamic prefetch region runtime resize (now default-off after P0),
+  corrected 35B expert-ring H2048 geometry, grouped-H2048 and ring2 re-test findings, V8–V13
+  wiring audit; explicit environment overrides remain opt-in.
+- **Release artifacts:** `manifest.json` (`task192`), `SHA256SUMS.txt` and the updated console
+  docs are in the local release folder and attached to the
+  [v1.2.0-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090).
+
 
 ## Quick start
 
@@ -198,7 +224,9 @@ Both presets use `build/` (or `build-win/`) and explicitly reset the build optio
 Machine-specific compiler and Python paths belong in the ignored `CMakeUserPresets.json`.
 See [build organization and configuration](docs/maintainer/build-system.md) for details.
 
-There is no install target or packaged binary distribution; run NInfer from its source build tree.
+There is no install target; run NInfer from its source build tree. The Windows RTX 4090 release
+folder (`R:\infer-a3b-release-20261224-final7`) is the packaged runtime; GitHub releases attach
+`manifest.json` and `SHA256SUMS.txt` for verification.
 Python tools run independently of CMake; the standalone HBM probe has its own
 [build command](tools/README.md#standalone-hbm-probe).
 
@@ -314,7 +342,7 @@ linked from each model below.
 
 ### RTX 4090 (sm_89) baseline
 
-Measured with the shipped release binaries (`R:\infer\ninfer_bench.exe`) and the `R:\model`
+Measured with the shipped release binaries (`R:\infer-a3b-release-20261224-final7\infer_bench.exe`) and the `R:\model`
 artifacts on a single 24 GB RTX 4090, Windows 11, desktop sharing the card. Qwen3.8-27B runs
 MTP7/MTP4; Qwen3.6-35B-A3B runs its DFlash draft model. The MoE rows pin the expert pool at
 19,456 MiB (full residency): the auto-curved pool leaves experts on the CPU, and the measured
@@ -448,11 +476,14 @@ The official artifacts provide the following capabilities, with optional compone
 The 35B-A3B target additionally supports DFlash with draft windows from one to fifteen for Text and
 image/video Vision prompts. Qwen3.8-27B artifacts with the DFlash2 companion weights support
 `--spec dflash2 --draft-tokens 7` for the same Text/Vision Engine path, with draft counts 1..15
-and either full or optimized proposal heads.
+and either full or optimized proposal heads. Qwen4-35B-A3B q4native artifacts embed DFlash2 and
+MTP in one logical artifact (two part files); `--spec dflash2 --draft-tokens 7` is recommended
+(1..15 accepted; live-like RTX 4090 serving ran with 12 draft tokens), and the same
+controller/hot-set/R2 path applies.
 
 The product boundary remains intentionally small:
 
-- one RTX 5090 and one resident model per Engine;
+- one RTX 5090 or RTX 4090 and one resident model per Engine;
 - one to eight resident execution lanes with bounded FIFO ingress;
 - resource-pressure preemption with snapshot or token-replay recovery;
 - no priority/QoS, weight offload, multi-GPU, or distributed serving;
@@ -477,6 +508,9 @@ capacities remain fixed for the process lifetime.
 - [Perplexity evaluation](docs/perplexity.md)
 - [Weight conversion and custom recipes](docs/weight-conversion.md)
 - [Resource scheduling and context cache](docs/maintainer/resource-scheduling-and-context-cache.md)
+- [Console and control workspace](tools/console/README.md)
+- [P0 dynamic-prefetch soak report](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md)
+- [v1.2.0-rtx4090 release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.0-rtx4090)
 - [Serve TTFT benchmark](tools/bench/ttft/)
 - [CLI examples](examples/cli/)
 - [中文说明：KV 缓存与显存](docs/zh-CN/kv-cache-and-eviction.md)
@@ -502,10 +536,14 @@ NInfer is licensed under the [Apache License 2.0](LICENSE).
 The published artifacts are derived from
 [Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B),
 [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), and
-[Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B). The Qwen3.6-27B NVFP4 artifact
+[Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B),
+[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). The Qwen3.6-27B NVFP4 artifact
 also uses the fixed packed weights from
 [rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm).
 The Qwen3.8-27B NVFP4 artifact also uses the fixed mixed FP8/NVFP4 weights from
-[unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4). These source
+[unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4). The
+Qwen4-35B-A3B artifact is converted from Unsloth's `Qwen4-35B-A3B-UD-Q4_K_XL` GGUF conversion and
+the RadixArk DFlash2 draft pack (`RadixArk/Qwen4-35B-A3B-Dflash2`). These source
 repositories are distributed under Apache-2.0. Vendored dependencies retain their own license files
 under `third_party/`.

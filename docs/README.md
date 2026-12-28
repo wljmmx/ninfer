@@ -27,6 +27,8 @@ The executable `--help` output is the exact source for command-line option spell
 | Qwen3.8-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | [model card](../model-cards/Qwen3.8-27B-NInfer/README.md) |
 | Qwen3.8-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) | [model card](../model-cards/Qwen3.8-27B-nvfp4-NInfer/README.md) |
 | Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
+| Qwen3.8-Flash-Next | native `q4/q5/q8` | [model card](../model-cards/Qwen3.8-Flash-Next-NInfer/README.md) | [model card](../model-cards/Qwen3.8-Flash-Next-NInfer/README.md) |
+| Qwen4-35B-A3B | GGUF `q4_k/q5_k/q6_k/q8_0` | [model card](../model-cards/Qwen4-35B-A3B-NInfer/README.md) | [model card](../model-cards/Qwen4-35B-A3B-NInfer/README.md) |
 
 ## Repository-local guides
 
@@ -61,6 +63,7 @@ other references own narrower contracts:
 | [Operational logging](maintainer/logging.md) | log ownership, presentation, severity and data policy |
 | [Linear benchmark](maintainer/linear-benchmark.md) | pure Linear measurement, metrics and suites |
 | [Linear tuning and reports](maintainer/linear-tuning.md) | tuning ranges, priority points, dispatch tradeoffs and final performance report format |
+| [P0 dynamic-prefetch soak](maintainer/p0-dynamic-prefetch-soak-2026-12-28.md) | live-like q4native mixed-load soak, prefetch-region activation/release measurements, P2 default-off decision and gates |
 
 Model cards contain official artifact facts and source provenance. The
 [conversion guide](weight-conversion.md) is the entry point for making an artifact. Exact config
