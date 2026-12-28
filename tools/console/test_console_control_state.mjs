@@ -476,6 +476,23 @@ globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set
 renderControlState();
 assert.equal(el('h-dec-prefetch-reason').textContent,
   '≥4096 路由样本实测命中率低于 0.5%，释放区域到 0 槽/bank');
+// P0 (2026-12-28): automatic trials are off by default; explicit opt-in stays available.
+globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
+  strata: { ...strataSample, prefetch: { ...strataSample.prefetch,
+    decision: 'auto-off', region_slots_per_bank: 0,
+    reason: 'automatic prefetch trials disabled after P0 soak (0.70% hit, negative net benefit); set NINFER_PREFETCH_SLOTS=N or NINFER_PREFETCH_DYNAMIC=1 to opt in',
+    source: 'off', source_decision: 'auto-off', source_reason: 'no prediction region carved' } } } };
+renderControlState();
+assert.equal(el('h-dec-prefetch-reason').textContent,
+  '自动预取试探已在 P0 标定后关闭（实测命中率 0.70%、净收益为负）；显式设置 NINFER_PREFETCH_SLOTS 或 NINFER_PREFETCH_DYNAMIC=1 可启用');
+globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
+  strata: { ...strataSample, prefetch: { ...strataSample.prefetch,
+    decision: 'auto-off', region_slots_per_bank: 0,
+    reason: 'region released to 0 slot(s)/bank at idle boundary: rate-sized to 0 slots: measured hit rate 0.7029% below cost-model floor',
+    source: 'off', source_decision: 'auto-off', source_reason: 'no prediction region carved' } } } };
+renderControlState();
+assert.equal(el('h-dec-prefetch-reason').textContent,
+  '按实测命中率折算槽位为 0（低于代价模型下限），释放区域到 0 槽/bank 并回退 8 个空闲轮次');
 
 // Missing strata/staging (old engine or gate off): no exception, every new row reads "—".
 delete state.recipe.hot_set.strata;

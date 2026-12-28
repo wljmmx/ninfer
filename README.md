@@ -33,6 +33,38 @@ The current engine requires v3 artifacts. Existing official v2 downloads can be
 [upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
 the weights again.
 
+## RTX 4090 update — 2026-12-28 (prefetch trials closed by measurement)
+
+The Windows RTX 4090 release folder (`R:\infer-a3b-release-20261224-final7`) is updated in place
+from the current `qsa-host-tier-batch-pager` line, on top of the 2026-12-25 final7 report below.
+
+- **Prefetch-region trials are now default-off, by measurement.** A P0 soak on the live-like
+  Qwen4-35B-A3B q4native path (262k context, C8, DFlash2 k12; mixed short/medium/long/xlong
+  concurrent bursts) sent 288 default-arm requests (all HTTP 200; every R2 round was a hot-set
+  swap, coverage 0.676→0.96, region stayed 0) and 224 forced no-swap requests. With the trial
+  controller enabled, the first activation carved **31 slots/bank** (23% of the 134-slot pool) at
+  cold 24.4%; the measured hit rate peaked at **0.70%** (12.9M routed samples), coverage fell
+  **0.7794→0.6954**, the one matched cycle running with the region was slightly slower
+  (26.27→26.88 s), and the release replan produced 34 `[pivot] refused: installed partition lost`
+  lines and forced speculative decode eager. Automatic trials (construction-time carve and the
+  idle-round enable/resize controller) are therefore **off by default**; explicit
+  `NINFER_PREFETCH_SLOTS=N` remains the supported carve, and `NINFER_PREFETCH_DYNAMIC=1` is the
+  opt-in for experiments only. The 5% cold-share threshold was not lowered; P1 (swap/fallback
+  round maintenance) is not pursued.
+- **Hot-set R2 and console reporting.** Live-like serving runs the R2 heat-policy swaps (up to 64
+  expert exchanges per idle round) with the same-source heat coverage display (baseline 63.2%
+  → 100% after swaps); the console localizes dynamic prefetch decisions and release reasons in
+  Chinese, and [tools/console/README.md](tools/console/README.md) records the V8–V13 wiring audit
+  (three-tier host path active; SLRU and S/D temperature zones are fused-only and not enabled on
+  live 35B; ring2, expert ring and grouped-H2048 stay opt-in after their re-tests).
+- **Validation and limits.** Clean-environment 24-id and PPL gates pass for q4native, precision and
+  e2; console tests pass. Honest residuals: the dynamic release replan can still refuse a pivot
+  under the explicit `NINFER_PREFETCH_DYNAMIC=1` opt-in; WDDM low-VRAM graph recaptures logged
+  `bad allocation` under the soak's heavy swap cadence (pre-existing, region was 0); the soak uses
+  fixed multi-turn fixtures, and its sequential arms cannot resolve a 2% regression (run-order
+  spread was larger, in both directions). Full evidence:
+  [P0 dynamic-prefetch soak report](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md).
+
 ## RTX 4090 release — 2026-12-25 (final7)
 
 The Windows RTX 4090 line has been updated in place from source commit `a8624ce79`. These are

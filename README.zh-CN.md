@@ -27,6 +27,33 @@ CLI 或 OpenAI / Anthropic 兼容的 HTTP API 处理文本、图像与视频提�
 当前引擎要求 v3 工件。既有的官方 v2 下载可以在本地
 [升级](docs/weight-conversion.md#upgrade-an-existing-v2-artifact)，无需重新下载权重。
 
+## RTX 4090 更新 — 2026-12-28（预取试探由实测关闭）
+
+Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已从当前
+`qsa-host-tier-batch-pager` 线原地更新，叠加在下方 2026-12-25 final7 发布说明之上。
+
+- **预取区域试探按实测结果默认关闭。** P0 长稳在 live-like Qwen4-35B-A3B q4native 路径
+  （262k context、C8、DFlash2 k12、short/medium/long/xlong 混合并发突发）上发送了默认两臂
+  共 288 个请求（全部 HTTP 200；每个 R2 轮都是热集 swap，coverage 0.676→0.96，region 始终 0）
+  与强制无 swap 两臂共 224 个请求。打开试探控制器时，首次自动开启划走 **31 槽/bank**
+  （134 槽池的 23%，cold 24.4%）；实测命中率最高 **0.70%**（约 1,286 万路由样本），
+  coverage 反而 **0.7794→0.6954**，唯一完整运行在 region=31 下的配对周期略慢
+  （26.27→26.88 s），释放时的静态座位 replan 还产生了 34 次
+  `[pivot] refused: installed partition lost` 并让 speculative decode 退化为 eager。因此
+  自动试探（构造期自动 carve 与空闲轮次的动态开关/尺寸控制器）**默认关闭**；显式
+  `NINFER_PREFETCH_SLOTS=N` 仍是受支持的 carve 方式，`NINFER_PREFETCH_DYNAMIC=1` 仅作为
+  实验 opt-in。5% 冷份额门槛没有调低；不进入 P1（swap/fallback 轮维护）。
+- **热集 R2 与控制台展示。** live-like 服务运行 R2 热策略（每个空闲轮次最多 64 次专家交换），
+  coverage 按与选座同源的热表口径显示（基线 63.2% → 换座后 100%）；控制台把动态预取的
+  决策与释放原因中文化，[tools/console/README.md](tools/console/README.md) 记录了 V8–V13
+  接线审计（三级 host-tier 路径生效；SLRU 与 S/D 温区只在 fused 路径、live 35B 不启用；
+  ring2、专家环与 grouped-H2048 经复测后继续保持 opt-in）。
+- **验证与限制。** clean-env 下 q4native、precision、e2 的 24-id 与 PPL 门禁通过；控制台测试通过。
+  如实保留：显式 `NINFER_PREFETCH_DYNAMIC=1` 实验下的动态释放 replan 仍可能触发 pivot refused；
+  长稳中高换座节奏下出现既有的 WDDM 低显存图重捕获 `bad allocation`（当时 region=0）；长稳使用
+  固定多轮测试对话，且顺序两臂的运行漂移大于 2%，无法据此证明 ≤2% 回归。完整证据见
+  [P0 动态预取长稳报告](docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md)。
+
 ## RTX 4090 发布说明 — 2026-12-25（final7）
 
 Windows RTX 4090 线已从源码提交 `a8624ce79` 原地更新。这些是**控制器与引擎拥有的基础能力**：

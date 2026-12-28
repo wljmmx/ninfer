@@ -74,6 +74,18 @@ std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks);
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks);
 using Clock = std::chrono::steady_clock;
 
+// P0 soak (2026-12-28): the automatic prediction-region trial is off by default. On live-like
+// q4native the first activation measured a 0.70% hit rate with coverage falling 0.7794 -> 0.6954,
+// and the release replan triggered pivot refusals. Explicit NINFER_PREFETCH_SLOTS stays the
+// supported way to carve a region; this opt-in restores the construction-time auto carve and the
+// idle-round enable/resize controller for experiments.
+bool prefetch_dynamic_opt_in() {
+    const char* value = std::getenv("NINFER_PREFETCH_DYNAMIC");
+    if (value == nullptr || *value == '\0') { return false; }
+    return std::strcmp(value, "0") != 0 && std::strcmp(value, "off") != 0 &&
+           std::strcmp(value, "false") != 0;
+}
+
 // task-57 P0 / task-60: an MTP model adds one draft block (3 expert banks) after the text stack,
 // while the shipped profile was dumped for the text layers only. Reuse the same last-complete-layer
 // same-role rule for both startup static seats and a vision-triggered static-seat replan.
@@ -759,6 +771,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
              std::strtoul(std::getenv("NINFER_PREFETCH_SLOTS"), nullptr, 10) != 0);
         const bool auto_opt_out =
             asked_off("NINFER_PREFETCH") || asked_off("NINFER_PREFETCH_AUTO");
+        const bool dynamic_opt_in = prefetch_dynamic_opt_in();
         // Controller estimate of the active seat profile's cold share. No profile / malformed
         // profile means "unknown", which is not evidence and therefore keeps the region off.
         double profile_cold_estimate = -1.0;
@@ -772,7 +785,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         ninfer::note_prediction_cold_prior(profile_cold_estimate);
         const bool split_form = signals.runs_per_layer > 1;
         const bool auto_eligible =
-            !explicit_force && !auto_opt_out && split_form &&
+            dynamic_opt_in && !explicit_force && !auto_opt_out && split_form &&
             profile_cold_estimate >= ninfer::kAutoPrefetchMinColdShare;
         signals.staging_reachable = explicit_force || auto_eligible;
         if (auto_eligible) { signals.cold_share = profile_cold_estimate; }
@@ -822,6 +835,11 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         } else if (auto_opt_out) {
             prefetch_decision = "auto-off";
             prefetch_reason = "NINFER_PREFETCH=0 / NINFER_PREFETCH_AUTO=0 opt-out";
+        } else if (!dynamic_opt_in) {
+            prefetch_decision = "auto-off";
+            prefetch_reason =
+                "automatic prefetch trials disabled after P0 soak (0.70% hit, negative net "
+                "benefit); set NINFER_PREFETCH_SLOTS=N or NINFER_PREFETCH_DYNAMIC=1 to opt in";
         } else if (!split_form) {
             prefetch_decision = "auto-off";
             prefetch_reason = "fused form has no host route-history source";
@@ -4893,6 +4911,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const auto maintain_dynamic_prefetch = [&](double coverage_now,
                                                const std::vector<float>& rows) -> bool {
         if (!expert_cache || expert_top_k_ == 0 || banks == 0) { return false; }
+        if (!prefetch_dynamic_opt_in()) { return false; }
         const auto asked = [](const char* name) {
             const char* value = std::getenv(name);
             return value != nullptr && *value != '\0' && value[0] != '0';
@@ -4984,6 +5003,19 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
                 prefetch_quiet_windows_ = 0;
             } else if (prefetch_cold_ema_ < kQuietCold) {
                 desired = current; // hold through the quiet hysteresis window
+            } else if (desired == 0) {
+                // The cost model sized the region to zero from its measured rate before the
+                // fixed low-hit rule fired. That is still a deliberate release: say so and use
+                // the same backoff instead of falling through to the misleading cold-share text.
+                char why[160];
+                std::snprintf(why, sizeof(why),
+                              "rate-sized to 0 slots: measured hit rate %.4f%% below cost-model "
+                              "floor",
+                              hit_rate * 100.0);
+                release_reason = why;
+                prefetch_enable_backoff_ = 8;
+                prefetch_lowhit_windows_ = 0;
+                prefetch_quiet_windows_ = 0;
             } else if (desired > current && prefetch_cold_ema_ < kEnableCold) {
                 desired = current;
             }

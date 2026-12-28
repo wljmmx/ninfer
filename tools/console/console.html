@@ -1627,6 +1627,8 @@ function hsReasonZh(s){
     return '拆分形态 · 画像冷份额 ' + hsPct(Number(m[1]), 1) + ' ≥ 自动阈值 ' + hsPct(Number(m[2]), 0);
     if ((m = /^cost model sized 0 slots for cold share ([\d.]+)/.exec(s)))
     return '代价模型按冷份额 ' + hsPct(Number(m[1]), 1) + ' 计算为 0 个槽位';
+    if ((m = /^automatic prefetch trials disabled after P0 soak/.exec(s)))
+    return '自动预取试探已在 P0 标定后关闭（实测命中率 0.70%、净收益为负）；显式设置 NINFER_PREFETCH_SLOTS 或 NINFER_PREFETCH_DYNAMIC=1 可启用';
     if ((m = /^dynamic hot-set cold share ([\d.]+) >= auto threshold ([\d.]+); region resized (\d+) -> (\d+) slot\(s\)\/bank/.exec(s)))
     return '动态热集冷份额 ' + hsPct(Number(m[1]), 1) + ' ≥ 自动阈值 ' + hsPct(Number(m[2]), 0) +
       '；按实测座位覆盖将区域 ' + m[3] + ' → ' + m[4] + ' 槽/bank';
@@ -1634,6 +1636,7 @@ function hsReasonZh(s){
       const why = m[1];
       if (why.includes('coverage recovered')) return '连续 3 个空闲轮次覆盖率恢复，释放区域到 0 槽/bank';
       if (why.includes('hit rate below 0.5%')) return '≥4096 路由样本实测命中率低于 0.5%，释放区域到 0 槽/bank';
+      if (why.includes('rate-sized to 0')) return '按实测命中率折算槽位为 0（低于代价模型下限），释放区域到 0 槽/bank 并回退 8 个空闲轮次';
       if (why.includes('below threshold')) return '动态冷份额低于阈值，释放区域到 0 槽/bank';
       return '空闲边界释放区域到 0 槽/bank';
     }

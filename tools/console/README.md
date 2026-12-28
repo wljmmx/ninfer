@@ -147,23 +147,31 @@ PPL or the hash gates.
   独立留出样本上的在线命中率；在线命中/未命中另由预取 `hits/routes` 与运行时未命中计数器观测。
   live 实测 `baseline_coverage=63.2%`，经 R2 的 64 次专家换入后当前覆盖率为 100%，
   表示当前采样窗口内所有路由都命中热集，因此没有冷路由可预测；流量分布改变时会重新下降。
-- **预取区域（运行期动态开关/尺寸）**：构造期仍以启动 profile 冷份额 ≥5% 作为初始 carve
-  （`estimate_profile_cold_share`，live 固定 profile 复算 0.0012905366，启动 region=0），
-  但不再是“启动定死”。`apply_adaptive_hot_set_state_machine` 在每个空闲 R2 轮次用
-  `cold_now = 1 - coverage_now` 与运行中的 prefetch `hit_rate/routes` 喂给
-  `decide_prefetch_slots`，并在空闲边界调用 `ExpertCache::reconfigure_prefetch_region()`
-  （新增运行期 resize API）增/缩区域。
-  - 开启：连续 2 个空闲轮次 `cold_now ≥ 0.05`；尺寸按实际观察到的并发峰值 lanes（不是配置 C 上限）
-    和 `decide_prefetch_slots` 计算，上限 pool/4。增长先从 free list 拿座位，不足时只驱逐
-    新 top-held keep 集之外的 resident（keep 由 heat rows 计算）；静态 host 座位同步 replan +
-    materialize 新 device-held 集，避免 capture 内出现 upload wait。
-  - 关闭：覆盖恢复（`cold_now < 0.02` 连续 3 个空闲轮次）或实测 `hit_rate < 0.5%` 且
-    `routes ≥ 4096`（1 个空闲轮次即释放，并 backoff 8 轮）；缩小时清除 region-placed expert、
-    尾部槽归还 free list，region index 0..new-1 稳定并前移 generation。
-  - 2026-12-28 live-like q4native 实测：启动 region=0；连续 no-swap 轮次在 coverage=0.6319
-    （cold 36.8%）后自动 0→6 槽/bank，`[pf-ctl] cutoff=2 armed=Y slots=6`，hit_rate=0.0 /
-    routes=1,097,920；更早一轮 0→35→18→0 显示命中率 <0.05% 时自动关闭。显式
-    `NINFER_PREFETCH_SLOTS/MODE/PRED_RING` 仍跳过动态控制，优先按显式约定执行。
+- **预取区域（P0 后默认关闭自动试探；显式 opt-in）**：**2026-12-28 P0 长稳后，自动预取
+  试探与构造期自动 carve 都默认关闭**。默认运行（不设 `NINFER_PREFETCH_DYNAMIC`）下
+  `region=0`、`decision=auto-off`，`reason` 为
+  `automatic prefetch trials disabled after P0 soak (0.70% hit, negative net benefit); ...`；
+  页面已中文化为“自动预取试探已在 P0 标定后关闭（实测命中率 0.70%、净收益为负）”。
+  显式 `NINFER_PREFETCH_SLOTS=N` / `NINFER_PREFETCH_MODE` / `PRED_RING` / `PREFETCH_SIGNAL` /
+  `PREFETCH_PREDICT` 覆盖仍优先执行，不受该门控影响；`NINFER_PREFETCH_DYNAMIC=1` 仅用于重新
+  打开自动 carve + 空闲 R2 轮次动态 enable/resize 的实验（现为 opt-in）。
+  - P0 实测（live-like q4native、C8、DFlash2 k12、short/medium/long/xlong 混合突发 + 空闲）：
+    默认 off/dyn 各 144 请求、强制无 swap off/dyn 各 112 请求、滞回 45 请求，请求层全部 HTTP 200。
+    默认两臂 18 cycles 的 R2 全是 swap 轮，region 全程 0；强制无 swap（`NINFER_HEAT_SWAP_BUDGET=0`
+    + fallback 下限 0.4）时动态开 `0→31` 槽/bank（pool 134 的 23%，cold_ema 0.2445、lanes=8），
+    实测命中率最高 **0.70%**（12.86M routes），coverage **0.7794→0.6954**；唯一完整 region=31
+    周期配对 wall 26.27→26.88s（更慢）；释放由 rate-sized=0 触发（hit 0.7029% 高于 0.5%），
+    并触发 **34 次 `[pivot] refused: installed partition lost`** 与 speculative 图转 eager。
+    因此 P2：自动试探默认关闭，不进入 P1，也不调低 5% 冷份额门槛。
+  - 保留的实验能力（需 `NINFER_PREFETCH_DYNAMIC=1`）：开启需连续 2 个空闲轮次 `cold_now ≥ 0.05`；
+    尺寸按实际观察到的并发峰值 lanes（不是配置 C 上限）和 `decide_prefetch_slots` 计算，上限 pool/4；
+    增长先从 free list 拿座位，不足时只驱逐新 top-held keep 集之外的 resident；静态 host 座位同步
+    replan + materialize。关闭为覆盖恢复（`cold_now < 0.02` 连续 3 个空闲轮次）或 `hit_rate < 0.5%`
+    且 `routes ≥ 4096`（1 个空闲轮次即释放，并 backoff 8 轮）；rate-sized 到 0 时也记录
+    `rate-sized to 0 slots...` 原因并设置 backoff 8。**已知遗留**：释放 replan 后的 pivot refused
+    尚未修复；低命中 1 轮释放 + backoff 8 的完整闭环在 P0 中未观测到（hit 先降到 0.4787% 但
+    region=1 未在后续观测轮释放）。详细报告见
+    `docs/maintainer/p0-dynamic-prefetch-soak-2026-12-28.md`。
   - 历史 V8/V12 与 V10：V10-48/49 已把预取 form/device placement 接通；V10 D-10 实测“把预取区调大”
     8 槽命中 1.44%、16 槽 1.69%，却分别占 1440/2880 MiB（需覆盖冷读 66%），因此判死。必须
     按证据小额试探、低命中立即关，而不是常开大区域；阈值/命中率均来自实测。
