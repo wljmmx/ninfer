@@ -153,15 +153,45 @@ PPL or the hash gates.
   自动关闭。合成弱 profile（冷份额 19.8%）实测会自动 carve 25 槽/bank 并选择上步路由历史源；
   运行时 plan 再按当前动态 state 席位数和实测命中率（数百万路由样本）收缩，命中率约 0.1%
   时变为 `rate-sized to 0`。这属于数据驱动的自动决策，不是单轮拍脑袋关闭。
+  2026-12-28 复测：live 每次启动日志均为 `region=0 slot(s)/bank ... decision=auto-off
+  cold_est=0.0013 reason="profile cold share 0.001291 below auto threshold 0.050000"`；独立复算
+  固定 profile（120 banks × 256 experts，top-142 seats）冷份额 = 0.0012905366，各 bank 覆盖
+  98.125%–100%。区域并非代码常 0：显式 `NINFER_PREFETCH_SLOTS=8` 实测 carve `region=8`
+  （env-override，`[pf-ctl] armed=Y slots=8`）；弱 profile 冷份额 7.73% / 19.82% 实测自动
+  carve 10 / 25 槽每 bank（decision=auto-on，source=prev）。因此在 live 固定 profile 下
+  region 确实在进程生命周期内为 0；要改变只能换启动 profile（冷份额 ≥5%）或显式覆盖，
+  运行期不 resize 是现有设计的限制。
 - **专家环（`NINFER_EXPERT_RING`）**：35B ring 路径原先用硬编码 H2560 构造分组表，而 35B
   hidden=2048；已改为按 `shape_kind(routed)` 选择 H2048。live-like serve 配置下 A/B
   （`NINFER_GGML_GROUPED_H2048=1`，ring on/off）输出完全一致，诊断日志确认
   `streaming ring enabled: shape=H2048 ... columns=4096`。但 35B grouped-H2048 路径本身仍是
   opt-in 且未做性能验收，所以专家环继续默认关闭，显式
   `NINFER_EXPERT_RING=1 NINFER_GGML_GROUPED_H2048=1` 才启用。
+  2026-12-28 复测补充：live 的 `qwen4_35b_a3b_abliterated_q4native` expert 格式为
+  `q4_g64_fp16`/`q5_g64_fp16`，走 `q4_q5_h2048_i512_e256_k8`（native 核），
+  `NINFER_GGML_GROUPED_H2048` 对它不生效（live-like A/B 输出逐位一致、`[ring-probe]` 为 0 次）。
+  真正 GGML 编码的 precision 35B（`qwen4_35b_a3b.ninfer`：ggml_q4_k/ggml_q5_k）默认 recipe
+  通过 `NINFER_HOST_LEG_PREFILL=1` 自动设置 `NINFER_GGML_GROUPED=1`（f16-MMA grouped prefill），
+  该分支在 `row_block_applies` 之前返回，所以 grouped-H2048 也不参与默认服务。强制
+  `NINFER_FAMILY_DEFAULTS=0` 使 2560 次 prompt 调用实际走 grouped-H2048（off 0 次 / on 2560 次）后，
+  真实多轮对话 309~22,820 tokens 的测量为：short −3.4%/−15.4%、medium −2.5%/−3.8%、
+  long +0.6%/−1.2%、xlong +2.2%（单次，prompt tok/s），7 个会话中 5 个贪心输出改变；且该强制
+  配置的 224–319 tok/s 远低于默认 precision recipe 的 2.3–4.5k tok/s。结论：不默认开启，
+  保持 opt-in 实验开关；详见 `.temp/policy-audit/ROUND4_REPORT.md`。
 - **ring2（`NINFER_RING2`）**：两层 VRAM ring 已接在 ExpertStream 的第三寻址腿
   （`ring_view_on_`），并非“未接线”；它需要固定的主机补集和较大 VRAM 环，历史测量未取得
-  稳定净收益且成本高，因此默认关闭，`NINFER_RING2=1` 作为显式实验开关。
+  稳定净收益且成本高，因此默认关闭，`NINFER_RING2=1` 作为显式实验开关。2026-12-28 复测：
+  - live 35B q4native（`q4_g64/q5_g64`，120 banks）用 live 同配置 + `NINFER_RING2=1`：启动日志
+    `[ring2] no geometry: 0 contiguous runs for 120 banks - ring off`（`tier fill` 13680 rows 已跑，
+    环未分配），此 artifact 上 ring2 无法启用。
+  - precision 35B（GGML ggml_q4_k/q5_k）几何通过：171.5 MiB 环、120 banks 偏移表、`ring view PASS`、
+    `stream: the third leg is wired`、`tier fill: 4604 rows`。但默认 recipe + `NINFER_RING2=1`
+    实测使 VRAM 余量仅 42.7 MiB，触发 WDDM 压力（free=0.0 MiB）并把专家池从 17440 缩到
+    16887 MiB、`[pivot] bank=0 refused`；真实对话 short 从 465–688 掉到 123/20.8 prompt tok/s
+    （17.8/29.0 s），medium 从 2533.6 掉到 21.1 prompt tok/s（2.9 s → 160.5 s），decode 从
+    72.6 掉到 6.4 tok/s；long/xlong 因退化严重中止。历史文档（v12 ledger 291/292、v13 handoff
+    370–446 vs 804.6 tok/s、qsa-redesign 的 leafdev `no geometry`）只可作背景，旧数字已过时；
+    当前实测支持继续默认关闭，`NINFER_RING2=1` 仅作显式实验，需先修好 ring 的显存预算/装机路径。
 
 ## Control state, recipe, hot-set and WDDM (the "控制器 / 配方 / Hot-set / WDDM" card)
 
