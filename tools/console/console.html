@@ -190,6 +190,134 @@ th.c,td.c{text-align:center}
   .tag.demo{color:var(--warn);border-color:rgba(210,153,34,.45);background:rgba(210,153,34,.10)}
   .tag.na{color:var(--dim);border-color:var(--line2);background:transparent}
   .stale{color:var(--warn)}
+
+  /* ===== 模型页专项优化：中文优先、关键指标前置、原始字段折叠 ===== */
+  :root{--bg:#080d13;--panel:#101923;--panel2:#152131;--line:#1d2a38;--line2:#2a3a4d;
+        --ink:#eaf1f8;--muted:#93a3b5;--dim:#6b7b8f;--accent:#4b9bff;--accent2:#8b6cff;
+        --good:#45c06a;--warn:#e0a53a;--bad:#ff625a;--cyan:#44cbd6;--pink:#f783bd}
+  body{background:radial-gradient(1200px 420px at 18% -8%,rgba(75,155,255,.10),transparent 60%),
+        radial-gradient(900px 360px at 90% -12%,rgba(139,108,255,.08),transparent 55%),var(--bg)}
+  .wrap{max-width:1500px;padding:16px 24px 96px}
+  header{padding:12px 0 14px}
+  .logo{font-size:15px}
+  .tabs,.pill{background:rgba(16,25,35,.82)}
+  h2.sec{font-size:13px;letter-spacing:.02em;text-transform:none;color:#aebed0;margin:26px 0 10px;
+    display:flex;align-items:center;gap:8px}
+  h2.sec::before{content:"";width:3px;height:13px;border-radius:2px;display:inline-block;
+    background:linear-gradient(180deg,var(--accent),var(--accent2))}
+  .card{background:linear-gradient(180deg,rgba(20,31,45,.96),rgba(15,24,35,.96));
+    border:1px solid rgba(45,64,86,.75);border-radius:14px;padding:15px 17px;box-shadow:0 10px 26px rgba(0,0,0,.18)}
+  .card h3{font-size:13.5px;letter-spacing:0;text-transform:none;color:var(--ink);font-weight:600;margin:0 0 10px;gap:8px}
+  .card h3 .r{font-size:11.5px;color:var(--dim);font-weight:400}
+  .card h3 .en,.row .en,.decision-name .en{font:500 10.5px var(--mono);color:var(--dim);letter-spacing:.04em;
+    padding:1px 6px;border:1px solid var(--line);border-radius:5px;background:rgba(255,255,255,.02)}
+  .row .en{margin-left:2px;padding:0 4px}
+  .metric{font-size:30px;letter-spacing:-.02em;color:#e9f2ff}
+  .metric small{font-size:12px;margin-left:5px}
+  .sub{color:var(--muted);font-size:11.5px;line-height:1.55}
+  .row{padding:5px 0;border-bottom:1px solid rgba(35,50,68,.55);font-size:12.5px}
+  .row b{color:#e9f2ff}
+  .note{color:#74869b;font-size:11px;line-height:1.55;margin-top:8px}
+  .note.compact{font-size:10.5px;margin-top:4px}
+  .mono{font-family:var(--mono)}
+  .tag{font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid var(--line2);color:var(--muted);
+    background:rgba(255,255,255,.02);white-space:nowrap}
+  .tag.ok,.tag.on{color:#9ae6b0;border-color:rgba(69,192,106,.45);background:rgba(69,192,106,.12)}
+  .tag.off{color:#8d9aac;border-color:var(--line2);background:rgba(255,255,255,.02)}
+  .tag.info{color:#a9d4ff;border-color:rgba(75,155,255,.45);background:rgba(75,155,255,.12)}
+  .tag.warn{color:#f2c879;border-color:rgba(224,165,58,.45);background:rgba(224,165,58,.12)}
+  .tag.stop{color:#ffb4af;border-color:rgba(255,98,90,.5);background:rgba(255,98,90,.12)}
+  .inst-head{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-top:4px;padding:14px 18px}
+  .inst-head-left{min-width:260px;flex:0 1 340px}
+  .eyebrow{font-size:10.5px;letter-spacing:.14em;color:var(--dim);margin-bottom:4px}
+  .inst-picker{display:flex;gap:6px;align-items:center}
+  .inst-picker select{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--line2);color:var(--ink);
+    border-radius:8px;padding:7px 10px;font-weight:600;font-family:inherit;font-size:13px}
+  .inst-head-mid{flex:1 1 360px;min-width:260px}
+  .inst-meta{font-size:12.5px;color:#c9d8e9;overflow-wrap:anywhere;line-height:1.7}
+  .inst-meta-sub{margin-top:4px;font-size:11.5px;color:var(--muted);display:flex;gap:8px;align-items:center}
+  .inst-meta-sub b{font-family:var(--mono);color:#d9e6f6;font-weight:600}
+  .inst-head-right{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+  .inst-state{display:flex;flex-direction:column;gap:2px;font-size:12px;min-width:118px}
+  .inst-state b{font-family:var(--mono);color:#dce9f8;font-weight:600}
+  .inst-actions{display:flex;gap:8px}
+  .alertbar{display:flex;gap:10px;align-items:center;font-size:12.5px;border:1px solid rgba(255,98,90,.5);
+    background:rgba(255,98,90,.11);color:#ffb4af;border-radius:10px;padding:10px 14px;margin-top:12px}
+  .alertbar.hidden{display:none}
+  .alertbar b{color:#ffd0cc}
+  .alertbar.warn{border-color:rgba(224,165,58,.45);background:rgba(224,165,58,.10);color:#f2c879}
+  #instTopGrid .card{position:relative;overflow:hidden;min-height:146px;padding:14px 16px 13px}
+  #instTopGrid .card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent);opacity:.85}
+  #instTopGrid .card:nth-child(2)::before{background:var(--good)}
+  #instTopGrid .card:nth-child(3)::before{background:var(--warn)}
+  #instTopGrid .card:nth-child(4)::before{background:var(--cyan)}
+  #instTopGrid .card:nth-child(5)::before{background:var(--accent2)}
+  #instTopGrid .spark{margin-top:9px}
+  .kpi-rowline{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted);padding:2px 0}
+  .kpi-rowline b{color:#dce9f8;font-family:var(--mono);font-weight:600;text-align:right}
+  .kpi-foot{margin-top:8px;padding-top:8px;border-top:1px dashed rgba(45,64,86,.65);font-size:10.5px;color:var(--dim)}
+  details.fold{padding:12px 17px}
+  details.fold>summary{list-style:none;display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13px;
+    color:var(--ink);font-weight:600;user-select:none}
+  details.fold>summary::-webkit-details-marker{display:none}
+  details.fold>summary::before{content:"▸";font-size:11px;color:var(--dim);transition:transform .15s}
+  details.fold[open]>summary::before{transform:rotate(90deg);color:var(--accent)}
+  details.fold>summary .fold-hint{font-weight:400;font-size:11.5px;color:var(--dim)}
+  details.fold>summary .r{margin-left:auto;font-weight:400;font-size:11px;color:var(--dim)}
+  .fold-inner{margin-top:12px;padding-top:12px;border-top:1px solid rgba(45,64,86,.65)}
+  details.fold + details.fold{margin-top:10px}
+  details.fold.card{margin-top:10px}
+  details.mini{margin-top:6px}
+  details.mini>summary{cursor:pointer;color:var(--muted);font-size:11.5px}
+  .hs-summary{padding:16px 18px}
+  .hs-head{display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;align-items:flex-start;margin-bottom:12px}
+  .hs-head h3{margin-bottom:4px;gap:7px;flex-wrap:wrap}
+  .hs-head h3 .tag{font-weight:600}
+  .hs-last{font-size:11.5px;color:var(--muted);white-space:nowrap}
+  .hs-last b{font-family:var(--mono);color:#dce9f8;font-weight:600}
+  .hs-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px}
+  .kpi-mini{background:rgba(21,33,49,.7);border:1px solid rgba(45,64,86,.65);border-radius:11px;padding:10px 12px;min-width:0}
+  .kpi-mini .k{font-size:11px;color:var(--muted);letter-spacing:.02em}
+  .kpi-mini .v{font-family:var(--mono);font-size:21px;font-weight:600;color:#e9f2ff;line-height:1.25;margin:3px 0 4px;
+    font-variant-numeric:tabular-nums}
+  .kpi-mini .bar{margin-top:4px}
+  .kpi-mini .sub{font-size:10.5px}
+  .hs-body{display:grid;grid-template-columns:1.5fr 1fr;gap:18px;align-items:start}
+  .decision-list{display:flex;flex-direction:column;gap:0}
+  .decision-row{display:grid;grid-template-columns:140px 92px minmax(0,1fr);gap:8px 10px;align-items:center;
+    padding:8px 0;border-bottom:1px dashed rgba(45,64,86,.55)}
+  .decision-row:last-child{border-bottom:none}
+  .decision-name{font-size:12px;color:#d2e0f0;display:flex;flex-direction:column;gap:1px}
+  .decision-detail{grid-column:3;font-family:var(--mono);font-size:11px;color:#bcd0e6;overflow-wrap:anywhere}
+  .decision-reason{grid-column:2 / -1;font-size:11px;color:var(--muted);overflow-wrap:anywhere;line-height:1.45}
+  .decision-row .tag{justify-self:start}
+  .staging-box{background:rgba(21,33,49,.55);border:1px solid rgba(45,64,86,.6);border-radius:11px;padding:11px 13px}
+  .staging-box .decision-name{margin-bottom:6px}
+  .staging-box .row{padding:4px 0;font-size:11.5px}
+  .staging-box .row b{font-size:11px}
+  .staging-box .decision-reason{margin-top:6px}
+  #resourceGrid{align-items:start}
+  #policyGrid{align-items:start}
+  #iRuntimeCard .metric{font-size:26px}
+  #cacheKvCard .kvbox .t{font-size:10.5px;text-transform:none;letter-spacing:.02em}
+  #cacheKvCard .kvbox .v{font-size:13.5px}
+  .inner-card{background:rgba(21,33,49,.45);border:1px solid rgba(45,64,86,.55);border-radius:11px;padding:12px 14px}
+  .inner-card h3{font-size:12.5px}
+  .reqdiv{font-size:10.5px}
+  .feed div{font-size:11px}
+  .pagefoot{font-size:10.5px}
+  @media (max-width:1180px){
+    .g5{grid-template-columns:repeat(3,minmax(0,1fr))}
+    .hs-body{grid-template-columns:1fr}
+  }
+  @media (max-width:760px){
+    .wrap{padding:12px 12px 80px}
+    .g5,.g2,.g3,.g4,.g6{grid-template-columns:1fr}
+    .hs-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .decision-row{grid-template-columns:1fr 80px}
+    .decision-detail,.decision-reason{grid-column:1 / -1}
+    .inst-head{padding:12px 14px}
+  }
 </style>
 </head>
 <body>
@@ -464,73 +592,80 @@ th.c,td.c{text-align:center}
 <!-- ================= 模型页 ================= -->
 <section id="pane-inst" class="hidden">
 
-  <div class="grid g5" id="instTopGrid">
-    <div class="card">
-      <h3>实例</h3>
-      <div class="split">
+  <!-- 模型实例状态条 -->
+  <div class="card inst-head" id="instHeadCard">
+    <div class="inst-head-left">
+      <div class="eyebrow">模型实例</div>
+      <div class="inst-picker">
         <select id="inst" onchange="pickInstance(this.value)" style="flex:1"></select>
-        <button class="btn ghost sm" onclick="stepInstance(-1)">◀</button>
-        <button class="btn ghost sm" onclick="stepInstance(1)">▶</button>
+        <button class="btn ghost sm" onclick="stepInstance(-1)" title="上一个实例" aria-label="上一个实例">◀</button>
+        <button class="btn ghost sm" onclick="stepInstance(1)" title="下一个实例" aria-label="下一个实例">▶</button>
       </div>
-      <div class="row" style="margin-top:8px"><span>状态</span><b id="i-state">—</b></div>
-      <div class="row"><span>工件 / 池</span><b id="i-art">—</b></div>
-      <div class="row"><span>端口 / uptime</span><b id="i-up">—</b></div>
-      <div style="display:flex;gap:8px;margin-top:8px">
+    </div>
+    <div class="inst-head-mid">
+      <div class="inst-meta" id="i-art">—</div>
+      <div class="inst-meta-sub"><span class="mlbl">端口 / 运行时长</span><b id="i-up">—</b></div>
+    </div>
+    <div class="inst-head-right">
+      <div class="inst-state">
+        <span class="mlbl">服务状态</span><span id="i-state">—</span>
+        <span class="mlbl" style="margin-top:4px">控制模式</span><b id="i-mode-el" style="font-size:11.5px;font-family:var(--mono)">—</b>
+      </div>
+      <div class="inst-actions">
         <button class="btn sm" id="i-start" onclick="startStopInstance()">启动</button>
         <button class="btn sm stop" id="i-stop" onclick="startStopInstance()">停止</button>
       </div>
     </div>
+  </div>
+  <div class="alertbar hidden" id="i-health-alert" role="alert"></div>
 
-    <div class="card"><h3>Decode <span class="r">30 s wall avg</span></h3><div class="metric" id="i-dec">—<small>tok/s</small></div>
+  <!-- 核心 KPI：第一眼只需要看这 5 个 -->
+  <div class="grid g5" id="instTopGrid">
+    <div class="card kpi-card kpi-decode">
+      <h3>生成速度 <span class="en">Decode</span><span class="r">30 秒平均</span></h3>
+      <div class="metric" id="i-dec">—<small>tok/s</small></div>
       <div class="sub" id="i-dec-sub">—</div>
-      <div class="bar"><i id="i-dec-bar" style="width:0;background:var(--accent)"></i></div>
-      <svg class="spark" id="sp-idec"></svg></div>
+      <svg class="spark" id="sp-idec"></svg>
+    </div>
 
-    <div class="card"><h3>Prefill <span class="r">30 s wall avg</span></h3><div class="metric" id="i-pre">—<small>tok/s</small></div>
+    <div class="card kpi-card kpi-prefill">
+      <h3>预填充速度 <span class="en">Prefill</span><span class="r">30 秒平均</span></h3>
+      <div class="metric" id="i-pre">—<small>tok/s</small></div>
       <div class="sub" id="i-pre-sub">—</div>
-      <div class="bar"><i id="i-pre-bar" style="width:0;background:var(--good)"></i></div>
-      <svg class="spark" id="sp-ipre"></svg></div>
+      <svg class="spark" id="sp-ipre"></svg>
+    </div>
 
-    <div class="card"><h3>TTFT / KV</h3><div class="metric" id="i-ttft">—<small>ms</small></div>
-      <div class="row"><span>p50 / p99</span><b id="i-ttft2">—</b></div>
-      <div class="row"><span title="reused_prompt_tokens / prompt_tokens（引擎自报）">前缀命中</span><b id="i-kvh">—</b></div>
-      <div class="note">视觉前缀复用默认开启；NINFER_VISION_PREFIX_REUSE=0 可回退。</div>
-      <svg class="spark" id="sp-ittft"></svg></div>
+    <div class="card kpi-card kpi-ttft">
+      <h3>首字延迟 <span class="en">TTFT</span></h3>
+      <div class="metric" id="i-ttft">—<small>ms</small></div>
+      <div class="kpi-rowline"><span>P50 / P99</span><b id="i-ttft2">—</b></div>
+      <div class="kpi-rowline" title="视觉前缀复用默认开启；NINFER_VISION_PREFIX_REUSE=0 可回退"><span title="reused_prompt_tokens / prompt_tokens（引擎自报）">前缀命中</span><b id="i-kvh">—</b></div>
+      <svg class="spark" id="sp-ittft"></svg>
+    </div>
 
-    <div class="card" id="iRuntimeCard">
-      <h3>动态资源 / 并发槽位 <span class="r" id="i-rt-stamp">runtime 未发布</span></h3>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-        <div>
-          <div class="metric" id="i-rt-slots">—</div>
-          <div class="sub">可用并发槽位<br>available / configured C</div>
-        </div>
-        <div>
-          <div class="metric"><span id="i-rt-state-active">—</span><small>/ <span id="i-rt-state-max">—</span></small></div>
-          <div class="sub">state base slots<br>active / max</div>
-        </div>
-      </div>
-      <div class="bar" style="margin-top:6px"><i id="i-rt-slots-bar" style="width:0;background:var(--accent)"></i></div>
-      <div class="row"><span>配置并发 C</span><b id="i-rt-conc">—</b></div>
-      <div class="row"><span>运行 / prefill / decode-ready</span><b id="i-rt-requests">—</b></div>
-      <div class="row"><span>等待</span><b id="i-rt-wait">—</b></div>
-      <div class="row"><span>Expert pool</span><b id="i-rt-ec">—</b></div>
-      <div class="row"><span>QSA slots / window</span><b id="i-rt-qsa">—</b></div>
-      <div class="row"><span>WDDM</span><b id="i-rt-wddm">—</b></div>
-      <div class="note">数据源 /control/state.runtime（1 Hz）；无 runtime 字段时显示 —。</div>
+    <div class="card kpi-card kpi-running">
+      <h3>并发与排队 <span class="en">Concurrency</span></h3>
+      <div class="metric" id="i-kpi-running">—</div>
+      <div class="sub" id="i-kpi-running-sub">—</div>
+      <div class="bar"><i id="i-kpi-running-bar" style="width:0;background:var(--cyan)"></i></div>
+      <div class="kpi-foot">运行中 / 可用并发 · 等待队列</div>
+    </div>
+
+    <div class="card kpi-card kpi-vram">
+      <h3>显存余量 <span class="en">VRAM</span></h3>
+      <div class="metric" id="i-kpi-free">—</div>
+      <div class="sub" id="i-kpi-free-sub">—</div>
+      <div class="kpi-foot">WDDM 低水位保护 · 专家池占用</div>
     </div>
   </div>
 
-  <div class="card" id="iLastCompletedCard" style="margin-top:12px">
-    <h3>最近完成请求 <span class="r">request_completed · active-work 口径</span></h3>
-    <div class="sub" id="i-last-req">—</div>
-    <div class="note">单请求 active-work 口径，不与含 idle 的 wall avg 比较。</div>
-  </div>
-
-  <div class="card" id="instPerfCard" style="margin-top:12px">
-    <h3>性能曲线 <span class="r" id="instWinLbl">近 180 s · 每个实例独立保留</span></h3>
+  <!-- 性能趋势：保留原有双 Y 轴吞吐图 -->
+  <h2 class="sec">性能趋势</h2>
+  <div class="card" id="instPerfCard">
+    <h3>生成 / 预填充吞吐 <span class="r" id="instWinLbl">近 180 s · 每个实例独立保留</span></h3>
     <div class="sub" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <span style="color:var(--accent)">左轴 · Decode <span id="instDecRange" style="color:var(--dim)"></span></span>
-      <span style="color:var(--good)">右轴 · Prefill <span id="instPreRange" style="color:var(--dim)"></span></span>
+      <span style="color:var(--accent)">左轴 · 生成速度（Decode）<span id="instDecRange" style="color:var(--dim)"></span></span>
+      <span style="color:var(--good)">右轴 · 预填充速度（Prefill）<span id="instPreRange" style="color:var(--dim)"></span></span>
     </div>
     <div class="chartwrap"><svg class="chart" id="instPerfChart" viewBox="0 0 920 240" preserveAspectRatio="none" style="height:280px"></svg></div>
     <div class="readout" id="instPerfHover"></div>
@@ -552,12 +687,59 @@ th.c,td.c{text-align:center}
       <button class="btn ghost sm" onclick="togglePause()" id="pauseBtn2">暂停</button>
       <button class="btn ghost sm" onclick="exportSeries()">导出 CSV</button>
     </div>
-    <div class="note">同一张图双 Y 轴：左轴只画 Decode、右轴只画 Prefill，各自独立 max；带 = 5 s 窗口内逐秒采样的 min–max，不是置信区间；断档不插值。</div>
+    <div class="note">同一张图双 Y 轴：左轴只画生成、右轴只画预填充，各自独立 max；带 = 5 秒窗口内逐秒采样的 min–max，不是置信区间；断档不插值。</div>
   </div>
 
-  <div class="grid g2" style="margin-top:12px">
-    <div class="card">
-      <h3>其他指标 <span class="r">TTFT / 缓存 / 上传</span></h3>
+  <!-- 运行资源 -->
+  <h2 class="sec">运行资源</h2>
+  <div class="grid g2" id="resourceGrid">
+    <div class="card" id="iRuntimeCard">
+      <h3>动态资源 / 并发槽位 <span class="r" id="i-rt-stamp">runtime 未发布</span></h3>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div>
+          <div class="metric" id="i-rt-slots">—</div>
+          <div class="sub">可用并发槽位<br>available / 配置并发 C</div>
+        </div>
+        <div>
+          <div class="metric"><span id="i-rt-state-active">—</span><small>/ <span id="i-rt-state-max">—</span></small></div>
+          <div class="sub">State 基础席位<br>state base slots · active / max</div>
+        </div>
+      </div>
+      <div class="bar" style="margin-top:6px"><i id="i-rt-slots-bar" style="width:0;background:var(--accent)"></i></div>
+      <div class="row"><span>配置并发 C</span><b id="i-rt-conc">—</b></div>
+      <div class="row"><span>运行 / 预填充 / 待解码</span><b id="i-rt-requests">—</b></div>
+      <div class="row"><span>等待队列</span><b id="i-rt-wait">—</b></div>
+      <div class="row"><span>专家池 <span class="en">Expert pool</span></span><b id="i-rt-ec">—</b></div>
+      <div class="row"><span>QSA 流槽位 / 窗口</span><b id="i-rt-qsa">—</b></div>
+      <div class="row"><span>WDDM 显存管理</span><b id="i-rt-wddm">—</b></div>
+      <div class="note">数据源：/control/state.runtime（1 秒刷新）；无 runtime 字段时显示 —。</div>
+    </div>
+
+    <div class="card" id="cacheKvCard">
+      <h3>缓存与 KV</h3>
+      <div class="kv">
+        <div class="kvbox"><div class="t">KV 设备（主池）</div><div class="v" id="kv-dev">—</div><div class="sub">分页占用 / 容量</div></div>
+        <div class="kvbox"><div class="t">KV 主机（主池）</div><div class="v" id="kv-host">—</div><div class="sub">已用 / 分配区</div></div>
+        <div class="kvbox"><div class="t">LMCache L1（内存缓存）</div><div class="v" id="kv-disk">—</div><div class="sub">已用 · 使用率</div></div>
+      </div>
+      <details class="mini" style="margin-top:8px"><summary>运行池指标（与上方“运行资源”同源，点开查看）</summary>
+        <div class="row"><span>QSA 流槽位 / 窗口</span><b id="i-kv-qsa">—</b></div>
+        <div class="row"><span>State 基础席位（active / max）</span><b id="i-kv-state">—</b></div>
+        <div class="row"><span>专家池 <span class="en">Expert pool</span></span><b id="i-kv-ec">—</b></div>
+      </details>
+      <details class="mini"><summary>旧 ExpertStream 指标（已停用）</summary>
+        <div class="row"><span>旧 ExpertStream 指标</span><b id="i-legacy-na"><span class="tag na">N/A</span></b></div>
+        <div class="note">覆盖 / miss / 表发布 / 溢出 / 预取 / 静态率 / capt_ready / 缺口归因等旧字段不再上报（N/A）；上方保留真实 KV / QSA / State / LMCache 读数。</div>
+      </details>
+      <div class="note">KV 容量、占用与复用均为引擎或 LMCache 自报；控制台不本地估算。</div>
+    </div>
+  </div>
+
+  <!-- 更多曲线：默认折叠，降低主页面噪音 -->
+  <details class="card fold" id="otherMetricsCard" style="margin-top:12px">
+    <summary><span class="fold-title">更多曲线</span><span class="fold-hint">延迟 / 上传 / 缓存命中（点击展开）</span></summary>
+    <div class="fold-inner">
+      <div class="sub" style="margin-bottom:4px">TTFT / 缓存 / 上传</div>
       <div class="chartwrap"><svg class="chart" id="instChart" viewBox="0 0 920 200" preserveAspectRatio="none" style="height:200px"></svg></div>
       <div class="readout" id="instHover"></div>
       <div class="legend" id="instLegend"></div>
@@ -565,190 +747,276 @@ th.c,td.c{text-align:center}
         <span class="lbl">序列</span>
         <span id="seriesPicker" class="legend" style="margin-top:0"></span>
       </div>
-      <div class="note">其他指标共用一张图：左轴 TTFT，右轴上传 / 缓存；断档不插值。</div>
+      <div class="note">其他指标共用一张图：左轴 TTFT，右轴上传 / 缓存；断档不插值。旧 ExpertStream 字段已停用。</div>
     </div>
+  </details>
 
-    <div class="card" id="cacheKvCard">
-      <h3>缓存与 KV</h3>
-      <div class="kv">
-        <div class="kvbox"><div class="t">KV 设备（主池）</div><div class="v" id="kv-dev">—</div><div class="sub">分页</div></div>
-        <div class="kvbox"><div class="t">KV 主机（主池）</div><div class="v" id="kv-host">—</div><div class="sub">分配区</div></div>
-        <div class="kvbox"><div class="t">KV 盘级</div><div class="v" id="kv-disk">—</div><div class="sub">LMCache L1</div></div>
+  <!-- 热集与预取：中文摘要，关键读数在第一屏下半部 -->
+  <h2 class="sec">热集与预取</h2>
+  <div class="card hs-summary" id="hotSetSummaryCard">
+    <div class="hs-head">
+      <div>
+        <h3>热集运行状态 <span class="tag na" id="h-kpi-state-tag">—</span><span class="tag na" id="h-kpi-phase">—</span><span class="tag na" id="h-kpi-seed">—</span></h3>
+        <div class="sub">Strata R1/R2 热集策略 · 换座预算与预取按当前动态 State 席位数计算 · 引擎自报</div>
       </div>
-      <div class="row" style="margin-top:8px"><span>QSA stream slots / window</span><b id="i-kv-qsa">—</b></div>
-      <div class="row"><span>State base slots（active / max）</span><b id="i-kv-state">—</b></div>
-      <div class="row"><span>Expert pool</span><b id="i-kv-ec">—</b></div>
-      <div class="row"><span>旧 ExpertStream 指标</span><b id="i-legacy-na"><span class="tag na">N/A</span></b></div>
-      <div class="note">覆盖 / miss / 表发布 / 溢出 / 预取 / 静态率 / capt_ready / 缺口归因等旧字段不再上报（N/A）；上方保留真实 KV / QSA / State / LMCache 读数。</div>
+      <div class="hs-last">最近动作 <b id="h-kpi-last">—</b></div>
     </div>
+    <div class="hs-kpis">
+      <div class="kpi-mini">
+        <div class="k">热集覆盖率</div>
+        <div class="v" id="h-kpi-coverage">—</div>
+        <div class="bar"><i id="h-kpi-coverage-bar" style="width:0;background:var(--good)"></i></div>
+        <div class="sub" id="h-kpi-coverage-sub">—</div>
+      </div>
+      <div class="kpi-mini">
+        <div class="k">本轮换座</div>
+        <div class="v" id="h-kpi-swaps">—</div>
+        <div class="sub" id="h-kpi-swaps-sub">—</div>
+      </div>
+      <div class="kpi-mini">
+        <div class="k">当前 State 席位</div>
+        <div class="v" id="h-kpi-lanes">—</div>
+        <div class="sub" id="h-kpi-lanes-sub">—</div>
+      </div>
+      <div class="kpi-mini">
+        <div class="k">当前轮次</div>
+        <div class="v" id="h-kpi-round">—</div>
+        <div class="sub" id="h-kpi-round-sub">—</div>
+      </div>
+    </div>
+    <div class="hs-body">
+      <div class="decision-list">
+        <div class="decision-row">
+          <div class="decision-name">预取区域 <span class="en">Prefetch region</span></div>
+          <span class="tag na" id="h-dec-prefetch">—</span>
+          <div class="decision-detail" id="h-dec-prefetch-detail">—</div>
+          <div class="decision-reason" id="h-dec-prefetch-reason">—</div>
+        </div>
+        <div class="decision-row">
+          <div class="decision-name">预测源 <span class="en">Prediction source</span></div>
+          <span class="tag na" id="h-dec-source">—</span>
+          <div class="decision-detail" id="h-dec-source-detail">—</div>
+          <div class="decision-reason" id="h-dec-source-reason">—</div>
+        </div>
+        <div class="decision-row">
+          <div class="decision-name">预测环 <span class="en">pred_ring</span></div>
+          <span class="tag na" id="h-dec-predring">—</span>
+          <div class="decision-detail" id="h-dec-predring-detail">—</div>
+          <div class="decision-reason" id="h-dec-predring-reason">—</div>
+        </div>
+        <div class="decision-row">
+          <div class="decision-name">专家环 <span class="en">expert_ring</span></div>
+          <span class="tag na" id="h-dec-expertring">—</span>
+          <div class="decision-detail" id="h-dec-expertring-detail">—</div>
+          <div class="decision-reason" id="h-dec-expertring-reason">—</div>
+        </div>
+        <div class="decision-row">
+          <div class="decision-name">实验环 <span class="en">device-admit / ring2</span></div>
+          <span class="tag na" id="h-dec-otherrings">—</span>
+          <div class="decision-detail" id="h-dec-otherrings-detail">—</div>
+          <div class="decision-reason" id="h-dec-otherrings-reason">—</div>
+        </div>
+      </div>
+      <div class="staging-box">
+        <div class="decision-name">预填充主机暂存 <span class="en">Host staging</span></div>
+        <div class="row"><span>状态</span><b id="h-staging-status">—</b></div>
+        <div class="row"><span>预算 / 显存保留 / 已暂存</span><b id="h-staging-detail">—</b></div>
+        <div class="decision-reason" id="h-staging-reason">—</div>
+      </div>
+    </div>
+    <div class="note">数值来自引擎 recipe.hot_set.strata / .staging 与 /control/state.runtime；冷份额、命中率与运行时计划均为引擎自报。完整原始字段见下方“高级诊断”。</div>
   </div>
 
-  <div class="grid g3" style="margin-top:12px">
+  <!-- 策略与控制器 -->
+  <h2 class="sec">策略与控制器</h2>
+  <div class="grid g2" id="policyGrid">
     <div class="card">
       <h3>生效策略 <span class="r">由控制器模式决定</span></h3>
-      <div class="row"><span>模式</span><b id="p-mode">—</b></div>
+      <div class="row"><span>控制器模式</span><b id="p-mode">—</b></div>
       <div class="row"><span>并发 C</span><b id="p-conc">—</b></div>
-      <div class="row"><span>放置</span><b>引擎未发布</b></div>
-      <div class="row"><span>冻结</span><b id="p-freeze">—</b></div>
-      <div class="row"><span>预取</span><b id="p-pf">—</b></div>
+      <div class="row"><span>冻结策略</span><b id="p-freeze">—</b></div>
+      <div class="row"><span>加速路径</span><b id="p-spec">—</b></div>
       <div class="row"><span>CUDA Graph</span><b id="p-graph">—</b></div>
-      <div class="row"><span>路径</span><b>引擎未发布</b></div>
-      <div class="row"><span>二级缓存 C / 温区 S</span><b id="p-sc">—</b></div>
+      <details class="mini"><summary>其他策略字段（多为旧架构占位，点开查看）</summary>
+        <div class="row"><span>放置策略</span><b>引擎未发布</b></div>
+        <div class="row"><span>预取</span><b id="p-pf">—</b></div>
+        <div class="row"><span>路径</span><b>引擎未发布</b></div>
+        <div class="row"><span>二级缓存 C / 温区 S</span><b id="p-sc">—</b></div>
+      </details>
       <div class="note">环境变量只是初值；运行期策略唯一拥有者是控制器，控制台只选模式、看读数。</div>
     </div>
-
-    <div class="card">
-      <h3>温区四段 <span class="r">S/D/C/P · 独立预算</span></h3>
-      <div class="wband" id="wband"></div>
-      <div class="wlegend" id="wlegend"></div>
-      <div class="row" style="margin-top:8px"><span>模式</span><b id="w-mode">—</b></div>
-      <div class="row"><span>冻结状态</span><b id="w-fz">—</b></div>
-      <div class="row"><span>covers_all / pool_unready</span><b id="w-cov">—</b></div>
-    </div>
-
-    <div class="card">
-      <h3>控制器决策 <span class="r">判据读数与最近动作</span></h3>
-      <div class="row"><span>并发</span><b id="d-conc" style="font-size:11px">—</b></div>
-      <div class="row"><span>冻结</span><b id="d-freeze" style="font-size:11px">—</b></div>
-      <div class="row"><span>预取</span><b id="d-pf" style="font-size:11px">—</b></div>
-      <div class="row"><span>CUDA Graph</span><b id="d-graph" style="font-size:11px">—</b></div>
-      <div class="row"><span>SLO 准入</span><b>引擎未发布</b></div>
-      <div class="feed" id="d-feed" style="max-height:120px" aria-live="polite"></div>
-    </div>
-  </div>
-
-  <div class="card" style="margin-top:12px" id="ctrlStateCard">
-    <h3>控制器 / 配方 / Hot-set / WDDM <span class="r" id="s-driven">等待 /control/state</span></h3>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:0 26px">
-      <div>
-        <div class="sub" style="margin:2px 0 3px">Recipe · unified / legacy（/control/state.recipe）</div>
-        <div class="row"><span>gate</span><b id="s-recipe-gate">—</b></div>
-        <div class="row"><span>enabled / applied</span><b id="s-recipe-state">—</b></div>
-        <div class="row"><span>unified</span><b id="s-recipe-unified">—</b></div>
-        <div class="row"><span>variant</span><b id="s-variant">—</b></div>
-        <div class="row"><span>family_policy</span><b id="s-family">—</b></div>
-        <div class="row"><span>profile</span><b id="s-profile">—</b></div>
-        <div class="row"><span>startup → active mode</span><b id="s-r-modes">—</b></div>
-        <div class="row"><span>C / max_context / prefill_chunk</span><b id="s-geom">—</b></div>
-        <div class="row"><span>auto-safe（tier / heavy / free）</span><b id="s-autosafe">—</b></div>
-        <div class="row"><span>dynamic · hot_set.adaptive</span><b id="s-recipe-dynamic">—</b></div>
-        <div class="row"><span>mtp_backend</span><b id="s-recipe-mtp">—</b></div>
-        <div class="row"><span>loop_runtime_requested / capture_override</span><b id="s-recipe-loop">—</b></div>
-        <div class="row"><span>restart_required</span><b id="s-restart">—</b></div>
-        <div class="row"><span>live quantum / turns / order / freeze</span><b id="s-r-live">—</b></div>
+    <details class="card fold" id="policyAdvancedCard">
+      <summary><span class="fold-title">策略诊断</span><span class="fold-hint">温区四段 / 控制器判据（点击展开）</span></summary>
+      <div class="fold-inner">
+        <div class="grid g2">
+          <div class="inner-card">
+            <h3>温区四段 <span class="r">S/D/C/P · 独立预算</span></h3>
+            <div class="wband" id="wband"></div>
+            <div class="wlegend" id="wlegend"></div>
+            <div class="row" style="margin-top:8px"><span>模式</span><b id="w-mode">—</b></div>
+            <div class="row"><span>冻结状态</span><b id="w-fz">—</b></div>
+            <div class="row"><span>covers_all / pool_unready</span><b id="w-cov">—</b></div>
+          </div>
+          <div class="inner-card">
+            <h3>控制器决策 <span class="r">判据读数与最近动作</span></h3>
+            <div class="row"><span>并发</span><b id="d-conc" style="font-size:11px">—</b></div>
+            <div class="row"><span>冻结</span><b id="d-freeze" style="font-size:11px">—</b></div>
+            <div class="row"><span>预取</span><b id="d-pf" style="font-size:11px">—</b></div>
+            <div class="row"><span>CUDA Graph</span><b id="d-graph" style="font-size:11px">—</b></div>
+            <div class="row"><span>SLO 准入</span><b>引擎未发布</b></div>
+            <div class="feed" id="d-feed" style="max-height:120px" aria-live="polite"></div>
+          </div>
+        </div>
       </div>
-      <div>
-        <div class="sub" style="margin:2px 0 3px">Hot-set 状态机（recipe.hot_set）</div>
-        <div class="row"><span>phase</span><b id="s-hs-phase">—</b></div>
-        <div class="row"><span>policy / adaptive / fallback</span><b id="s-hs-policy">—</b></div>
-        <div class="row"><span>variant / bucket / kv / mode</span><b id="s-hs-key">—</b></div>
-        <div class="row"><span>coverage / baseline / confidence</span><b id="s-hs-cov">—</b></div>
-        <div class="row"><span>low_windows</span><b id="s-hs-low">—</b></div>
-        <div class="row"><span>generation / switches / route_samples</span><b id="s-hs-gen">—</b></div>
-        <div class="row"><span>last_switch_ms</span><b id="s-hs-last">—</b></div>
-        <div class="row"><span>profile / dynamic</span><b id="s-hs-profile">—</b></div>
-        <div class="row"><span>key / reason</span><b id="s-hs-reason">—</b></div>
-        <div class="row"><span>pending / pending_action</span><b id="s-hs-pending">—</b></div>
-        <div class="row"><span>applied</span><b id="s-hs-applied">—</b></div>
-        <div class="row"><span>env locked / reason</span><b id="s-hs-lock">—</b></div>
-        <div class="row"><span>profiles discovered</span><b id="s-hs-profiles-count">—</b></div>
-      </div>
-      <div>
-        <div class="sub" style="margin:2px 0 3px">Loop / WDDM governor / 控制面</div>
-        <div class="row"><span>loop mode / active_passes</span><b id="s-loop-active">—</b></div>
-        <div class="row"><span>max / passes / default</span><b id="s-loop-cap">—</b></div>
-        <div class="row"><span>available_passes（auto-fit 后）</span><b id="s-loop-avail">—</b></div>
-        <div class="row"><span>WDDM enabled / active</span><b id="s-wddm">—</b></div>
-        <div class="row"><span>WDDM free_mib</span><b id="s-wddm-free">—</b></div>
-        <div class="row"><span>WDDM pool_shrinks</span><b id="s-wddm-shrink">—</b></div>
-        <div class="row"><span>requested → effective mode</span><b id="s-ctl-modes">—</b></div>
-        <div class="row"><span>controller sequence / detail</span><b id="s-ctl-detail">—</b></div>
-      </div>
-    </div>
-    <div class="controls" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line)">
-      <span class="lbl">运行期 Hot-set · POST /api/control/hot_set（空闲时应用，不打断进行中请求）</span>
-    </div>
-    <div class="controls">
-      <span class="lbl">adaptive</span>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({adaptive:true})" title="POST /control/hot_set {adaptive:true}">on</button>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({adaptive:false})" title="POST /control/hot_set {adaptive:false}">off</button>
-      <span class="lbl">policy</span>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({policy:'auto'})" title="POST /control/hot_set {policy:'auto'}">auto</button>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({policy:'off'})" title="POST /control/hot_set {policy:'off'}">off</button>
-      <span class="lbl">action</span>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'relearn'})" title="重置采样，phase 回到 learning；保留当前 seats">relearn</button>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'reprofile'})" title="按当前 route counts 重新 profile / enable seats">reprofile</button>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'fallback'})" title="disable static seats → dynamic fallback">fallback dynamic</button>
-    </div>
-    <div class="controls">
-      <span class="lbl">profile（来自 state.recipe.hot_set.profiles）</span>
-      <select id="hsProfileSelect" style="max-width:420px"><option value="">—</option></select>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="applyHotSetProfile()">设置 profile</button>
-      <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({profile:''})">清除 → auto</button>
-      <span class="lbl" id="hsResult">—</span>
-    </div>
-    <details style="margin-top:8px"><summary class="sub" id="s-env-sum">startup_env_defaults —</summary>
-      <pre id="s-startup-env" style="margin-top:4px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45">—</pre></details>
-    <div class="note">数据每秒取自 <code>/control/state</code>（同源 /api/control/state），均为引擎自报。请求级 <code>loop_passes</code> 只作用于单次 /v1/chat/completions；这里只控持久 mode（auto/off/tN）。</div>
-    <details style="margin-top:4px"><summary class="sub">状态与写入说明</summary>
-      <div class="note">Recipe gate：<code>NINFER_CONTROLLER_RECIPE</code> 未设 = default（q4native 场景默认启用 unified recipe；precision / e2 / q4x 仍走旧默认），显式 1 = 全部识别变体启用，0 = 关闭。unified 路径的 auto-safe 由引擎按显存自报 tier / heavy / free，控制台只显示不再本地降档；dynamic 跟随 hot_set.adaptive（固定 profile / env 锁定时为 off）。hot_set 状态机：bootstrap → learning → profiled / fallback_dynamic。startup_env_defaults 是 profile 默认值，显式 NINFER_* env 优先；restart_required 中的项需重启。WDDM 字段来自 <code>controller.wddm_governor</code>，auto-fit 后的容量见 loop.max_passes / available_passes。运行期热集写入 <code>POST /api/control/hot_set</code>（同源 /control/hot_set）；env_locked 时按钮禁用并显示 env_lock_reason。启动 env 控件是高级 opt-out / 固定配置（需重启），不能替代运行期控件。</div>
     </details>
   </div>
 
-  <div class="card" style="margin-top:12px" id="strataCard">
-    <h3>Hot-set · Strata R1/R2 热集策略 / Prefill host staging <span class="r">recipe.hot_set.strata / recipe.hot_set.staging · 引擎自报</span></h3>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:0 26px">
-      <div>
-        <div class="sub" style="margin:2px 0 3px">Strata R1/R2 热集策略（recipe.hot_set.strata）</div>
-        <div class="row"><span>mode / enabled / reason</span><b id="s-strata-mode">—</b></div>
-        <div class="row"><span>config（admit_margin / min_heat / cooldown / budget / decay / prompt）</span><b id="s-strata-config">—</b></div>
-        <div class="row"><span>heat cells / total</span><b id="s-strata-heat">—</b></div>
-        <div class="row"><span>round</span><b id="s-strata-round">—</b></div>
-        <div class="row"><span>candidates / victims</span><b id="s-strata-candidates">—</b></div>
-        <div class="row"><span>swaps total / last / budget_last / deferred</span><b id="s-strata-swaps">—</b></div>
-        <div class="row"><span>swap budget / budget_last / saturated</span><b id="s-strata-budget">—</b></div>
-        <div class="row"><span>cooldown_protected</span><b id="s-strata-cooldown">—</b></div>
-        <div class="row"><span>prompt_warm enabled（默认关）/ samples / layers / applied</span><b id="s-strata-prompt">—</b></div>
-        <div class="row"><span>prefetch region slots / routes / hits / hit_rate</span><b id="s-strata-prefetch">—</b></div>
-        <div class="row"><span>ring pred_ring_armed / ring slots / depth</span><b id="s-strata-ring">—</b></div>
-        <div class="row"><span>prefetch / pred_ring / expert_ring controller decision</span><b id="s-strata-prediction">—</b></div>
-        <div class="row"><span>upload pool / uploads / fill-ahead / async</span><b id="s-strata-upload">—</b></div>
-        <div class="row"><span>last_action / last_action_ms / last_round_ms</span><b id="s-strata-last">—</b></div>
-        <div class="row"><span>fallback / fallback_reason</span><b id="s-strata-fallback">—</b></div>
-        <div class="note">Strata 未上报（旧引擎或策略关闭）时各行显示“—”；所有数值取自引擎 recipe.hot_set.strata，本地不估算。</div>
+  <!-- 高级诊断：全部原始引擎字段默认折叠 -->
+  <h2 class="sec">高级诊断</h2>
+  <details class="card fold" id="ctrlStateCard">
+    <summary><span class="fold-title">配方 / 热集状态机 / WDDM 原始字段</span><span class="fold-hint">引擎键名原样展示，含运行期热集操作（点击展开）</span><span class="r" id="s-driven">等待 /control/state</span></summary>
+    <div class="fold-inner">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:0 26px">
+        <div>
+          <div class="sub" style="margin:2px 0 3px">配方 · unified / legacy（recipe）</div>
+          <div class="row"><span>gate</span><b id="s-recipe-gate">—</b></div>
+          <div class="row"><span>enabled / applied</span><b id="s-recipe-state">—</b></div>
+          <div class="row"><span>unified</span><b id="s-recipe-unified">—</b></div>
+          <div class="row"><span>variant</span><b id="s-variant">—</b></div>
+          <div class="row"><span>family_policy</span><b id="s-family">—</b></div>
+          <div class="row"><span>profile</span><b id="s-profile">—</b></div>
+          <div class="row"><span>startup → active mode</span><b id="s-r-modes">—</b></div>
+          <div class="row"><span>C / max_context / prefill_chunk</span><b id="s-geom">—</b></div>
+          <div class="row"><span>auto-safe（启动时判定：tier / heavy / free）</span><b id="s-autosafe">—</b></div>
+          <div class="row"><span>dynamic · hot_set.adaptive</span><b id="s-recipe-dynamic">—</b></div>
+          <div class="row"><span>mtp_backend</span><b id="s-recipe-mtp">—</b></div>
+          <div class="row"><span>loop_runtime_requested / capture_override</span><b id="s-recipe-loop">—</b></div>
+          <div class="row"><span>restart_required</span><b id="s-restart">—</b></div>
+          <div class="row"><span>live quantum / turns / order / freeze</span><b id="s-r-live">—</b></div>
+        </div>
+        <div>
+          <div class="sub" style="margin:2px 0 3px">热集状态机（recipe.hot_set）</div>
+          <div class="row"><span>phase</span><b id="s-hs-phase">—</b></div>
+          <div class="row"><span>policy / adaptive / fallback</span><b id="s-hs-policy">—</b></div>
+          <div class="row"><span>variant / bucket / kv / mode</span><b id="s-hs-key">—</b></div>
+          <div class="row"><span>coverage / baseline / confidence</span><b id="s-hs-cov">—</b></div>
+          <div class="row"><span>low_windows</span><b id="s-hs-low">—</b></div>
+          <div class="row"><span>generation / switches / route_samples</span><b id="s-hs-gen">—</b></div>
+          <div class="row"><span>last_switch_ms</span><b id="s-hs-last">—</b></div>
+          <div class="row"><span>profile / dynamic</span><b id="s-hs-profile">—</b></div>
+          <div class="row"><span>key / reason</span><b id="s-hs-reason">—</b></div>
+          <div class="row"><span>pending / pending_action</span><b id="s-hs-pending">—</b></div>
+          <div class="row"><span>applied</span><b id="s-hs-applied">—</b></div>
+          <div class="row"><span>env locked / reason</span><b id="s-hs-lock">—</b></div>
+          <div class="row"><span>profiles discovered</span><b id="s-hs-profiles-count">—</b></div>
+        </div>
+        <div>
+          <div class="sub" style="margin:2px 0 3px">Loop / WDDM governor / 控制面</div>
+          <div class="row"><span>loop mode / active_passes</span><b id="s-loop-active">—</b></div>
+          <div class="row"><span>max / passes / default</span><b id="s-loop-cap">—</b></div>
+          <div class="row"><span>available_passes（auto-fit 后）</span><b id="s-loop-avail">—</b></div>
+          <div class="row"><span>WDDM enabled / active</span><b id="s-wddm">—</b></div>
+          <div class="row"><span>WDDM free_mib（当前）</span><b id="s-wddm-free">—</b></div>
+          <div class="row"><span>WDDM pool_shrinks</span><b id="s-wddm-shrink">—</b></div>
+          <div class="row"><span>requested → effective mode</span><b id="s-ctl-modes">—</b></div>
+          <div class="row"><span>controller sequence / detail</span><b id="s-ctl-detail">—</b></div>
+        </div>
       </div>
-      <div>
-        <div class="sub" style="margin:2px 0 3px">Prefill host staging（recipe.hot_set.staging）</div>
-        <div class="row"><span>env（off / on / auto）/ enabled</span><b id="s-staging-env">—</b></div>
-        <div class="row"><span>status（disabled / active / refused / budget-denied / unreported）</span><b id="s-staging-status">—</b></div>
-        <div class="row"><span>arena / peak（MiB）</span><b id="s-staging-arena">—</b></div>
-        <div class="row"><span>staged MiB / experts / layers / copies / last</span><b id="s-staging-copies">—</b></div>
-        <div class="row"><span>refused / budget_denied</span><b id="s-staging-budget">—</b></div>
-        <div class="row"><span>reason</span><b id="s-staging-reason">—</b></div>
-        <div class="note">staging 未上报（旧引擎或关闭）时各行显示“—”；所有数值取自引擎 recipe.hot_set.staging，本地不估算。</div>
+      <div class="controls" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line)">
+        <span class="lbl">运行期热集 · POST /api/control/hot_set（空闲时应用，不打断进行中请求）</span>
+      </div>
+      <div class="controls">
+        <span class="lbl">adaptive</span>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({adaptive:true})" title="POST /control/hot_set {adaptive:true}">on</button>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({adaptive:false})" title="POST /control/hot_set {adaptive:false}">off</button>
+        <span class="lbl">policy</span>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({policy:'auto'})" title="POST /control/hot_set {policy:'auto'}">auto</button>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({policy:'off'})" title="POST /control/hot_set {policy:'off'}">off</button>
+        <span class="lbl">action</span>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'relearn'})" title="重置采样，phase 回到 learning；保留当前 seats">relearn</button>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'reprofile'})" title="按当前 route counts 重新 profile / enable seats">reprofile</button>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({action:'fallback'})" title="disable static seats → dynamic fallback">fallback dynamic</button>
+      </div>
+      <div class="controls">
+        <span class="lbl">profile（来自 state.recipe.hot_set.profiles）</span>
+        <select id="hsProfileSelect" style="max-width:420px"><option value="">—</option></select>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="applyHotSetProfile()">设置 profile</button>
+        <button class="btn ghost sm" data-hs-btn="1" onclick="postHotSet({profile:''})">清除 → auto</button>
+        <span class="lbl" id="hsResult">—</span>
+      </div>
+      <details style="margin-top:8px"><summary class="sub" id="s-env-sum">startup_env_defaults —</summary>
+        <pre id="s-startup-env" style="margin-top:4px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45">—</pre></details>
+      <div class="note">数据每秒取自 <code>/control/state</code>（同源 /api/control/state），均为引擎自报。请求级 <code>loop_passes</code> 只作用于单次 /v1/chat/completions；这里只控持久 mode（auto/off/tN）。</div>
+      <details style="margin-top:4px"><summary class="sub">状态与写入说明</summary>
+        <div class="note">Recipe gate：<code>NINFER_CONTROLLER_RECIPE</code> 未设 = default（q4native 场景默认启用 unified recipe；precision / e2 / q4x 仍走旧默认），显式 1 = 全部识别变体启用，0 = 关闭。unified 路径的 auto-safe 由引擎按显存自报 tier / heavy / free，控制台只显示不再本地降档；dynamic 跟随 hot_set.adaptive。hot_set 状态机：bootstrap → learning → profiled / fallback_dynamic。startup_env_defaults 是 profile 默认值，显式 NINFER_* env 优先；restart_required 中的项需重启。WDDM 字段来自 <code>controller.wddm_governor</code>，auto-fit 后的容量见 loop.max_passes / available_passes。运行期热集写入 <code>POST /api/control/hot_set</code>（同源 /control/hot_set）；env_locked 时按钮禁用并显示 env_lock_reason。启动 env 控件是高级 opt-out / 固定配置（需重启），不能替代运行期控件。</div>
+      </details>
+    </div>
+  </details>
+
+  <details class="card fold" id="strataCard">
+    <summary><span class="fold-title">Strata 热集策略 / 预填充暂存原始字段</span><span class="fold-hint">引擎键名原样展示（点击展开）</span></summary>
+    <div class="fold-inner">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:0 26px">
+        <div>
+          <div class="sub" style="margin:2px 0 3px">Strata R1/R2 热集策略（recipe.hot_set.strata）</div>
+          <div class="row"><span>mode / enabled / reason</span><b id="s-strata-mode">—</b></div>
+          <div class="row"><span>config（admit_margin / min_heat / cooldown / budget / decay / prompt）</span><b id="s-strata-config">—</b></div>
+          <div class="row"><span>heat cells / total</span><b id="s-strata-heat">—</b></div>
+          <div class="row"><span>round</span><b id="s-strata-round">—</b></div>
+          <div class="row"><span>candidates / victims</span><b id="s-strata-candidates">—</b></div>
+          <div class="row"><span>swaps total / last / budget_last / deferred</span><b id="s-strata-swaps">—</b></div>
+          <div class="row"><span>swap budget / budget_last / saturated</span><b id="s-strata-budget">—</b></div>
+          <div class="row"><span>cooldown_protected</span><b id="s-strata-cooldown">—</b></div>
+          <div class="row"><span>prompt_warm enabled（默认关）/ samples / layers / applied</span><b id="s-strata-prompt">—</b></div>
+          <div class="row"><span>prefetch region slots / routes / hits / hit_rate</span><b id="s-strata-prefetch">—</b></div>
+          <div class="row"><span>ring pred_ring_armed / ring slots / depth</span><b id="s-strata-ring">—</b></div>
+          <div class="row"><span>prefetch / pred_ring / expert_ring controller decision</span><b id="s-strata-prediction">—</b></div>
+          <div class="row"><span>upload pool / uploads / fill-ahead / async</span><b id="s-strata-upload">—</b></div>
+          <div class="row"><span>last_action / last_action_ms / last_round_ms</span><b id="s-strata-last">—</b></div>
+          <div class="row"><span>fallback / fallback_reason</span><b id="s-strata-fallback">—</b></div>
+          <div class="note">Strata 未上报（旧引擎或策略关闭）时各行显示“—”；所有数值取自引擎 recipe.hot_set.strata，本地不估算。</div>
+        </div>
+        <div>
+          <div class="sub" style="margin:2px 0 3px">Prefill host staging（recipe.hot_set.staging）</div>
+          <div class="row"><span>env（off / on / auto）/ enabled</span><b id="s-staging-env">—</b></div>
+          <div class="row"><span>status（disabled / active / refused / budget-denied / unreported）</span><b id="s-staging-status">—</b></div>
+          <div class="row"><span>arena / peak（MiB）</span><b id="s-staging-arena">—</b></div>
+          <div class="row"><span>staged MiB / experts / layers / copies / last</span><b id="s-staging-copies">—</b></div>
+          <div class="row"><span>refused / budget_denied</span><b id="s-staging-budget">—</b></div>
+          <div class="row"><span>reason</span><b id="s-staging-reason">—</b></div>
+          <div class="note">staging 未上报（旧引擎或关闭）时各行显示“—”；所有数值取自引擎 recipe.hot_set.staging，本地不估算。</div>
+        </div>
       </div>
     </div>
+  </details>
+
+  <!-- 请求与日志 -->
+  <h2 class="sec">请求与日志</h2>
+  <div class="card" id="iLastCompletedCard">
+    <h3>最近完成请求 <span class="r">按请求 active-work 口径，不含空闲</span></h3>
+    <div class="sub" id="i-last-req">—</div>
+    <div class="note">单请求 active-work 口径，不与含 idle 的 wall avg 比较。</div>
   </div>
 
-  <div class="card" style="margin-top:12px">
+  <div class="card" id="requestsCard" style="margin-top:12px">
     <h3>请求 <span class="r" id="reqCount">—</span></h3>
     <div class="ttftbox" id="ttftbox"></div>
     <table>
       <thead id="reqHead"><tr>
-        <th>Phase</th><th>ID</th><th class="n">Age</th>
-        <th title="上下文占用 = prompt（含复用）+ 已生成 / 容量估计">Context</th>
-        <th class="n" title="decode 斜率口径（引擎自报）">Speed</th>
-        <th class="n" title="TTFT = 排队等待 + prefill；批内后到者含排队">TTFT</th>
-        <th class="n">Gen</th>
+        <th>阶段</th><th>请求</th><th class="n">已运行</th>
+        <th title="上下文占用 = prompt（含复用）+ 已生成 / 容量估计">上下文</th>
+        <th class="n" title="decode 斜率口径（引擎自报）">速度</th>
+        <th class="n" title="TTFT = 排队等待 + prefill；批内后到者含排队">首字延迟</th>
+        <th class="n">已生成</th>
         <th class="n" title="前缀复用 token（不计入 prefill 速度口径）">复用</th>
-        <th>Trace</th>
+        <th>追踪</th>
       </tr></thead>
       <tbody id="reqRows"></tbody>
     </table>
     <div class="note">请求表只显示引擎上报字段，缺失为「—」；不含 prompt 与输出文本，延迟与调度以引擎自报为准。</div>
   </div>
 
-  <div class="card" style="margin-top:12px">
+  <div class="card" id="logCard" style="margin-top:12px">
     <h3>运行日志 / 告警 <span class="r" id="i-logCount">—</span></h3>
     <div class="feed" id="i-log" style="max-height:190px" aria-live="polite"></div>
     <div class="note" id="i-logNote">来源：引擎事件流（失败、拒绝、取消、超时等）与控制台自检（事件流断开、等待准入积压、KV 池将满）。新的在上，保留最近 40 条；只列需要关注的条目，正常完成不入表。</div>
@@ -756,7 +1024,7 @@ th.c,td.c{text-align:center}
 </section>
 
 <footer class="pagefoot">
-<span id="ft-left">1s 采样 · 缓冲 15 min · 带 = 1s min–max · 30s wall avg 主口径 · 断档分段显示</span>
+<span id="ft-left">1 秒采样 · 缓冲 15 分钟 · 阴影带 = 1 秒 min–max · 30 秒墙钟均值主口径 · 断档分段显示</span>
   <span id="ft-mid"></span>
   <span class="grow"></span>
   <span>请求观测不含 prompt 与输出文本</span>
@@ -775,22 +1043,25 @@ const numF = (v, d) => (v == null || !isFinite(v)) ? '—' : Number(v).toFixed(d
 
 /* ---------- 指标定义：每个实例各存一条环形缓冲（[值, min, max] 三元组） ---------- */
 const METRICS = {
-  decode:  {label:'decode 30s wall avg', unit:'tok/s', color:'#4c9aff'},
-  prefill: {label:'prefill 30s wall avg', unit:'tok/s', color:'#3fb950'},
-  decode5: {label:'decode 5s wall avg', unit:'tok/s', color:'#8cc4ff'},
-  prefill5:{label:'prefill 5s wall avg', unit:'tok/s', color:'#7fe3a0'},
-  ttft:    {label:'TTFT',       unit:'ms',     color:'#d29922'},
+  decode:  {label:'生成 · 30 秒均值', unit:'tok/s', color:'#4c9aff'},
+  prefill: {label:'预填充 · 30 秒均值', unit:'tok/s', color:'#3fb950'},
+  decode5: {label:'生成 · 5 秒均值', unit:'tok/s', color:'#8cc4ff'},
+  prefill5:{label:'预填充 · 5 秒均值', unit:'tok/s', color:'#7fe3a0'},
+  ttft:    {label:'首字延迟',       unit:'ms',     color:'#d29922'},
   upload:  {label:'上传/层',    unit:'MB',     color:'#7c5cff'},
   cover:   {label:'覆盖率',     unit:'%',      color:'#39c5cf'},
   prefetch:{label:'预取有用率', unit:'%',      color:'#f778ba'},
   publish: {label:'发布字节',   unit:'B/步',   color:'#8b98a8'},
   spill:   {label:'溢出环占用', unit:'槽',     color:'#f85149'},
-  capt:    {label:'capt_ready', unit:'%',      color:'#c084fc'},
-  miss:    {label:'miss/token', unit:'个',     color:'#fb923c'}
+  capt:    {label:'图捕获就绪', unit:'%',      color:'#c084fc'},
+  miss:    {label:'未命中/token', unit:'个',   color:'#fb923c'}
 };
-const SERIES_DEFAULT = ['decode','prefill','upload'];
+const SERIES_DEFAULT = ['decode','prefill','ttft'];
 const SERIES_ORDER = ['decode','prefill','decode5','prefill5','ttft','upload','cover','prefetch','publish','spill','capt','miss'];
-const OTHER_SERIES = ['ttft','upload','cover','prefetch','publish','spill','capt','miss'];
+// Only series the engine actually reports remain in the "more curves" chart. The retired
+// ExpertStream upload/cover/prefetch/publish/spill/capt/miss counters are no longer published;
+// keeping them here produced an empty default plot and a noisy legend.
+const OTHER_SERIES = ['ttft'];
 const HIST = 900;   // 15 分钟 @1 Hz
 const MAX_CONTEXT = 8192;   // token 容量估计（用于请求上下文条）
 
@@ -1099,10 +1370,10 @@ function lastCompletedText(events){
   const total = (isFinite(Number(d.total_seconds)) ? Number(d.total_seconds).toFixed(2) + ' s' : '—');
   const int = v => (typeof v === 'number' && isFinite(v)) ? Math.round(v).toLocaleString('en-US') : '—';
   return '最近完成 #' + (best.request_id != null ? best.request_id : '?') +
-    ' · prefill active ' + fmtRateNumber(pre, 0) + ' tok/s' +
-    ' · decode active ' + fmtRateNumber(dec, 1) + ' tok/s' +
-    ' · prompt ' + int(Number(d.prompt_tokens)) + ' → output ' + int(ct) + ' tok' +
-    ' · TTFT ' + ttft + ' · total ' + total;
+    ' · 预填充活跃 ' + fmtRateNumber(pre, 0) + ' tok/s' +
+    ' · 生成活跃 ' + fmtRateNumber(dec, 1) + ' tok/s' +
+    ' · 输入 ' + int(Number(d.prompt_tokens)) + ' → 输出 ' + int(ct) + ' 个' +
+    ' · 首字延迟 ' + ttft + ' · 总耗时 ' + total;
 }
 /* /monitor/info.configuration publishes engine.cuda_graph (boolean). The console never adds
    --no-cuda-graph itself; this is the engine's own startup/config value. */
@@ -1212,7 +1483,9 @@ function strataBytesMiB(v){
   return (typeof v === 'number' && isFinite(v)) ? (v / 1048576).toFixed(1) + ' MiB' : '—';
 }
 function strataRatePct(v){
-  return (typeof v === 'number' && isFinite(v)) ? (v * 100).toFixed(1) + '%' : '—';
+  // -1 is the engine's "no hit samples yet" sentinel, not a negative hit rate. Render "—"
+  // instead of the misleading "-100.0%" the old formatter produced.
+  return (typeof v === 'number' && isFinite(v) && v >= 0) ? (v * 100).toFixed(1) + '%' : '—';
 }
 function strataView(hs){
   const S = (hs && typeof hs === 'object') ? strataAsObject(hs.strata) : null;
@@ -1305,6 +1578,224 @@ function stagingView(hs){
     's-staging-reason': 'reason=' + strataReason(G.reason),
   };
 }
+
+/* ---- 模型页中文摘要（task UI 优化） ----
+   The raw recipe.hot_set contract stays in the folded diagnostic cards (and the tests keep their
+   exact engine-field strings). This layer only translates the decision-relevant values into
+   Chinese, separates "auto-off" from "unavailable", and never invents a value the engine did not
+   report. */
+function hsTag(id, text, cls){
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text || '—';
+  el.className = 'tag ' + (cls || 'na');
+}
+function hsTitle(id, text){
+  const el = document.getElementById(id);
+  if (el) el.title = text || '';
+}
+function hsPhaseZh(phase){
+  return ({bootstrap:'动态引导', learning:'采样学习', profiled:'已画像',
+           fallback_dynamic:'动态回退', fixed:'固定 profile', off:'已关闭'})[phase] || phase || '—';
+}
+function hsDecisionZh(v){
+  return ({'auto-on':'自动开启', 'auto-off':'自动关闭', 'env-override':'环境变量覆盖'})[v] || v || '—';
+}
+function hsSourceZh(v){
+  return ({prev:'上一步路由历史', residual:'残差预测', off:'关闭', mtp:'MTP（未测）'})[v] || v || '—';
+}
+function hsLanesSourceZh(v){
+  return ({'state-image':'动态 State 席位', 'running-peak-fallback':'运行峰值回退'})[v] || v || '—';
+}
+function hsActionZh(v){
+  return ({swap:'已换座', install:'已安装热集', idle:'空闲', relearn:'重新学习',
+           reprofile:'重新画像', fallback:'回退动态', adaptive:'自适应', bootstrap:'引导'})[v] || v || '—';
+}
+function hsStagingZh(v){
+  return ({active:'启用中', disabled:'已关闭', refused:'已拒绝（保护阈值）',
+           'budget-denied':'预算不足', unreported:'未上报'})[v] || v || '—';
+}
+function hsPct(v, digits){
+  return (typeof v === 'number' && isFinite(v) && v >= 0) ? (v * 100).toFixed(digits == null ? 1 : digits) + '%' : '—';
+}
+function hsReasonZh(s){
+  if (typeof s !== 'string' || !s) return '—';
+  let m;
+  if ((m = /^profile cold share ([\d.]+) below auto threshold ([\d.]+)/.exec(s)))
+    return '画像冷份额 ' + hsPct(Number(m[1]), 2) + '，低于自动阈值 ' + hsPct(Number(m[2]), 0);
+  if ((m = /^split form \+ profile cold share ([\d.]+) >= auto threshold ([\d.]+)/.exec(s)))
+    return '拆分形态 · 画像冷份额 ' + hsPct(Number(m[1]), 1) + ' ≥ 自动阈值 ' + hsPct(Number(m[2]), 0);
+  if ((m = /^cost model sized 0 slots for cold share ([\d.]+)/.exec(s)))
+    return '代价模型按冷份额 ' + hsPct(Number(m[1]), 1) + ' 计算为 0 个槽位';
+  const map = {
+    'no seat profile/cold-share evidence':'无座位画像或冷份额证据',
+    'split form has no host route-history source':'当前形态没有主机路由历史源',
+    'NINFER_PREFETCH=0 / NINFER_PREFETCH_AUTO=0 opt-out':'已通过环境变量关闭',
+    'explicit NINFER_PREFETCH*/PRED_RING/PREFETCH_SIGNAL override':'显式环境变量覆盖',
+    'no prediction region carved':'未划分预取区域',
+    'no prediction region/source selected':'未选择预取区域或预测源',
+    'source=prev uses host history; device hand-off ring not required':'预测源为上步历史，无需设备交接环',
+    'NINFER_PRED_RING override':'NINFER_PRED_RING 环境变量开启',
+    'NINFER_PRED_RING not set; ring not armed':'未设置 NINFER_PRED_RING，环未装配',
+    'explicit environment override':'显式环境变量覆盖',
+    'controller selected previous-step host history (split form; no extra kernel)':'上一步主机路由历史（拆分形态，无需额外核）',
+    'inactive: known short-prompt correctness defect (ledger 279); env NINFER_EXPERT_RING is the explicit experiment override':'已知短 prompt 正确性缺陷，仅作实验开关',
+    'inactive: experimental device-admit ring; no measured net win on this scene':'实验性 device-admit 环，当前场景未测得净收益',
+    'inactive: experimental two-layer VRAM ring is not wired for this path':'实验性双层显存环，此路径尚未接线',
+    'no slots':'无可用槽位',
+    'rate-sized to 0':'按实测命中率收缩为 0',
+    'cost model':'代价模型',
+    'depth':'深度不足',
+    'env override':'环境变量覆盖',
+    'rate-scaled':'按命中率缩放',
+    'not evaluated (no region carved)':'未评估（无区域）'
+  };
+  return map[s] || s;
+}
+function hsSetDecision(name, label, cls, detail, reason, raw){
+  hsTag('h-dec-' + name, label, cls);
+  stateText('h-dec-' + name + '-detail', detail);
+  stateText('h-dec-' + name + '-reason', reason);
+  hsTitle('h-dec-' + name, raw);
+  hsTitle('h-dec-' + name + '-reason', raw);
+}
+function renderHotSetSummary(hs){
+  const rt = (ENGINE.runtime && typeof ENGINE.runtime === 'object') ? ENGINE.runtime : {};
+  const S = (hs && typeof hs === 'object') ? strataAsObject(hs.strata) : null;
+  const G = (hs && typeof hs === 'object') ? strataAsObject(hs.staging) : null;
+  const pf = S ? (strataAsObject(S.prefetch) || {}) : {};
+  const ring = S ? (strataAsObject(S.ring) || {}) : {};
+  const blankIds = ['h-kpi-coverage','h-kpi-swaps','h-kpi-lanes','h-kpi-round','h-kpi-last',
+    'h-staging-status','h-staging-detail','h-staging-reason'];
+  if (!hs){
+    hsTag('h-kpi-state-tag', '未上报', 'na');
+    hsTag('h-kpi-phase', '未上报', 'na');
+    hsTag('h-kpi-seed', '未上报', 'na');
+    for (const id of blankIds) stateText(id, '—');
+    for (const name of ['prefetch','source','predring','expertring','otherrings']){
+      hsSetDecision(name, '未上报', 'na', '—', '—', '');
+    }
+    for (const id of ['h-kpi-coverage-sub','h-kpi-swaps-sub','h-kpi-lanes-sub','h-kpi-round-sub'])
+      stateText(id, '—');
+    const bar = document.getElementById('h-kpi-coverage-bar');
+    if (bar) bar.style.width = '0%';
+    return;
+  }
+  // 1) state badges + headline tiles
+  const strataOn = !!(S && S.enabled);
+  hsTag('h-kpi-state-tag', S ? (strataOn ? '热集运行中' : '热集已关闭') : '热集未上报',
+    S ? (strataOn ? 'run' : 'off') : 'na');
+  const ph = hs.phase || '';
+  hsTag('h-kpi-phase', hsPhaseZh(ph), ph === 'fallback_dynamic' ? 'warn' : (ph === 'profiled' || ph === 'learning' ? 'info' : 'off'));
+  hsTitle('h-kpi-phase', 'phase=' + ph);
+  const seedLocked = !!hs.env_locked && (hs.policy === 'fixed-env' || hs.env_lock_reason === 'NINFER_EXPERT_PROFILE');
+  hsTag('h-kpi-seed', seedLocked ? '画像种子' : (hs.adaptive ? '自适应热集' : '固定策略'),
+    seedLocked ? 'info' : (hs.adaptive ? 'ok' : 'off'));
+  hsTitle('h-kpi-seed', seedLocked
+    ? '固定 profile 仅作为初始座位种子，控制器仍默认运行 R2 热策略；启动环境变量锁定运行期切换'
+    : 'policy=' + (hs.policy || '—'));
+
+  const cov = (typeof hs.coverage === 'number' && isFinite(hs.coverage)) ? hs.coverage : null;
+  stateText('h-kpi-coverage', hsPct(cov, 1));
+  const covBar = document.getElementById('h-kpi-coverage-bar');
+  if (covBar) covBar.style.width = cov == null ? '0%' : Math.max(0, Math.min(100, cov * 100)).toFixed(0) + '%';
+  const base = (typeof hs.baseline_coverage === 'number' && isFinite(hs.baseline_coverage)) ? hsPct(hs.baseline_coverage, 1) : '—';
+  const conf = (typeof hs.confidence === 'number' && isFinite(hs.confidence)) ? hsPct(hs.confidence, 1) : '—';
+  stateText('h-kpi-coverage-sub', '基线 ' + base + ' · 置信度 ' + conf);
+
+  if (S){
+    stateText('h-kpi-swaps', strataNumber(S.swaps_last) + ' / ' + strataNumber(S.swap_budget_last));
+    stateText('h-kpi-swaps-sub', '累计 ' + strataNumber(S.swaps_total) + ' · 延期 ' +
+      strataNumber(S.deferred) + ' · 保护 ' + strataNumber(S.cooldown_protected));
+    stateText('h-kpi-round', S.round == null ? '—' : ('第 ' + S.round + ' 轮'));
+    stateText('h-kpi-round-sub', '候选 ' + strataNumber(S.candidates) + ' · 淘汰 ' + strataNumber(S.victims));
+    stateText('h-kpi-last', hsActionZh(S.last_action) +
+      (S.last_round_ms != null ? ' · 耗时 ' + Number(S.last_round_ms).toFixed(2) + ' ms' : ''));
+  } else {
+    stateText('h-kpi-swaps', '—');
+    stateText('h-kpi-swaps-sub', '—');
+    stateText('h-kpi-round', '—');
+    stateText('h-kpi-round-sub', '—');
+    stateText('h-kpi-last', hs.phase ? hsPhaseZh(hs.phase) : '—');
+  }
+  const lanes = S && S.state_lanes != null ? S.state_lanes : rt.state_image_active_base_slots;
+  stateText('h-kpi-lanes', lanes == null ? '—' : String(lanes));
+  stateText('h-kpi-lanes-sub', S
+    ? ('来源 ' + hsLanesSourceZh(S.lanes_source) + ' · 运行峰值 ' + strataNumber(S.running_peak))
+    : '—');
+  hsTitle('h-kpi-lanes', 'state_image_active_base_slots · 换座预算与预取需求按当前动态 state 席位数计算');
+
+  // 2) controller decisions
+  if (S){
+    const pfDec = pf.decision || 'auto-off';
+    const pfCls = pfDec === 'auto-on' ? 'ok' : (pfDec === 'env-override' ? 'info' : 'off');
+    const region = pf.region_slots_per_bank;
+    let pfDetail = '区域 ' + (region == null ? '—' : region + ' 槽/bank');
+    if (pf.lanes != null) pfDetail += ' · ' + pf.lanes + ' 通道';
+    if (region > 0 && pf.plan_armed != null){
+      pfDetail += ' · 计划' + (pf.plan_armed ? '已投入' : '未投入') +
+        '（截止 ' + strataNumber(pf.plan_cutoff_layers) + ' 层 / 增量 ' + strataNumber(pf.plan_delta_per_layer) + '）';
+    }
+    if (pf.hits != null || pf.routes != null)
+      pfDetail += ' · 命中 ' + strataNumber(pf.hits) + ' / ' + strataNumber(pf.routes) +
+        (typeof pf.hit_rate === 'number' && pf.hit_rate >= 0 ? '（' + hsPct(pf.hit_rate, 2) + '）' : '（暂无样本）');
+    hsSetDecision('prefetch', hsDecisionZh(pfDec), pfCls, pfDetail, hsReasonZh(pf.reason),
+      'decision=' + pfDec + ' · region=' + (region ?? '—') + ' · lanes=' + (pf.lanes ?? '—') +
+      ' · plan_armed=' + (pf.plan_armed ?? '—') + ' · plan_reason=' + (pf.plan_reason || '—') +
+      ' · reason=' + (pf.reason || '—'));
+
+    const src = pf.source || 'off';
+    const srcDesc = src === 'prev' ? '上一步路由历史（无需额外预测核）'
+      : (src === 'residual' ? '残差预测（需路由预测核）' : '未选择预测源');
+    hsSetDecision('source', hsSourceZh(src), (src === 'prev' || src === 'residual') ? 'ok' : 'off',
+      srcDesc, hsReasonZh(pf.source_reason),
+      'source=' + src + ' · source_decision=' + (pf.source_decision || '—') +
+      ' · source_reason=' + (pf.source_reason || '—'));
+
+    const prArmed = ring.pred_ring_armed === true;
+    const prDec = ring.pred_ring_decision || (prArmed ? 'auto-on' : 'auto-off');
+    hsSetDecision('predring', prArmed ? '已启用' : hsDecisionZh(prDec),
+      prArmed ? 'ok' : (prDec === 'env-override' ? 'info' : 'off'),
+      '环状态 ' + (prArmed ? '已启用' : '未启用') + ' · 槽位 ' + strataNumber(ring.ring_slots) +
+      ' · 深度 ' + strataNumber(ring.depth),
+      hsReasonZh(ring.pred_ring_reason),
+      'pred_ring_armed=' + prArmed + ' · decision=' + prDec + ' · reason=' + (ring.pred_ring_reason || '—'));
+
+    const exDec = ring.expert_ring_decision || 'auto-off';
+    hsSetDecision('expertring', hsDecisionZh(exDec), exDec === 'env-override' ? 'info' : 'off',
+      '实验开关 · 默认不启用', hsReasonZh(ring.expert_ring_reason),
+      'decision=' + exDec + ' · reason=' + (ring.expert_ring_reason || '—'));
+
+    const daDec = ring.device_admit_ring_decision || 'auto-off';
+    const r2Dec = ring.ring2_decision || 'auto-off';
+    const otherOn = daDec !== 'auto-off' || r2Dec !== 'auto-off';
+    hsSetDecision('otherrings', otherOn ? '部分开启' : '自动关闭', otherOn ? 'info' : 'off',
+      'device-admit ' + hsDecisionZh(daDec) + ' · ring2 ' + hsDecisionZh(r2Dec),
+      otherOn ? '实验环存在显式覆盖，请查看原始字段' : '设备准入环与双层显存环均为实验项，当前未启用',
+      'device-admit: ' + (ring.device_admit_ring_reason || '—') + ' | ring2: ' + (ring.ring2_reason || '—'));
+  } else {
+    for (const name of ['prefetch','source','predring','expertring','otherrings'])
+      hsSetDecision(name, '未上报', 'na', '此引擎未上报 Strata 热集策略', '—', '');
+  }
+
+  // 3) host staging
+  if (G){
+    const stCls = G.status === 'active' ? 'run' : ((G.status === 'refused' || G.status === 'budget-denied') ? 'warn' : 'off');
+    const stEl = document.getElementById('h-staging-status');
+    if (stEl) stEl.innerHTML = '<span class="tag ' + stCls + '">' + hsStagingZh(G.status) + '</span> · 暂存区 ' +
+      strataMiB(G.arena_mib, G.arena_bytes) + ' / 峰值 ' + strataMiB(G.peak_arena_mib, G.peak_arena_bytes);
+    stateText('h-staging-detail', '预算 ' + (G.budget_mib == null ? '—' : G.budget_mib + ' MiB') +
+      ' · 显存保留 ' + (G.reserve_mib == null ? '—' : G.reserve_mib + ' MiB') +
+      ' · 已暂存 ' + strataBytesMiB(G.staged_bytes_total) +
+      ' · 拒绝 ' + strataNumber(G.refused) + ' / 超预算 ' + strataNumber(G.budget_denied));
+    stateText('h-staging-reason', hsReasonZh(G.reason));
+    hsTitle('h-staging-status', 'env=' + G.env + ' · enabled=' + G.enabled + ' · status=' + G.status);
+  } else {
+    stateText('h-staging-status', '未上报');
+    stateText('h-staging-detail', '—');
+    stateText('h-staging-reason', '—');
+  }
+}
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
    short-context recognition without profile application, or no adapter) read as "—". */
@@ -1389,6 +1880,7 @@ function renderControlState(){
     ? Object.entries(R.startup_env_defaults).sort((a, b) => a[0].localeCompare(b[0])) : [];
   stateText('s-env-sum', 'startup_env_defaults · ' + env.length + ' 项（profile 默认；显式 env 优先）');
   stateText('s-startup-env', env.length ? env.map(([k, v]) => (k + '=' + v)).join('\n') : '—');
+  renderHotSetSummary(hs);
 }
 /* Runtime hot-set control. POST /api/control/hot_set is the same-origin proxy of the engine's
    controller-owned runtime API; it only parks a change and the worker applies it at an idle
@@ -1543,9 +2035,9 @@ function freezeText(c){
   const f = c.freeze || {};
   if (f.banks === 0) return 'dense 模型：无路由专家银行（策略仅登记）';
   const state = f.armed ? (f.frozen ? '已冻结' : '未冻结') : '未启用冻结机制';
-  return 'after=' + (f.after != null ? f.after : '—') + ' · reselect=' +
-    (f.reselect_after != null ? f.reselect_after : '—') + ' · thaw=' +
-    (f.thaw_on_request ? 'on' : 'off') + ' · ' + state;
+  return '冻结阈值 ' + (f.after != null ? f.after : '—') + ' · 重选间隔 ' +
+    (f.reselect_after != null ? f.reselect_after : '—') + ' · 请求时解冻：' +
+    (f.thaw_on_request ? '是' : '否') + ' · ' + state;
 }
 async function postControl(path, body){
   try {
@@ -1625,9 +2117,10 @@ function renderSrcBar(){
     const fresh = stale == null || stale < 3;
     bar.className = 'srcbar ' + (fresh ? 'live' : 'bad');
     dot.className = 'dot ' + (fresh ? '' : 'warn');
-    $('srcTitle').textContent = '数据源：引擎 ' + (ENGINE.base || '') + (ENGINE.ready ? ' · 就绪' : ' · 未就绪');
-$('srcDetail').textContent = 'decode / prefill 为 service-interval wall avg（1 Hz，主值 30 s、含 idle）；last-completed 按请求 active-work 秒数；门禁以引擎自报为准';
-    $('srcGap').textContent = 'gap ' + (ENGINE.gaps || 0) + ' 段' +
+    $('srcTitle').textContent = '数据源：监控代理在线 ' + (ENGINE.base || '') +
+      (ENGINE.ready ? ' · 服务正常' : ' · 服务不可用（引擎未就绪）');
+    $('srcDetail').textContent = '速率口径：服务区间墙钟平均（1 Hz，主值 30 秒，含空闲）；最近完成按请求 active-work 秒数；门禁以引擎自报为准';
+    $('srcGap').textContent = '断档 ' + (ENGINE.gaps || 0) + ' 段' +
       (ENGINE.health && ENGINE.health.event_ok === false ? ' · 事件流断开' : ' · 事件流在线') +
       (ENGINE.health && ENGINE.health.event_subscribers != null
         ? ' ' + ENGINE.health.event_subscribers + '/' + (ENGINE.health.event_capacity || 4)
@@ -2275,8 +2768,8 @@ function renderFleetLive(){
   spark($('sp-fdisk'), lcHist.slice(-60), '#8b98a8');
   spark($('sp-fup'), [], '#f778ba');
 
-  $('fleetState').innerHTML = '<span class="dot ' + (ENGINE.ready ? '' : 'warn') + '"></span>引擎 1 · ' +
-    (ENGINE.ready ? 'ready' : '未就绪') + ' · ' + (ENGINE.port ? ':' + ENGINE.port : '');
+  $('fleetState').innerHTML = '<span class="dot ' + (ENGINE.ready ? '' : 'bad') + '"></span>引擎 1 · ' +
+    (ENGINE.ready ? '服务正常' : '服务不可用') + ' · ' + (ENGINE.port ? ':' + ENGINE.port : '');
 
   const q = inst ? inst.ttftBins : null;
   const p99 = q && q.count ? binsQuantile(q, 0.99) : null;
@@ -2351,8 +2844,8 @@ function runtimeWddmText(rt){
   const w = runtimeWddmView(rt);
   if (!w) return '—';
   const bits = [];
-  if (w.active != null) bits.push('active=' + controlBool(w.active));
-  if (w.free != null) bits.push('free ' + (w.free >= 0 ? w.free.toFixed(1) + ' MiB' : '—'));
+  if (w.active != null) bits.push(w.active ? '显存压力' : '正常');
+  if (w.free != null) bits.push('空闲 ' + (w.free >= 0 ? w.free.toFixed(1) + ' MiB' : '—'));
   return bits.length ? bits.join(' · ') : '—';
 }
 function runtimeQsaText(rt){
@@ -2360,7 +2853,7 @@ function runtimeQsaText(rt){
   const blocks = runtimeNum(rt, 'qsa_stream_window_blocks');
   if (slots == null && blocks == null) return '—';
   const enabled = (rt && typeof rt.qsa_stream_enabled === 'boolean') ? rt.qsa_stream_enabled : null;
-  return (enabled === null ? '' : (enabled ? 'on · ' : 'off · ')) + fmtInt(slots) + ' / ' + fmtInt(blocks);
+  return (enabled === null ? '' : (enabled ? '已启用 · ' : '未启用 · ')) + fmtInt(slots) + ' / ' + fmtInt(blocks);
 }
 function renderRuntimePanel(rt){
   const has = runtimeHasData(rt);
@@ -2389,14 +2882,32 @@ function renderRuntimePanel(rt){
   const running = runtimeNum(data, 'running_requests');
   const prefilling = runtimeNum(data, 'prefilling_requests');
   const decodeReady = runtimeNum(data, 'decode_ready_requests');
+  const waiting = runtimeNum(data, 'waiting_requests');
   setText('i-rt-requests', (running == null && prefilling == null && decodeReady == null)
     ? '—' : (fmtInt(running) + ' / ' + fmtInt(prefilling) + ' / ' + fmtInt(decodeReady)));
-  setText('i-rt-wait', fmtInt(runtimeNum(data, 'waiting_requests')));
+  setText('i-rt-wait', fmtInt(waiting));
   const ec = runtimeNum(data, 'expert_pool_mib');
   setText('i-rt-ec', ec == null ? '—' : fmtInt(ec) + ' MiB');
   const qsa = runtimeQsaText(data);
   setText('i-rt-qsa', qsa);
   setText('i-rt-wddm', runtimeWddmText(data));
+  // 顶部 KPI：并发/排队 与 显存余量（使用真实分母，不画伪利用率）
+  const cap = avail != null ? avail : conf;
+  setText('i-kpi-running', running == null ? '—' : (fmtInt(running) + ' / ' + fmtInt(cap)));
+  setText('i-kpi-running-sub', (data == null || (running == null && prefilling == null && decodeReady == null && waiting == null))
+    ? '—' : ('等待 ' + fmtInt(waiting) + ' · 预填充 ' + fmtInt(prefilling) + ' · 待解码 ' + fmtInt(decodeReady)));
+  const runBar = $('i-kpi-running-bar');
+  if (runBar) runBar.style.width = (running != null && cap != null && cap > 0)
+    ? Math.max(0, Math.min(100, running / cap * 100)).toFixed(0) + '%' : '0%';
+  const free = runtimeNum(data, 'free_mib');
+  const wv = runtimeWddmView(data);
+  const freeEl = $('i-kpi-free');
+  if (freeEl){
+    freeEl.innerHTML = free == null ? '—' : (fmtInt(free) + '<small>MiB</small>');
+    freeEl.style.color = ((wv && wv.active) || (free != null && free < 978)) ? 'var(--warn)' : '';
+  }
+  setText('i-kpi-free-sub', data == null ? '—'
+    : ((wv && wv.active ? '显存压力' : 'WDDM 正常') + ' · 专家池 ' + (ec == null ? '—' : fmtInt(ec) + ' MiB')));
   // Compact copies in the KV / cache card (runtime-owned real values only).
   setText('i-kv-qsa', qsa);
   setText('i-kv-state', (stateActive == null && stateMax == null) ? '—' : (fmtInt(stateActive) + ' / ' + fmtInt(stateMax)));
@@ -2416,23 +2927,40 @@ function renderInstanceLive(){
   const ttftShown = (t != null) ? t : (recentTtft.length ? recentTtft[recentTtft.length - 1] : null);
   $('inst').innerHTML = instOptions();
   $('inst').value = current;
-  $('i-state').innerHTML = '<span class="tag eng">engine</span>' +
-    (ENGINE.ready ? '' : ' <span class="tag start">未就绪</span>');
-  $('i-art').innerHTML = '<span class="tag">' + ({dense:'稠密', moe:'MoE'}[m.ffn] || '—') + '</span> · ' + (m.architecture || '') + ' · ' +
-    (m.kv_cache || '—') + ' · max-context ' + fmtInt(m.max_context) + ' · 池未发布';
-  $('i-up').textContent = ':' + ENGINE.port + ' · ' + uptime(inst);
+  const engStatus = (((ENGINE.snap || {}).engine || {}).status) || (ENGINE.ready ? 'ready' : 'unavailable');
+  $('i-state').innerHTML = ENGINE.ready
+    ? '<span class="tag run">服务正常</span>'
+    : '<span class="tag stop">服务不可用</span><span class="tag stop" style="margin-left:4px">' + stateEscapeHtml(engStatus) + '</span>';
+  const healthAlert = document.getElementById('i-health-alert');
+  if (healthAlert){
+    if (!ENGINE.ready){
+      healthAlert.className = 'alertbar';
+      healthAlert.innerHTML = '<b>服务不可用</b> · 引擎状态 <code>' + stateEscapeHtml(engStatus) +
+        '</code>，暂不接受新请求。请查看下方“运行日志 / 告警”，必要时通过控制台重启引擎。';
+    } else {
+      healthAlert.className = 'alertbar hidden';
+      healthAlert.textContent = '';
+    }
+  }
+  const fleetStateEl = document.getElementById('fleetState');
+  if (fleetStateEl){
+    fleetStateEl.innerHTML = '<span class="dot ' + (ENGINE.ready ? '' : 'bad') + '"></span>引擎 1 · ' +
+      (ENGINE.ready ? '服务正常' : '服务不可用') + ' · ' + (ENGINE.port ? ':' + ENGINE.port : '');
+  }
+  const kvLabel = (m.kv_cache && m.kv_cache !== 'unknown') ? m.kv_cache : 'KV 未上报';
+  $('i-art').innerHTML = '<span class="tag">' + ({dense:'稠密', moe:'MoE'}[m.ffn] || '模型') + '</span> · ' +
+    (m.architecture || '—') + ' · ' + kvLabel + ' · 上下文 ' + fmtInt(m.max_context);
+  $('i-up').textContent = '端口 ' + ENGINE.port + ' · 运行 ' + uptime(inst);
   $('i-start').classList.add('hidden');
   $('i-stop').classList.add('hidden');
 
   $('i-dec').innerHTML = fmtNum(d, 1) + '<small>tok/s</small>';
   $('i-dec-sub').textContent = rateCompactText('decode', 1);
   $('i-dec-sub').title = rateBasisText('decode', 1) + ' · 累计 ' + fmtInt(rt.committed_decode_tokens) + ' tok · ' + fmtInt(rt.decode_rounds) + ' 轮';
-  $('i-dec-bar').style.width = d == null ? '0%' : Math.min(100, d / 130 * 100).toFixed(0) + '%';
   $('i-pre').innerHTML = fmtNum(p, 0) + '<small>tok/s</small>';
   $('i-pre-sub').textContent = rateCompactText('prefill', 0);
   $('i-pre-sub').title = rateBasisText('prefill', 0) + ' · 累计 ' + fmtInt(rt.computed_prefill_tokens) + ' tok · chunk ' + fmtInt(m.prefill_chunk);
   $('i-last-req').textContent = lastCompletedText(ENGINE.events);
-  $('i-pre-bar').style.width = p == null ? '0%' : Math.min(100, p / 620 * 100).toFixed(0) + '%';
   $('i-ttft').innerHTML = fmtNum(ttftShown, 0) + '<small>ms</small>';
   const q = inst.ttftBins;
   $('i-ttft2').textContent = (q && q.count)
@@ -2447,18 +2975,37 @@ function renderInstanceLive(){
 
   $('kv-dev').textContent = fmtInt(rt.device_main_kv_occupied_pages) + ' / ' + fmtInt(budget.kv_capacity_page_groups) + ' 页';
   $('kv-host').textContent = fmtGiB(rt.host_kv_occupied_bytes) + ' / ' + fmtGiB(budget.host_context_capacity_bytes);
-  $('kv-disk').textContent = LC.ok ? fmtGiB(LC.l1mem) : '—';
+  $('kv-disk').textContent = LC.ok
+    ? (fmtGiB(LC.l1mem) + (LC.ratio != null ? ' · ' + (LC.ratio * 100).toFixed(1) + '%' : ''))
+    : '—';
   renderRuntimePanel(ENGINE.runtime || null);
 
   const ctl = engControl();
+  const modeName = v => ({auto:'自动', perf:'性能优先', performance:'性能优先', stable:'稳定优先'})[v] || v || '—';
+  const modeDetail = v => ({startup:'启动阶段', applied:'已应用', pending:'待应用'})[v] || v || '';
+  const modeEl = document.getElementById('i-mode-el');
+  if (modeEl){
+    if (ctl){
+      const req = modeName(ctl.requested_mode || ctl.mode);
+      const eff = modeName(ctl.mode);
+      modeEl.textContent = req + ' → ' + eff + (ctl.mode_live ? ' · 已生效' : (' · 启动初值' + (ctl.detail ? '（' + modeDetail(ctl.detail) + '）' : '')));
+    } else modeEl.textContent = '—';
+  }
   $('p-mode').innerHTML = ctl
-    ? '<span class="tag eng">引擎</span> ' + ctl.mode + (ctl.mode_live ? '' : '（启动初值）')
-    : '<span class="tag eng">只读观测</span>';
-  $('p-conc').textContent = 'C=' + fmtInt(m.max_concurrency) + '（/monitor/info 启动配置）';
+    ? '<span class="tag ' + (ctl.mode_live ? 'ok' : 'warn') + '">' + (ctl.mode_live ? '已生效' : '启动初值') + '</span> ' +
+      modeName(ctl.requested_mode || ctl.mode) + ' → ' + modeName(ctl.mode)
+    : '<span class="tag na">只读观测</span>';
+  $('p-conc').textContent = 'C=' + fmtInt(m.max_concurrency) + '（启动配置）';
   $('p-freeze').textContent = freezeText(ctl);
   $('p-pf').innerHTML = NOT_PUBLISHED;
   const graphDisplay = engineGraphDisplayFromInfo();
   $('p-graph').textContent = graphDisplay.state;
+  const infoCfg = (ENGINE.info && ENGINE.info.configuration) || {};
+  const specBackend = String(infoCfg['speculative.backend'] || 'none');
+  const draftTokens = infoCfg['speculative.draft_tokens'];
+  const specEl = document.getElementById('p-spec');
+  if (specEl) specEl.textContent = (specBackend === 'none' ? '未启用' : specBackend) +
+    (draftTokens != null ? ' · 草稿 ' + draftTokens + ' tokens' : '');
   $('p-sc').innerHTML = NOT_PUBLISHED;
 
   $('d-conc').textContent = '判据只在 [ctl] 日志（引擎未发布）';
@@ -2469,7 +3016,7 @@ function renderInstanceLive(){
 
   $('wband').innerHTML = '';
   $('wlegend').innerHTML = '<span>温区四段：引擎未发布</span>';
-  $('w-mode').textContent = ctl ? ctl.mode : NOT_PUBLISHED;
+  $('w-mode').textContent = ctl ? modeName(ctl.mode) : NOT_PUBLISHED;
   $('w-fz').textContent = ctl ? freezeText(ctl) : NOT_PUBLISHED;
   $('w-cov').innerHTML = NOT_PUBLISHED;
 
@@ -2478,8 +3025,8 @@ function renderInstanceLive(){
   drawInst();
 }
 
-const REQ_HEAD_LIVE = '<tr><th class="c">Phase</th><th class="n">ID</th><th>协议</th><th class="n">prompt</th>'
-  + '<th class="n">completion</th><th class="n" title="首个已提交 token：prepare + 提交后区间">TTFT</th>'
+const REQ_HEAD_LIVE = '<tr><th class="c">阶段</th><th class="n">请求</th><th>协议</th><th class="n">输入 token</th>'
+  + '<th class="n">输出 token</th><th class="n" title="首个已提交 token：prepare + 提交后区间">首字延迟</th>'
   + '<th class="c">事件</th></tr>';
 function renderRequestsLive(inst){
   const svc = ENGINE.service || {};
@@ -2487,18 +3034,18 @@ function renderRequestsLive(inst){
   const recs = engineEventsByRequest();
   const finished = recs.filter(r => r.kind === 'request_completed' || r.kind === 'request_cancelled');
   if ($('reqHead')) $('reqHead').innerHTML = REQ_HEAD_LIVE;
-  $('reqCount').textContent = active.length + ' 活跃 · ' + finished.length + ' 最近事件 · submitted ' +
-    fmtInt(svc.submitted) + ' / completed ' + fmtInt(svc.completed);
+  $('reqCount').textContent = active.length + ' 活跃 · ' + finished.length + ' 最近事件 · 已提交 ' +
+    fmtInt(svc.submitted) + ' / 已完成 ' + fmtInt(svc.completed);
   let html = active.map(r => '<tr>'
-    + '<td class="c">' + (r.preparing ? '<span class="tag pf">prefill</span>' : '<span class="tag dc">decode</span>') + '</td>'
+    + '<td class="c">' + (r.preparing ? '<span class="tag pf">预填充</span>' : '<span class="tag dc">解码</span>') + '</td>'
     + '<td class="n">#' + r.id + '</td>'
     + '<td class="sub">' + (r.protocol || '—') + (r.stream ? ' · stream' : '') + '</td>'
     + '<td class="n">—</td><td class="n">—</td><td class="n">—</td>'
     + '<td class="c sub">进行中</td></tr>').join('');
   if (finished.length){
-    html += '<tr class="reqdiv"><td colspan="7">Recently completed（事件流）</td></tr>';
+    html += '<tr class="reqdiv"><td colspan="7">最近完成（事件流）</td></tr>';
     html += finished.slice(0, 10).map(r => '<tr>'
-      + '<td class="c"><span class="tag ' + (r.kind === 'request_cancelled' ? 'max' : 'done') + '">' + (r.kind === 'request_cancelled' ? 'cancelled' : 'done') + '</span></td>'
+      + '<td class="c"><span class="tag ' + (r.kind === 'request_cancelled' ? 'max' : 'done') + '">' + (r.kind === 'request_cancelled' ? '已取消' : '已完成') + '</span></td>'
       + '<td class="n">#' + r.id + '</td>'
       + '<td class="sub">—</td>'
       + '<td class="n">' + fmtInt(r.prompt) + '</td>'
@@ -2665,9 +3212,12 @@ function fleetBufTick(){
 
 /* ---------- 实例大屏 ---------- */
 function instOptions(){
-  return Object.values(INSTANCES).map(i =>
-    '<option value="' + i.id + '">' + i.id + ' · ' +
-    (i.pool == null ? '池未发布' : (i.pool/1024|0) + ' GiB') + ' · :' + i.port + '</option>').join('');
+  return Object.values(INSTANCES).map(i => {
+    const live = (typeof ENGINE !== 'undefined' && ENGINE.ok && i.id === ENGINE.instId);
+    if (live) return '<option value="' + i.id + '">' + (i.model || '在线模型') + ' · 端口 ' + i.port + '</option>';
+    return '<option value="' + i.id + '">' + i.id + ' · ' +
+      (i.pool == null ? '未接入' : ((i.pool/1024|0) + ' GiB')) + ' · :' + i.port + '</option>';
+  }).join('');
 }
 function pickInstance(id){
   if (!INSTANCES[id]) return;
@@ -2860,7 +3410,7 @@ function renderRequests(inst){
   }
   let html = inst.active.map(r => reqRowHtml(inst, r, false)).join('');
   if (inst.doneR.length){
-    html += '<tr class="reqdiv"><td colspan="9">Recently completed</td></tr>' + inst.doneR.map(r => reqRowHtml(inst, r, true)).join('');
+    html += '<tr class="reqdiv"><td colspan="9">最近完成</td></tr>' + inst.doneR.map(r => reqRowHtml(inst, r, true)).join('');
   }
   $('reqRows').innerHTML = html || '<tr><td colspan="9" class="sub">等待请求</td></tr>';
   renderTTFT(inst.ttftBins);
@@ -2942,25 +3492,37 @@ function renderInstance(){
   const inst = INSTANCES[current];
   $('inst').innerHTML = instOptions();
   $('inst').value = current;
+  const offAlert = document.getElementById('i-health-alert');
+  const off = !engineLive();
+  if (offAlert){
+    offAlert.className = 'alertbar warn';
+    offAlert.innerHTML = '<b>服务不可用</b> · 未连接推理引擎（' +
+      stateEscapeHtml(ENGINE.reason || '监控代理无响应') + '）。请在“总控”页查看实例并启动引擎。';
+  }
   const d = latest(inst,'decode'), p = latest(inst,'prefill'), t = latest(inst,'ttft');
   const on = inst.state === 'running';
   const pol = inst.policy;
-  $('i-state').innerHTML = on ? '<span class="tag run">运行中</span>'
+  $('i-state').innerHTML = off ? '<span class="tag stop">服务不可用</span>'
+                    : on ? '<span class="tag run">运行中</span>'
                     : inst.state === 'starting' ? '<span class="tag start">启动中</span>'
-                    : '<span class="tag stop">stopped</span>';
-  $('i-art').innerHTML = '<span class="tag">' + (inst.model || '—') + '</span> · ' + (inst.pool/1024).toFixed(0) + ' GiB 池 · ' + (inst.kv/1024|0) + ' GiB 主机 KV · 温区补集 ' + (warmMiB(inst.pool)/1024).toFixed(1) + ' GiB';
-  $('i-up').textContent = ':' + inst.port + ' · ' + uptime(inst);
-  $('i-start').classList.toggle('hidden', inst.state === 'running' || inst.state === 'starting');
-  $('i-stop').classList.toggle('hidden', inst.state !== 'running');
+                    : '<span class="tag stop">未运行</span>';
+  $('i-art').innerHTML = off ? '<span class="tag stop">离线</span> · 未连接推理引擎'
+    : '<span class="tag">' + (inst.model || '—') + '</span> · ' + (inst.pool/1024).toFixed(0) + ' GiB 池 · ' + (inst.kv/1024|0) + ' GiB 主机 KV · 温区补集 ' + (warmMiB(inst.pool)/1024).toFixed(1) + ' GiB';
+  $('i-up').textContent = off ? '端口 — · 未连接' : ('端口 ' + inst.port + ' · 运行 ' + uptime(inst));
+  $('i-start').classList.toggle('hidden', off || inst.state === 'running' || inst.state === 'starting');
+  $('i-stop').classList.toggle('hidden', off || inst.state !== 'running');
+  const offMode = document.getElementById('i-mode-el');
+  if (offMode) offMode.textContent = '—';
+  const offFleet = document.getElementById('fleetState');
+  if (offFleet) offFleet.innerHTML = '<span class="dot bad"></span>引擎未连接 · 服务不可用' +
+    (ENGINE.port ? ' · :' + ENGINE.port : '');
   $('i-start').disabled = inst.op; $('i-stop').disabled = inst.op;
 
   $('i-dec').innerHTML = (on ? d.toFixed(1) : '—') + '<small>tok/s</small>';
   const peakArr = inst.series.decode.map(x => x[0]);
   $('i-dec-sub').textContent = on ? ('单请求 · 峰值 ' + (peakArr.length ? Math.max.apply(null, peakArr).toFixed(1) : '—') + (pol.freeze && pol.fast ? ' · 冻结快路径' : '')) : (inst.note || '未运行');
-  $('i-dec-bar').style.width = on ? Math.min(100, d/130*100).toFixed(0)+'%' : '0%';
   $('i-pre').innerHTML = (on ? p.toFixed(0) : '—') + '<small>tok/s</small>';
   $('i-pre-sub').textContent = on ? 'chunked prefill · 类集 {1024,2048,4096}' : '—';
-  $('i-pre-bar').style.width = on ? Math.min(100, p/620*100).toFixed(0)+'%' : '0%';
   $('i-ttft').innerHTML = (on ? t.toFixed(0) : '—') + '<small>ms</small>';
   const q = inst.ttftBins;
   $('i-ttft2').textContent = on && q && q.count ? (fmtMs(binsQuantile(q,0.5)) + ' / ' + fmtMs(binsQuantile(q,0.99))) : (on ? (t.toFixed(0) + ' / ' + (t*1.9).toFixed(0)) : '—');
@@ -3253,7 +3815,7 @@ function tick(){
     if (!engineLive() && !ENGINE.everOk){
       // 没有引擎：不跑合成渲染，保持空态（读数已在 markDemoCards 里清成 "—"）
       renderSrcBar();
-      $('fleetState').innerHTML = '<span class="dot"></span>— 运行 / — 启动中';
+      $('fleetState').innerHTML = '<span class="dot bad"></span>引擎未连接 · 服务不可用';
       $('fleetRows').innerHTML = '<tr><td colspan="8" class="sub">未接入引擎</td></tr>';
     } else if (viewName === 'fleet') { renderFleet(); drawFleet(); }
     else renderInstance();
@@ -3262,8 +3824,8 @@ function tick(){
 }
 window.addEventListener('beforeunload', saveState);
 document.querySelectorAll('.segbtn').forEach(el => el.classList.toggle('on', el.getAttribute('data-m') === ctlMode));
-$('ft-left').textContent = '1s 采样 · 缓冲 ' + (HIST/60) + ' min · 带 = 1s min–max · 30s wall avg 主口径 · 断档分段显示';
-view('fleet');
+$('ft-left').textContent = '1 秒采样 · 缓冲 ' + (HIST/60) + ' 分钟 · 阴影带 = 1 秒 min–max · 30 秒墙钟均值主口径 · 断档分段显示';
+view((new URLSearchParams(location.search).get('tab') === 'inst' || location.hash === '#inst') ? 'inst' : 'fleet');
 markDemoCards();
 renderSrcBar();
 setInterval(tick, 1000);

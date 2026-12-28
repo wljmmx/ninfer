@@ -59,10 +59,10 @@ assert.match(html, /postHotSet\(\{action:'reprofile'\}\)/);
 assert.match(html, /postHotSet\(\{action:'fallback'\}\)/);
 assert.match(html, /\/api\/control\/hot_set/);
 // Task-62 throughput semantics: 30 s primary / 5 s secondary labels + last-completed line.
-assert.match(html, /decode 30s wall avg/);
-assert.match(html, /prefill 30s wall avg/);
-assert.match(html, /decode 5s wall avg/);
-assert.match(html, /prefill 5s wall avg/);
+assert.match(html, /生成 · 30 秒均值/);
+assert.match(html, /预填充 · 30 秒均值/);
+assert.match(html, /生成 · 5 秒均值/);
+assert.match(html, /预填充 · 5 秒均值/);
 assert.doesNotMatch(html, /id="f-last-req"/, 'last-completed moved to the model page');
 assert.match(html, /id="i-last-req"/);
 assert.match(html, /5 s band 1s min–max/);
@@ -72,7 +72,7 @@ assert.doesNotMatch(html, /后端没有运行时热集 API/);
 assert.doesNotMatch(html, /当前阶段.*第 3 层/);
 assert.doesNotMatch(html, /4801 2\.052284/);
 assert.doesNotMatch(html, /带 = 采样 min–max/);
-assert.match(html, /带 = 1s min–max · 30s wall avg 主口径/);
+assert.match(html, /30 秒墙钟均值主口径/);
 assert.match(html, /engine\.cuda_graph/);
 assert.doesNotMatch(html, /image-span checkpoint 复用当前/);
 assert.match(html, /视觉前缀复用默认开启/);
@@ -120,6 +120,24 @@ assert.match(instHtml, /动态资源 \/ 并发槽位/);
 assert.match(instHtml, /可用并发槽位/);
 assert.match(instHtml, /state base slots/);
 assert.match(instHtml, /旧 ExpertStream 指标/);
+// UI optimization contract (task UI): Chinese-first KPI hierarchy, service-unavailable banner,
+// a dedicated hot-set summary card, and the raw engine fields folded into <details> diagnostics.
+for (const id of ['instHeadCard', 'i-health-alert', 'i-kpi-running', 'i-kpi-running-sub',
+  'i-kpi-running-bar', 'i-kpi-free', 'i-kpi-free-sub', 'i-mode-el', 'hotSetSummaryCard',
+  'h-kpi-state-tag', 'h-kpi-phase', 'h-kpi-coverage', 'h-kpi-swaps', 'h-kpi-lanes', 'h-kpi-round',
+  'h-dec-prefetch', 'h-dec-source', 'h-dec-predring', 'h-dec-expertring', 'h-dec-otherrings',
+  'h-staging-status', 'h-staging-detail', 'policyAdvancedCard', 'otherMetricsCard', 'logCard'])
+  assert.match(instHtml, new RegExp(`id="${id}"`), `UI optimization element ${id} missing`);
+assert.match(instHtml, /<details class="card fold" id="ctrlStateCard">/,
+  'raw recipe/hot-set/WDDM fields must be folded by default');
+assert.match(instHtml, /<details class="card fold" id="strataCard">/,
+  'raw Strata/staging fields must be folded by default');
+assert.ok(instHtml.indexOf('id="hotSetSummaryCard"') < instHtml.indexOf('id="ctrlStateCard"'),
+  'hot-set Chinese summary must precede the folded raw diagnostics');
+assert.doesNotMatch(html, /id="i-dec-bar"/, 'fixed-denominator decode progress bar must be gone');
+assert.doesNotMatch(html, /id="i-pre-bar"/, 'fixed-denominator prefill progress bar must be gone');
+assert.match(html, /服务不可用<\/b>|服务不可用<\/span>/);
+assert.match(html, /const OTHER_SERIES = \['ttft'\];/);
 assert.match(html, /ENGINE\.runtime = \(j\.runtime && typeof j\.runtime === 'object'\) \? j\.runtime : null;/);
 assert.match(html, /if \(typeof renderRuntimePanel === 'function'\) renderRuntimePanel\(ENGINE\.runtime\);/);
 assert.match(html, /renderRuntimePanel\(ENGINE\.runtime \|\| null\);/);
@@ -146,7 +164,7 @@ assert.match(instHtml, /id="instPerfChart"[^>]*viewBox="0 0 920 240"[^>]*style="
   'merged throughput chart must be compact');
 assert.match(instHtml, /id="instChart"[^>]*viewBox="0 0 920 200"[^>]*style="height:200px"/,
   'other-metrics chart must be shorter');
-assert.match(html, /const OTHER_SERIES = \['ttft','upload','cover','prefetch','publish','spill','capt','miss'\];/);
+assert.match(html, /const OTHER_SERIES = \['ttft'\];/);
 const drawStart = html.indexOf('function instSeriesFor(');
 const drawEnd = html.indexOf('function toggleSeries(', drawStart);
 assert.ok(drawStart > 0 && drawEnd > drawStart, 'dual-axis chart block must exist');
@@ -381,12 +399,46 @@ assert.equal(el('s-staging-budget').textContent, 'refused=2 · budget_denied=1')
 assert.equal(el('s-staging-reason').textContent, 'reason=auto staged first prefill chunk');
 // Existing hot-set fields stay untouched by the new sub-objects.
 assert.match(el('s-hs-policy').textContent, /policy=dynamic.*adaptive=on.*fallback=off/);
+// Chinese-first summary derived from the same engine fields (no local estimation).
+assert.equal(el('h-kpi-state-tag').textContent, '热集运行中');
+assert.equal(el('h-kpi-phase').textContent, '已画像');
+assert.equal(el('h-kpi-seed').textContent, '自适应热集');
+assert.equal(el('h-kpi-coverage').textContent, '90.6%');
+assert.equal(el('h-kpi-coverage-sub').textContent, '基线 80.0% · 置信度 93.0%');
+assert.equal(el('h-kpi-swaps').textContent, '2 / 64');
+assert.equal(el('h-kpi-swaps-sub').textContent, '累计 8 · 延期 3 · 保护 4');
+assert.equal(el('h-kpi-lanes').textContent, '7');
+assert.equal(el('h-kpi-lanes-sub').textContent, '来源 动态 State 席位 · 运行峰值 1');
+assert.equal(el('h-kpi-round').textContent, '第 5 轮');
+assert.equal(el('h-kpi-round-sub').textContent, '候选 30 · 淘汰 12');
+assert.equal(el('h-kpi-last').textContent, '已换座 · 耗时 4.25 ms');
+assert.equal(el('h-dec-prefetch').textContent, '自动关闭');
+assert.equal(el('h-dec-prefetch-detail').textContent,
+  '区域 8 槽/bank · 7 通道 · 计划已投入（截止 2 层 / 增量 11） · 命中 96 / 120（80.00%）');
+assert.equal(el('h-dec-prefetch-reason').textContent, '画像冷份额 0.13%，低于自动阈值 5%');
+assert.equal(el('h-dec-source').textContent, '关闭');
+assert.equal(el('h-dec-source-detail').textContent, '未选择预测源');
+assert.equal(el('h-dec-source-reason').textContent, '未划分预取区域');
+assert.equal(el('h-dec-predring').textContent, '已启用');
+assert.equal(el('h-dec-predring-reason').textContent, '未选择预取区域或预测源');
+assert.equal(el('h-dec-expertring').textContent, '自动关闭');
+assert.equal(el('h-dec-otherrings').textContent, '自动关闭');
+assert.match(el('h-staging-status').innerHTML, /启用中/);
+assert.match(el('h-staging-status').innerHTML, /256\.0 MiB/);
+assert.match(el('h-staging-detail').textContent, /已暂存 12\.5 MiB · 拒绝 2 \/ 超预算 1/);
 
 // prompt_warm.enabled=true is shown as on; all counters still come from the engine.
 globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
   strata: { ...strataSample, prompt_warm: { enabled: true, samples: 7, layers: 32, applied: 5 } } } };
 renderControlState();
 assert.equal(el('s-strata-prompt').textContent, 'enabled=on · samples=7 · layers=32 · applied=5');
+// Engine sentinel -1 means "no hit sample yet"; it must never render as -100.0%.
+globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
+  strata: { ...strataSample, prefetch: { ...strataSample.prefetch, hit_rate: -1 } } } };
+renderControlState();
+assert.match(el('s-strata-prefetch').textContent, /hit_rate=—/);
+assert.doesNotMatch(el('s-strata-prefetch').textContent, /-100\.0%/);
+assert.match(el('h-dec-prefetch-detail').textContent, /暂无样本/);
 
 // Missing strata/staging (old engine or gate off): no exception, every new row reads "—".
 delete state.recipe.hot_set.strata;
@@ -394,6 +446,10 @@ delete state.recipe.hot_set.staging;
 await refreshLoopState();
 for (const id of [...STRATA_IDS, ...STAGING_IDS])
   assert.equal(el(id).textContent, '—', `missing strata/staging fallback ${id}`);
+assert.equal(el('h-kpi-state-tag').textContent, '热集未上报');
+assert.equal(el('h-kpi-phase').textContent, '已画像', 'phase comes from hot_set state machine even when strata is absent');
+assert.equal(el('h-dec-prefetch').textContent, '未上报');
+assert.equal(el('h-staging-status').textContent, '未上报');
 
 // Present but partial objects: missing fields read "—", prompt_warm defaults to off,
 // "unreported" is labelled, and arena MiB can come from engine-reported byte counters.
@@ -457,7 +513,7 @@ const lm = lastCompletedText([
     details: { prompt_tokens: 100, completion_tokens: 24, prefill_seconds: 2.0, decode_seconds: 0.5,
                ttft_seconds: 2.1, total_seconds: 2.6, computed_prefill_tokens: 1024 } },
 ]);
-assert.equal(lm, '最近完成 #7 · prefill active 512 tok/s · decode active 46.0 tok/s · prompt 100 → output 24 tok · TTFT 2.10 s · total 2.60 s');
+assert.equal(lm, '最近完成 #7 · 预填充活跃 512 tok/s · 生成活跃 46.0 tok/s · 输入 100 → 输出 24 个 · 首字延迟 2.10 s · 总耗时 2.60 s');
 
 // sample(): main decode/prefill series use 30 s rolling (15 s then 5 s fallback); 5 s series
 // remain available for the chart toggle with their 1 s band.
@@ -715,17 +771,17 @@ assert.equal(rtEl('i-rt-conc').textContent, '4');
 assert.equal(rtEl('i-rt-requests').textContent, '2 / 1 / 1');
 assert.equal(rtEl('i-rt-wait').textContent, '3');
 assert.equal(rtEl('i-rt-ec').textContent, '14,000 MiB');
-assert.equal(rtEl('i-rt-qsa').textContent, 'on · 49,152 / 32');
-assert.equal(rtEl('i-rt-wddm').textContent, 'active=on · free 1234.5 MiB');
-assert.equal(rtEl('i-kv-qsa').textContent, 'on · 49,152 / 32');
+assert.equal(rtEl('i-rt-qsa').textContent, '已启用 · 49,152 / 32');
+assert.equal(rtEl('i-rt-wddm').textContent, '显存压力 · 空闲 1234.5 MiB');
+assert.equal(rtEl('i-kv-qsa').textContent, '已启用 · 49,152 / 32');
 assert.equal(rtEl('i-kv-state').textContent, '3 / 4');
 assert.equal(rtEl('i-kv-ec').textContent, '14,000 MiB');
 // qsa_stream_enabled=false still shows the raw zero counters with an off marker; free_mib=-1
 // is treated as "no sample" rather than negative MiB.
 rtPanel.renderRuntimePanel({ ...runtimeSample, qsa_stream_enabled: false, qsa_stream_slots: 0,
   qsa_stream_window_blocks: 0, free_mib: -1, wddm_active: false });
-assert.equal(rtEl('i-rt-qsa').textContent, 'off · 0 / 0');
-assert.equal(rtEl('i-rt-wddm').textContent, 'active=off · free —');
+assert.equal(rtEl('i-rt-qsa').textContent, '未启用 · 0 / 0');
+assert.equal(rtEl('i-rt-wddm').textContent, '正常 · 空闲 —');
 // Missing runtime (old engine / failed state fetch) is a safe, complete fallback.
 rtPanel.renderRuntimePanel(null);
 assert.equal(rtEl('i-rt-stamp').textContent, 'runtime 未发布');
