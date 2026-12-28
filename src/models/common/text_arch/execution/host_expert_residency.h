@@ -2197,6 +2197,10 @@ public:
     // treat the bytes at an offset as valid only for a slot `claim()` currently names - the arena
     // moves slots, the address space does not.
     [[nodiscard]] const std::byte* arena_device_base() const noexcept { return arena_device_; }
+    // Host-side base of the same arena (the source of a mapped-host expert image). Public so a
+    // bounded prefill staging copy can read the exact bytes the Device alias names; materializes
+    // the arena/alias on first use like materialize_arena().
+    [[nodiscard]] std::byte* host_arena_base() { return arena(); }
     // Force the backing allocation now instead of on the first fill. The freeze route has to know
     // whether the Device can address the tier before it accepts the run; discovering it at the first
     // layer would make "no graph" a runtime surprise.

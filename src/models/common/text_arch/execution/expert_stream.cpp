@@ -27,6 +27,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <cstring>
 
 namespace ninfer::models::text_arch::execution {
 namespace {
@@ -4740,6 +4741,245 @@ bool ExpertStream::prefill_segment_masks(const void* host_ids, std::int32_t top_
     return held != 0 && uploading != 0;
 }
 
+namespace {
+
+// NINFER_PREFILL_HOST_STAGE arena: one reusable device scratch per host thread. A layer's copies
+// are queued on the compute stream before the routed GEMM and the next layer reuses the same
+// region on that same stream, so the stream order is the lifetime boundary. The table buffers are
+// one per run (three runs at most) and hold scratch offsets for host-flagged experts.
+struct PrefillHostStageArena {
+    void* device              = nullptr;
+    std::size_t capacity      = 0;
+    std::uint64_t* tables_dev = nullptr;
+    std::uint64_t* tables_host = nullptr;
+    bool refused              = false;
+};
+
+constexpr std::size_t kPrefillStageTableSlots = 1024;
+
+PrefillHostStageArena& prefill_host_stage_arena() {
+    static thread_local PrefillHostStageArena arena;
+    return arena;
+}
+
+std::size_t prefill_stage_align(std::size_t bytes) {
+    return (bytes + 127U) & ~std::size_t{127U};
+}
+
+bool prefill_host_stage_ensure(PrefillHostStageArena& arena, std::size_t need,
+                               cudaStream_t stream) {
+    if (arena.refused) { return false; }
+    if (arena.device == nullptr || arena.capacity < need) {
+        if (arena.device != nullptr) {
+            // A previous layer's GEMM/copies may still read this region. Growth is rare (first
+            // layer at most), so drain the stream before replacing it.
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaFree(arena.device);
+            arena.device   = nullptr;
+            arena.capacity = 0;
+        }
+        // One growth for the first layer, with headroom so a later layer whose routed host set is
+        // one expert larger does not synchronise and reallocate mid-prefill.
+        const std::size_t want = std::max<std::size_t>(
+            need + need / 4, std::size_t{64} << 20);
+        constexpr std::size_t kStep = std::size_t{8} << 20;
+        const std::size_t capacity = (want + kStep - 1) & ~(kStep - 1);
+        if (cudaMalloc(&arena.device, capacity) != cudaSuccess) {
+            (void)cudaGetLastError();
+            arena.refused = true;
+            std::fprintf(stderr,
+                         "[stage] prefill host staging refused (%.0f MiB) - staying on host alias\n",
+                         static_cast<double>(capacity) / 1048576.0);
+            std::fflush(stderr);
+            return false;
+        }
+        arena.capacity = capacity;
+        std::fprintf(stderr, "[stage] prefill host staging arena on: %.0f MiB\n",
+                     static_cast<double>(capacity) / 1048576.0);
+        std::fflush(stderr);
+    }
+    if (arena.tables_dev == nullptr) {
+        if (cudaMalloc(reinterpret_cast<void**>(&arena.tables_dev),
+                       kPrefillStageTableSlots * 3U * sizeof(std::uint64_t)) != cudaSuccess ||
+            cudaMallocHost(reinterpret_cast<void**>(&arena.tables_host),
+                           kPrefillStageTableSlots * 3U * sizeof(std::uint64_t)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (arena.tables_dev != nullptr) {
+                (void)cudaFree(arena.tables_dev);
+                arena.tables_dev = nullptr;
+            }
+            if (arena.tables_host != nullptr) {
+                (void)cudaFreeHost(arena.tables_host);
+                arena.tables_host = nullptr;
+            }
+            arena.refused = true;
+            return false;
+        }
+        std::memset(arena.tables_host, 0,
+                    kPrefillStageTableSlots * 3U * sizeof(std::uint64_t));
+    }
+    return true;
+}
+
+} // namespace
+
+void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::size_t values,
+                                            cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_PREFILL_HOST_STAGE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (!enabled || !split_banks_ || host_ == nullptr || host_->arena_device_base() == nullptr ||
+        split_.size() != 3 || count_ == 0 || count_ > kPrefillStageTableSlots) {
+        return;
+    }
+    if (std::getenv("NINFER_PREFILL_SEGMENTED") != nullptr) { return; }
+    auto& arena = prefill_host_stage_arena();
+    if (arena.refused) { return; }
+    if (route_ids == nullptr || values == 0) { return; }
+    // Only the host-resident experts THIS layer actually routes to need a copy. The host tier
+    // holds every expert of every bank (and every non-seat expert is flagged host), so staging the
+    // full flagged set would copy ~114 experts per run per layer even on a prompt whose routes
+    // fit the pool entirely (synthetic narrow prompts went from 0.62s to ~1.0s per chunk that
+    // way). The routed set is the exact working set the GEMM will read.
+    std::vector<std::uint8_t> routed_here(static_cast<std::size_t>(count_), 0);
+    for (std::size_t i = 0; i < values; ++i) {
+        const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+        if (expert < count_) { routed_here[expert] = 1; }
+    }
+
+    struct RunPlan {
+        bool active            = false;
+        std::size_t host_count = 0;
+        std::size_t stride     = 0;
+        std::size_t region_off = 0;
+        std::uint64_t entry_bytes = 0;
+        std::uint64_t plane_off[3] = {};
+        bool has_high          = false;
+        bool has_scales        = false;
+    };
+    RunPlan plans[3];
+    std::size_t total_bytes = 0;
+    const auto slot_offsets = host_->slot_offsets();
+    const std::uint32_t slot_capacity = host_->slot_capacity();
+
+    for (std::size_t i = 0; i < split_.size(); ++i) {
+        auto& run  = split_[i];
+        auto& view = mutable_view(i);
+        if (!run.host_leg || view.host_flags == nullptr || view.host_codes == nullptr ||
+            run.host_flags.size() != count_ || run.host_slots.size() != count_) {
+            continue;
+        }
+        HostExpertResidency::SlotPlane planes[6];
+        std::uint64_t entry_bytes = 0;
+        if (!host_->plane_offsets(run.bank, planes, entry_bytes) || entry_bytes == 0) {
+            continue;
+        }
+        std::size_t host_count = 0;
+        bool valid = true;
+        for (std::uint32_t e = 0; e < count_; ++e) {
+            if (run.host_flags[e] == 0 || routed_here[e] == 0) { continue; }
+            const std::uint32_t slot = run.host_slots[e];
+            if (slot >= slot_capacity || slot >= slot_offsets.size()) {
+                valid = false;
+                break;
+            }
+            ++host_count;
+        }
+        if (!valid || host_count == 0) { continue; }
+        RunPlan& plan = plans[i];
+        plan.active       = true;
+        plan.host_count   = host_count;
+        plan.entry_bytes  = entry_bytes;
+        plan.stride       = prefill_stage_align(static_cast<std::size_t>(entry_bytes));
+        plan.region_off   = total_bytes;
+        total_bytes += host_count * plan.stride;
+        for (std::size_t k = 0; k < 3; ++k) { plan.plane_off[k] = planes[k].offset; }
+        plan.has_high   = view.host_high != nullptr;
+        plan.has_scales = view.host_scales != nullptr;
+    }
+    if (total_bytes == 0) { return; }
+    if (!prefill_host_stage_ensure(arena, total_bytes, stream)) { return; }
+
+    std::byte* const host_base = host_->host_arena_base();
+    std::vector<std::uint64_t> table(static_cast<std::size_t>(count_), 0);
+    bool ok = true;
+    for (std::size_t i = 0; i < split_.size() && ok; ++i) {
+        RunPlan& plan = plans[i];
+        if (!plan.active) { continue; }
+        auto& run = split_[i];
+        std::byte* const scratch =
+            static_cast<std::byte*>(arena.device) + plan.region_off;
+        std::uint64_t* const table_host = arena.tables_host + i * kPrefillStageTableSlots;
+        std::uint64_t* const table_dev =
+            arena.tables_dev + i * kPrefillStageTableSlots;
+        std::fill(table.begin(), table.end(), std::uint64_t{0});
+        std::size_t k = 0;
+        for (std::uint32_t e = 0; e < count_; ++e) {
+            if (run.host_flags[e] == 0 || routed_here[e] == 0) { continue; }
+            const std::uint32_t slot = run.host_slots[e];
+            const std::uint64_t old_off = slot_offsets[slot];
+            void* const dst = scratch + k * plan.stride;
+            const void* const src = host_base + old_off;
+            if (cudaMemcpyAsync(dst, src, static_cast<std::size_t>(plan.entry_bytes),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+                break;
+            }
+            table[e] = static_cast<std::uint64_t>(k) * plan.stride;
+            ++k;
+        }
+        if (!ok) { break; }
+        std::memcpy(table_host, table.data(), table.size() * sizeof(std::uint64_t));
+        if (cudaMemcpyAsync(table_dev, table_host, table.size() * sizeof(std::uint64_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ok = false;
+        }
+    }
+    if (!ok) {
+        static thread_local bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "[stage] prefill host staging copy failed - staying on host alias\n");
+            std::fflush(stderr);
+        }
+        return;
+    }
+
+    std::size_t experts_staged = 0;
+    for (std::size_t i = 0; i < split_.size(); ++i) {
+        RunPlan& plan = plans[i];
+        if (!plan.active) { continue; }
+        auto& view = mutable_view(i);
+        std::byte* const scratch =
+            static_cast<std::byte*>(arena.device) + plan.region_off;
+        view.host_codes = scratch + plan.plane_off[0];
+        if (plan.has_high) { view.host_high = scratch + plan.plane_off[1]; }
+        if (plan.has_scales) { view.host_scales = scratch + plan.plane_off[2]; }
+        view.host_offsets = arena.tables_dev + i * kPrefillStageTableSlots;
+        experts_staged += plan.host_count;
+    }
+
+    static thread_local std::uint64_t calls = 0;
+    static thread_local std::uint64_t bytes = 0;
+    static thread_local std::uint64_t experts = 0;
+    ++calls;
+    bytes += total_bytes;
+    experts += experts_staged;
+    if (calls % 40 == 0) {
+        std::fprintf(stderr,
+                     "[stage] prefill host staged: %.1f MiB/layer, %.1f host experts/layer\n",
+                     static_cast<double>(bytes) / 40.0 / 1048576.0,
+                     static_cast<double>(experts) / 40.0);
+        std::fflush(stderr);
+        bytes = 0;
+        experts = 0;
+    }
+}
+
 bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
                                 cudaStream_t stream, const std::int32_t* host_ids) {
     if (top_k <= 0 || tokens <= 0) {
@@ -7195,6 +7435,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             upload_bytes_window = 0.0;
             prep_total = wait_total = rebase_total = front_total = 0.0;
         }
+    }
+    if (wide_step && !decode_step_ && !verification_wide) {
+        stage_prefill_host_layer(route_ids, values, stream);
     }
     if (decode_step_) {
         prev_routes_.assign(route_ids, route_ids + values);

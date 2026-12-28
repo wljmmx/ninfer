@@ -913,6 +913,13 @@ private:
     // port (sm_89): one run of the three-run layer: its pool set is installed, the tier is asked to
     // hold what the pool will not, and the placement word is expanded into this run's four tables.
     void publish_split_run(std::size_t index, cudaStream_t stream, bool placement_mode);
+    // NINFER_PREFILL_HOST_STAGE (opt-in; general prefill spill staging): copy the mapped-host
+    // experts of a wide prefill layer into a bounded device scratch arena and repoint this layer's
+    // host-leg view at the copy. Placement/addressing only; the bytes, offsets and kernel are
+    // unchanged. Restores itself naturally on the next publish (decode pivot republishes the
+    // host-arena bases). No-op when disabled, when nothing spills, or when allocation is refused.
+    void stage_prefill_host_layer(const std::int32_t* route_ids, std::size_t values,
+                                  cudaStream_t stream);
     // The frozen pool set, chosen once per boundary from the decayed ranking and held per run.
     void freeze_split(cudaStream_t stream);
     void rebase_split();
