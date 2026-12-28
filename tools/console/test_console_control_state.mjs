@@ -132,7 +132,8 @@ for (const id of ['instHeadCard', 'i-health-alert', 'i-kpi-running', 'i-kpi-runn
   'i-kpi-running-bar', 'i-rt-free', 'i-mode-el', 'hotSetSummaryCard', 'h-kpi-stamp', 'h-kpi-gate',
   'h-kpi-state-tag', 'h-kpi-phase', 'h-kpi-coverage', 'h-kpi-swaps', 'h-kpi-lanes', 'h-kpi-round',
   'h-dec-prefetch', 'h-dec-source', 'h-dec-predring', 'h-dec-expertring', 'h-dec-otherrings',
-  'h-staging-status', 'h-staging-detail', 'policyAdvancedCard', 'otherMetricsCard', 'logCard'])
+  'h-staging-status', 'h-staging-detail', 'h-staging-usage', 'policyAdvancedCard',
+  'otherMetricsCard', 'logCard'])
   assert.match(instHtml, new RegExp(`id="${id}"`), `UI optimization element ${id} missing`);
 assert.match(instHtml, /<details class="card fold" id="ctrlStateCard">/,
   'raw recipe/hot-set/WDDM fields must be folded by default');
@@ -436,7 +437,8 @@ assert.equal(el('h-dec-expertring').textContent, '自动关闭');
 assert.equal(el('h-dec-otherrings').textContent, '自动关闭');
 assert.match(el('h-staging-status').innerHTML, /启用中/);
 assert.match(el('h-staging-status').innerHTML, /256\.0 MiB/);
-assert.match(el('h-staging-detail').textContent, /已暂存 12\.5 MiB · 拒绝 2 \/ 超预算 1/);
+assert.equal(el('h-staging-detail').textContent, '预算 — · 显存保留 —');
+assert.equal(el('h-staging-usage').textContent, '已暂存 12.5 MiB · 拒绝 2 / 超预算 1');
 
 // prompt_warm.enabled=true is shown as on; all counters still come from the engine.
 globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,

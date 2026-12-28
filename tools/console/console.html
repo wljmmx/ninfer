@@ -832,7 +832,8 @@ th.c,td.c{text-align:center}
       <div class="staging-box">
         <div class="decision-name">预填充主机暂存 <span class="en">Host staging</span></div>
         <div class="row"><span>状态</span><b id="h-staging-status">—</b></div>
-        <div class="row"><span>预算 / 显存保留 / 已暂存</span><b id="h-staging-detail">—</b></div>
+        <div class="row"><span>预算 / 显存保留</span><b id="h-staging-detail">—</b></div>
+        <div class="row"><span>已暂存 / 拒绝</span><b id="h-staging-usage">—</b></div>
         <div class="decision-reason" id="h-staging-reason">—</div>
       </div>
     </div>
@@ -1699,7 +1700,7 @@ function renderHotSetSummary(hs){
     stamp.style.color = stale ? 'var(--warn)' : '';
   }
   const blankIds = ['h-kpi-coverage','h-kpi-swaps','h-kpi-lanes','h-kpi-round','h-kpi-last',
-    'h-staging-status','h-staging-detail','h-staging-reason'];
+    'h-staging-status','h-staging-detail','h-staging-usage','h-staging-reason'];
   if (!hs){
     hsTag('h-kpi-state-tag', '未上报', 'na');
     hsTag('h-kpi-phase', '未上报', 'na');
@@ -1819,14 +1820,15 @@ function renderHotSetSummary(hs){
     if (stEl) stEl.innerHTML = '<span class="tag ' + stCls + '">' + hsStagingZh(G.status) + '</span> · 暂存区 ' +
       strataMiB(G.arena_mib, G.arena_bytes) + ' / 峰值 ' + strataMiB(G.peak_arena_mib, G.peak_arena_bytes);
     stateText('h-staging-detail', '预算 ' + (G.budget_mib == null ? '—' : G.budget_mib + ' MiB') +
-      ' · 显存保留 ' + (G.reserve_mib == null ? '—' : G.reserve_mib + ' MiB') +
-      ' · 已暂存 ' + hsBytes(G.staged_bytes_total) +
+      ' · 显存保留 ' + (G.reserve_mib == null ? '—' : G.reserve_mib + ' MiB'));
+    stateText('h-staging-usage', '已暂存 ' + hsBytes(G.staged_bytes_total) +
       ' · 拒绝 ' + hsNum(G.refused) + ' / 超预算 ' + hsNum(G.budget_denied));
     stateText('h-staging-reason', hsReasonZh(G.reason));
     hsTitle('h-staging-status', 'env=' + G.env + ' · enabled=' + G.enabled + ' · status=' + G.status);
   } else {
     stateText('h-staging-status', '未上报');
     stateText('h-staging-detail', '—');
+    stateText('h-staging-usage', '—');
     stateText('h-staging-reason', '—');
   }
   if (ENGINE.controlStateError) stateText('h-kpi-gate', '控制面数据不可用：' + ENGINE.controlStateError);
