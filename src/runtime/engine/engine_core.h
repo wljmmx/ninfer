@@ -5390,7 +5390,10 @@ public:
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
         const auto idle_t0 = std::chrono::steady_clock::now();
-        const bool changed = instance_.apply_adaptive_hot_set_state_machine(bucket, now_ms);
+        const std::uint32_t active_lane_peak = std::max<std::uint32_t>(
+            1, adaptive_active_lane_peak_.exchange(0, std::memory_order_acq_rel));
+        const bool changed = instance_.apply_adaptive_hot_set_state_machine(
+            bucket, now_ms, static_cast<int>(active_lane_peak));
         const auto idle_t1 = std::chrono::steady_clock::now();
         if (!changed) {
             if (q4x_diag) {
@@ -8711,6 +8714,8 @@ private:
     // sidecar mirrors and the whole-step graphs forces subsequent loop requests to recompute cold.
     std::atomic<bool> wddm_force_cache_drop_{false};
     std::atomic<std::uint32_t> adaptive_prompt_tokens_{0};
+    // R2 smooth-swap budget input: high-water running lanes observed since the last idle round.
+    std::atomic<std::uint32_t> adaptive_active_lane_peak_{0};
 
     // Timed so a caller that arrives during the settle round of a just-finished request can wait
     // a bounded 80 ms for it instead of being told the engine is busy (see the resize entries).

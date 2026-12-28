@@ -5,6 +5,7 @@
 #include "models/common/text_arch/program/runtime_types.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "core/expert_file.h"
+#include "core/expert_heat_policy.h"
 #include "core/expert_profile_policy.h"
 #include "core/memory_ledger.h"
 #include "core/tier_plan.h"
@@ -80,6 +81,12 @@ struct ModelInstance {
     bool expert_prefetch_retained = false;
     // Last adaptive route-count profile rows (bank x expert) for hysteresis on the next rebuild.
     std::vector<float> adaptive_profile_rows_;
+    // Strata R1/R2 heat-policy state. Updated only at the worker's idle boundary (same thread that
+    // owns the adaptive state machine); the heat table decays once per consumed sample window and
+    // the cooldown tracker remembers which bank expert was most recently promoted on which round.
+    heat_policy::HeatTable heat_table_;
+    heat_policy::CooldownTracker heat_cooldown_;
+    bool heat_state_announced_ = false;
     // HostExpertResidency bank order -> ExpertCache bank index (descs are built in stream/role
     // order; runtime seat planning must use the same bank's resident capacity).
     std::vector<std::uint32_t> host_bank_cache_indices_;
@@ -147,7 +154,8 @@ struct ModelInstance {
     // Task-11 controller state machine (docs 247): independent of NINFER_CONTROLLER_RECIPE.
     // bootstrap dynamic -> learning -> enable static seats -> profiled -> rebuild/fallback.
     bool apply_adaptive_hot_set_state_machine(const std::string& bucket,
-                                              std::uint64_t now_ms);
+                                              std::uint64_t now_ms,
+                                              int active_lanes_hint = 1);
     bool apply_expert_profile_runtime_request(
         const ninfer::ExpertProfileRuntimeRequest& request, const std::string& bucket,
         std::uint64_t now_ms);

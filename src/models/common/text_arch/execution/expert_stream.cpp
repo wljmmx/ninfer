@@ -9,6 +9,7 @@
 #include "core/expert_stage_stats.h"
 #include "core/expert_route_adaptive.h"
 #include "core/memory_budget.h"
+#include "core/runtime_policy_observation.h"
 #include "core/transfer.h"
 #include "ninfer/ops/moe.h"
 
@@ -2568,6 +2569,10 @@ bool history_signal_switched() {
 
 bool ExpertStream::pred_ring_armed() const noexcept { return pred_ring_switched(); }
 
+std::uint64_t ExpertStream::host_fill_ahead_outstanding() const noexcept {
+    return host_ != nullptr ? host_->fill_ahead_outstanding() : 0;
+}
+
 void ExpertStream::release_pred_ring() noexcept {
     const auto drop = [](auto*& pointer, const char* what) {
         if (pointer == nullptr) { return; }
@@ -4762,12 +4767,49 @@ PrefillHostStageArena& prefill_host_stage_arena() {
     return arena;
 }
 
+// Process-wide cap across per-thread arenas. Prefill runs on the engine worker thread today, so
+// the normal case is one arena; the cap is the guard that keeps a future second execution thread
+// (or a second engine instance) from multiplying the persistent ~248 MiB reservation.
+std::atomic<std::size_t> g_prefill_stage_reserved_bytes{0};
+
+std::uint64_t prefill_stage_env_mib(const char* name, std::uint64_t fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') { return fallback; }
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (end == value || parsed < 0) { return fallback; }
+    return static_cast<std::uint64_t>(parsed);
+}
+
+void prefill_stage_note_limits() {
+    const std::uint64_t budget_mib = prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_BUDGET_MIB", 384);
+    const std::uint64_t reserve_mib = prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 512);
+    ninfer::mutate_prefill_stage_observation([&](ninfer::PrefillStageObservation& obs) {
+        obs.budget_bytes = budget_mib << 20;
+        obs.reserve_mib = reserve_mib;
+    });
+}
+
+void prefill_stage_refuse(const char* status, const std::string& reason, const char* log_tag = nullptr) {
+    ninfer::mutate_prefill_stage_observation([&](ninfer::PrefillStageObservation& obs) {
+        obs.status = status;
+        obs.reason = reason;
+        if (std::string(status) == "refused") { ++obs.refused; }
+        if (std::string(status) == "budget-denied") { ++obs.budget_denied; }
+    });
+    if (log_tag != nullptr) {
+        std::fprintf(stderr, "[stage] prefill host staging %s: %s - staying on host alias\n",
+                     log_tag, reason.c_str());
+        std::fflush(stderr);
+    }
+}
+
 std::size_t prefill_stage_align(std::size_t bytes) {
     return (bytes + 127U) & ~std::size_t{127U};
 }
 
 bool prefill_host_stage_ensure(PrefillHostStageArena& arena, std::size_t need,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, bool exact_capacity = false) {
     if (arena.refused) { return false; }
     if (arena.device == nullptr || arena.capacity < need) {
         if (arena.device != nullptr) {
@@ -4775,25 +4817,61 @@ bool prefill_host_stage_ensure(PrefillHostStageArena& arena, std::size_t need,
             // layer at most), so drain the stream before replacing it.
             (void)cudaStreamSynchronize(stream);
             (void)cudaFree(arena.device);
+            g_prefill_stage_reserved_bytes.fetch_sub(arena.capacity, std::memory_order_acq_rel);
             arena.device   = nullptr;
             arena.capacity = 0;
         }
-        // One growth for the first layer, with headroom so a later layer whose routed host set is
-        // one expert larger does not synchronise and reallocate mid-prefill.
-        const std::size_t want = std::max<std::size_t>(
-            need + need / 4, std::size_t{64} << 20);
+        // The first call passes the worst-case size over every host-flagged expert of every run,
+        // so the arena is allocated exactly once and a later layer whose routed host set is larger
+        // never synchronises/reallocates mid-prefill. The non-exact form (kept for a future caller
+        // that does not know the worst case) still leaves 25% headroom.
+        const std::size_t want =
+            exact_capacity ? need : std::max<std::size_t>(need + need / 4, std::size_t{64} << 20);
         constexpr std::size_t kStep = std::size_t{8} << 20;
         const std::size_t capacity = (want + kStep - 1) & ~(kStep - 1);
+        const std::uint64_t budget_mib =
+            prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_BUDGET_MIB", 384);
+        const std::uint64_t reserve_mib =
+            prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 512);
+        prefill_stage_note_limits();
+        const std::size_t used = g_prefill_stage_reserved_bytes.load(std::memory_order_acquire);
+        if (budget_mib != 0 && used + capacity > (budget_mib << 20)) {
+            arena.refused = true;
+            prefill_stage_refuse(
+                "budget-denied",
+                "process staging budget " + std::to_string(budget_mib) + " MiB exceeded (used " +
+                    std::to_string(used >> 20) + " MiB, need " +
+                    std::to_string((capacity + 1048575) >> 20) + " MiB)",
+                "budget denied");
+            return false;
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
+            free_bytes < capacity + (reserve_mib << 20)) {
+            arena.refused = true;
+            prefill_stage_refuse(
+                "budget-denied",
+                "free VRAM " + std::to_string(free_bytes >> 20) + " MiB below arena " +
+                    std::to_string((capacity + 1048575) >> 20) + " MiB + reserve " +
+                    std::to_string(reserve_mib) + " MiB",
+                "budget denied");
+            return false;
+        }
         if (cudaMalloc(&arena.device, capacity) != cudaSuccess) {
             (void)cudaGetLastError();
             arena.refused = true;
-            std::fprintf(stderr,
-                         "[stage] prefill host staging refused (%.0f MiB) - staying on host alias\n",
-                         static_cast<double>(capacity) / 1048576.0);
-            std::fflush(stderr);
+            prefill_stage_refuse(
+                "refused",
+                "cudaMalloc " + std::to_string((capacity + 1048575) >> 20) + " MiB failed",
+                "refused");
             return false;
         }
         arena.capacity = capacity;
+        g_prefill_stage_reserved_bytes.fetch_add(capacity, std::memory_order_acq_rel);
+        ninfer::mutate_prefill_stage_observation([&](ninfer::PrefillStageObservation& obs) {
+            obs.arena_bytes = capacity;
+            if (obs.peak_arena_bytes < capacity) { obs.peak_arena_bytes = capacity; }
+        });
         std::fprintf(stderr, "[stage] prefill host staging arena on: %.0f MiB\n",
                      static_cast<double>(capacity) / 1048576.0);
         std::fflush(stderr);
@@ -4813,6 +4891,7 @@ bool prefill_host_stage_ensure(PrefillHostStageArena& arena, std::size_t need,
                 arena.tables_host = nullptr;
             }
             arena.refused = true;
+            prefill_stage_refuse("refused", "staging offset tables allocation failed");
             return false;
         }
         std::memset(arena.tables_host, 0,
@@ -4825,11 +4904,24 @@ bool prefill_host_stage_ensure(PrefillHostStageArena& arena, std::size_t need,
 
 void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::size_t values,
                                             cudaStream_t stream) {
-    static const bool enabled = [] {
+    static const int mode = [] {
         const char* value = std::getenv("NINFER_PREFILL_HOST_STAGE");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
+        if (value == nullptr || value[0] == '\0') { return 0; }
+        if (std::strcmp(value, "auto") == 0) { return 2; }
+        return value[0] != '0' ? 1 : 0;
     }();
-    if (!enabled || !split_banks_ || host_ == nullptr || host_->arena_device_base() == nullptr ||
+    static const bool announced = [] {
+        ninfer::mutate_prefill_stage_observation([&](ninfer::PrefillStageObservation& obs) {
+            obs.env_mode = mode == 1 ? "on" : mode == 2 ? "auto" : "off";
+            obs.enabled = mode != 0;
+            obs.status = mode != 0 ? "active" : "disabled";
+            obs.reason = mode == 0 ? "NINFER_PREFILL_HOST_STAGE is off" : "";
+        });
+        prefill_stage_note_limits();
+        return true;
+    }();
+    static_cast<void>(announced);
+    if (mode == 0 || !split_banks_ || host_ == nullptr || host_->arena_device_base() == nullptr ||
         split_.size() != 3 || count_ == 0 || count_ > kPrefillStageTableSlots) {
         return;
     }
@@ -4851,6 +4943,7 @@ void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::
     struct RunPlan {
         bool active            = false;
         std::size_t host_count = 0;
+        std::size_t host_all   = 0;
         std::size_t stride     = 0;
         std::size_t region_off = 0;
         std::uint64_t entry_bytes = 0;
@@ -4860,6 +4953,7 @@ void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::
     };
     RunPlan plans[3];
     std::size_t total_bytes = 0;
+    std::size_t worst_bytes = 0;
     const auto slot_offsets = host_->slot_offsets();
     const std::uint32_t slot_capacity = host_->slot_capacity();
 
@@ -4876,22 +4970,29 @@ void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::
             continue;
         }
         std::size_t host_count = 0;
+        std::size_t host_all = 0;
         bool valid = true;
         for (std::uint32_t e = 0; e < count_; ++e) {
-            if (run.host_flags[e] == 0 || routed_here[e] == 0) { continue; }
+            if (run.host_flags[e] == 0) { continue; }
             const std::uint32_t slot = run.host_slots[e];
             if (slot >= slot_capacity || slot >= slot_offsets.size()) {
                 valid = false;
                 break;
             }
-            ++host_count;
+            ++host_all;
+            if (routed_here[e] != 0) { ++host_count; }
         }
-        if (!valid || host_count == 0) { continue; }
+        if (!valid) { continue; }
+        if (host_all == 0) { continue; }
+        const std::size_t stride = prefill_stage_align(static_cast<std::size_t>(entry_bytes));
+        worst_bytes += host_all * stride;
+        if (host_count == 0) { continue; }
         RunPlan& plan = plans[i];
         plan.active       = true;
         plan.host_count   = host_count;
+        plan.host_all     = host_all;
         plan.entry_bytes  = entry_bytes;
-        plan.stride       = prefill_stage_align(static_cast<std::size_t>(entry_bytes));
+        plan.stride       = stride;
         plan.region_off   = total_bytes;
         total_bytes += host_count * plan.stride;
         for (std::size_t k = 0; k < 3; ++k) { plan.plane_off[k] = planes[k].offset; }
@@ -4899,7 +5000,10 @@ void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::
         plan.has_scales = view.host_scales != nullptr;
     }
     if (total_bytes == 0) { return; }
-    if (!prefill_host_stage_ensure(arena, total_bytes, stream)) { return; }
+    if (!prefill_host_stage_ensure(arena, std::max(total_bytes, worst_bytes), stream,
+                                   /*exact_capacity=*/true)) {
+        return;
+    }
 
     std::byte* const host_base = host_->host_arena_base();
     std::vector<std::uint64_t> table(static_cast<std::size_t>(count_), 0);
@@ -4969,6 +5073,19 @@ void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::
     ++calls;
     bytes += total_bytes;
     experts += experts_staged;
+    ninfer::mutate_prefill_stage_observation([&](ninfer::PrefillStageObservation& obs) {
+        obs.enabled = true;
+        obs.status = "active";
+        obs.reason.clear();
+        obs.staged_bytes_total += total_bytes;
+        obs.staged_experts_total += experts_staged;
+        obs.last_bytes = total_bytes;
+        obs.last_experts = experts_staged;
+        ++obs.layers;
+        std::size_t runs = 0;
+        for (const auto& plan : plans) { if (plan.active) { ++runs; } }
+        obs.copies += experts_staged + runs; // entry copies + one offset-table copy per active run
+    });
     if (calls % 40 == 0) {
         std::fprintf(stderr,
                      "[stage] prefill host staged: %.1f MiB/layer, %.1f host experts/layer\n",
@@ -5421,7 +5538,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 const auto slot = cache_->expert_slot(run.bank, expert);
                 if (!slot || !cache_->prefetch_slot(*slot)) { all_runs = false; break; }
             }
-            if (all_runs) { ++prefetch_hits_; }
+            if (all_runs) { ++prefetch_hits_; ++prefetch_hits_cumulative_; }
         }
     }
     // P1: drain the prediction ring here. The order is the measurement's correctness:
@@ -7828,7 +7945,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
         for (std::size_t i = 0; i < values; ++i) {
             ++prefetch_route_samples_;
             const auto slot = cache_->expert_slot(bank_, static_cast<std::uint32_t>(route_ids[i]));
-            if (slot && cache_->prefetch_slot(*slot)) { ++prefetch_hits_; }
+            if (slot && cache_->prefetch_slot(*slot)) { ++prefetch_hits_; ++prefetch_hits_cumulative_; }
         }
     }
     // port (sm_89): a pool that cannot hold a whole layer keeps a hot set per bank. This step's

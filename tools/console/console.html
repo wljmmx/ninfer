@@ -47,7 +47,7 @@
   .row{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px dashed var(--line);font-size:12.5px;gap:8px}
   .row:last-child{border-bottom:none}
   .row b{font-family:var(--mono);font-weight:600;text-align:right;color:#cfe3ff}
-  #ctrlStateCard .row b{font-size:11px;max-width:68%;overflow-wrap:anywhere;white-space:normal}
+  #ctrlStateCard .row b,#strataCard .row b{font-size:11px;max-width:68%;overflow-wrap:anywhere;white-space:normal}
   #p-graph,#d-graph{max-width:76%;overflow-wrap:anywhere;white-space:normal}
   #ctrlStateCard code{font-family:var(--mono);font-size:11px}
   .bar{height:6px;border-radius:4px;background:#1e2632;overflow:hidden;margin-top:6px;display:flex}
@@ -695,6 +695,40 @@ th.c,td.c{text-align:center}
     </details>
   </div>
 
+  <div class="card" style="margin-top:12px" id="strataCard">
+    <h3>Hot-set · Strata R1/R2 热集策略 / Prefill host staging <span class="r">recipe.hot_set.strata / recipe.hot_set.staging · 引擎自报</span></h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:0 26px">
+      <div>
+        <div class="sub" style="margin:2px 0 3px">Strata R1/R2 热集策略（recipe.hot_set.strata）</div>
+        <div class="row"><span>mode / enabled / reason</span><b id="s-strata-mode">—</b></div>
+        <div class="row"><span>config（admit_margin / min_heat / cooldown / budget / decay / prompt）</span><b id="s-strata-config">—</b></div>
+        <div class="row"><span>heat cells / total</span><b id="s-strata-heat">—</b></div>
+        <div class="row"><span>round</span><b id="s-strata-round">—</b></div>
+        <div class="row"><span>candidates / victims</span><b id="s-strata-candidates">—</b></div>
+        <div class="row"><span>swaps total / last / budget_last / deferred</span><b id="s-strata-swaps">—</b></div>
+        <div class="row"><span>swap budget / budget_last / saturated</span><b id="s-strata-budget">—</b></div>
+        <div class="row"><span>cooldown_protected</span><b id="s-strata-cooldown">—</b></div>
+        <div class="row"><span>prompt_warm enabled（默认关）/ samples / layers / applied</span><b id="s-strata-prompt">—</b></div>
+        <div class="row"><span>prefetch region slots / routes / hits / hit_rate</span><b id="s-strata-prefetch">—</b></div>
+        <div class="row"><span>ring pred_ring_armed / ring slots / depth</span><b id="s-strata-ring">—</b></div>
+        <div class="row"><span>upload pool / uploads / fill-ahead / async</span><b id="s-strata-upload">—</b></div>
+        <div class="row"><span>last_action / last_action_ms / last_round_ms</span><b id="s-strata-last">—</b></div>
+        <div class="row"><span>fallback / fallback_reason</span><b id="s-strata-fallback">—</b></div>
+        <div class="note">Strata 未上报（旧引擎或策略关闭）时各行显示“—”；所有数值取自引擎 recipe.hot_set.strata，本地不估算。</div>
+      </div>
+      <div>
+        <div class="sub" style="margin:2px 0 3px">Prefill host staging（recipe.hot_set.staging）</div>
+        <div class="row"><span>env（off / on / auto）/ enabled</span><b id="s-staging-env">—</b></div>
+        <div class="row"><span>status（disabled / active / refused / budget-denied / unreported）</span><b id="s-staging-status">—</b></div>
+        <div class="row"><span>arena / peak（MiB）</span><b id="s-staging-arena">—</b></div>
+        <div class="row"><span>staged MiB / experts / layers / copies / last</span><b id="s-staging-copies">—</b></div>
+        <div class="row"><span>refused / budget_denied</span><b id="s-staging-budget">—</b></div>
+        <div class="row"><span>reason</span><b id="s-staging-reason">—</b></div>
+        <div class="note">staging 未上报（旧引擎或关闭）时各行显示“—”；所有数值取自引擎 recipe.hot_set.staging，本地不估算。</div>
+      </div>
+    </div>
+  </div>
+
   <div class="card" style="margin-top:12px">
     <h3>请求 <span class="r" id="reqCount">—</span></h3>
     <div class="ttftbox" id="ttftbox"></div>
@@ -1143,6 +1177,117 @@ function recipeDynamicText(R, hs){
     : (hs && typeof hs.adaptive === 'boolean' ? hs.adaptive : null);
   return dynamic == null ? '—' : controlBool(dynamic);
 }
+/* Strata R1/R2 hot-set policy + prefill host staging are optional engine-reported sub-objects
+   under recipe.hot_set. An old engine / gate-off state omits them: every row then reads "—".
+   Values are engine-reported only; the console never estimates them locally. */
+const STRATA_FIELD_IDS = ['s-strata-mode', 's-strata-config', 's-strata-heat', 's-strata-round',
+  's-strata-candidates', 's-strata-swaps', 's-strata-budget', 's-strata-cooldown',
+  's-strata-prompt', 's-strata-prefetch', 's-strata-ring', 's-strata-upload',
+  's-strata-last', 's-strata-fallback'];
+const STAGING_FIELD_IDS = ['s-staging-env', 's-staging-status', 's-staging-arena',
+  's-staging-copies', 's-staging-budget', 's-staging-reason'];
+function strataAsObject(v){
+  return (v && typeof v === 'object' && !Array.isArray(v)) ? v : null;
+}
+function strataNumber(v){
+  return (typeof v === 'number' && isFinite(v)) ? String(v) : '—';
+}
+function strataBoolOrDash(v){
+  return (typeof v === 'boolean') ? controlBool(v) : '—';
+}
+function strataEnum(v){
+  if (typeof v !== 'string' || !v) return '—';
+  return v === 'unreported' ? 'unreported（未上报）' : v;
+}
+function strataReason(v){
+  return (typeof v === 'string' && v) ? v : '—';
+}
+function strataMiB(mibV, bytesV){
+  if (typeof mibV === 'number' && isFinite(mibV)) return mibV.toFixed(1) + ' MiB';
+  if (typeof bytesV === 'number' && isFinite(bytesV)) return (bytesV / 1048576).toFixed(1) + ' MiB';
+  return '—';
+}
+function strataBytesMiB(v){
+  return (typeof v === 'number' && isFinite(v)) ? (v / 1048576).toFixed(1) + ' MiB' : '—';
+}
+function strataRatePct(v){
+  return (typeof v === 'number' && isFinite(v)) ? (v * 100).toFixed(1) + '%' : '—';
+}
+function strataView(hs){
+  const S = (hs && typeof hs === 'object') ? strataAsObject(hs.strata) : null;
+  if (!S) return null;
+  const cfg = strataAsObject(S.config) || {};
+  const pw = strataAsObject(S.prompt_warm);
+  const pf = strataAsObject(S.prefetch);
+  const ring = strataAsObject(S.ring);
+  const up = strataAsObject(S.upload);
+  const promptOn = !!(pw && pw.enabled === true);
+  return {
+    's-strata-mode': 'mode=' + strataEnum(S.mode) + ' · enabled=' + strataBoolOrDash(S.enabled) +
+      ' · reason=' + strataReason(S.reason),
+    's-strata-config': 'admit_margin=' + strataNumber(cfg.admit_margin) +
+      ' · min_heat=' + strataNumber(cfg.min_heat) +
+      ' · cooldown_rounds=' + strataNumber(cfg.cooldown_rounds) +
+      ' · swap_budget=' + strataNumber(cfg.swap_budget) +
+      ' · decay=' + strataNumber(cfg.decay) +
+      ' · prompt_weight=' + strataNumber(cfg.prompt_weight) +
+      ' · prompt_max_add=' + strataNumber(cfg.prompt_max_add),
+    's-strata-heat': 'heat_cells=' + strataNumber(S.heat_cells) +
+      ' · heat_total=' + strataNumber(S.heat_total),
+    's-strata-round': 'round=' + strataNumber(S.round),
+    's-strata-candidates': 'candidates=' + strataNumber(S.candidates) +
+      ' · victims=' + strataNumber(S.victims),
+    's-strata-swaps': 'total=' + strataNumber(S.swaps_total) +
+      ' · last=' + strataNumber(S.swaps_last) +
+      ' · budget_last=' + strataNumber(S.swap_budget_last) +
+      ' · deferred=' + strataNumber(S.deferred),
+    's-strata-budget': 'swap_budget=' + strataNumber(cfg.swap_budget) +
+      ' · budget_last=' + strataNumber(S.swap_budget_last) +
+      ' · saturated=' + strataBoolOrDash(S.saturated),
+    's-strata-cooldown': 'cooldown_protected=' + strataNumber(S.cooldown_protected),
+    's-strata-prompt': 'enabled=' + (promptOn ? 'on' : 'off（默认关）') +
+      ' · samples=' + strataNumber(pw && pw.samples) +
+      ' · layers=' + strataNumber(pw && pw.layers) +
+      ' · applied=' + strataNumber(pw && pw.applied),
+    's-strata-prefetch': 'region_slots=' + strataNumber(pf && pf.region_slots_per_bank) +
+      ' · routes=' + strataNumber(pf && pf.routes) +
+      ' · hits=' + strataNumber(pf && pf.hits) +
+      ' · hit_rate=' + strataRatePct(pf && pf.hit_rate),
+    's-strata-ring': 'pred_ring_armed=' + strataBoolOrDash(ring && ring.pred_ring_armed) +
+      ' · ring_slots=' + strataNumber(ring && ring.ring_slots) +
+      ' · depth=' + strataNumber(ring && ring.depth),
+    's-strata-upload': 'pool=' + strataMiB(up && up.pool_mib) +
+      ' · uploads=' + strataNumber(up && up.uploads) +
+      ' · fill_ahead=' + strataNumber(up && up.fill_ahead_outstanding) +
+      ' · async=' + strataBoolOrDash(up && up.async_upload),
+    's-strata-last': 'last_action=' + strataReason(S.last_action) +
+      ' · last_action_ms=' + strataNumber(S.last_action_ms) +
+      ' · last_round_ms=' + strataNumber(S.last_round_ms),
+    's-strata-fallback': 'fallback=' + strataBoolOrDash(S.fallback) +
+      ' · reason=' + strataReason(S.fallback_reason),
+  };
+}
+function stagingView(hs){
+  const G = (hs && typeof hs === 'object') ? strataAsObject(hs.staging) : null;
+  if (!G) return null;
+  const lastBytes = strataBytesMiB(G.last_bytes), lastExperts = strataNumber(G.last_experts);
+  const lastText = (lastBytes === '—' && lastExperts === '—')
+    ? '—' : (lastBytes + ' / ' + lastExperts + ' experts');
+  return {
+    's-staging-env': 'env=' + strataEnum(G.env) + ' · enabled=' + strataBoolOrDash(G.enabled),
+    's-staging-status': 'status=' + strataEnum(G.status),
+    's-staging-arena': 'arena=' + strataMiB(G.arena_mib, G.arena_bytes) +
+      ' · peak=' + strataMiB(G.peak_arena_mib, G.peak_arena_bytes),
+    's-staging-copies': 'staged=' + strataBytesMiB(G.staged_bytes_total) +
+      ' · experts=' + strataNumber(G.staged_experts_total) +
+      ' · layers=' + strataNumber(G.layers) +
+      ' · copies=' + strataNumber(G.copies) +
+      ' · last=' + lastText,
+    's-staging-budget': 'refused=' + strataNumber(G.refused) +
+      ' · budget_denied=' + strataNumber(G.budget_denied),
+    's-staging-reason': 'reason=' + strataReason(G.reason),
+  };
+}
 /* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
    GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
    short-context recognition without profile application, or no adapter) read as "—". */
@@ -1189,6 +1334,10 @@ function renderControlState(){
                       's-hs-gen','s-hs-last','s-hs-profile','s-hs-reason','s-hs-pending',
                       's-hs-applied','s-hs-lock','s-hs-profiles-count']) stateText(id, '—');
   }
+  const strata = strataView(hs);
+  for (const id of STRATA_FIELD_IDS) stateText(id, strata ? strata[id] : '—');
+  const staging = stagingView(hs);
+  for (const id of STAGING_FIELD_IDS) stateText(id, staging ? staging[id] : '—');
   const hsSel = document.getElementById('hsProfileSelect');
   const hsLocked = !hs || !!hs.env_locked;
   if (hsSel){

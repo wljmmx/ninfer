@@ -1027,6 +1027,28 @@ def default_console_expert_profile(model: str, max_context: int, max_concurrency
     return {"NINFER_EXPERT_PROFILE": str(profile)}
 
 
+def default_console_prefill_stage_env(model: str, max_context: int, max_concurrency: int,
+                                      console_env: dict, tuned: dict | None = None) -> dict:
+    """Default the unified q4native 262k scene to bounded prefill host staging.
+
+    The routed host-alias experts are copied into a bounded persistent device scratch arena
+    (~248 MiB for this family) so wide prefill chunks do not read ~162-196 MiB/layer through the
+    mapped host alias. The engine enforces a process-wide arena budget (default 384 MiB) and a
+    free-VRAM reserve (default 512 MiB) before allocating; NINFER_PREFILL_HOST_STAGE=0/off opts
+    out, and an explicit value from page console_env or the operator environment always wins.
+    The legacy tuned preset has its own prefill recipe and is left untouched.
+    """
+    if tuned:
+        return {}
+    if not unified_q4native_console_scene(model, max_context, max_concurrency, console_env):
+        return {}
+    if console_env.get("NINFER_PREFILL_HOST_STAGE"):
+        return {}
+    if (os.environ.get("NINFER_PREFILL_HOST_STAGE") or "").strip():
+        return {}
+    return {"NINFER_PREFILL_HOST_STAGE": "1"}
+
+
 def cap_console_draft_tokens(extra: list[str], tuned: dict,
                              unified: bool = False) -> tuple[list[str], list[str]]:
     """Fill the q4native long-context DFlash2 draft default; never cap an explicit value.
@@ -1255,6 +1277,12 @@ class Launcher:
         "NINFER_EXPERT_PROFILE_BUCKET": ("enum", ("4k", "32k", "262k")),
         "NINFER_EXPERT_PROFILE": ("profile",),
         "NINFER_WDDM_GOVERNOR": ("enum", ("0", "1")),
+        # Prefill host-alias staging (bounded persistent scratch; default on for the unified
+        # q4native 262k scene, explicit 0/off opts out). Heat policy is the adaptive-path ranking
+        # rule; prompt-warm stays explicit opt-in (default off).
+        "NINFER_PREFILL_HOST_STAGE": ("enum", ("0", "1", "auto", "off")),
+        "NINFER_HEAT_POLICY": ("enum", ("0", "1", "auto")),
+        "NINFER_PROMPT_WARM": ("enum", ("0", "1")),
         "NINFER_CONSOLE_TUNED": ("enum", ("0", "1")),
         "NINFER_CONTROLLER_RECIPE": ("enum", ("0", "1")),
     }
@@ -1664,6 +1692,14 @@ class Launcher:
                 notes.append(
                     "console: unified q4native 262k default fixed expert profile -> "
                     + default_profile_env["NINFER_EXPERT_PROFILE"])
+            default_stage_env = default_console_prefill_stage_env(
+                model.name, max_context, concurrency, console_env, tuned=tuned)
+            if default_stage_env:
+                for key, value in default_stage_env.items():
+                    env[key] = value
+                notes.append(
+                    "console: unified q4native 262k prefill host staging default -> "
+                    "NINFER_PREFILL_HOST_STAGE=1 (bounded arena; set 0/off to opt out)")
             if applied_tuned:
                 notes.append(
                     "console: LEGACY q4native 262k/C4 tuned preset applied ("

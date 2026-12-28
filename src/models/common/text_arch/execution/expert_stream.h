@@ -281,6 +281,22 @@ public:
     [[nodiscard]] std::uint32_t prefetch_region_slots() const noexcept {
         return cache_ != nullptr ? cache_->prefetch_slots_per_bank() : 0;
     }
+    // Cumulative region counters for the control plane. `take_prefetch_hits()` resets the
+    // usefulness counter the read-ahead queue consumes, so the console reads this separate total
+    // that never resets. Both are the same layer loops' numerators/denominators.
+    [[nodiscard]] std::uint64_t prefetch_route_samples_total() const noexcept {
+        return prefetch_route_samples_;
+    }
+    [[nodiscard]] std::uint64_t prefetch_hits_total() const noexcept {
+        return prefetch_hits_cumulative_;
+    }
+    // Ring geometry/state used by the R1/R2 promotion path (observation only).
+    [[nodiscard]] std::uint32_t device_ring_slots() const noexcept { return device_ring_slots_; }
+    [[nodiscard]] std::uint32_t cache_ring_slots() const noexcept {
+        return cache_ != nullptr ? cache_->ring_slot_count(bank_) : 0;
+    }
+    [[nodiscard]] bool upload_stream_created() const noexcept { return upload_stream_ != nullptr; }
+    [[nodiscard]] std::uint64_t host_fill_ahead_outstanding() const noexcept;
     // Device-side int32 array, one entry per expert: 1 when the route resolves to an address.
     //
     // port (sm_89): in the split form this is the GATE run's mask. Three runs can hold different
@@ -1039,6 +1055,8 @@ private:
     // Routes served from the prediction region. Placements count work; this counts value, and it is
     // the number that decides whether the region is sized right (or should be zero).
     std::uint64_t prefetch_hits_ = 0;
+    // Never reset: /control/state's region hit rate must survive take_prefetch_hits().
+    std::uint64_t prefetch_hits_cumulative_ = 0;
     // S3-4: the denominator of the region's hit rate - the routes the hit loop actually examined. It
     // is not `prefetch_calls_` (that is the warm tier's ask count, zero unless NINFER_PREFETCH is on),
     // which is why the printed rate used to be 0/0.

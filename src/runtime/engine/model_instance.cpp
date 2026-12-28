@@ -8,6 +8,8 @@
 #include "core/controller_recipe.h"
 #include "core/expert_profile_policy.h"
 #include "core/expert_route_adaptive.h"
+#include "core/expert_heat_policy.h"
+#include "core/runtime_policy_observation.h"
 #include "core/expert_cache.h"
 #include "core/expert_stage_stats.h"
 #include "core/memory_budget.h"
@@ -3667,7 +3669,8 @@ bool ModelInstance::apply_expert_profile_runtime_request(
 }
 
 bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& bucket,
-                                                          std::uint64_t now_ms) {
+                                                          std::uint64_t now_ms,
+                                                          int active_lanes_hint) {
     const auto runtime_request = ninfer::take_expert_profile_runtime_request();
     if (runtime_request.sequence != 0) {
         return apply_expert_profile_runtime_request(runtime_request, bucket, now_ms);
@@ -3685,6 +3688,11 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         selection.phase == "not-applicable") {
         return false; // explicit profile / POLICY=off is an override
     }
+    // Strata R1/R2: the heat policy is the adaptive path's ranking/admission rule. It is enabled by
+    // default when the adaptive state machine owns placement; NINFER_HEAT_POLICY=0 restores the
+    // legacy full-replan rule. Fixed/env-locked profiles never reach here (phase fixed returns above).
+    const auto heat_cfg = ninfer::heat_policy::config_from_env();
+    const bool heat_path = selection.adaptive && heat_cfg.enabled;
     auto& host = *expert_host_residency;
     const std::uint32_t banks = host.static_profile_bank_count();
     if (banks == 0) return false;
@@ -3985,6 +3993,119 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         }
     }
     const auto diag_scan1 = std::chrono::steady_clock::now();
+    // ---- Strata R1/R2: decaying heat table round -------------------------------------------
+    // One round consumes the decode route counts accumulated since the previous round (the
+    // existing counter is reset once a placement decision is made) and, only when the explicit
+    // prompt-warm switch is on, adds the bounded normalized prefill prior to the heat table. The
+    // legacy prompt-prior gate below is bypassed while the heat policy owns the ranking.
+    const auto prompt_snap =
+        heat_path ? ninfer::expert_route_prefill_snapshot()
+                  : ninfer::ExpertRouteAdaptiveSnapshot{};
+    std::uint32_t prompt_layers = 0;
+    if (heat_path) {
+        for (std::uint32_t layer = 0; layer < prompt_snap.layers; ++layer) {
+            for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                if (prompt_snap.counts[static_cast<std::size_t>(layer) * prompt_snap.experts +
+                                       expert] != 0) {
+                    prompt_layers = layer + 1;
+                    break;
+                }
+            }
+        }
+    }
+    const auto heat_publish_infra = [&] {
+        if (!heat_path) return;
+        std::uint64_t region_slots = 0, routes = 0, hits = 0, ring_slots = 0, ring_depth = 0;
+        std::uint64_t fill_ahead = 0;
+        bool pred_ring = false, upload_stream = false;
+        for (auto* stream : expert_streams) {
+            if (stream == nullptr) continue;
+            region_slots = std::max<std::uint64_t>(region_slots, stream->prefetch_region_slots());
+            routes += stream->prefetch_route_samples_total();
+            hits += stream->prefetch_hits_total();
+            if (stream->pred_ring_armed()) pred_ring = true;
+            ring_slots += static_cast<std::uint64_t>(stream->device_ring_slots()) +
+                          stream->cache_ring_slots();
+            ring_depth = std::max<std::uint64_t>(ring_depth, stream->pred_ring_depth());
+            fill_ahead += stream->host_fill_ahead_outstanding();
+            if (stream->upload_stream_created()) upload_stream = true;
+        }
+        const double pool_mib =
+            expert_cache != nullptr ? static_cast<double>(expert_cache->capacity_bytes() >> 20) : 0.0;
+        const std::uint64_t uploads = expert_cache != nullptr ? expert_cache->uploads() : 0;
+        ninfer::mutate_strata_heat_observation([&](auto& obs) {
+            obs.prefetch_region_slots_per_bank = region_slots;
+            obs.prefetch_routes = routes;
+            obs.prefetch_hits = hits;
+            obs.prefetch_hit_rate =
+                routes != 0 ? static_cast<double>(hits) / static_cast<double>(routes) : -1.0;
+            obs.pred_ring_armed = pred_ring;
+            obs.ring_slots = static_cast<std::uint32_t>(ring_slots);
+            obs.ring_depth = static_cast<std::uint32_t>(ring_depth);
+            obs.upload_pool_mib = pool_mib;
+            obs.uploads = uploads;
+            obs.fill_ahead_outstanding = fill_ahead;
+            obs.async_upload = upload_stream;
+        });
+    };
+    bool heat_prompt_consumed = false;
+    auto heat_refresh = [&](bool include_decode) -> bool {
+        if (!heat_path) return false;
+        const bool seed_prompt = !heat_prompt_consumed && heat_cfg.prompt_warm &&
+                                 prompt_snap.total != 0 &&
+                                 !ninfer::expert_prompt_warm_warmup_active();
+        if (!include_decode && !seed_prompt) return false;
+        std::uint32_t heat_layers = heat_table_.layers;
+        if (include_decode) heat_layers = std::max(heat_layers, layers);
+        if (seed_prompt) heat_layers = std::max(heat_layers, prompt_layers);
+        if (heat_layers == 0) return false;
+        if (heat_table_.layers != heat_layers || heat_table_.experts != experts) {
+            heat_table_.resize(heat_layers, experts);
+        }
+        if (heat_cooldown_.banks != banks || heat_cooldown_.experts != experts) {
+            heat_cooldown_.resize(banks, experts);
+        }
+        if (heat_table_.layers != heat_layers || heat_table_.experts != experts) return false;
+        heat_table_.begin_round(heat_cfg.decay);
+        if (include_decode) {
+            for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                    const auto count = snapshot.counts[
+                        static_cast<std::size_t>(layer) * snapshot.experts + expert];
+                    if (count != 0) heat_table_.add_heat(layer, expert, static_cast<float>(count));
+                }
+            }
+        }
+        if (seed_prompt) {
+            std::uint32_t seeded_layers = 0;
+            for (std::uint32_t layer = 0; layer < prompt_layers; ++layer) {
+                std::uint64_t layer_total = 0;
+                for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                    layer_total += prompt_snap.counts[
+                        static_cast<std::size_t>(layer) * prompt_snap.experts + expert];
+                }
+                if (layer_total == 0) continue;
+                heat_table_.seed_prefill_layer(
+                    layer,
+                    &prompt_snap.counts[static_cast<std::size_t>(layer) * prompt_snap.experts],
+                    experts, static_cast<std::int64_t>(layer_total), 1U, heat_cfg);
+                ++seeded_layers;
+            }
+            ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                obs.prompt_samples += prompt_snap.total;
+                obs.prompt_layers = prompt_layers;
+                if (seeded_layers != 0) { ++obs.prompt_applied; }
+            });
+            heat_prompt_consumed = true;
+        }
+        ninfer::expert_route_prefill_reset();
+        ninfer::mutate_strata_heat_observation([&](auto& obs) {
+            obs.round = heat_table_.round;
+            obs.heat_cells = heat_table_.heat.size();
+            obs.heat_total = heat_table_.total();
+        });
+        return true;
+    };
     // R1-1b independent prompt-prior gate. Separate from decode route_samples/min_samples and
     // from decode coverage/fallback statistics: with real prompt prefill routes, seed/replan
     // static seats at the idle boundary for bootstrap/learning or the first precision auto-seed
@@ -3999,7 +4120,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
              selection.generation == 1);
         const bool prompt_variant =
             selection.variant == "q4native" || selection.variant == "precision";
-        if (prompt_phase && prompt_variant && prefill.total != 0 &&
+        if (!heat_path && prompt_phase && prompt_variant && prefill.total != 0 &&
             ninfer::expert_prompt_warm_enabled() &&
             !ninfer::expert_prompt_warm_warmup_active()) {
             std::uint32_t prompt_layers = 0;
@@ -4088,6 +4209,108 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             ninfer::expert_route_prefill_reset();
         }
     }
+    // R1 prompt-warm through the heat table: a bounded normalized prefill prior warms the initial
+    // seat plan when the explicit NINFER_PROMPT_WARM=1 switch is on. Decode counts are not consumed
+    // here (the decode learning thresholds stay separate); the prompt counts are consumed once.
+    if (heat_path && heat_cfg.prompt_warm && prompt_snap.total != 0 &&
+        !ninfer::expert_prompt_warm_warmup_active() && prompt_layers != 0 &&
+        (selection.phase == "bootstrap" || selection.phase == "learning" ||
+         selection.phase == "fallback_dynamic")) {
+        if (heat_refresh(/*include_decode=*/false)) {
+            const std::uint32_t prompt_replica =
+                banks % prompt_layers == 0 ? banks / prompt_layers : 1U;
+            std::vector<float> warm(static_cast<std::size_t>(banks) * experts, 0.0F);
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const std::uint32_t layer =
+                    prompt_replica ? b / prompt_replica : b % prompt_layers;
+                if (layer >= heat_table_.layers) continue;
+                float* row = warm.data() + static_cast<std::size_t>(b) * experts;
+                for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                    row[expert] = heat_table_.get(layer, expert);
+                }
+            }
+            double covered = 0.0, counted = 0.0;
+            std::vector<std::uint32_t> order;
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const auto count = host.static_profile_expert_count(b);
+                const auto held = std::min<std::uint32_t>(held_by_bank[b], count);
+                if (held == 0 || held > count || count > experts) continue;
+                order.resize(count);
+                std::iota(order.begin(), order.end(), 0U);
+                const float* row = warm.data() + static_cast<std::size_t>(b) * experts;
+                std::partial_sort(order.begin(), order.begin() + held, order.end(),
+                                  [row](std::uint32_t a, std::uint32_t c) { return row[a] > row[c]; });
+                double all = 0.0, hit = 0.0;
+                for (std::uint32_t i = 0; i < held; ++i) hit += row[order[i]];
+                for (std::uint32_t e = 0; e < count; ++e) all += row[e];
+                covered += hit;
+                counted += all;
+            }
+            const double warm_coverage = counted != 0.0 ? covered / counted : 0.0;
+            bool installed = false;
+            if (warm_coverage > 0.0) {
+                if (use_static_seats) {
+                    installed =
+                        host.static_seats()
+                            ? host.replan_static_seats_from_scores(warm, experts, held_by_bank)
+                            : host.enable_static_seats_from_scores(warm, experts, held_by_bank);
+                } else {
+                    bool any = false;
+                    for (std::uint32_t b = 0; b < banks; ++b) {
+                        const auto count = host.static_profile_expert_count(b);
+                        const auto keep = std::min<std::uint32_t>(held_by_bank[b], count);
+                        if (keep == 0 || keep >= count) continue;
+                        const auto cache_bank =
+                            b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+                        order.resize(count);
+                        std::iota(order.begin(), order.end(), 0U);
+                        const float* row = warm.data() + static_cast<std::size_t>(b) * experts;
+                        std::partial_sort(order.begin(), order.begin() + keep, order.end(),
+                                          [row](std::uint32_t a, std::uint32_t c) {
+                                              return row[a] > row[c];
+                                          });
+                        std::vector<std::uint32_t> ids(order.begin(), order.begin() + keep);
+                        (void)expert_cache->preset_window(cache_bank, keep);
+                        (void)expert_cache->set_resident_experts(cache_bank, ids, keep);
+                        any = true;
+                    }
+                    installed = any;
+                }
+            }
+            if (installed) {
+                if (use_static_seats) {
+                    for (auto* stream : expert_streams) {
+                        if (stream != nullptr) stream->refresh_host_static_mode();
+                    }
+                    host.set_seat_partition(true);
+                    for (std::uint32_t b = 0; b < banks; ++b) {
+                        std::vector<std::int32_t> complement;
+                        for (const auto expert : host.static_seat_experts(b)) {
+                            complement.push_back(static_cast<std::int32_t>(expert));
+                        }
+                        if (!complement.empty()) host.ensure(ExpertBankId{b}, complement, nullptr);
+                    }
+                }
+                adaptive_profile_rows_ = std::move(warm);
+                ninfer::note_expert_profile_runtime_seat(
+                    "adaptive://prompt-warm", total, now_ms, bucket, "profiled", warm_coverage,
+                    0.0, warm_coverage);
+                ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                    obs.last_action = "prompt-warm-install";
+                    obs.last_action_ms = now_ms;
+                    obs.fallback = false;
+                    obs.fallback_reason.clear();
+                });
+                std::fprintf(stderr,
+                             "[hot-set] prompt-warm prior applied (heat policy): prefill=%llu "
+                             "samples, layers=%u, coverage=%.4f, phase=%s round=%u\n",
+                             static_cast<unsigned long long>(prompt_snap.total), prompt_layers,
+                             warm_coverage, selection.phase.c_str(), heat_table_.round);
+                std::fflush(stderr);
+                return true;
+            }
+        }
+    }
     const auto env_u64 = [](const char* name, std::uint64_t fallback) {
         const char* text = std::getenv(name);
         if (text == nullptr || *text == '\0') return fallback;
@@ -4129,14 +4352,28 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         now_ms - selection.last_switch_ms < cooldown_ms) {
         return false;
     }
+    if (layers == 0) return false;
+    bool heat_ready = false;
+    if (heat_path) { heat_ready = heat_refresh(/*include_decode=*/true); }
     std::vector<float> next(static_cast<std::size_t>(banks) * experts, 0.0F);
     const std::uint32_t replica = banks % layers == 0 ? banks / layers : 1U;
-    for (std::uint32_t b = 0; b < banks; ++b) {
-        const std::uint32_t layer = replica ? b / replica : b % layers;
-        if (layer >= layers) continue;
-        for (std::uint32_t expert = 0; expert < experts; ++expert) {
-            next[static_cast<std::size_t>(b) * experts + expert] = static_cast<float>(
-                snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert]);
+    if (heat_path && heat_ready) {
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const std::uint32_t layer = replica ? b / replica : b % layers;
+            if (layer >= heat_table_.layers) continue;
+            for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                next[static_cast<std::size_t>(b) * experts + expert] =
+                    heat_table_.get(layer, expert);
+            }
+        }
+    } else {
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const std::uint32_t layer = replica ? b / replica : b % layers;
+            if (layer >= layers) continue;
+            for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                next[static_cast<std::size_t>(b) * experts + expert] = static_cast<float>(
+                    snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert]);
+            }
         }
     }
     const auto coverage_of = [&](const std::vector<float>& rows) {
@@ -4184,7 +4421,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     // coverage/fallback statistics above are decode-only; the prior only adjusts candidate ranking
     // after those gates. R1-1 currently remains threshold-scoped (q4native no-seed needs an
     // independent prompt-prior gate, planned as R1-1b before Turn-1 claims).
-    {
+    if (!heat_path) {
         const auto prefill = ninfer::expert_route_prefill_snapshot();
         if (prefill.total != 0 && ninfer::expert_prompt_warm_enabled() &&
             !ninfer::expert_prompt_warm_warmup_active()) {
@@ -4279,6 +4516,190 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         }
         return any;
     };
+    // ---- Strata R2: current resident set -> bounded heat-density swap install ----------------
+    // The swap decision is made against the bank's actual resident set (not the last score file),
+    // so coverage and victims reflect what the Device really holds. Static host-leg variants keep
+    // the host complement in its existing seat indices (only vacated seats load new experts);
+    // dynamic-resident variants change the pool's resident set directly, and the next step's
+    // existing upload path (ExpertCache::prepare on the upload/compute stream) moves the bytes.
+    std::vector<std::uint32_t> heat_bank_layer(banks, 0);
+    std::vector<float> heat_bank_slot_bytes(banks, 0.0F);
+    bool heat_uniform_banks = true;
+    std::string heat_geometry_issue;
+    if (heat_path) {
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            heat_bank_layer[b] = replica ? b / replica : b % layers;
+            if (host.static_profile_expert_count(b) != experts) {
+                if (heat_uniform_banks) {
+                    heat_geometry_issue = "bank " + std::to_string(b) + " expert count " +
+                                          std::to_string(host.static_profile_expert_count(b)) +
+                                          " != " + std::to_string(experts);
+                }
+                heat_uniform_banks = false;
+            }
+            const auto cache_bank =
+                b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+            heat_bank_slot_bytes[b] = static_cast<float>(expert_cache->slot_stride(cache_bank));
+        }
+    }
+    std::string heat_seat_issue;
+    const auto heat_current_seats =
+        [&](std::vector<std::vector<std::uint32_t>>& out) -> bool {
+        out.assign(banks, {});
+        if (use_static_seats) {
+            if (!host.static_seats()) {
+                heat_seat_issue = "static seats not installed";
+                return false;
+            }
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const auto count = host.static_profile_expert_count(b);
+                if (count == 0 || count != experts) {
+                    heat_seat_issue = "bank " + std::to_string(b) + " static expert count " +
+                                      std::to_string(count) + " != " + std::to_string(experts);
+                    return false;
+                }
+                std::vector<std::uint8_t> in_host(count, 0);
+                for (const auto expert : host.static_seat_experts(b)) {
+                    if (expert >= count) {
+                        heat_seat_issue = "bank " + std::to_string(b) + " seat expert out of range";
+                        return false;
+                    }
+                    in_host[expert] = 1;
+                }
+                for (std::uint32_t e = 0; e < count; ++e) {
+                    if (in_host[e] == 0) out[b].push_back(e);
+                }
+                if (out[b].size() != held_by_bank[b]) {
+                    heat_seat_issue = "bank " + std::to_string(b) + " host complement " +
+                                      std::to_string(out[b].size()) + " != held " +
+                                      std::to_string(held_by_bank[b]);
+                    return false;
+                }
+            }
+        } else {
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const auto count = host.static_profile_expert_count(b);
+                if (count == 0 || count != experts) {
+                    heat_seat_issue = "bank " + std::to_string(b) + " dynamic expert count " +
+                                      std::to_string(count) + " != " + std::to_string(experts);
+                    return false;
+                }
+                const auto cache_bank =
+                    b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+                for (std::uint32_t e = 0; e < count; ++e) {
+                    if (expert_cache->expert_slot(cache_bank, e).has_value()) {
+                        out[b].push_back(e);
+                    }
+                }
+                const auto keep = std::min<std::uint32_t>(held_by_bank[b], count);
+                // The pool keeps extra residents when it has spare class-mate seats (set_resident
+                // only evicts when it must seat the new set), so the actual resident set can be a
+                // superset of the bank's hot-set width. Track the `keep` hottest residents as the
+                // managed set; the supernumerary seats stay untracked and cannot break the pivot.
+                if (keep == 0) {
+                    out[b].clear();
+                    continue;
+                }
+                if (out[b].size() < keep) {
+                    heat_seat_issue = "bank " + std::to_string(b) + " resident seats " +
+                                      std::to_string(out[b].size()) + " != keep " +
+                                      std::to_string(keep) + " (count=" + std::to_string(count) +
+                                      ")";
+                    return false;
+                }
+                if (out[b].size() > keep) {
+                    const auto layer = b < heat_bank_layer.size() ? heat_bank_layer[b] : 0;
+                    std::sort(out[b].begin(), out[b].end(),
+                              [&](std::uint32_t a, std::uint32_t c) {
+                                  const auto ha = heat_table_.get(layer, a);
+                                  const auto hc = heat_table_.get(layer, c);
+                                  if (ha != hc) return ha > hc;
+                                  return a < c;
+                              });
+                    out[b].resize(keep);
+                }
+            }
+        }
+        return true;
+    };
+    const auto heat_coverage_of_seats =
+        [&](const std::vector<float>& rows,
+            const std::vector<std::vector<std::uint32_t>>& seats) -> double {
+        double covered = 0.0, counted = 0.0;
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const auto count = host.static_profile_expert_count(b);
+            if (count == 0 || count > experts) continue;
+            const float* row = rows.data() + static_cast<std::size_t>(b) * experts;
+            for (std::uint32_t e = 0; e < count; ++e) counted += std::max(0.0F, row[e]);
+            for (const auto e : seats[b]) {
+                if (e < count) covered += std::max(0.0F, row[e]);
+            }
+        }
+        return counted > 0.0 ? covered / counted : 0.0;
+    };
+    const auto heat_apply_swaps =
+        [&](const ninfer::heat_policy::Selection& sel,
+            const std::vector<std::vector<std::uint32_t>>& targets) -> bool {
+        if (use_static_seats) {
+            std::vector<std::vector<std::uint32_t>> host_plan(banks);
+            std::vector<std::uint8_t> in_device(experts, 0);
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const auto count = host.static_profile_expert_count(b);
+                if (count != experts) return false;
+                std::fill(in_device.begin(), in_device.end(), std::uint8_t{0});
+                for (const auto e : targets[b]) {
+                    if (e >= experts) return false;
+                    in_device[e] = 1;
+                }
+                const auto old = host.static_seat_experts(b);
+                host_plan[b].assign(old.size(), 0xffffffffu);
+                std::vector<std::uint8_t> used(experts, 0);
+                std::vector<std::size_t> missing;
+                for (std::size_t i = 0; i < old.size(); ++i) {
+                    const auto e = old[i];
+                    if (e < experts && in_device[e] == 0) {
+                        host_plan[b][i] = e;
+                        used[e] = 1;
+                    } else {
+                        missing.push_back(i);
+                    }
+                }
+                std::vector<std::uint32_t> host_new;
+                for (std::uint32_t e = 0; e < experts; ++e) {
+                    if (in_device[e] == 0 && used[e] == 0) host_new.push_back(e);
+                }
+                if (host_new.size() != missing.size()) return false;
+                for (std::size_t i = 0; i < missing.size(); ++i) {
+                    host_plan[b][missing[i]] = host_new[i];
+                }
+            }
+            if (!host.plan_static_seat_lists(host_plan)) return false;
+            refresh_streams();
+            preload_complement();
+        } else {
+            std::vector<std::uint8_t> changed(banks, 0);
+            for (const auto& swap : sel.swaps) {
+                if (swap.bank < banks) changed[swap.bank] = 1;
+            }
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                if (changed[b] == 0) continue;
+                const auto count = host.static_profile_expert_count(b);
+                if (count != experts) return false;
+                const auto keep = std::min<std::uint32_t>(held_by_bank[b], count);
+                if (targets[b].size() != keep) return false;
+                const auto cache_bank =
+                    b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+                (void)expert_cache->preset_window(cache_bank, keep);
+                (void)expert_cache->set_resident_experts(cache_bank, targets[b], keep);
+            }
+        }
+        for (const auto& swap : sel.swaps) {
+            if (swap.bank < heat_cooldown_.banks && swap.in_expert < heat_cooldown_.experts) {
+                heat_cooldown_.mark_promoted(swap.bank, swap.in_expert, heat_table_.round);
+            }
+        }
+        return true;
+    };
     if (selection.phase == "bootstrap" || selection.phase == "learning" ||
         selection.phase == "fallback_dynamic") {
         if (candidate_coverage < min_coverage) {
@@ -4309,6 +4730,18 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             installed = apply_dynamic_resident(next, held_by_bank);
             if (installed) {
                 adaptive_profile_rows_ = std::move(next);
+                if (heat_path) {
+                    const double round_ms = std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - diag_scan0)
+                                                .count();
+                    ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                        obs.last_action = "install";
+                        obs.last_action_ms = now_ms;
+                        obs.last_round_ms = round_ms;
+                        obs.fallback = false;
+                        obs.fallback_reason.clear();
+                    });
+                }
                 ninfer::expert_route_adaptive_reset();
                 ninfer::note_expert_profile_runtime_seat(
                     "adaptive://dynamic-resident", total, now_ms, bucket, "profiled",
@@ -4352,6 +4785,19 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             std::fflush(stderr);
         }
         adaptive_profile_rows_ = std::move(next);
+        if (heat_path) {
+            const double round_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - diag_scan0)
+                    .count();
+            ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                obs.last_action = "install";
+                obs.last_action_ms = now_ms;
+                obs.last_round_ms = round_ms;
+                obs.fallback = false;
+                obs.fallback_reason.clear();
+            });
+        }
         ninfer::expert_route_adaptive_reset();
         ninfer::note_expert_profile_runtime_seat(
             "adaptive://route-counts", total, now_ms, bucket, "profiled",
@@ -4364,6 +4810,162 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         return true;
     }
     if (selection.phase != "profiled") return false;
+    // ---- Strata R2 profiled-phase decision: bounded heat-density swaps ----------------------
+    // The candidate set is the current resident set's complement, the victim set is the current
+    // residents ranked by heat density, and only one smooth-budgeted batch of swaps is installed
+    // per idle round. A swap has to clear min_heat + the 1.25x heat-density margin, and a slot
+    // promoted within the cooldown rounds is never offered as a victim. Nothing changes when the
+    // budget/geometry is not satisfiable; the existing safety fallback still runs.
+    if (heat_path) {
+        const auto round_begin = std::chrono::steady_clock::now();
+        std::vector<std::vector<std::uint32_t>> current_seats;
+        std::vector<std::vector<std::uint32_t>> target_seats;
+        heat_seat_issue.clear();
+        const bool seats_ok =
+            heat_ready && heat_uniform_banks && heat_table_.experts == experts &&
+            heat_current_seats(current_seats);
+        if (seats_ok) {
+            const auto slot_bytes = static_cast<std::uint64_t>(expert_cache->slot_bytes());
+            auto sel = ninfer::heat_policy::select_swaps(
+                heat_table_, heat_bank_layer, current_seats, slot_bytes, heat_bank_slot_bytes,
+                std::max(1, active_lanes_hint), heat_cfg, heat_cooldown_, target_seats);
+            const double current_cov = heat_coverage_of_seats(next, current_seats);
+            const auto round_ms = [&] {
+                return std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - round_begin)
+                    .count();
+            };
+            ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                obs.candidates = sel.stats.candidates;
+                obs.victims = sel.stats.victims;
+                obs.swap_budget_last = sel.stats.budget;
+                obs.swaps_last = sel.swaps.size();
+                obs.deferred = sel.stats.deferred;
+                obs.cooldown_protected = sel.stats.protected_skipped;
+                obs.saturated = sel.stats.saturated;
+                obs.fallback = false;
+                obs.fallback_reason.clear();
+            });
+            if (candidate_coverage >= min_coverage && !sel.swaps.empty()) {
+                const bool applied = heat_apply_swaps(sel, target_seats);
+                if (applied) {
+                    adaptive_profile_rows_ = std::move(next);
+                    ninfer::expert_route_adaptive_reset();
+                    const double new_cov =
+                        heat_coverage_of_seats(adaptive_profile_rows_, target_seats);
+                    ninfer::note_expert_profile_runtime_seat(
+                        use_static_seats ? "adaptive://heat-policy"
+                                         : "adaptive://heat-policy-dynamic",
+                        total, now_ms, bucket, "profiled", new_cov, current_cov,
+                        candidate_coverage);
+                    ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                        obs.swaps_total += sel.swaps.size();
+                        obs.last_action = "swap";
+                        obs.last_action_ms = now_ms;
+                        obs.last_round_ms = round_ms();
+                        obs.fallback = false;
+                        obs.fallback_reason.clear();
+                    });
+                    heat_publish_infra();
+                    std::fprintf(stderr,
+                                 "[hot-set] heat policy swaps=%zu candidates=%u victims=%u "
+                                 "budget=%u deferred=%u round=%u active_lanes=%d coverage=%.4f->%.4f "
+                                 "static=%d\n",
+                                 sel.swaps.size(), sel.stats.candidates, sel.stats.victims,
+                                 sel.stats.budget, sel.stats.deferred, heat_table_.round,
+                                 active_lanes_hint, current_cov, new_cov, use_static_seats ? 1 : 0);
+                    std::fflush(stderr);
+                    return true;
+                }
+                const double elapsed = round_ms();
+                ninfer::expert_route_adaptive_reset();
+                ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                    obs.last_action = "install-failed";
+                    obs.last_action_ms = now_ms;
+                    obs.last_round_ms = elapsed;
+                    obs.fallback_reason = "heat swap install failed; keeping current seats";
+                });
+                ninfer::note_expert_profile_metrics(
+                    "profiled", current_cov, selection.baseline_coverage, candidate_coverage,
+                    selection.low_windows,
+                    "heat policy: swap install failed; keeping current seats");
+                heat_publish_infra();
+                return false;
+            }
+            // No applicable swap (or candidate coverage below the existing gate): keep the seats
+            // and let the existing low-window / coverage-floor fallback decide whether to drop
+            // the static plan. Coverage is the current resident set's coverage of this round's
+            // heat, not the previous score file's.
+            const std::uint32_t max_low_windows = static_cast<std::uint32_t>(
+                env_u64("NINFER_EXPERT_PROFILE_LOW_WINDOWS", std::uint64_t{2}));
+            std::uint32_t low_windows = selection.low_windows;
+            const bool below_baseline = selection.baseline_coverage > 0.0 &&
+                                        current_cov + 0.10 < selection.baseline_coverage &&
+                                        candidate_coverage < min_coverage;
+            if (current_cov < fallback_floor || below_baseline) {
+                ++low_windows;
+            } else {
+                low_windows = 0;
+            }
+            if (current_cov < fallback_floor || low_windows >= max_low_windows) {
+                if (host.static_seats()) host.disable_static_seats_runtime();
+                refresh_streams();
+                adaptive_profile_rows_.clear();
+                ninfer::expert_route_adaptive_reset();
+                ninfer::note_expert_profile_runtime_seat(
+                    "dynamic://fallback", total, now_ms, bucket, "fallback_dynamic", current_cov,
+                    0.0, candidate_coverage);
+                const double elapsed = round_ms();
+                ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                    obs.fallback = true;
+                    obs.fallback_reason = "coverage below floor or low-window limit";
+                    obs.last_action = "fallback";
+                    obs.last_action_ms = now_ms;
+                    obs.last_round_ms = elapsed;
+                });
+                heat_publish_infra();
+                std::fprintf(stderr,
+                             "[hot-set] heat policy fallback_dynamic: coverage=%.4f floor=%.2f "
+                             "low_windows=%u\n",
+                             current_cov, fallback_floor, low_windows);
+                std::fflush(stderr);
+                return true;
+            }
+            const std::string reason =
+                sel.swaps.empty()
+                    ? "heat policy: no eligible swaps (min_heat/hysteresis/cooldown/budget)"
+                    : "heat policy: coverage gate held; keeping seats";
+            ninfer::note_expert_profile_metrics(
+                "profiled", current_cov, selection.baseline_coverage, candidate_coverage,
+                low_windows, reason);
+            ninfer::expert_route_adaptive_reset();
+            const double elapsed = round_ms();
+            ninfer::mutate_strata_heat_observation([&](auto& obs) {
+                obs.last_action = sel.swaps.empty() ? "no-swap" : "coverage-gate";
+                obs.last_action_ms = now_ms;
+                obs.last_round_ms = elapsed;
+                obs.fallback = false;
+                obs.fallback_reason.clear();
+            });
+            heat_publish_infra();
+            return false;
+        }
+        ninfer::mutate_strata_heat_observation([&](auto& obs) {
+            obs.last_action = "geometry-fallback";
+            obs.last_action_ms = now_ms;
+            obs.fallback_reason = "heat policy skipped: " +
+                                  (!heat_ready ? std::string("heat table not ready")
+                                   : heat_table_.experts != experts
+                                       ? std::string("heat table expert width mismatch")
+                                   : !heat_uniform_banks ? ("non-uniform banks: " + heat_geometry_issue)
+                                                         : heat_seat_issue);
+        });
+        std::fprintf(stderr, "[hot-set] heat policy geometry fallback: ready=%d uniform=%d "
+                             "table_experts=%u experts=%u issue=%s\n",
+                     heat_ready ? 1 : 0, heat_uniform_banks ? 1 : 0, heat_table_.experts, experts,
+                     heat_seat_issue.c_str());
+        std::fflush(stderr);
+    }
     std::vector<float> current = adaptive_profile_rows_;
     if (current.size() != next.size()) {
         current.clear();

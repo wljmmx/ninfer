@@ -2,7 +2,9 @@
 
 #include "serve/control.h"
 #include "core/controller_recipe.h"
+#include "core/expert_heat_policy.h"
 #include "core/expert_profile_policy.h"
+#include "core/runtime_policy_observation.h"
 #include "core/lmcache_policy_state.h"
 #include "models/common/text_arch/ple/row_reader.h"
 
@@ -37,10 +39,130 @@ Json control_payload(const Engine::ControllerControlState& state) {
 // "restart_required" names profile defaults that differ for the current mode but were read into
 // startup layout/buffers and therefore have not changed. An operator-set env still wins over the
 // profile, so these are profile defaults, not a claim about every env in the process.
+std::string_view staging_env_mode() {
+    const char* value = std::getenv("NINFER_PREFILL_HOST_STAGE");
+    if (value == nullptr || *value == '\0') { return "off"; }
+    if (std::string_view(value) == "auto") { return "auto"; }
+    return value[0] == '0' ? "off" : "on";
+}
+
+// Strata R1/R2 heat-policy observation. The state machine lives on the engine worker and writes the
+// process-wide observation at each idle round; this is a read-only snapshot. Fixed/env-locked
+// profiles report mode=fixed-profile and enabled=false rather than hiding the panel.
+Json strata_json() {
+    using namespace ninfer;
+    const auto selection = expert_profile_selection();
+    const auto cfg = heat_policy::config_from_env();
+    const auto obs = strata_heat_observation();
+    const bool enabled = selection.adaptive && cfg.enabled;
+    std::string mode;
+    std::string reason;
+    if (!selection.adaptive) {
+        mode = "fixed-profile";
+        reason = selection.env_locked
+                     ? "hot-set is locked by environment (" +
+                           (selection.env_lock_reason.empty() ? std::string("explicit")
+                                                              : selection.env_lock_reason) +
+                           ")"
+                     : "hot-set is fixed by an explicit profile/override";
+    } else if (!cfg.enabled) {
+        mode = "off";
+        reason = "NINFER_HEAT_POLICY=0";
+    } else {
+        mode = "round-boundary";
+        reason = obs.last_action.empty() || obs.last_action == "idle"
+                     ? "awaiting first idle window"
+                     : ("last_action=" + obs.last_action);
+    }
+    Json out = Json::object();
+    out["enabled"] = enabled;
+    out["mode"] = mode;
+    out["reason"] = reason;
+    out["config"] = Json{{"admit_margin", cfg.admit_margin},
+                         {"min_heat", cfg.min_heat},
+                         {"cooldown_rounds", cfg.cooldown_rounds},
+                         {"swap_budget", cfg.configured_swaps},
+                         {"decay", cfg.decay},
+                         {"prompt_weight", cfg.prompt_weight},
+                         {"prompt_max_add", cfg.prompt_max_add}};
+    out["round"] = obs.round;
+    out["heat_cells"] = obs.heat_cells;
+    out["heat_total"] = obs.heat_total;
+    out["candidates"] = obs.candidates;
+    out["victims"] = obs.victims;
+    out["swaps_total"] = obs.swaps_total;
+    out["swaps_last"] = obs.swaps_last;
+    out["swap_budget_last"] = obs.swap_budget_last;
+    out["deferred"] = obs.deferred;
+    out["cooldown_protected"] = obs.cooldown_protected;
+    out["saturated"] = obs.saturated;
+    out["prompt_warm"] = Json{{"enabled", cfg.prompt_warm},
+                              {"samples", obs.prompt_samples},
+                              {"layers", obs.prompt_layers},
+                              {"applied", obs.prompt_applied}};
+    out["prefetch"] = Json{{"region_slots_per_bank", obs.prefetch_region_slots_per_bank},
+                           {"routes", obs.prefetch_routes},
+                           {"hits", obs.prefetch_hits},
+                           {"hit_rate", obs.prefetch_hit_rate}};
+    out["ring"] = Json{{"pred_ring_armed", obs.pred_ring_armed},
+                       {"ring_slots", obs.ring_slots},
+                       {"depth", obs.ring_depth}};
+    out["upload"] = Json{{"pool_mib", obs.upload_pool_mib},
+                         {"uploads", obs.uploads},
+                         {"fill_ahead_outstanding", obs.fill_ahead_outstanding},
+                         {"async_upload", obs.async_upload}};
+    out["fallback"] = obs.fallback;
+    out["fallback_reason"] = obs.fallback_reason;
+    out["last_action"] = obs.last_action;
+    out["last_action_ms"] = obs.last_action_ms;
+    out["last_round_ms"] = obs.last_round_ms;
+    return out;
+}
+
+// Prefill host staging: the arena is allocated lazily on the first wide prefill layer and stays
+// resident; this reports its budget/observations. The free-VRAM reserve and process-wide budget
+// are the safety valve that makes the console/recipe default safe to turn on.
+Json staging_json() {
+    using namespace ninfer;
+    const auto obs = prefill_stage_observation();
+    const std::string env(staging_env_mode());
+    std::string status = obs.status;
+    std::string reason = obs.reason;
+    if (env == "off") {
+        status = "disabled";
+        if (reason.empty()) reason = "NINFER_PREFILL_HOST_STAGE is off";
+    } else if (status.empty() || status == "disabled") {
+        status = "active";
+        reason = "enabled; awaiting first wide prefill layer";
+    }
+    const bool enabled = env != "off" && status != "refused" && status != "budget-denied";
+    const double arena_mib = static_cast<double>(obs.arena_bytes) / 1048576.0;
+    const double peak_mib = static_cast<double>(obs.peak_arena_bytes) / 1048576.0;
+    Json out = Json::object();
+    out["env"] = env;
+    out["enabled"] = enabled;
+    out["status"] = status;
+    out["reason"] = reason;
+    out["arena_bytes"] = obs.arena_bytes;
+    out["arena_mib"] = arena_mib;
+    out["peak_arena_mib"] = peak_mib;
+    out["staged_bytes_total"] = obs.staged_bytes_total;
+    out["staged_experts_total"] = obs.staged_experts_total;
+    out["layers"] = obs.layers;
+    out["copies"] = obs.copies;
+    out["refused"] = obs.refused;
+    out["budget_denied"] = obs.budget_denied;
+    out["last_bytes"] = obs.last_bytes;
+    out["last_experts"] = obs.last_experts;
+    out["budget_mib"] = obs.budget_bytes >> 20;
+    out["reserve_mib"] = obs.reserve_mib;
+    return out;
+}
+
 Json hot_set_json() {
     using namespace ninfer;
     const auto hot_set = expert_profile_selection();
-    return Json{
+    Json out = Json{
         {"policy", hot_set.policy}, {"variant", hot_set.variant},
         {"bucket", hot_set.bucket}, {"kv_dtype", hot_set.kv_dtype},
         {"mode", hot_set.mode}, {"profile", hot_set.profile},
@@ -55,6 +177,9 @@ Json hot_set_json() {
         {"pending", hot_set.pending}, {"pending_action", hot_set.pending_action},
         {"applied", hot_set.applied}, {"profiles", hot_set.available_profiles},
         {"env_locked", hot_set.env_locked}, {"env_lock_reason", hot_set.env_lock_reason}};
+    out["strata"] = strata_json();
+    out["staging"] = staging_json();
+    return out;
 }
 
 Json recipe_control_json(const Engine::ControllerControlState& control) {

@@ -19,6 +19,16 @@ for (const id of ['ctrlStateCard', 's-recipe-state', 's-recipe-gate', 's-recipe-
   's-env-sum', 's-startup-env']) {
   assert.match(html, new RegExp(`id="${id}"`), `missing state element ${id}`);
 }
+// Strata R1/R2 hot-set policy + prefill host staging rows (engine-reported recipe.hot_set
+// sub-objects) must be part of the Hot-set state card, with stable ids.
+const STRATA_IDS = ['s-strata-mode', 's-strata-config', 's-strata-heat', 's-strata-round',
+  's-strata-candidates', 's-strata-swaps', 's-strata-budget', 's-strata-cooldown',
+  's-strata-prompt', 's-strata-prefetch', 's-strata-ring', 's-strata-upload',
+  's-strata-last', 's-strata-fallback'];
+const STAGING_IDS = ['s-staging-env', 's-staging-status', 's-staging-arena',
+  's-staging-copies', 's-staging-budget', 's-staging-reason'];
+for (const id of [...STRATA_IDS, ...STAGING_IDS])
+  assert.match(html, new RegExp(`id="${id}"`), `missing strata/staging state element ${id}`);
 for (const id of ['lRecipeGate', 'lHsAdaptive', 'lHsPolicy', 'lHsBucket', 'lHsProfile', 'lWddm', 'lUseTuned'])
   assert.match(html, new RegExp(`id="${id}"`), `missing startup env control ${id}`);
 assert.doesNotMatch(html, /id="lNoTuned"/, 'old disable-preset checkbox must be replaced by opt-in');
@@ -80,6 +90,17 @@ const instHtml = html.slice(instStart, footerStart);
 for (const id of ['ctrlStateCard', 's-recipe-state', 's-loop-active', 'hsProfileSelect',
   's-hs-phase', 'p-mode', 'p-graph', 'i-last-req', 'iRuntimeCard', 'cacheKvCard'])
   assert.match(instHtml, new RegExp(`id="${id}"`), `model-owned element ${id} missing from model pane`);
+for (const id of [...STRATA_IDS, ...STAGING_IDS])
+  assert.match(instHtml, new RegExp(`id="${id}"`), `strata/staging element ${id} missing from model pane`);
+assert.match(instHtml, /Strata R1\/R2 热集策略（recipe\.hot_set\.strata）/);
+assert.match(instHtml, /Prefill host staging（recipe\.hot_set\.staging）/);
+const strataCardAt = instHtml.indexOf('id="strataCard"');
+assert.ok(strataCardAt > instHtml.indexOf('id="ctrlStateCard"') &&
+  strataCardAt < instHtml.indexOf('id="reqCount"'),
+  'strata/staging card must sit right after the Hot-set state card in the model pane');
+const strataCardHtml = instHtml.slice(strataCardAt, instHtml.indexOf('id="reqCount"'));
+for (const id of [...STRATA_IDS, ...STAGING_IDS])
+  assert.match(strataCardHtml, new RegExp(`id="${id}"`), `strata/staging element ${id} not in strataCard`);
 // Runtime / concurrency panel (top row, beside TTFT/KV) and the reworked KV card: real runtime
 // values + a single N/A line for the retired ExpertStream metrics.
 for (const id of ['instTopGrid', 'i-rt-stamp', 'i-rt-slots', 'i-rt-slots-bar', 'i-rt-state-active',
@@ -292,6 +313,107 @@ assert.equal(el('s-autosafe').textContent, '—');
 globalThis.ENGINE.recipe = state.recipe;
 renderControlState();
 
+// Strata R1/R2 hot-set policy + prefill host staging (recipe.hot_set.strata / .staging).
+// The engine reports these as optional sub-objects: a complete sample renders compactly,
+// and an engine that does not report them yet renders "—" everywhere without throwing.
+const strataSample = {
+  enabled: true, mode: 'round-boundary', reason: 'round boundary hot swap',
+  config: { admit_margin: 1.25, min_heat: 2.0, cooldown_rounds: 2, swap_budget: 192,
+            decay: 0.5, prompt_weight: 0.5, prompt_max_add: 6.0 },
+  round: 5, heat_cells: 12, heat_total: 34.5,
+  candidates: 30, victims: 12, swaps_total: 8, swaps_last: 2, swap_budget_last: 64,
+  deferred: 3, cooldown_protected: 4, saturated: true,
+  prompt_warm: { enabled: false, samples: 7, layers: 32, applied: 0 },
+  prefetch: { region_slots_per_bank: 8, routes: 120, hits: 96, hit_rate: 0.8 },
+  ring: { pred_ring_armed: true, ring_slots: 64, depth: 4 },
+  upload: { pool_mib: 512.5, uploads: 12, fill_ahead_outstanding: 2, async_upload: true },
+  fallback: true, fallback_reason: 'heat below min_heat',
+  last_action: 'swap', last_action_ms: 123, last_round_ms: 4.25,
+};
+const stagingSample = {
+  env: 'auto', enabled: true, status: 'active', reason: 'auto staged first prefill chunk',
+  arena_bytes: 268435456, arena_mib: 256.0, peak_arena_mib: 300.5,
+  staged_bytes_total: 13107200, staged_experts_total: 160, layers: 4, copies: 8,
+  refused: 2, budget_denied: 1, last_bytes: 1572864, last_experts: 16,
+};
+state.recipe.hot_set.strata = strataSample;
+state.recipe.hot_set.staging = stagingSample;
+await refreshLoopState();
+assert.equal(el('s-strata-mode').textContent,
+  'mode=round-boundary · enabled=on · reason=round boundary hot swap');
+assert.equal(el('s-strata-config').textContent,
+  'admit_margin=1.25 · min_heat=2 · cooldown_rounds=2 · swap_budget=192 · decay=0.5 · prompt_weight=0.5 · prompt_max_add=6');
+assert.equal(el('s-strata-heat').textContent, 'heat_cells=12 · heat_total=34.5');
+assert.equal(el('s-strata-round').textContent, 'round=5');
+assert.equal(el('s-strata-candidates').textContent, 'candidates=30 · victims=12');
+assert.equal(el('s-strata-swaps').textContent, 'total=8 · last=2 · budget_last=64 · deferred=3');
+assert.equal(el('s-strata-budget').textContent, 'swap_budget=192 · budget_last=64 · saturated=on');
+assert.equal(el('s-strata-cooldown').textContent, 'cooldown_protected=4');
+assert.equal(el('s-strata-prompt').textContent,
+  'enabled=off（默认关） · samples=7 · layers=32 · applied=0');
+assert.equal(el('s-strata-prefetch').textContent,
+  'region_slots=8 · routes=120 · hits=96 · hit_rate=80.0%');
+assert.equal(el('s-strata-ring').textContent,
+  'pred_ring_armed=on · ring_slots=64 · depth=4');
+assert.equal(el('s-strata-upload').textContent,
+  'pool=512.5 MiB · uploads=12 · fill_ahead=2 · async=on');
+assert.equal(el('s-strata-last').textContent,
+  'last_action=swap · last_action_ms=123 · last_round_ms=4.25');
+assert.equal(el('s-strata-fallback').textContent, 'fallback=on · reason=heat below min_heat');
+assert.equal(el('s-staging-env').textContent, 'env=auto · enabled=on');
+assert.equal(el('s-staging-status').textContent, 'status=active');
+assert.equal(el('s-staging-arena').textContent, 'arena=256.0 MiB · peak=300.5 MiB');
+assert.equal(el('s-staging-copies').textContent,
+  'staged=12.5 MiB · experts=160 · layers=4 · copies=8 · last=1.5 MiB / 16 experts');
+assert.equal(el('s-staging-budget').textContent, 'refused=2 · budget_denied=1');
+assert.equal(el('s-staging-reason').textContent, 'reason=auto staged first prefill chunk');
+// Existing hot-set fields stay untouched by the new sub-objects.
+assert.match(el('s-hs-policy').textContent, /policy=dynamic.*adaptive=on.*fallback=off/);
+
+// prompt_warm.enabled=true is shown as on; all counters still come from the engine.
+globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
+  strata: { ...strataSample, prompt_warm: { enabled: true, samples: 7, layers: 32, applied: 5 } } } };
+renderControlState();
+assert.equal(el('s-strata-prompt').textContent, 'enabled=on · samples=7 · layers=32 · applied=5');
+
+// Missing strata/staging (old engine or gate off): no exception, every new row reads "—".
+delete state.recipe.hot_set.strata;
+delete state.recipe.hot_set.staging;
+await refreshLoopState();
+for (const id of [...STRATA_IDS, ...STAGING_IDS])
+  assert.equal(el(id).textContent, '—', `missing strata/staging fallback ${id}`);
+
+// Present but partial objects: missing fields read "—", prompt_warm defaults to off,
+// "unreported" is labelled, and arena MiB can come from engine-reported byte counters.
+globalThis.ENGINE.recipe = { ...state.recipe, hot_set: { ...state.recipe.hot_set,
+  strata: { mode: 'unreported' }, staging: { arena_bytes: 268435456, peak_arena_bytes: 314572800 } } };
+renderControlState();
+assert.equal(el('s-strata-mode').textContent, 'mode=unreported（未上报） · enabled=— · reason=—');
+assert.equal(el('s-strata-config').textContent,
+  'admit_margin=— · min_heat=— · cooldown_rounds=— · swap_budget=— · decay=— · prompt_weight=— · prompt_max_add=—');
+assert.equal(el('s-strata-heat').textContent, 'heat_cells=— · heat_total=—');
+assert.equal(el('s-strata-round').textContent, 'round=—');
+assert.equal(el('s-strata-prompt').textContent,
+  'enabled=off（默认关） · samples=— · layers=— · applied=—');
+assert.equal(el('s-strata-prefetch').textContent,
+  'region_slots=— · routes=— · hits=— · hit_rate=—');
+assert.equal(el('s-strata-ring').textContent, 'pred_ring_armed=— · ring_slots=— · depth=—');
+assert.equal(el('s-strata-upload').textContent, 'pool=— · uploads=— · fill_ahead=— · async=—');
+assert.equal(el('s-strata-last').textContent,
+  'last_action=— · last_action_ms=— · last_round_ms=—');
+assert.equal(el('s-strata-fallback').textContent, 'fallback=— · reason=—');
+assert.equal(el('s-staging-env').textContent, 'env=— · enabled=—');
+assert.equal(el('s-staging-status').textContent, 'status=—');
+assert.equal(el('s-staging-arena').textContent, 'arena=256.0 MiB · peak=300.0 MiB');
+assert.equal(el('s-staging-copies').textContent,
+  'staged=— · experts=— · layers=— · copies=— · last=—');
+assert.equal(el('s-staging-budget').textContent, 'refused=— · budget_denied=—');
+assert.equal(el('s-staging-reason').textContent, 'reason=—');
+globalThis.ENGINE.recipe = state.recipe;
+renderControlState();
+for (const id of [...STRATA_IDS, ...STAGING_IDS])
+  assert.equal(el(id).textContent, '—', `restored missing fallback ${id}`);
+
 // Task-62 rate basis text: band uses decode/prefill keys (not decode_tps) and labels 5 s/15 s/cumulative.
 globalThis.ENGINE.rate = {
   basis: 'service_interval_wall', idle_included: true, decode_tps: 111.234, prefill_tps: 819.2,
@@ -373,6 +495,8 @@ assert.equal(el('s-recipe-mtp').textContent, '—');
 assert.equal(el('s-autosafe').textContent, '—');
 assert.equal(el('s-loop-active').textContent, '未加载');
 assert.equal(el('s-profile').textContent, '—');
+assert.equal(el('s-strata-mode').textContent, '—');
+assert.equal(el('s-staging-status').textContent, '—');
 
 // Failure path: preserve a readable error instead of stale values pretending to be live.
 globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });

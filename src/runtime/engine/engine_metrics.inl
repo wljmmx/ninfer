@@ -256,6 +256,17 @@ void EngineCore<Instance>::publish_runtime_stats() {
         if (slots_[lane]->terminal_reason) { ++snapshot.terminal_pending_requests; }
         rows.push_back(row_for(slots_[lane], true, state_name(slots_[lane]->model_state)));
     }
+    // R2: the active-lane count that sizes the smooth swap budget. The idle state machine runs when
+    // this gauge is back at zero, so the window's high-water mark is the active batch width the
+    // previous round actually served (C1 vs C4 vs C8). Worker-thread single writer; the idle
+    // boundary exchanges it back to zero after consuming.
+    if (snapshot.running_requests > 0) {
+        std::uint32_t peak = adaptive_active_lane_peak_.load(std::memory_order_relaxed);
+        while (snapshot.running_requests > peak &&
+               !adaptive_active_lane_peak_.compare_exchange_weak(
+                   peak, snapshot.running_requests, std::memory_order_relaxed)) {
+        }
+    }
     for (const auto& request : paused_) {
         if (request != nullptr) { rows.push_back(row_for(request, false, "paused")); }
     }

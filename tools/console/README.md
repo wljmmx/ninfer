@@ -106,6 +106,19 @@ The card is rendered from `GET /api/control/state` (a verbatim proxy of the engi
   `coverage`, `baseline_coverage`, `confidence`, `low_windows`, `generation`, `switches`,
   `route_samples`, `last_switch_ms`, `profile`, `key`, `reason`, `pending`, `pending_action`,
   `applied`, `profiles` (discovered explicit-profile names), `env_locked`, `env_lock_reason`.
+* **Strata R1/R2 heat policy** (`recipe.hot_set.strata`): `enabled`/`mode` (`round-boundary`,
+   `fixed-profile`, `off`)/`reason`, config (`admit_margin`, `min_heat`, `cooldown_rounds`,
+   `swap_budget`, `decay`, `prompt_weight`, `prompt_max_add`), heat table (`round`, `heat_cells`,
+   `heat_total`), each round's funnel (`candidates`, `victims`, `swaps_total`, `swaps_last`,
+   `swap_budget_last`, `deferred`, `cooldown_protected`, `saturated`, `fallback`,
+   `fallback_reason`), `prompt_warm` (`enabled` default false, `samples`, `layers`, `applied`),
+   and the reused infrastructure snapshot (`prefetch` region slots/routes/hits/hit_rate, `ring`
+   pred_ring_armed/ring_slots/depth, `upload` pool_mib/uploads/fill_ahead_outstanding/
+   async_upload), plus `last_action`, `last_action_ms`, `last_round_ms`.
+* **Prefill host staging** (`recipe.hot_set.staging`): `env` (off/on/auto), `enabled`,
+   `status` (disabled/active/refused/budget-denied), `reason`, persistent arena bytes/MiB and
+   peak, cumulative staged bytes/experts/layers/copies, `refused`, `budget_denied`, last layer
+   bytes/experts, and the process-wide `budget_mib` / `reserve_mib` safety-valve limits.
 * **Loop**: persistent `mode`, current `active_passes`, `bypass`, capacity `max_passes` /
   `passes`, startup `default_passes` and the currently selectable `available_passes`. Startup
   auto-fit is visible through a reduced `max_passes` / filtered `available_passes` (the
@@ -244,6 +257,9 @@ override path; it passes a validated `console_env` object to `/api/launch`:
 | Bucket seed | `NINFER_EXPERT_PROFILE_BUCKET` | `4k`, `32k`, `262k` (only with explicit `policy=auto`) |
 | Explicit profile | `NINFER_EXPERT_PROFILE` | existing file path; wins over policy and disables adaptive by default (also opts out of the console default profile) |
 | WDDM governor | `NINFER_WDDM_GOVERNOR` | unset = default on, `1` on, `0` opt-out |
+| Prefill host staging | `NINFER_PREFILL_HOST_STAGE` | unset = console default `1` for the unified q4native 262k scene; `1`/`auto` on, `0`/`off` opt-out |
+| Heat policy | `NINFER_HEAT_POLICY` | unset = on for the adaptive hot-set path; `0`/`1`/`auto` override (fixed/env-locked profile does not run it) |
+| Prompt-warm prior | `NINFER_PROMPT_WARM` | unset/`0` = off (default); `1` = bounded prompt warm seed through the heat table |
 | Enable legacy preset | `NINFER_CONSOLE_TUNED` | unset/`0` = off (default), `1` = manual legacy fallback; the page also sends `NINFER_CONTROLLER_RECIPE=0` |
 
 The page's "Controller recipe" select is three-state: **auto** (default, the env is not sent;
@@ -263,6 +279,14 @@ tier is EC14000). Any explicit value for one of those three knobs opts out of th
 profile and is respected — e.g. explicit `NINFER_EXPERT_PROFILE_POLICY=auto` or
 `NINFER_EXPERT_PROFILE_ADAPTIVE=1` allows the operator's learning/policy path. The console never
 adds `NINFER_EXPERT_PROFILE_POLICY` or `NINFER_EXPERT_PROFILE_ADAPTIVE` itself.
+
+The same unified q4native 262k scene also defaults `NINFER_PREFILL_HOST_STAGE=1`: routed
+host-alias experts are copied into a bounded persistent device scratch arena (~248 MiB on the
+35B q4native geometry) so wide prefill chunks do not read ~162-196 MiB/layer through the mapped
+host alias. The engine enforces a process-wide arena budget (default 384 MiB) and a free-VRAM
+reserve (default 512 MiB) before allocating, and NINFER_PREFILL_HOST_STAGE=0/off (page
+console_env or operator env) opts out. The legacy tuned preset keeps its own prefill recipe and
+does not enable this default.
 
 The "Legacy: 旧 q4native 262k/C4 调优预设" checkbox is a manual fallback only. Checking it sends
 `NINFER_CONSOLE_TUNED=1` **and** `NINFER_CONTROLLER_RECIPE=0`, keeping the old fixed-profile path

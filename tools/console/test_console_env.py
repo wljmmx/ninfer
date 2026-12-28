@@ -13,6 +13,10 @@ Launcher = mod.Launcher
 assert Launcher.parse_console_env({}) == {}
 assert Launcher.parse_console_env({"console_env": None}) == {}
 assert Launcher.STARTUP_ENV_SPECS["NINFER_CONTROLLER_RECIPE"] == ("enum", ("0", "1"))
+assert Launcher.STARTUP_ENV_SPECS["NINFER_PREFILL_HOST_STAGE"] == (
+    "enum", ("0", "1", "auto", "off"))
+assert Launcher.STARTUP_ENV_SPECS["NINFER_HEAT_POLICY"] == ("enum", ("0", "1", "auto"))
+assert Launcher.STARTUP_ENV_SPECS["NINFER_PROMPT_WARM"] == ("enum", ("0", "1"))
 # Regression: the instance's `console_env` dict must not shadow the validator called by start().
 _instance = object.__new__(Launcher)
 _instance.console_env = {}
@@ -26,6 +30,9 @@ try:
         "NINFER_EXPERT_PROFILE_BUCKET": "262k",
         "NINFER_EXPERT_PROFILE": profile,
         "NINFER_WDDM_GOVERNOR": "0",
+        "NINFER_PREFILL_HOST_STAGE": "1",
+        "NINFER_HEAT_POLICY": "auto",
+        "NINFER_PROMPT_WARM": "0",
         "NINFER_CONSOLE_TUNED": "1",
         "NINFER_CONTROLLER_RECIPE": "0",
     }
@@ -36,6 +43,9 @@ try:
         {"NINFER_EXPERT_PROFILE_BUCKET": "8k"},
         {"NINFER_WDDM_GOVERNOR": "true"},
         {"NINFER_CONTROLLER_RECIPE": "true"},
+        {"NINFER_PREFILL_HOST_STAGE": "2"},
+        {"NINFER_HEAT_POLICY": "yes"},
+        {"NINFER_PROMPT_WARM": "on"},
         {"NINFER_EXPERT_PROFILE": profile + ".missing"},
         {"NINFER_SOMETHING_NEW": "1"},
         {"NINFER_EXPERT_PROFILE": "x" * 5000},
@@ -255,7 +265,8 @@ assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and not notes
 _saved_env = {key: os.environ.pop(key, None) for key in
               ("NINFER_CONTROLLER_RECIPE", "NINFER_CONSOLE_TUNED", "NINFER_FAMILY_DEFAULTS",
                "NINFER_EXPERT_PROFILE", "NINFER_EXPERT_PROFILE_POLICY",
-               "NINFER_EXPERT_PROFILE_ADAPTIVE")}
+               "NINFER_EXPERT_PROFILE_ADAPTIVE", "NINFER_PREFILL_HOST_STAGE",
+               "NINFER_HEAT_POLICY", "NINFER_PROMPT_WARM")}
 try:
     assert mod.console_recipe_gate({}) == "default"
     assert mod.console_recipe_gate({"NINFER_CONTROLLER_RECIPE": "0"}) == "off"
@@ -333,6 +344,31 @@ try:
             assert mod.default_console_expert_profile(qmodel, 262144, 4, {}) == {}
         finally:
             mod.console_expert_profile_path = _saved_lookup
+        # Unified default q4native 262k enables bounded prefill host staging; explicit page or
+        # operator values opt out, non-unified/tuned launches are untouched.
+        assert mod.default_console_prefill_stage_env(qmodel, 262144, 4, {}) == {
+            "NINFER_PREFILL_HOST_STAGE": "1"}
+        for conc in (1, 2, 4, 8):
+            assert mod.default_console_prefill_stage_env(qmodel, 262144, conc, {}) == {
+                "NINFER_PREFILL_HOST_STAGE": "1"}
+        for explicit in ({"NINFER_PREFILL_HOST_STAGE": "0"},
+                         {"NINFER_PREFILL_HOST_STAGE": "off"},
+                         {"NINFER_PREFILL_HOST_STAGE": "auto"}):
+            assert mod.default_console_prefill_stage_env(
+                qmodel, 262144, 4, explicit) == {}
+        assert mod.default_console_prefill_stage_env(qmodel, 131072, 4, {}) == {}
+        assert mod.default_console_prefill_stage_env(qmodel, 262144, 3, {}) == {}
+        assert mod.default_console_prefill_stage_env(
+            r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer", 262144, 4, {}) == {}
+        assert mod.default_console_prefill_stage_env(
+            qmodel, 262144, 4, {"NINFER_CONTROLLER_RECIPE": "0"}) == {}
+        assert mod.default_console_prefill_stage_env(
+            qmodel, 262144, 4, {},
+            tuned={"NINFER_TUNED_CONSOLE_PRESET": "q4native-262k-c4"}) == {}
+        os.environ["NINFER_PREFILL_HOST_STAGE"] = "0"
+        assert mod.default_console_prefill_stage_env(qmodel, 262144, 4, {}) == {}
+        os.environ.pop("NINFER_PREFILL_HOST_STAGE", None)
+        assert "default_stage_env = default_console_prefill_stage_env(" in _source
     assert "unified_dflash_default" in _source and "unified=unified_dflash_default" in _source
     assert "default_profile_env = default_console_expert_profile(" in _source
 finally:
