@@ -157,7 +157,17 @@ inline void note_expert_profile_runtime_seat(const std::string& profile,
     value.profile = profile;
     value.route_samples = route_samples;
     value.last_switch_ms = last_switch_ms;
-    if (!phase.empty()) { value.phase = phase; }
+    if (!phase.empty()) {
+        value.phase = phase;
+        // Keep the human-readable state in sync with the committed seat transition. Without this
+        // the panel kept the pre-transition "collecting route samples ..." text after the state
+        // machine had already moved to profiled/fallback_dynamic.
+        if (phase == "profiled") {
+            value.reason = "profile active: " + profile;
+        } else if (phase == "fallback_dynamic") {
+            value.reason = "dynamic fallback: " + profile;
+        }
+    }
     if (coverage >= 0.0) { value.coverage = coverage; }
     if (baseline_coverage >= 0.0) { value.baseline_coverage = baseline_coverage; }
     if (confidence >= 0.0) { value.confidence = confidence; }

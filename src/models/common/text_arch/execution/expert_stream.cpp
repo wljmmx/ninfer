@@ -5075,13 +5075,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // unapplied (a placement that arrives with a later layer's routes would read as a hit it never
         // earned).
     }
+    // Count every model-decoded route, including a speculative verification rectangle. DFlash2's
+    // k12 verify arrives as 13 columns (wide_step), and the old `decode_step_`-only gate excluded
+    // it, so a 2048-token request contributed only ~640 samples (two non-verify token rows)
+    // instead of all decoded rows. The ids are already host-visible here in both cases (host_ids
+    // from the caller or route_staging_ above), so this adds no copy and no synchronise. Prefill
+    // chunks remain excluded from the decode heat table.
+    const bool model_decode_step = decode_step_ || verification_wide;
     const bool adaptive_count =
-        decode_step_ && ninfer::expert_route_adaptive_enabled();
+        model_decode_step && ninfer::expert_route_adaptive_enabled();
     // R1 prompt-warm: prefill route ids are already host-visible here (ensure_split's existing
     // route loop). Count them in the separate prefill table only; no extra D2H and no decode
     // route_samples inflation. This is the single authoritative prefill route loop.
     const bool prefill_count =
-        !decode_step_ && ninfer::expert_route_adaptive_enabled() &&
+        !model_decode_step && ninfer::expert_route_adaptive_enabled() &&
         ninfer::expert_prompt_warm_enabled() &&
         !ninfer::expert_prompt_warm_warmup_active();
     const std::uint32_t adaptive_layer = static_cast<std::uint32_t>(
@@ -5435,15 +5442,46 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // first-occurrence order the generic three-run route loop would produce; `distinct` is that
     // vector sorted (<= count_ entries) instead of sorting all 16k raw values. Default path keeps
     // the original assign+sort+unique.
+    // NINFER_PREFILL_ACTIVE_SET (default auto; 0/off opts out): a wide prefill chunk's pool seats
+    // are capped at hot_cap, while the chunk's route union can be much wider (real agent/tool
+    // prompts reach ~232-256 distinct experts against ~142 seats on the 262k recipe). The legacy
+    // order is first occurrence in the chunk, so which experts stay resident is effectively
+    // random and a large share of route values is served from the mapped host tier (about 10x
+    // slower than the pool). This is the prompt working-set loan, separate from the persistent
+    // decode profile/adaptive hot set: only when the layer's route union exceeds the seats, rank
+    // the chunk's own experts by routed rows and lend the seats to the hottest hot_cap. Placement
+    // only - every expert still runs the same kernel on the same bytes, so the arithmetic is
+    // unchanged; host_routes in the `[split]` line shows the capture. When the union fits, the
+    // legacy order is untouched.
+    static const bool prefill_active_set_env = [] {
+        const char* value = std::getenv("NINFER_PREFILL_ACTIVE_SET");
+        if (value == nullptr || value[0] == '\0') { return true; }
+        return value[0] != '0' && std::strcmp(value, "off") != 0 && std::strcmp(value, "OFF") != 0;
+    }();
     std::vector<std::uint32_t> route_first_order;
-    if (prefill_fast_set_env && count_ <= 4096) {
+    std::vector<std::uint32_t> prefill_hot_order;
+    std::vector<std::uint32_t> route_counts;
+    const bool want_hot_order =
+        prefill_active_set_env && !decode_step_ && !verification_wide && wide_step &&
+        count_ <= 4096;
+    if ((prefill_fast_set_env || want_hot_order) && count_ <= 4096) {
         std::vector<std::uint8_t> seen(count_, 0);
         route_first_order.reserve(std::min<std::size_t>(values, count_));
+        if (want_hot_order) { route_counts.assign(count_, 0); }
         for (std::size_t i = 0; i < values; ++i) {
             const auto expert = static_cast<std::uint32_t>(route_ids[i]);
-            if (expert >= seen.size() || seen[expert]) { continue; }
+            if (expert >= seen.size()) { continue; }
+            if (!route_counts.empty()) { ++route_counts[expert]; }
+            if (seen[expert]) { continue; }
             seen[expert] = 1;
             route_first_order.push_back(expert);
+        }
+        if (!route_counts.empty()) {
+            prefill_hot_order = route_first_order;
+            std::stable_sort(prefill_hot_order.begin(), prefill_hot_order.end(),
+                             [&route_counts](std::uint32_t a, std::uint32_t b) {
+                                 return route_counts[a] > route_counts[b];
+                             });
         }
     }
     std::vector<std::int32_t> distinct; // this layer's routes, deduplicated and sorted
@@ -5843,7 +5881,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         auto& set = wanted[index];
         set.reserve(capacity[index]);
         if (prefill_fast_set) {
-            set = prefill_ordered;
+            const bool hot_order =
+                want_hot_order && distinct.size() > hot_cap[index] &&
+                !prefill_hot_order.empty();
+            set = hot_order ? prefill_hot_order : prefill_ordered;
             if (static_placement_) {
                 // The static recipe keeps the generic path's cap: first `hot_cap` distinct in route
                 // order. Same vector, same order, same size as the loop the generic path would run.
@@ -6053,9 +6094,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // to the host leg for nothing (measured: the set was built from cold experts alone and the
         // chunk died in layer 1 with std::bad_alloc, which is the host leg's own workspace bill).
         const bool ring_takes_routes = ring_slots[index] != 0 && decode_step_;
-        for (std::size_t i = 0; i < values && !ring_takes_routes && set.size() < hot_cap[index];
+        const bool hot_order =
+            want_hot_order && distinct.size() > hot_cap[index] &&
+            !prefill_hot_order.empty() && set.empty();
+        const auto scan_count = hot_order ? prefill_hot_order.size() : values;
+        for (std::size_t i = 0; i < scan_count && !ring_takes_routes &&
+                               set.size() < hot_cap[index];
              ++i) {
-            const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+            const auto expert = hot_order ? prefill_hot_order[i]
+                                          : static_cast<std::uint32_t>(route_ids[i]);
             if (chosen[expert]) { continue; }
             chosen[expert] = true;
             // P3: a route the CPU half owns keeps no pool seat. It is marked chosen so neither the
@@ -7515,7 +7562,8 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
     // Port (sm_89): every routed expert must be resident before the consumer runs, so the
     // required set is deduplicated and published in one batch.
     const bool adaptive_fused =
-        decode_step_ && ninfer::expert_route_adaptive_enabled();
+        (decode_step_ || (::verification_pass() && tokens > 1)) &&
+        ninfer::expert_route_adaptive_enabled();
     const std::uint32_t adaptive_fused_layer = static_cast<std::uint32_t>(
         split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size()));
     for (std::size_t i = 0; i < values; ++i) {

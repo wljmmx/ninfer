@@ -3628,7 +3628,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 ninfer::expert_profile_selection().variant == "precision";
             const bool q4x_variant =
                 ninfer::expert_profile_selection().variant.rfind("qwen4exp-", 0) == 0;
-            if (columns <= 8 && ninfer::expert_route_adaptive_enabled() &&
+            if ((columns <= 8 || (::verification_pass() && columns > 1)) &&
+                ninfer::expert_route_adaptive_enabled() &&
                 (static_partition || precision_variant || q4x_variant)) {
                 static thread_local std::vector<std::int32_t> adaptive_route_ids;
                 const auto route_count = static_cast<std::size_t>(top_k) * columns;
@@ -3969,7 +3970,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // Task-11 lightweight route counts on the GGML host-leg/gate-up-down decode path.
             // The ids were already copied to host by the fetch/consume above, so this adds no
             // synchronisation or GPU readback. Prefill (columns > 8) is not sampled.
-            if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+            if ((columns <= 8 || (::verification_pass() && columns > 1)) &&
+                ninfer::expert_route_adaptive_enabled()) {
                 const std::uint32_t layer = moe.stream->adaptive_layer_index();
                 for (const auto expert : fetch.ids) {
                     if (expert >= 0 && expert < routed.experts) {
@@ -5272,7 +5274,8 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
         // AFTER the ids-only early fetch has materialised fetch.ids: Q4X/Flash-Next dynamic
         // window decode uses early=false/ids_only path, so the old placement before this call
         // counted an empty vector (route_samples stayed 0). Decode only; prefill excluded.
-        if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+        if ((columns <= 8 || (::verification_pass() && columns > 1)) &&
+            ninfer::expert_route_adaptive_enabled()) {
             const std::uint32_t layer = moe.stream->adaptive_layer_index();
             if (std::getenv("NINFER_ROUTE_ADAPTIVE_DEBUG") != nullptr) {
                 static std::atomic<int> debug_logs{0};
