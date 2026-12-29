@@ -37,3 +37,8 @@ loop_mode.store(ninfer::loop::loop_adapter().loaded() &&
 - e532 的异常发生在有 99.5% checkpoint 命中的请求上（req#10），但上述重放在 cache=0 时同样复现，因此复读不需要缓存恢复；没有证据表明存在跨 prompt 的短哈希串答。
 - OpenClaw 侧检查：WSL 的 OpenClaw provider 配置指向 `127.0.0.1:11434/v1` 和 `192.168.50.5:11434/v1`（Ollama），未发现 11438/NInfer 配置；其历史调度中的重复回答不能归因于 NInfer KV 缓存。若 OpenClaw 调度的是使用 NInfer 的 DSH 会话，则受同一 T=2 默认采样问题影响，本次修复同样覆盖。
 - 未对 Loop T=2 做质量背书；其显式开启仍是实验路径。本次未运行全量 base/precision/e2 gates，仅运行 quick seam 与 console 测试及上述定向复现。
+
+## 后续
+
+T≥2 本身的门控、跨 pass 状态与捕获时序缺陷及修复见
+[loop-t2-execution-quality-2026-12-29.md](loop-t2-execution-quality-2026-12-29.md)。

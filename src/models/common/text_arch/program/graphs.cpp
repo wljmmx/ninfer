@@ -566,21 +566,13 @@ void ProgramImpl::prepare_graphs() {
         }();
         const std::uint32_t ordinary_batch_limit =
             [&] {
-                // The loop adapter's runtime depth switch (control plane passes=1 -> bypass) flips
-                // the schedule between T=num_passes and the stock single pass without a recapture,
-                // but a captured body bakes the schedule it was recorded with. Capture the family
-                // only for the T>=2 mechanics path (all ordinary batch sizes, like stock); while
-                // the runtime bypass is on there is no graph at all, so the switch always runs the
-                // schedule it asked for (eager). Stock, adapter-unloaded runs are untouched.
-                if (ninfer::loop::loop_adapter().loaded()) {
-                    if (ninfer::loop::loop_adapter_bypass()) { return 0U; }
-                    return o1_graph_capture
-                               ? 1U
-                               : (host_leg_graph_capture
-                                      ? std::min({max_concurrency, conv_slots,
-                                                  host_leg_graph_batch})
-                                      : std::min(max_concurrency, conv_slots));
-                }
+                // The loop adapter's runtime depth switch flips the schedule between T=num_passes
+                // and the stock single pass without a recapture, and its extra recurrent state
+                // bindings are not available in the startup capture dry run. Keep every loaded
+                // adapter on eager ordinary decode so a depth switch always executes the schedule
+                // it asked for and an explicit NINFER_LOOP_BYPASS=0 launch can reach serving.
+                // Stock, adapter-unloaded runs are untouched.
+                if (ninfer::loop::loop_adapter().loaded()) { return 0U; }
                 return o1_graph_capture
                            ? 1U
                            : (host_leg_graph_capture
@@ -589,8 +581,8 @@ void ProgramImpl::prepare_graphs() {
             }();
         if (ninfer::loop::loop_adapter().loaded() && max_concurrency > 1) {
             std::fprintf(stderr,
-                         "[loop] graph family: T>=2 active -> ordinary batch family capped to %u; "
-                         "T=1 bypass has no captured schedule (0)\n",
+                         "[loop] graph family: loaded adapter -> ordinary batch family capped to "
+                         "%u (eager recurrence; T=1 bypass has no captured schedule)\n",
                          ordinary_batch_limit);
             std::fflush(stderr);
         }
@@ -749,7 +741,17 @@ void ProgramImpl::prepare_graphs() {
             device.synchronize();
         }
     }
-    if (speculative_backend != SpeculativeBackend::None) {
+    // A loaded loop adapter in T>=2 mode routes decode through the eager ordinary recurrence;
+    // its speculative verify body has no valid per-pass active bindings in the capture dry run.
+    const bool loop_active =
+        ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass();
+    if (loop_active) {
+        std::fprintf(stderr,
+                     "[loop] graph capture: T>=2 active -> ordinary and speculative graph "
+                     "families skipped (eager recurrence)\n");
+        std::fflush(stderr);
+    }
+    if (speculative_backend != SpeculativeBackend::None && !loop_active) {
         using execution::SpeculativePhase;
         const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
         // Task132: a natural single-active-request DFlash2 run uses the batch-1 Finish graph; wider

@@ -173,7 +173,7 @@ public:
                                const Tensor& linear_state_source_slots,
                                const Tensor& linear_state_destination_slots,
                                ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
-                               Tensor& logits);
+                               Tensor& logits, const Tensor* loop_cd_flags = nullptr);
     // `row_masks` is the round's bitmap for each row - always bound, since an unconstrained row
     // carries an all-ones block refreshed every round - and `mask_positions` the number of grammar
     // positions each block holds (`draft_window + 1`).
@@ -231,7 +231,8 @@ public:
                        std::span<Tensor* const> tail_hidden_rows,
                        DFlashFeatureSink* dflash_sink = nullptr,
                        std::function<void(const Tensor&, const Tensor&, const Tensor&)>
-                           dflash_consume = {});
+                           dflash_consume = {},
+                       std::span<const float> loop_cd_flags = {});
     void mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidden,
                                   const Tensor& cache_positions, const Tensor& rope_positions,
                                   const Tensor& valid_columns, const Tensor& kv_table_rows,
@@ -461,6 +462,7 @@ private:
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;
     const Tensor* active_valid_columns_                                            = nullptr;
+    const Tensor* active_loop_cd_flags_                                            = nullptr;
     // QSA per-pass metadata: the row's live columns, the record base (`positions[0,b]`) and the
     // record offset this call writes from. Bound by every pass entry point beside the GDN slots,
     // because a QSA layer takes them from the pass rather than reading device state on the host.

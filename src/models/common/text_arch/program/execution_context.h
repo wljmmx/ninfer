@@ -207,6 +207,9 @@ struct PrefillBatchPass {
     // consumed before TextContext resets its work arena.
     DFlashFeatureSink* dflash_sink = nullptr;
     std::function<void(const Tensor&, const Tensor&, const Tensor&)> dflash_consume;
+    // Rectangular [width,batch] per-token sticky "</think>" flags for the loop dual-coda LoRA.
+    // Empty when the active adapter does not need the gate.
+    std::span<const float> loop_cd_flags;
 };
 
 void prefill_batch_pass(PrefillContext& state, const PrefillBatchPass& pass,

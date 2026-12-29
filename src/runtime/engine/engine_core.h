@@ -4234,16 +4234,15 @@ public:
             std::fflush(stderr);
         }
         const auto target_bytes = static_cast<std::uint64_t>(target_mb) << 20;
-        const bool capture_slot_available =
-            !instance_.program->state_image_elastic_enabled() ||
-            instance_.program->state_image_recapture_slot_available();
-        const bool defer_recapture = !capture_slot_available;
+        // A recapture dry run clears the active StateImages.  This path runs between rounds
+        // while resident lanes retain their recurrent state, so cap tuple capture must wait
+        // for the full-idle window even when a capture slot appears to be free.
+        const bool defer_recapture = true;
         try {
             device_.synchronize();
             // allow_graph_release=true releases graph families whose expert offsets bake the
-            // old pool. Recapture immediately when a StateImage capture slot is available
-            // (safe with resident lanes, as task-74/76 proved); when every base slot is
-            // occupied by resident lanes defer recapture to the next idle window.
+            // old pool. Active headroom growth keeps resident lanes live, so keep decode
+            // eager until the next full-idle window can safely rebuild the captured families.
             const auto after = instance_.resize_expert_pool(
                 target_bytes, /*allow_graph_release=*/true,
                 /*defer_graph_recapture=*/defer_recapture);

@@ -61,6 +61,9 @@ struct OrdinaryDecodeIngress {
     // checkpoint forks or a demoted image is reloaded.
     std::array<std::int32_t, kMaximumConcurrency> ple_slots{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    // Per-row sticky "</think>" gate for the loop adapter's pass-0 coda LoRA. Stable device memory
+    // so an ordinary decode graph can replay with the values from this round's ingress copy.
+    std::array<float, kMaximumConcurrency> loop_cd_flags{};
 };
 
 struct OrdinaryDecodeEgress {
@@ -230,6 +233,7 @@ struct OrdinaryDecodeState {
     Tensor state_source_slots;
     Tensor state_destination_slots;
     const ops::SamplingConfig* sampling = nullptr;
+    Tensor loop_cd_flags;
     Tensor sampled_tokens;
     Tensor logits;
     Tensor hidden;

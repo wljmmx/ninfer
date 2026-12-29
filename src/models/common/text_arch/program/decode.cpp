@@ -9,6 +9,7 @@
 #include "models/common/text_arch/program/execution_context.h"
 #include "models/common/text_arch/program/graph_execution.h"
 #include "models/common/text_arch/program/planning/graph_profiles.h"
+#include "models/common/text_arch/program/loop_cd_flags.h"
 #include "core/nvtx.h"
 #include "core/device.h"
 #include "ops/common/host/kernel_census.h"
@@ -93,6 +94,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         Tensor hidden             = ordinary.hidden.slice(1, 0, batch_size);
         Tensor logits             = ordinary.logits.slice(1, 0, batch_size);
         Tensor sampled            = ordinary.sampled_tokens.slice(0, 0, batch_size);
+        Tensor loop_cd_flags      = ordinary.loop_cd_flags.slice(0, 0, batch_size);
 
         card.ordinary_decode_batch(
             tokens,
@@ -103,7 +105,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
             std::span<const std::int32_t>(state.host_ingress.text_kv_table_rows.data(),
                                           static_cast<std::size_t>(batch_size)),
             cache_positions, rope_positions, kv_rows, state_sources, state_destinations, envelope,
-            hidden, logits);
+            hidden, logits, loop_cd_flag_gating_enabled() ? &loop_cd_flags : nullptr);
         const auto phase_c = std::chrono::steady_clock::now();
         ops::scatter(hidden, state_destinations, state.continuation_hidden_store,
                      state.execution.device.stream,
@@ -658,6 +660,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             }
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
             ordinary_host_ingress->sampling[row].mask           = fill_grammar_mask(masks, row, {});
+            ordinary_host_ingress->loop_cd_flags[row] =
+                execution::loop_cd_flag_gating_enabled() &&
+                        execution::loop_cd_sticky_seen(sequence.ledger.data(), sequence.ledger.size())
+                    ? 1.0F
+                    : 0.0F;
             ensure_sequence_kv_mapped(sequence, frontier + 1, 0);
         }
         // Q67/S1 batch container, first measurement: what a batch's rows actually are. The prefill

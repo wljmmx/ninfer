@@ -117,6 +117,7 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     sampling = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const unsigned char*>(ingress.data) +
         offsetof(OrdinaryDecodeIngress, sampling));
+    loop_cd_flags = ingress_tensor(offsetof(OrdinaryDecodeIngress, loop_cd_flags), DType::FP32);
     sampled_tokens = Tensor(static_cast<unsigned char*>(egress.data) +
                                 offsetof(OrdinaryDecodeEgress, sampled_tokens),
                             DType::I32, {count});

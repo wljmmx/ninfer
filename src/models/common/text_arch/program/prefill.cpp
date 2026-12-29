@@ -1,6 +1,7 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/execution_context.h"
+#include "models/common/text_arch/program/loop_cd_flags.h"
 #include "models/common/text_arch/execution/expert_stream.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/linear.h"
@@ -90,7 +91,8 @@ void prefill_batch_pass(PrefillContext& state, const PrefillBatchPass& pass,
     card.prefill_batch(pass.ids, pass.positions, pass.rope_positions, pass.valid_columns,
                        pass.kv_table_rows, pass.state_source_slots, pass.state_destination_slots,
                        pass.ple_slots, pass.width, pass.batch, envelope, next_tokens,
-                       tail_hidden_rows, pass.dflash_sink, pass.dflash_consume);
+                       tail_hidden_rows, pass.dflash_sink, pass.dflash_consume,
+                       pass.loop_cd_flags);
 }
 
 PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const TokenId> ids,
@@ -586,6 +588,10 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     // One PLE lane per row, in the same row order as every other column of the rectangle.
     std::vector<std::int32_t> ple_slots(batch, 0);
     std::vector<std::int32_t> next_tokens(batch, 0);
+    std::vector<float> loop_cd_flags;
+    std::vector<float> row_loop_cd_flags;
+    const bool loop_cd_gating = execution::loop_cd_flag_gating_enabled();
+    if (loop_cd_gating) { loop_cd_flags.assign(ids.size(), 0.0F); }
     std::array<Tensor*, kMaximumConcurrency> tails{};
     std::array<bool, kMaximumConcurrency> finishes{};
 
@@ -620,6 +626,23 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
             ids[at]       = staged.prompt.token_ids[row.base + t];
             positions[at] = static_cast<std::int32_t>(row.base + t);
             rope[at]      = static_cast<std::int32_t>(row.base + t + sequence.rope_delta);
+        }
+        if (loop_cd_gating && row.count > 0) {
+            const auto& adapter = ninfer::loop::loop_adapter();
+            const auto& prompt_tokens = staged.prompt.token_ids;
+            row_loop_cd_flags.resize(row.count);
+            const bool in_thinking = ninfer::loop::loop_think_state_after(
+                prompt_tokens.data(), row.base, adapter.think_start_id, adapter.think_end_id, false);
+            ninfer::loop::loop_cd_fill_omega(prompt_tokens.data() + row.base, row.count,
+                                             adapter.cd_omega, adapter.cd_thinking,
+                                             adapter.think_start_id, adapter.think_end_id, in_thinking,
+                                             row_loop_cd_flags.data());
+            for (std::uint32_t t = 0; t < row.count; ++t) {
+                const std::size_t at = static_cast<std::size_t>(
+                    models::text_arch::execution::prefill_batch_flat_column(
+                        static_cast<std::int32_t>(t), static_cast<std::int32_t>(b), width));
+                loop_cd_flags[at] = row_loop_cd_flags[t];
+            }
         }
         visible = std::max(visible, row.base + row.count);
         processed += row.count;
@@ -660,6 +683,9 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     }
     execution::PrefillBatchPass pass{ids, positions, rope, valid, kv_rows, src, dst, ple_slots,
                                      width, rows_n};
+    if (!loop_cd_flags.empty()) {
+        pass.loop_cd_flags = std::span<const float>(loop_cd_flags);
+    }
     if (dflash_sink && std::getenv("NINFER_DFLASH_BATCH_NO_CAPTURE") == nullptr) {
         pass.dflash_sink = &*dflash_sink;
         auto* append_state = &*dflash_append_state;

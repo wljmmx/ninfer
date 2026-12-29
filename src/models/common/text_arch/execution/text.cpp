@@ -10,6 +10,7 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/mtp.h"
 #include "ops/loop/loop_adapter.hpp"
+#include "models/common/text_arch/program/loop_cd_flags.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/workspace.h"
 
@@ -2097,7 +2098,8 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                                         const Tensor& linear_state_source_slots,
                                         const Tensor& linear_state_destination_slots,
                                         ops::CausalAttentionExecutionEnvelope envelope,
-                                        Tensor& hidden, Tensor& logits) {
+                                        Tensor& hidden, Tensor& logits,
+                                        const Tensor* loop_cd_flags) {
     const std::int32_t batch = ids.ne[0];
     if (batch <= 0 || batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("ordinary decode batch size must be in [1,8]");
@@ -2120,6 +2122,9 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                          "ordinary decode hidden");
     require_tensor_shape(logits, DType::BF16, {dimension(config_.vocab_size), batch},
                          "ordinary decode logits");
+    if (loop_cd_flags != nullptr) {
+        require_tensor_shape(*loop_cd_flags, DType::FP32, {batch}, "ordinary decode loop CD flags");
+    }
 
     cudaStream_t stream = ctx_.stream;
     work_.reset();
@@ -2151,6 +2156,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                                                   &linear_state_source_slots);
         ScopedValue<const Tensor*> destination_binding(active_linear_state_destination_slots_,
                                                        &linear_state_destination_slots);
+        ScopedValue<const Tensor*> loop_flags_binding(active_loop_cd_flags_, loop_cd_flags);
         ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, 1);
 
@@ -2670,7 +2676,7 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
                                 std::span<Tensor* const> tail_hidden_rows,
                                 DFlashFeatureSink* dflash_sink,
                                 std::function<void(const Tensor&, const Tensor&, const Tensor&)>
-                                    dflash_consume) {
+                                    dflash_consume, std::span<const float> loop_cd_flags) {
     if (width <= 0 || batch <= 0 || batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("prefill batch shape is outside the supported domain");
     }
@@ -2688,6 +2694,11 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
     if (next_tokens.size() != lane_count || tail_hidden_rows.size() != lane_count) {
         throw std::invalid_argument("prefill batch token output does not match the row count");
     }
+    const bool loop_cd_flags_required = loop_cd_flag_gating_enabled();
+    if ((loop_cd_flags_required && loop_cd_flags.empty()) ||
+        (!loop_cd_flags.empty() && loop_cd_flags.size() != ids.size())) {
+        throw std::invalid_argument("prefill batch loop CD flags do not match the pass shape");
+    }
 
     cudaStream_t stream = ctx_.stream;
     work_.reset();
@@ -2698,6 +2709,7 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
     Tensor d_kv_rows   = work_.alloc(DType::I32, {batch});
     Tensor d_src       = work_.alloc(DType::I32, {batch});
     Tensor d_dst       = work_.alloc(DType::I32, {batch});
+    Tensor d_loop_cd_flags;
     copy_i32(ids.data(), d_ids, stream);
     copy_i32(positions.data(), d_positions, stream);
     copy_i32(rope_positions.data(), d_rope, stream);
@@ -2705,6 +2717,12 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
     copy_i32(kv_table_rows.data(), d_kv_rows, stream);
     copy_i32(state_source_slots.data(), d_src, stream);
     copy_i32(state_destination_slots.data(), d_dst, stream);
+    if (!loop_cd_flags.empty()) {
+        d_loop_cd_flags = work_.alloc(DType::FP32, {columns});
+        core::copy_bytes(d_loop_cd_flags.data, loop_cd_flags.data(),
+                         loop_cd_flags.size() * sizeof(float), core::TransferDirection::HostToDevice,
+                         stream);
+    }
 
     ScopedPositions cache_binding(active_cache_positions_, d_positions);
     ScopedPositions rope_binding(active_rope_positions_, d_rope);
@@ -2715,6 +2733,8 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
     ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &d_valid);
     ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
     ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
+    ScopedValue<const Tensor*> loop_flags_binding(
+        active_loop_cd_flags_, loop_cd_flags.empty() ? nullptr : &d_loop_cd_flags);
     // The GDN conv split below slices each row's columns and state slots on the host, so the pass
     // publishes its own host spans next to the device copies. The layers are not graph captured,
     // and the spans point at the caller's storage, which outlives this call.
@@ -4067,6 +4087,19 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                          ninfer::loop::LoopTarget target, std::int32_t tokens) {
         if (!hc_enabled() || hc_.input.data == nullptr || hc_.output.data == nullptr) { return; }
         const int width = static_cast<int>(dimension(config_.hidden_size));
+        const auto& adapter = ninfer::loop::loop_adapter();
+        if (loop_cd_flag_gating_enabled() && active_loop_cd_flags_ != nullptr &&
+            adapter.dual_coda && step.pass == 0 &&
+            step.layer >= adapter.core_end) {
+            if (active_loop_cd_flags_->dtype != DType::FP32 ||
+                active_loop_cd_flags_->numel() < tokens) {
+                throw std::logic_error("loop CD flags do not match the coda token count");
+            }
+            ninfer::loop::loop_lora_add_gated_bf16(
+                hc_.input.data, width, hc_.output.data, width, step.pass, step.layer, target,
+                tokens, ctx_.stream, static_cast<const float*>(active_loop_cd_flags_->data));
+            return;
+        }
         ninfer::loop::loop_lora_add_bf16(hc_.input.data, width, hc_.output.data, width, step.pass,
                                          step.layer, target, tokens, ctx_.stream);
     };
@@ -4093,8 +4126,11 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             if (step.run_workspace_entry) {
                 ninfer::loop::loop_workspace_entry(loop_anchor_, loop_mprev_, loop_work_,
                                                    step.pass - 1, loop_tokens, ctx_.stream);
-            } else if (step.run_cross_pass_mixer) {
-                loop_capture_residual(loop_work_, loop_tokens);
+            }
+            if (step.run_cross_pass_mixer) {
+                if (!step.run_workspace_entry) {
+                    loop_capture_residual(loop_work_, loop_tokens);
+                }
                 ninfer::loop::loop_cross_pass_mixer(loop_work_, loop_mprev_, loop_work_, step.pass - 1,
                                                     step.core_step, loop_tokens, ctx_.stream);
             }
@@ -4490,10 +4526,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 sum_ple = sum_attn = sum_post = 0.0;
             }
         }
+        if (step.save_mprev_after) {
+            loop_capture_residual(loop_mprev_, loop_tokens);
+        }
         if (loop_pass) {
-            if (step.layer + 1 == loop_adapter_now.core_end) {
-                loop_capture_residual(loop_mprev_, loop_tokens);
-            }
             // Restore the caller's pass-0 base slots, not zero: after the last extra core pass
             // the schedule runs the pass-0 coda layers (32..47 on Flash-Next), which are not
             // loop_pass and would otherwise read/write scalar state slot 0 (a T1 checkpoint's
@@ -4744,6 +4780,34 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 multimodal->vision->prepare_chunk(prompt_t0, static_cast<std::uint32_t>(len));
             len = vision_chunk.length;
         }
+        std::vector<float> loop_cd_flags_host;
+        const bool loop_cd_gating = loop_cd_flag_gating_enabled();
+        if (loop_cd_gating) {
+            const auto& adapter = ninfer::loop::loop_adapter();
+            const int* full_tokens = ids.data();
+            std::size_t full_count = ids.size();
+            if (text_prefill != nullptr) {
+                full_tokens = text_prefill->token_ids.data();
+                full_count = text_prefill->token_ids.size();
+            } else if (multimodal != nullptr) {
+                full_tokens = multimodal->token_ids.data();
+                full_count = multimodal->token_ids.size();
+            }
+            const std::size_t start =
+                (text_prefill != nullptr || multimodal != nullptr)
+                    ? static_cast<std::size_t>(prompt_t0)
+                    : static_cast<std::size_t>(t0);
+            if (start + static_cast<std::size_t>(len) > full_count) {
+                throw std::logic_error("prefill loop CD flags exceed the full prompt");
+            }
+            const bool in_thinking = ninfer::loop::loop_think_state_after(
+                full_tokens, start, adapter.think_start_id, adapter.think_end_id, false);
+            loop_cd_flags_host.resize(static_cast<std::size_t>(len));
+            ninfer::loop::loop_cd_fill_omega(full_tokens + start, len, adapter.cd_omega,
+                                             adapter.cd_thinking, adapter.think_start_id,
+                                             adapter.think_end_id, in_thinking,
+                                             loop_cd_flags_host.data());
+        }
         // Vision has its own interval. The Program-owned pair measures this text chunk,
         // including MTP alignment or the draft feature consumer submitted below.
         if (prefill_gpu_timer_) { prefill_gpu_timer_->start(); }
@@ -4775,6 +4839,13 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 static_cast<std::int32_t>(local_scatter_indices.size()));
             Tensor ids_device = roots.ids;
             copy_i32(ids.data() + t0, ids_device, s);
+            Tensor d_loop_cd_flags;
+            if (!loop_cd_flags_host.empty()) {
+                d_loop_cd_flags = work_.alloc(DType::FP32, {len});
+                core::copy_bytes(d_loop_cd_flags.data, loop_cd_flags_host.data(),
+                                 loop_cd_flags_host.size() * sizeof(float),
+                                 core::TransferDirection::HostToDevice, s);
+            }
 
             Tensor positions = roots.positions;
             ops::fill_i32_positions(positions, base_i + t0, s);
@@ -4798,6 +4869,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
             ScopedPositions scoped_cache(active_cache_positions_, positions);
             ScopedPositions scoped_rope(active_rope_positions_, rope_positions);
+            ScopedValue<const Tensor*> loop_flags_binding(
+                active_loop_cd_flags_, loop_cd_gating ? &d_loop_cd_flags : nullptr);
             const auto visible = static_cast<std::uint32_t>(base_i + t0 + len);
             const ops::CausalAttentionExecutionEnvelope chunk_envelope{visible, visible};
             ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, chunk_envelope);
@@ -4891,7 +4964,10 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             // fetch synchronises the stream, which a capture forbids. The engine sets this once the
             // pool exists (ExpertCache::all_experts_resident()).
             prefill_gpu_begin(s);
-            if (stack_graphs.enabled() && layer_stack_capturable()) {
+            const bool loop_active =
+                ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass();
+            if (!loop_cd_gating && !loop_active && stack_graphs.enabled() &&
+                layer_stack_capturable()) {
                 std::uint64_t key = 1469598103934665603ULL;
                 const auto mix    = [&key](std::uintptr_t value) {
                     key ^= value;
