@@ -9,7 +9,7 @@
     plus the decode speed line for the record.
 
     Models:
-      qwen4exp   R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer   (24 ids, fp8 KV)
+      qwen4exp   R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v7.ninfer   (24 ids, fp8 KV)
       moe35b     R:\model\qwen3_6_35b_a3b\qwen3_6_35b_a3b.ninfer (16 ids, bf16 KV)
       dense27b   R:\model\qwen3_8_27b_v3\qwen3_8_27b_v3_gguf.ninfer (16 ids, fp8 KV)
 
@@ -57,10 +57,10 @@ $gate_env = 'NINFER_UPLOAD_TURNS=8;NINFER_UPLOAD_STAGE=1;NINFER_EXPERT_LAYER_WIN
 $Models = [ordered]@{
     qwen4exp = @{
         Tag      = 'qwen4exp'
-        Artifact = 'R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer'
+        Artifact = 'R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v7.ninfer'
         Args     = '--prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids'
-        Env      = $gate_env
-        Expect   = '760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895'
+        Env      = $gate_env + ';NINFER_LOOP_ADAPTER='
+        Expect   = '1596 1144 4087 1156 579 4145 9463 25 328 760 6511 314 9338 369 3158 14235 1534 61446 13 28320 874 7920 4562 13'
     }
     moe35b = @{
         Tag      = 'moe35b'
@@ -84,10 +84,10 @@ $Models = [ordered]@{
 }
 
 $PplGate = @{
-    Artifact = 'R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer'
+    Artifact = 'R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v7.ninfer'
     Text     = 'D:\ninfer-rtx4090\n4_q1.txt'
-    Expect   = 58.1452
-    Sha256   = 'e54f9cb14ec24e33'
+    Expect   = 1.17145
+    Sha256   = '47ec4fef6fd84676'
     Env      = 'NINFER_BUDGET_EXPERT_MB=15000'
 }
 

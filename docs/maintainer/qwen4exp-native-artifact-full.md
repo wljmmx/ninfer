@@ -4,6 +4,12 @@
 保持原样。IQ3 full 是正式精度线；native full 是 Path A 的 q4native-style（routed peers 换成
 `q4_g64_fp16` gate/up + `q5_g64_fp16` down）实验线。两者都复制 v5_e2 的 vision/mtp/dflash2。
 
+> 2026-12-29 更新：本文交付的旧 IQ3 full 与 text-only v6 共用有缺陷的 `attn_q` 转换（独立注意力
+> q|gate 行未按 head 去交错），stock T=1 即输出异常，因此旧 full 的 58.4448 PPL/24-id 只能作为历史
+> 记录。修复后的 converter 已生成 `qwen3_8_flash_next_iq3xxs_v7.ninfer` 与
+> `qwen3_8_flash_next_iq3xxs_v7_full.ninfer`（后者从旧 full 复制 vision/mtp/dflash2，并重转 text），
+> 详见 [flashnext-attention-qgate-2026-12-29.md](flashnext-attention-qgate-2026-12-29.md)。
+
 ## 236.1 工件
 
 | | A: IQ3 full（正式） | B: native full（Path A） |

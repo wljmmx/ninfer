@@ -63,10 +63,11 @@ header/checkpoint 均未命中）：
 - **Qwen3.8-27B（gated_workspace v2）**：简单算术在 T=1/T=2/T=4/T=8 全部正确完成（结果均为 756，输出
   174–332 tokens）；1,200 字符累加任务在 T=2 正常以 `stop` 完成并给出正确总和 **5,648,869**；T=1/T=4/T=8
   在该 1,500-token 上限下因思考过长触顶（不是复读；T1 同样触顶）。
-- **Flash-Next v3（gated_workspace）**：使用本机 `qwen3_8_flash_next_iq3xxs_v6.ninfer` 及 `_full` 模型，
-  T=1 stock（无适配器）与 T=1/T=2/T=4/T=8 均在简单算术上输出乱码或错误结果（如“51 * 41 = 198”），且
-  full 与 v6 的 T1 输出相同；因此该本机 artifact/T1 基线本身不可用于质量判定，不能作为 loop 回归证据。
-  27B 与 Qwen4 已覆盖两条 loop 适配器路径。
+- **Flash-Next v3（gated_workspace）**：本轮当时使用本机 `qwen3_8_flash_next_iq3xxs_v6.ninfer` 及旧
+  `_full` 模型，T=1 stock（无适配器）与 T=1/T=2/T=4/T=8 均输出乱码或错误结果（如“51 * 41 = 198”），
+  当时不能作为 loop 回归证据。后续专项已定位为转换器遗漏独立注意力 q|gate 行去交错并重建 v7：
+  旧语料 PPL 58.1452 → 1.17145，T1/T2/T4/T8 默认采样均正确得到 756；详见
+  [flashnext-attention-qgate-2026-12-29.md](flashnext-attention-qgate-2026-12-29.md)。
 - `tools/gate.cmd quick`（`ninfer_kv_seam_test`）PASS；`node tools/console/test_console_control_state.mjs`、
   `python tools/console/test_console_env.py` PASS。
 
@@ -77,8 +78,8 @@ header/checkpoint 均未命中）：
   本机 27B/Flash-Next 配置的 `loop_cd_omega` 为 `0.0`，本轮验证不受影响。请求级 `loop_cd_omega` 只进入
   loop key，不改变数值，后续若要启用需另接 CD-Hidden 的两缓冲（`R_m0`/`R_mprev`）与 prefill/decode
   调用。
-- Flash-Next 本机两个 artifact 的 stock T1 输出异常，需先确认权重/量化/模板基线后再做该模型的 loop 质量
-  结论。
+- 本机 Flash-Next 旧 v6/full 的 stock T1 基线异常已在专项中修复并重建 v7；旧工件保留但不再被门禁引用，
+  详见 [flashnext-attention-qgate-2026-12-29.md](flashnext-attention-qgate-2026-12-29.md)。
 - 证据目录：`.temp/policy-audit/round9/mprevfix_*.result.json`、`final2_t2_seed42.result.json`、
   `fix27b_*.result.json`、`round10/`；原始引擎日志同名 `.engine.log`。相关历史文档中“cd_omega 恒等 1.0”
   的说法已被实际 adapter metadata 否定，以本文与 safetensors `meta.cd_omega` 为准。

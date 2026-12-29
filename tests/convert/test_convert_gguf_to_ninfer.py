@@ -114,6 +114,35 @@ def test_mtp_q5k_qkv_is_deinterleaved_and_widened(tmp_path):
     assert bindings["mtp/layers/0/attention/query"]["parts"][0]["object"] == fused.id
 
 
+def test_separate_attention_qgate_parent_rows_are_deinterleaved(tmp_path):
+    """Flash-Next's geometry misses FUSED_ATTENTION_GEOMETRIES: its single attn_q parent must still
+    become [query head-major | gate head-major], because expand_text binds the two global halves."""
+    heads, head_dim = 2, 2
+    block = 2 * head_dim
+    q_values = list(range(1, heads * block + 1))  # 8 interleaved rows
+    q_obj = _q5_k_obj(tmp_path, "text.blk.3.attn_q.weight", q_values)
+    k_obj = _q5_k_obj(tmp_path, "text.blk.3.attn_k.weight", [11, 12, 13, 14])
+    v_obj = _q5_k_obj(tmp_path, "text.blk.3.attn_v.weight", [21, 22, 23, 24])
+    bindings = {
+        "text/layers/3/attention/query": {
+            "parts": [{"object": q_obj.id, "range": [0, 4 * WIDTH]}]},
+        "text/layers/3/attention/output_gate": {
+            "parts": [{"object": q_obj.id, "range": [4 * WIDTH, 8 * WIDTH]}]},
+    }
+    objs, patched, fused, separate = convert.fuse_attention_projection(
+        [q_obj, k_obj, v_obj], bindings, heads, head_dim)
+    assert fused == 0 and separate == 1
+    assert patched == bindings
+    q_out = next(o for o in objs if o.id == q_obj.id)
+    assert q_out.row_map == [0, 1, 4, 5, 2, 3, 6, 7]
+    raw = q_out.blob if q_out.blob is not None else convert.read_source_at(
+        q_out, q_out.src_offset, q_out.bytes)
+    row_bytes = q_out.bytes // 8
+    ordered = b"".join(raw[i * row_bytes:(i + 1) * row_bytes]
+                       for i in q_out.row_map)
+    assert ordered == convert.permuted_rows(q_out)
+
+
 def test_load_artifact_tensor_reads_v3_reference(tmp_path):
     payload = bytes([1, 2, 3, 4])
     directory = {

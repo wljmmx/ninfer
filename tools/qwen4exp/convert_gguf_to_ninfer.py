@@ -755,8 +755,10 @@ def fuse_attention_projection(objs: list, bindings: dict, heads: int, head_dim: 
     **head-interleaved**: per head j, [j*2*d, j*2*d+d) is q and [j*2*d+d, j*2*d+2*d) is the gate.
     The engine's fused parent is [query head-major | key | gate head-major | value], so the q block is
     de-interleaved by head here (the previous global-half split silently swapped q and gate rows).
-    Only layers whose geometry one of the engine's fused forms registers are folded; the rest keep
-    their own objects. Every byte of a fused payload is the one the quantiser produced: Q8_0 became
+    Layers whose geometry the engine's fused form registers are folded. The rest keep one parent
+    object, but get a row map that lays its rows out as [all query heads | all gate heads]: the
+    artifact bindings still cut that parent into global halves, which is only correct after this
+    de-interleave. Every byte of a fused payload is the one the quantiser produced: Q8_0 became
     q8_g32_fp16 without touching a code or a scale, and this only moves whole rows; wider sources are
     widened by `encode_q8_g32` only where a fused parent demands one encoding.
     """
@@ -786,14 +788,23 @@ def fuse_attention_projection(objs: list, bindings: dict, heads: int, head_dim: 
         if not all(pid in by_id for pid in ids):
             continue
         q, k, v = (by_id[pid] for pid in ids)
-        if (q.shape[0] // 2, k.shape[0], q.shape[1]) not in FUSED_ATTENTION_GEOMETRIES:
-            separate += 1
-            continue
         q_rows, k_rows, v_rows = q.shape[0], k.shape[0], v.shape[0]
         cols = q.shape[1]
         half = q_rows // 2
         if half != heads * head_dim or q_rows != 2 * half:
             raise ValueError(f"{prefix}: attn_q rows {q_rows} are not {heads} heads x 2 x {head_dim}")
+        if (half, k_rows, cols) not in FUSED_ATTENTION_GEOMETRIES:
+            # `expand_text` binds query/output_gate as the first/second half of this parent. Move
+            # whole rows so those two halves become head-major query and head-major gate; the raw
+            # block rows stay untouched (the writer applies `row_map` before assembling shards).
+            if q.blob is not None or q.row_map is not None:
+                raise ValueError(f"{prefix}: separate attn_q already has authored payload/row map")
+            q.row_map = (
+                [h * block + r for h in range(heads) for r in range(head_dim)] +
+                [h * block + head_dim + r for h in range(heads) for r in range(head_dim)]
+            )
+            separate += 1
+            continue
         if any(o.fmt != "q8_g32_fp16" for o in (q, k, v)):
             # One encoding per parent. The GGUF's last layer keeps its attention in Q5_K, so those
             # four matrices are widened to q8 here and only there.
