@@ -193,7 +193,9 @@ public:
                              std::int32_t mask_positions,
                              std::span<const std::int32_t> host_cache_positions = {},
                              std::span<const std::int32_t> host_valid_columns   = {},
-                             std::span<const std::int32_t> host_table_rows      = {});
+                             std::span<const std::int32_t> host_table_rows      = {},
+                             const Tensor* linear_state_destination_slots = nullptr,
+                             const Tensor* loop_cd_flags                  = nullptr);
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
@@ -204,7 +206,9 @@ public:
                              std::int32_t mask_positions,
                              std::span<const std::int32_t> host_cache_positions = {},
                              std::span<const std::int32_t> host_valid_columns   = {},
-                             std::span<const std::int32_t> host_table_rows      = {});
+                             std::span<const std::int32_t> host_table_rows      = {},
+                             const Tensor* linear_state_destination_slots = nullptr,
+                             const Tensor* loop_cd_flags                  = nullptr);
     // Qwen4Exp PLE after a verify rectangle: the window was opened over every candidate column and
     // the layer applied to all of them (the verifier needs each column's logits), but the nine-column
     // history may only advance by the prefix the verifier accepted. `accepted_columns` is the same
@@ -311,6 +315,10 @@ private:
     // arms it (its format has only the block-output kAttn/kMlp hooks, applied in run_layers).
     bool loop_hook_active_ = false;
     std::int32_t loop_hook_pass_ = 0;
+    // The Loop schedule pass of the step run_one_layer is executing (0 for stock/bypass steps).
+    // Unlike loop_hook_pass_ this is armed for every adapter format (dual-coda included) and is
+    // what the replay-record writers select the pass's record bank with.
+    std::int32_t loop_pass_index_ = 0;
     std::int64_t loop_hook_layer_ = -1;
     /// The per-mixer-kind compact index run_layers passes to gdn_mix/qsa_mix/attn_mix (their
     /// `gidx`/`fidx` argument): the hook tests compare that argument against this, while the LoRA
@@ -362,7 +370,9 @@ private:
   std::int32_t mask_positions,
   std::span<const std::int32_t> host_cache_positions = {},
   std::span<const std::int32_t> host_valid_columns   = {},
-  std::span<const std::int32_t> host_table_rows      = {});
+  std::span<const std::int32_t> host_table_rows      = {},
+  const Tensor* linear_state_destination_slots = nullptr,
+  const Tensor* loop_cd_flags                  = nullptr);
 
     void mtp_forward_stem(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
                           Tensor& x, Tensor& ah);    void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,

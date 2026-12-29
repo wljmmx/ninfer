@@ -26,6 +26,10 @@ struct ResolvedExecutionOptions {
     bool allow_prefix_reuse               = true;
     ThinkingControlOptions thinking;
     std::optional<std::uint64_t> loop_key;
+    // True when the caller owns the adapter depth for this request's lifetime (an explicit
+    // per-request loop_passes override). Control-plane loop switches must never rebase such a
+    // request onto another loop generation.
+    bool loop_key_pinned = false;
 };
 
 struct ResolvedRequestOptions {

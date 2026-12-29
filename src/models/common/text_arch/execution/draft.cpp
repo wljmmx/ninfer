@@ -1659,6 +1659,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         Tensor licensed_tokens    = frame.licensed_tokens.slice(1, 0, batch_size);
         Tensor licensed_counts    = frame.licensed_counts.slice(0, 0, batch_size);
         Tensor accepted           = frame.accepted_drafts.slice(0, 0, batch_size);
+        // Per-column Loop dual-coda gate, flat b*width+t like verify_ids (the bound tensor is
+        // [width, batch_capacity]; the leading batch_size rows are contiguous from its address).
+        // Forward (the stock T1 draft pass) never verifies; only Finish binds it into the verify.
+        Tensor loop_cd_flags      = frame.loop_cd_flags.slice(1, 0, batch_size);
 
         static bool told_lanes[kMaximumConcurrency + 1] = {};
         if (timing && phase == SpeculativePhase::Forward && !told_lanes[batch_size]) {
@@ -1802,6 +1806,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             .host_cache_positions = host_verify_positions,
             .host_valid_columns   = host_verify_valid,
             .host_table_rows      = host_verify_rows,
+            .loop_cd_flags        = &loop_cd_flags,
         };
             if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
                 std::fprintf(stderr, "[dfl] verify phase finish batch=%d k=%d lanes=%d,%d\n",

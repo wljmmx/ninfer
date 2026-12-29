@@ -590,6 +590,15 @@ public:
     Program& operator=(Program&&)      = delete;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt,
                                                const runtime::ResolvedExecutionOptions& options);
+    // Builds a fresh plan from an existing plan's untouched prompt. Used when a live loop-depth
+    // switch changes the request's execution identity: the old plan (and everything keyed by it)
+    // belongs to the old graph generation, while the token ledger is replayed on the new one.
+    [[nodiscard]] RequestBasePlan
+        replan_request(const RequestBasePlan& base,
+                       const runtime::ResolvedExecutionOptions& options);
+    // Rebinds a paused request's replay control to the fresh plan before its restore binding.
+    // The retained ledger and all sampling/timing state in the ResumeState are untouched.
+    void rebase_resume(ResumeState& resume, const RequestBasePlan& base);
     [[nodiscard]] std::vector<float> causal_score(PreparedPrompt&& prompt,
                                                   std::uint32_t first_target);
     // Same window, same logits: each scored position's k best candidates plus the column
@@ -842,6 +851,13 @@ public:
     // True when a previous release left decode on the eager fallback path (including a failed
     // recapture). Used by deferred vision-pool recapture to avoid reporting a false success.
     [[nodiscard]] bool decode_graphs_released() const noexcept;
+    // True when this variant can install whole-step decode graphs (CUDA graphs are configured and
+    // the legacy one-way disable flag is clear). Callers preparing an idle recapture use this to
+    // avoid opening a StateImage capture slot for a variant that never captures graphs.
+    [[nodiscard]] bool decode_graphs_enabled() const noexcept;
+    // True when at least one whole-step decode graph family is currently installed. A host-leg
+    // recipe that could not be captured runs eagerly and therefore reports false here.
+    [[nodiscard]] bool has_captured_decode_graphs() const noexcept;
     // Rebuild the whole-step graph families after an idle resize under the new pool/QSA/StateImage
     // plan. The permanent host-leg expert partition is rebuilt from its seat plan before capture so
     // the graph warm-up does not fall into the dynamic split path's in-capture stream synchronise.

@@ -14,11 +14,11 @@ struct alignas(16) GdnReplayFoldKernelRow {
     std::int32_t source_state_slot;
     std::int32_t destination_state_slot;
     std::int32_t commit_columns;
-    std::int32_t reserved = 0;
+    std::int32_t pass = 0;
 };
 
 struct alignas(16) GdnReplayFoldKernelRows {
-    GdnReplayFoldKernelRow row[8];
+    GdnReplayFoldKernelRow row[64];
 };
 
 void launch_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -47,7 +47,7 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
                              std::int64_t state_slot_stride = 0);
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
-                        const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        cudaStream_t stream);
+                        const GdnReplayFoldKernelRows& rows, std::int32_t active_batch,
+                        std::int32_t active_passes, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail::gated_delta_net

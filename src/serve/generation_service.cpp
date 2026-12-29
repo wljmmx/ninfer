@@ -2183,22 +2183,38 @@ struct LoopRequestGate {
         ++exclusive_waiters;
         cv.wait(lock, [this] { return !exclusive && active == 0; });
         --exclusive_waiters;
-        exclusive        = true;
-        auto lease       = std::make_shared<LoopControlLease>();
-        lease->gate      = this;
-        lease->exclusive = true;
+        exclusive = true;
+        std::string saved_mode;
         if (override_mode) {
             try {
-                const auto before = engine->loop_control_state();
-                lease->restore_mode = true;
-                lease->saved_mode   = before.mode;
-                (void) engine->set_loop_passes(target_passes);
+                saved_mode = engine->loop_control_state().mode;
             } catch (...) {
                 exclusive = false;
                 lock.unlock();
                 cv.notify_all();
                 throw;
             }
+            // set_loop_passes performs a worker-thread graph release/recapture. Do not hold the
+            // gate mutex across that wait: a control write queued behind this exclusive owner
+            // must not be able to block the worker path that has to complete the switch.
+            lock.unlock();
+            try {
+                (void) engine->set_loop_passes(target_passes);
+            } catch (...) {
+                lock.lock();
+                exclusive = false;
+                lock.unlock();
+                cv.notify_all();
+                throw;
+            }
+            lock.lock();
+        }
+        auto lease       = std::make_shared<LoopControlLease>();
+        lease->gate      = this;
+        lease->exclusive = true;
+        if (override_mode) {
+            lease->restore_mode = true;
+            lease->saved_mode   = std::move(saved_mode);
         }
         lock.unlock();
         if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
@@ -2210,21 +2226,52 @@ struct LoopRequestGate {
         return lease;
     }
 
+    // Control-plane switch. Shared requests no longer have to drain: the engine freezes them at
+    // their next token boundary, switches the graph generation, and replays their ledger under the
+    // new depth while this lease is held. Explicit per-request loop_passes owners still keep the
+    // adapter exclusively, so wait only for those (and another control-plane write) here.
+    std::shared_ptr<LoopControlLease> acquire_control() {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [this] { return !exclusive; });
+        exclusive        = true;
+        auto lease       = std::make_shared<LoopControlLease>();
+        lease->gate      = this;
+        lease->exclusive = true;
+        lock.unlock();
+        cv.notify_all();
+        return lease;
+    }
+
     void release(LoopControlLease& lease) noexcept {
+        if (!lease.exclusive) {
+            {
+                std::lock_guard lock(mutex);
+                --active;
+            }
+            cv.notify_all();
+            return;
+        }
+        bool restore = false;
+        std::string saved_mode;
         {
             std::lock_guard lock(mutex);
-            if (!lease.exclusive) {
-                --active;
-            } else {
-                if (lease.restore_mode && engine != nullptr) {
-                    try {
-                        (void) engine->set_loop_mode(lease.saved_mode);
-                    } catch (const std::exception& error) {
-                        std::fprintf(stderr, "[loop] failed to restore mode %s: %s\n",
-                                     lease.saved_mode.c_str(), error.what());
-                        std::fflush(stderr);
-                    }
-                }
+            restore = lease.restore_mode && engine != nullptr;
+            saved_mode = lease.saved_mode;
+            lease.restore_mode = false;
+            if (!restore) { exclusive = false; }
+        }
+        if (restore) {
+            // Restore outside the gate mutex: set_loop_mode waits for the worker thread to freeze
+            // in-flight requests, and that worker must never need this mutex in order to finish.
+            try {
+                (void) engine->set_loop_mode(saved_mode);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[loop] failed to restore mode %s: %s\n",
+                             saved_mode.c_str(), error.what());
+                std::fflush(stderr);
+            }
+            {
+                std::lock_guard lock(mutex);
                 exclusive = false;
             }
         }
@@ -2238,7 +2285,12 @@ LoopControlLease::~LoopControlLease() {
 
 struct EffectiveLoopRequest {
     std::shared_ptr<LoopControlLease> lease;
-    std::uint64_t loop_key = 0;
+    // Shared requests do not pin the depth they happened to observe during preparation: a
+    // control-plane switch may freeze them before or after they enter the engine queue. Their
+    // loop key is therefore derived when the engine plans the request (request_plan.cpp), from
+    // the adapter generation that will actually execute it. An explicit per-request depth owns
+    // the adapter exclusively for its lifetime, so it can pin its key here.
+    std::optional<std::uint64_t> loop_key;
 };
 
 // Validates the per-request loop controls and turns them into the execution identity used by the
@@ -2293,15 +2345,23 @@ EffectiveLoopRequest make_effective_loop_request(const GenerationRequest& reques
     // Strata: LoopCD settings are ignored for the stock single-pass request (omega zeroed before
     // the key), and all T=1 requests share the key 1.
     const float effective_omega = active_passes > 1 ? cd_omega : 0.0F;
-    out.loop_key = ninfer::loop::loop_cache_key_for(
-        loaded, active_passes, effective_omega, cd_thinking, adapter.think_start_id,
-        adapter.think_end_id);
+    if (explicit_passes) {
+        out.loop_key = ninfer::loop::loop_cache_key_for(
+            loaded, active_passes, effective_omega, cd_thinking, adapter.think_start_id,
+            adapter.think_end_id);
+    }
     if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
-        std::fprintf(stderr,
-                     "[loop] request mode passes=%d cd_omega=%g cd_thinking=%d loop_key=%016llx "
-                     "explicit=%d\n",
-                     active_passes, static_cast<double>(effective_omega), cd_thinking ? 1 : 0,
-                     static_cast<unsigned long long>(out.loop_key), explicit_passes ? 1 : 0);
+        if (out.loop_key) {
+            std::fprintf(stderr,
+                         "[loop] request mode passes=%d cd_omega=%g cd_thinking=%d "
+                         "loop_key=%016llx explicit=%d\n",
+                         active_passes, static_cast<double>(effective_omega), cd_thinking ? 1 : 0,
+                         static_cast<unsigned long long>(*out.loop_key), explicit_passes ? 1 : 0);
+        } else {
+            std::fprintf(stderr,
+                         "[loop] request mode dynamic cd_omega=%g cd_thinking=%d explicit=0\n",
+                         static_cast<double>(effective_omega), cd_thinking ? 1 : 0);
+        }
         std::fflush(stderr);
     }
     return out;
@@ -2445,19 +2505,17 @@ Engine::LoopControlState GenerationService::loop_control_state() const {
 }
 
 Engine::LoopControlState GenerationService::set_loop_bypass(bool bypass) {
-    // The control plane is an exclusive owner too: an active request must finish under the mode it
-    // started with, and no request may observe a half-applied switch.
-    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_exclusive(false, 0);
+    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_control();
     return engine_->set_loop_bypass(bypass);
 }
 
 Engine::LoopControlState GenerationService::set_loop_passes(int passes) {
-    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_exclusive(false, 0);
+    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_control();
     return engine_->set_loop_passes(passes);
 }
 
 Engine::LoopControlState GenerationService::set_loop_mode(std::string_view mode) {
-    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_exclusive(false, 0);
+    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_control();
     return engine_->set_loop_mode(mode);
 }
 
@@ -2465,7 +2523,7 @@ Engine::ControllerControlState
 GenerationService::apply_controller_mode(std::string_view mode) {
     // Controller mode changes may resolve an auto loop depth (performance=capacity,
     // stable=T1). Hold the same exclusive gate that protects any other depth change.
-    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_exclusive(false, 0);
+    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_control();
     return engine_->apply_controller_mode(mode);
 }
 
@@ -2533,7 +2591,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     ninfer::RequestOptions request_options  = to_request_options(
         request, options_, semantics, cache_participation == CacheParticipation::ReadWrite);
-    request_options.execution.loop_key = loop_effective.loop_key;
+    if (loop_effective.loop_key) {
+        request_options.execution.loop_key = *loop_effective.loop_key;
+        request_options.execution.loop_key_pinned = true;
+    }
     // One number per request across both halves of the log: the engine prints this one in its own
     // lines, so "req#4 started" (serve) and "[admit] req#4 waits" (engine) are the same request.
     request_options.client_request_id = client_request_id;

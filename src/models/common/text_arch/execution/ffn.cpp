@@ -1752,7 +1752,7 @@ public:
     // gate/up/down banks (120-122); its admission state is needed before verify can be captured
     // on the device-only path.
     static constexpr std::size_t kAdmitLayerSlots = 41;
-    static constexpr std::size_t kAdmitMaxIds = 1024;
+    static constexpr std::size_t kAdmitMaxIds = ops::kMoePoolSeatMirrorMaxRoutedIds;
     struct AdmitRun {
         std::uint32_t* set = nullptr;
         std::uint32_t* size = nullptr;
@@ -1801,11 +1801,19 @@ public:
         const int count = static_cast<int>(stream.count());
         const std::uint32_t max_ids = static_cast<std::uint32_t>(kAdmitMaxIds);
         if (count <= 0) { return false; }
+        if (static_cast<std::uint32_t>(count) > ops::kMoePoolSeatMirrorExperts) {
+            std::fprintf(stderr,
+                         "[poolupload] bank experts=%d exceed seat mirror capacity=%u; refusing "
+                         "graph seat state\n",
+                         count, ops::kMoePoolSeatMirrorExperts);
+            std::fflush(stderr);
+            return false;
+        }
         if (admit_layers_.size() <= layer) {
             admit_layers_.resize(layer + 1);
             admit_shadow_.resize(layer + 1);
         }
-        const std::uint32_t kFreeCap = 2048;
+        constexpr std::uint32_t kFreeCap = ops::kMoePoolSeatMirrorFreeSlots;
         const std::size_t set_bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
         const std::size_t size_off = set_bytes;
         const std::size_t chosen_off = size_off + 16;
@@ -2420,6 +2428,9 @@ private:
                 }();
                 bool async_done = false;
                 try {
+                    if (es->count() > ops::kMoePoolSeatMirrorExperts) {
+                        throw std::runtime_error("seat mirror expert count exceeds capacity");
+                    }
                     const std::int32_t* slots[3];
                     const std::uint32_t* free_slots[3];
                     std::size_t free_count[3];
@@ -2427,13 +2438,23 @@ private:
                     const std::int32_t* ids[3];
                     int values[3];
                     for (int r = 0; r < 3; ++r) {
-                        slots[r] = reinterpret_cast<const std::int32_t*>(ms[r] + 4 + 256);
-                        free_slots[r] = ms[r] + 4 + 2 * 256;
-                        free_count[r] = ms[r][3];
+                        slots[r] = reinterpret_cast<const std::int32_t*>(
+                            ms[r] + ops::kMoePoolSeatMirrorSlotsWord);
+                        free_slots[r] = ms[r] + ops::kMoePoolSeatMirrorFreeWord;
+                        free_count[r] = ms[r][ops::kMoePoolSeatMirrorFreeCountWord];
+                        if (free_count[r] > ops::kMoePoolSeatMirrorFreeSlots) {
+                            throw std::runtime_error("seat mirror free list exceeds capacity");
+                        }
                         previous[r] = &seat_upload_previous_[layer_slot * 3 + std::size_t(r)];
-                        ids[r] = reinterpret_cast<const std::int32_t*>(ms[r] + kSeatMirrorIdWord);
+                        ids[r] = reinterpret_cast<const std::int32_t*>(
+                            ms[r] + ops::kMoePoolSeatMirrorIdWord);
                         values[r] =
                             static_cast<int>(ms[r][kSeatMirrorValuesWord] & 0x3fffffffU);
+                        if (values[r] < 0 ||
+                            static_cast<std::uint32_t>(values[r]) >
+                                ops::kMoePoolSeatMirrorMaxRoutedIds) {
+                            throw std::runtime_error("seat mirror routed id count exceeds capacity");
+                        }
                     }
                     // task-57 P2b: one prepare/wait/sync for all three runs, then the host raises
                     // the layer's done words. P2c (opt-in NINFER_POOL_DONE_DEVICE): instead the
@@ -2779,18 +2800,13 @@ private:
     std::vector<AdmitShadow> admit_shadow_;
     // NINFER_POOL_UPLOAD prototype: mapped seat mirrors for all 41 layer slots x 3 runs +
     // upload thread (the 41st is the fused MTP draft block).
-    // Mirror words per (layer_slot, run): [0] gen (device), [1] done_gen (host), [2] set_size,
-    // [3] free_count, set[256], slots[256] (i32), free_slots[2048].
-    // Layout: [0] gen (device), [2] set_size, [3] free_count, [4..) set/slots/free list;
-    // done_gen lives on its own cacheline at word 2576 - the host writes done_gen while the
-    // device writes gen/data in the first lines, and sharing a line let the host's writeback
-    // clobber the device's gen update (the nondeterministic step-2 flips).
-    static constexpr std::size_t kSeatMirrorWords = 2624 + kAdmitMaxIds;
-    static constexpr std::size_t kSeatMirrorDoneWord = 2576;
-    // routed ids for the upload service (same mirror region, lines of their own, away from the
-    // host-written done_gen word): values count at 2592, ids at 2624..2655.
-    static constexpr std::size_t kSeatMirrorValuesWord = 2592;
-    static constexpr std::size_t kSeatMirrorIdWord = 2624;
+    // Fixed-capacity layout shared with the device publisher (ninfer/ops/moe_pool_admit.h).
+    // done_gen lives on its own cache line: the host writes it while the device writes gen/data in
+    // the first lines, and sharing a line let the host's writeback clobber the device's gen update.
+    static constexpr std::size_t kSeatMirrorWords = ops::kMoePoolSeatMirrorWords;
+    static constexpr std::size_t kSeatMirrorDoneWord = ops::kMoePoolSeatMirrorDoneWord;
+    static constexpr std::size_t kSeatMirrorValuesWord = ops::kMoePoolSeatMirrorValuesWord;
+    static constexpr std::size_t kSeatMirrorIdWord = ops::kMoePoolSeatMirrorIdWord;
     static constexpr std::size_t kSeatMirrorCount = kAdmitLayerSlots * 3;
     MappedBuffer seat_mirror_;
     std::thread seat_upload_thread_;
@@ -3630,22 +3646,40 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             if ((columns <= 8 || (::verification_pass() && columns > 1)) &&
                 ninfer::expert_route_adaptive_enabled() &&
                 (static_partition || precision_variant || q4x_variant)) {
-                static thread_local std::vector<std::int32_t> adaptive_route_ids;
                 const auto route_count = static_cast<std::size_t>(top_k) * columns;
-                adaptive_route_ids.resize(route_count);
-                if (cudaMemcpyAsync(adaptive_route_ids.data(), routes.ids.data,
-                                    route_count * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
-                                    stream) == cudaSuccess &&
-                    cudaStreamSynchronize(stream) == cudaSuccess) {
-                    const std::uint32_t layer = moe.stream->adaptive_layer_index();
-                    for (const auto expert : adaptive_route_ids) {
-                        if (expert >= 0 && expert < routed.experts) {
-                            ninfer::expert_route_adaptive_note(layer,
-                                                               static_cast<std::uint32_t>(expert));
+                const std::uint32_t layer = moe.stream->adaptive_layer_index();
+                // A captured resident round consumes routes only on the Device. Counting them must
+                // not read them back here: cudaMemcpyAsync(D2H) + cudaStreamSynchronize would
+                // invalidate the capture, and even an eager sync would serialise every layer.
+                // Record a counting kernel in the graph and let the controller merge the device
+                // table in expert_route_adaptive_snapshot() at an idle boundary.
+                const bool device_counted = ninfer::expert_route_adaptive_device_note(
+                    static_cast<const std::int32_t*>(routes.ids.data),
+                    static_cast<std::uint32_t>(route_count), layer, stream);
+                if (!device_counted) {
+                    // Degrade to the original host read-back only outside capture (allocation
+                    // failure or an unsupported context). Inside capture a sync is never legal.
+                    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+                    const bool capturing =
+                        cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess &&
+                        capture_status != cudaStreamCaptureStatusNone;
+                    if (!capturing) {
+                        static thread_local std::vector<std::int32_t> adaptive_route_ids;
+                        adaptive_route_ids.resize(route_count);
+                        if (cudaMemcpyAsync(adaptive_route_ids.data(), routes.ids.data,
+                                            route_count * sizeof(std::int32_t),
+                                            cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+                            cudaStreamSynchronize(stream) == cudaSuccess) {
+                            for (const auto expert : adaptive_route_ids) {
+                                if (expert >= 0 && expert < routed.experts) {
+                                    ninfer::expert_route_adaptive_note(
+                                        layer, static_cast<std::uint32_t>(expert));
+                                }
+                            }
+                        } else {
+                            (void)cudaGetLastError();
                         }
                     }
-                } else {
-                    (void)cudaGetLastError();
                 }
             }
             const auto resident_run = [&] {

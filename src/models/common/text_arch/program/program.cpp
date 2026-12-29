@@ -11,6 +11,7 @@
 #include "ops/loop/loop_adapter.hpp"
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -216,6 +217,15 @@ Program::~Program() noexcept = default;
 RequestBasePlan Program::plan_request(PreparedPrompt&& prompt,
                                       const runtime::ResolvedExecutionOptions& options) {
     return impl_->plan_request(PreparedPromptAccess::take(std::move(prompt)), options);
+}
+
+RequestBasePlan Program::replan_request(const RequestBasePlan& base,
+                                        const runtime::ResolvedExecutionOptions& options) {
+    return impl_->replan_request_for_loop(base, options);
+}
+
+void Program::rebase_resume(ResumeState& resume, const RequestBasePlan& base) {
+    impl_->rebase_resume_request(resume, base);
 }
 
 std::vector<float> Program::causal_score(PreparedPrompt&& prompt, std::uint32_t target) {
@@ -583,6 +593,18 @@ bool Program::decode_graphs_released() const noexcept {
     return impl_ && impl_->decode_graphs_released;
 }
 
+bool Program::decode_graphs_enabled() const noexcept {
+    return impl_ && impl_->use_cuda_graph && !impl_->graph_recapture_disabled;
+}
+
+bool Program::has_captured_decode_graphs() const noexcept {
+    return impl_ &&
+           (!impl_->ordinary_graphs.profiles.empty() ||
+            !impl_->speculative_forward_graphs.profiles.empty() ||
+            !impl_->speculative_finish_graphs.profiles.empty() ||
+            !impl_->speculative_round_graphs.profiles.empty());
+}
+
 void Program::disable_decode_graph_recapture() noexcept {
     if (impl_) impl_->graph_recapture_disabled = true;
 }
@@ -659,8 +681,47 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         // resident host-leg form, not fall back to the dynamic split path whose route read-back
         // synchronises the stream inside capture (cudaErrorStreamCaptureUnsupported). The families
         // were cleared above, so no stale executable still names the old partition.
-        (void)execution::repivot_experts_for_decode(impl_->device.stream);
+        // The host-leg recipe is chosen from environment flags at construction time, while
+        // whether a static host-leg partition can exist is a RUNTIME property: a WDDM pool
+        // shrink can make the host complement larger than the pinned arena and disable the
+        // static seat plan. Recording the host-leg recipe without that partition silently
+        // falls back to the dynamic split path, whose route read-back synchronises the stream
+        // inside capture (CUDA_CHECK aborts the process). Decide capture from the real state.
+        const auto env_enabled = [](const char* name) {
+            const char* const value = std::getenv(name);
+            return value != nullptr && std::strcmp(value, "0") != 0;
+        };
+        const bool host_leg_graph_mode =
+            env_enabled("NINFER_HOST_LEG_GRAPH") &&
+            env_enabled("NINFER_STATIC_PLACEMENT") &&
+            env_enabled("NINFER_HOST_STATIC_SEATS") &&
+            env_enabled("NINFER_HOST_FULL_PIN");
+        const bool repivoted = execution::repivot_experts_for_decode(impl_->device.stream);
+        if (host_leg_graph_mode && !repivoted) {
+            clear_all();
+            impl_->decode_graphs_released = true;
+            (void)cudaGetLastError();
+            std::fprintf(stderr,
+                         "[wddm-governor] decode graph recapture skipped: static host-leg "
+                         "partition unavailable after pool resize (eager until restart)\n");
+            std::fflush(stderr);
+            trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture skip");
+            return false;
+        }
         impl_->prepare_graphs();
+        // prepare_graphs() may decline capture because the permanent host-leg partition is not
+        // available. That is an eager fallback, not a successful recapture: report false so the
+        // caller clears expert_pool_pinned and defers instead of pinning the pool with no graphs.
+        if (!has_captured_decode_graphs()) {
+            clear_all();
+            impl_->decode_graphs_released = true;
+            std::fprintf(stderr,
+                         "[wddm-governor] decode graph recapture skipped: no decode graph family "
+                         "captured (eager until restart)\n");
+            std::fflush(stderr);
+            trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture skip");
+            return false;
+        }
         if (cudaDeviceSynchronize() != cudaSuccess) {
             throw std::runtime_error("cudaDeviceSynchronize after graph recapture failed");
         }
@@ -669,7 +730,19 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         // a later small prefill tail (<= the host-leg graph batch width) takes the host-leg fast
         // path without resetting the pivot, and its intactness check must see the real installed
         // partition, not the capture-churned list.
-        (void)execution::repivot_experts_for_decode(impl_->device.stream);
+        const bool repivoted_after =
+            execution::repivot_experts_for_decode(impl_->device.stream);
+        if (host_leg_graph_mode && !repivoted_after) {
+            clear_all();
+            impl_->decode_graphs_released = true;
+            (void)cudaGetLastError();
+            std::fprintf(stderr,
+                         "[wddm-governor] decode graph recapture discarded: static host-leg "
+                         "partition not restored after recapture (eager until restart)\n");
+            std::fflush(stderr);
+            trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture discard");
+            return false;
+        }
         if (cudaDeviceSynchronize() != cudaSuccess) {
             throw std::runtime_error("cudaDeviceSynchronize after recapture repivot failed");
         }

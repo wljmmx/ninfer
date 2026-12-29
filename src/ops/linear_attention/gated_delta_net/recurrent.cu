@@ -5,6 +5,7 @@
 
 #include <cuda_bf16.h>
 
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -15,7 +16,7 @@ namespace {
 
 static_assert(sizeof(GdnReplayFoldKernelRow) == 16);
 static_assert(alignof(GdnReplayFoldKernelRow) == 16);
-static_assert(sizeof(GdnReplayFoldKernelRows) == 128);
+static_assert(sizeof(GdnReplayFoldKernelRows) == 1024);
 static_assert(alignof(GdnReplayFoldKernelRows) == 16);
 static_assert(std::is_trivially_copyable_v<GdnReplayFoldKernelRows>);
 
@@ -128,7 +129,8 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
 template <class Geometry>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
-                              const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
+                              const GdnReplayFoldKernelRows& rows, std::int32_t active_batch,
+                              std::int32_t active_passes,
                               cudaStream_t stream) {
     const FoldAccess<Geometry> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
@@ -147,11 +149,20 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
             : 3LL * Geometry::kConvChannels,
         records.spec.record_capacity,
         records.spec.width,
+        records.spec.layers,
+        active_batch,
+        active_passes,
+        records.spec.extra_layer_mask,
+        records.spec.extra_capacity,
         rows,
     };
+    const std::int64_t active_entries =
+        static_cast<std::int64_t>(active_batch) * records.spec.layers +
+        static_cast<std::int64_t>(active_batch) * (active_passes - 1) *
+            std::popcount(records.spec.extra_layer_mask);
     const dim3 grid(static_cast<unsigned>(Geometry::kValueHeads),
-                    static_cast<unsigned>(active_rows),
-                    static_cast<unsigned>(Geometry::kLayers * (kStateDim / kBlockDv)));
+                    static_cast<unsigned>(active_entries),
+                    static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
     recurrent_fold_kernel<Geometry><<<grid, block, 0, stream>>>(access);
     CUDA_CHECK(cudaGetLastError());
@@ -223,34 +234,39 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 }
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
-                        const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
+                        const GdnReplayFoldKernelRows& rows, std::int32_t active_batch,
+                        std::int32_t active_passes,
                         cudaStream_t stream) {
     if (records.spec.layers == FoldGeometry48x48::kLayers &&
         records.spec.qk_heads == FoldGeometry48x48::kQkHeads &&
         records.spec.value_heads == FoldGeometry48x48::kValueHeads &&
         records.spec.conv_channels == FoldGeometry48x48::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry48x48>(records, states, rows, active_rows, stream);
+        launch_replay_fold_fixed<FoldGeometry48x48>(records, states, rows, active_batch,
+                                                    active_passes, stream);
         return;
     }
     if (records.spec.layers == FoldGeometry30x32::kLayers &&
         records.spec.qk_heads == FoldGeometry30x32::kQkHeads &&
         records.spec.value_heads == FoldGeometry30x32::kValueHeads &&
         records.spec.conv_channels == FoldGeometry30x32::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry30x32>(records, states, rows, active_rows, stream);
+        launch_replay_fold_fixed<FoldGeometry30x32>(records, states, rows, active_batch,
+                                                    active_passes, stream);
         return;
     }
     if (records.spec.layers == FoldGeometry36x24::kLayers &&
         records.spec.qk_heads == FoldGeometry36x24::kQkHeads &&
         records.spec.value_heads == FoldGeometry36x24::kValueHeads &&
         records.spec.conv_channels == FoldGeometry36x24::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry36x24>(records, states, rows, active_rows, stream);
+        launch_replay_fold_fixed<FoldGeometry36x24>(records, states, rows, active_batch,
+                                                    active_passes, stream);
         return;
     }
     if (records.spec.layers == FoldGeometry36x48::kLayers &&
         records.spec.qk_heads == FoldGeometry36x48::kQkHeads &&
         records.spec.value_heads == FoldGeometry36x48::kValueHeads &&
         records.spec.conv_channels == FoldGeometry36x48::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry36x48>(records, states, rows, active_rows, stream);
+        launch_replay_fold_fixed<FoldGeometry36x48>(records, states, rows, active_batch,
+                                                    active_passes, stream);
         return;
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");

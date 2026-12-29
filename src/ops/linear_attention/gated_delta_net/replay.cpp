@@ -187,15 +187,13 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
 void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
+    validate_gdn_replay_record_spec(spec);
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
         spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 16 ||
         spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
-    if (spec.layers > std::numeric_limits<std::int32_t>::max() / spec.record_capacity) {
-        throw std::overflow_error(std::string(kOp) + ": record outer extent overflows");
-    }
-    const std::int32_t outer = spec.layers * spec.record_capacity;
+    const std::int32_t outer = gdn_replay_outer_columns(spec);
     require_tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256, kOp,
                    "conv records");
     require_tensor(records.key, DType::BF16, {kStateDim, spec.qk_heads, spec.width, outer}, 256,
@@ -344,8 +342,22 @@ void require_records_disjoint_from_states(const GdnReplayRecords& records,
 
 detail::gated_delta_net::GdnReplayFoldKernelRows
 validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
-                   std::span<const GdnReplayFoldRow> rows) {
-    if (rows.empty() || rows.size() > static_cast<std::size_t>(records.spec.record_capacity)) {
+                   std::span<const GdnReplayFoldRow> rows, std::int32_t active_batch,
+                   std::int32_t active_passes) {
+    if (active_batch <= 0 || active_batch > records.spec.record_capacity ||
+        active_passes <= 0 || active_passes > kMaximumGdnReplayPasses) {
+        throw std::invalid_argument("gdn_replay_fold: active batch or pass count is out of range");
+    }
+    if (active_passes > 1 &&
+        (records.spec.extra_capacity /
+             records.spec.record_capacity + 1 < active_passes)) {
+        throw std::invalid_argument("gdn_replay_fold: active passes exceed extra capacity");
+    }
+    if (rows.size() != static_cast<std::size_t>(active_batch) *
+                           static_cast<std::size_t>(active_passes)) {
+        throw std::invalid_argument("gdn_replay_fold: rows must be active_batch * active_passes");
+    }
+    if (rows.size() > kMaximumRows * kMaximumGdnReplayPasses) {
         throw std::invalid_argument("gdn_replay_fold: active row count is out of range");
     }
     detail::gated_delta_net::GdnReplayFoldKernelRows packed{};
@@ -368,7 +380,8 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
             }
         }
         packed.row[row] = {rows[row].source_state_slot, rows[row].destination_state_slot,
-                           rows[row].commit_columns, 0};
+                           rows[row].commit_columns,
+                           static_cast<std::int32_t>(row / static_cast<std::size_t>(active_batch))};
     }
     return packed;
 }
@@ -405,15 +418,23 @@ GdnReplayFoldPlan::GdnReplayFoldPlan(const GdnReplayRecords& records,
 }
 
 void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) const {
+    if (rows.empty() || rows.size() > static_cast<std::size_t>(records_.spec.record_capacity)) {
+        throw std::invalid_argument("gdn_replay_fold: active row count is out of range");
+    }
+    execute(rows, static_cast<std::int32_t>(rows.size()), 1, stream);
+}
+
+void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows, std::int32_t active_batch,
+                                std::int32_t active_passes, cudaStream_t stream) const {
     const detail::gated_delta_net::GdnReplayFoldKernelRows packed =
-        validate_fold_rows(records_, states_, rows);
+        validate_fold_rows(records_, states_, rows, active_batch, active_passes);
     // Row descriptors are host values, including under Graph capture. Preserve full validation
     // above; an all-zero commit has no device work and reads no record or state bytes.
     if (std::none_of(rows.begin(), rows.end(),
                      [](const GdnReplayFoldRow& row) { return row.commit_columns != 0; }))
         return;
     detail::gated_delta_net::launch_replay_fold(records_, states_, packed,
-                                                static_cast<std::int32_t>(rows.size()), stream);
+                                                active_batch, active_passes, stream);
 }
 
 } // namespace ninfer::ops

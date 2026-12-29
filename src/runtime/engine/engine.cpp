@@ -97,6 +97,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
     resolved.execution.loop_key                = options.execution.loop_key;
+    resolved.execution.loop_key_pinned =
+        options.execution.loop_key_pinned || options.execution.loop_key.has_value();
     resolved.stop                              = std::move(options.stop);
     resolved.output                            = options.output;
     resolved.constraint                        = options.constraint;
@@ -1108,39 +1110,86 @@ Engine::LoopControlState Engine::set_loop_mode(std::string_view mode) {
             if (target < 1 || target > adapter.num_passes) target = adapter.default_passes;
         }
     }
-    // A captured whole-step graph baked the effective schedule: T=1 bypass vs the looped T>=2
-    // body. Auto-loaded capacity is already 2, so toggling bypass true -> t2 does NOT change
-    // adapter.active_passes; the old code therefore kept the T1-captured DFlash2 finish graph and
-    // T2 silently produced T1 output. Release on a bypass transition too (and on T2 -> T1).
     const bool loop_was_bypass = ninfer::loop::loop_adapter_bypass();
     const bool loop_schedule_changed =
         target >= 2 ? (loop_was_bypass || adapter.active_passes != target) : !loop_was_bypass;
-    if (loop_schedule_changed) {
-        std::visit(
-            [&](auto& core) {
-                using CoreState = std::remove_cvref_t<decltype(core)>;
-                if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
-                    core->release_decode_graphs_for_loop_depth_switch();
-                }
-            },
-            impl_->core);
+    auto* generation = std::get_if<std::unique_ptr<Impl::GenerationCore>>(&impl_->core);
+    if (generation == nullptr || *generation == nullptr) {
+        throw std::logic_error("loop mode requires a generation Engine");
     }
-    if (target >= 2) {
-        if (adapter.active_passes != target) {
-            // Re-fold only when the folded depth actually changes; bypass t1->t2 keeps the same
-            // active_passes=2 but still needed the graph release above.
-            std::string summary, error;
+    if (!loop_schedule_changed && !(*generation)->loop_decode_graphs_released()) {
+        impl_->loop_mode.store(selected_mode, std::memory_order_release);
+        return make_loop_control_state(selected_mode);
+    }
+    // Completed requests can fill every StateImage base slot with retained checkpoint replicas.
+    // Open a capture slot on this idle caller before the worker parks the switch; otherwise the
+    // recapture below throws StateImage reserve_reset bad_alloc and drops the engine to eager.
+    // If the engine is busy (or a submission steals the window), the worker arms the existing
+    // deferred idle recapture path after a failed capture.
+    (*generation)->prepare_loop_switch_graph_recapture();
+    // The depth, folded adapter weights and every captured decode graph are one global execution
+    // generation. Install a new generation on the worker thread, where execution_mutex_ excludes
+    // GPU work: active requests are first frozen at a token boundary into their replay ledgers,
+    // then the adapter and graphs switch, then those ledgers are replanned for the new loop_key and
+    // driven back through the ordinary recovery path. No full-idle wait is involved.
+    auto apply = [this, target, selected_mode](std::string& error) -> bool {
+        auto* core = std::get_if<std::unique_ptr<Impl::GenerationCore>>(&impl_->core);
+        if (core == nullptr || *core == nullptr) {
+            error = "loop mode requires a generation Engine";
+            return false;
+        }
+        auto& adapter_now = ninfer::loop::loop_adapter();
+        const bool was_bypass = ninfer::loop::loop_adapter_bypass();
+        const bool changed = target >= 2
+                                 ? (was_bypass || adapter_now.active_passes != target)
+                                 : !was_bypass;
+        const bool graphs_released = (*core)->loop_decode_graphs_released();
+        if (!changed && !graphs_released) {
+            impl_->loop_mode.store(selected_mode, std::memory_order_release);
+            return true;
+        }
+        if (changed && !(*core)->release_decode_graphs_for_loop_schedule()) {
+            error = "loop depth change could not release decode graphs (GPU synchronisation failed); "
+                    "depth unchanged";
+            return false;
+        }
+        if (target >= 2 && adapter_now.active_passes != target) {
+            std::string summary;
             if (!ninfer::loop::loop_adapter_set_active_passes(target, summary, error)) {
-                throw std::runtime_error("loop depth reload failed: " + error);
+                error = "loop depth reload failed: " + error;
+                // The adapter restored the previous weight set. Rebuild the old generation so a
+                // rejected switch does not leave the engine permanently eager or graphless.
+                if ((*core)->recapture_decode_graphs_for_loop_schedule()) {
+                    error += "; previous generation recaptured";
+                } else {
+                    (*core)->note_recapture_pending_if_released(false);
+                    error += "; previous generation recapture failed, eager until restart";
+                }
+                return false;
             }
             std::fprintf(stderr, "[loop] runtime depth switched on load: %s\n", summary.c_str());
             std::fflush(stderr);
         }
-        ninfer::loop::loop_set_bypass(false);
-    } else {
-        ninfer::loop::loop_set_bypass(true);
+        if (changed) { ninfer::loop::loop_set_bypass(target < 2); }
+        impl_->loop_mode.store(selected_mode, std::memory_order_release);
+        // Capturing is part of the switch transaction. The worker still owns execution_mutex_,
+        // and every live request has already been parked in the replay ledger store. A capture
+        // failure leaves the families released, so the new schedule runs eagerly; it never
+        // restores a graph from the previous generation.
+        const bool captured = (*core)->recapture_decode_graphs_for_loop_schedule();
+        if (!captured) { (*core)->note_recapture_pending_if_released(false); }
+        std::fprintf(stderr,
+                     "[loop] switch target T=%d bypass=%d graphs=%s requests=frozen-and-replaying\n",
+                     target < 2 ? 1 : target, target < 2 ? 1 : 0,
+                     captured ? "recaptured" : "eager(capture-failed-or-disabled)");
+        std::fflush(stderr);
+        return true;
+    };
+    std::string switch_error;
+    if (!(*generation)->request_loop_switch(std::move(apply), std::chrono::minutes(10),
+                                            switch_error)) {
+        throw std::runtime_error("loop switch failed: " + switch_error);
     }
-    impl_->loop_mode.store(selected_mode, std::memory_order_release);
     const auto out = make_loop_control_state(selected_mode);
     std::fprintf(stderr, "[loop] control mode=%s active T=%d (default=%d capacity=%d)\n",
                  loop_mode_name(selected_mode).c_str(), out.active_passes, out.default_passes,

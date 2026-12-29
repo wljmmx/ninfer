@@ -133,6 +133,120 @@ int main() {
     failures += expect_throw([&] { (void)records.layer(0, 0); }, "zero active rows");
     failures += expect_throw([&] { (void)records.layer(0, 6); }, "excess active rows");
 
+    const ninfer::GdnReplayRecordSpec extra_spec{
+        .layers            = 4,
+        .record_capacity   = 2,
+        .width             = 4,
+        .conv_channels     = 256,
+        .qk_heads          = 2,
+        .value_heads       = 6,
+        .key_dim           = 128,
+        .value_dim         = 128,
+        .extra_layer_mask  = 0b1010,
+        .extra_capacity    = 6,
+    };
+    ninfer::LayoutBuilder extra_builder;
+    const auto extra_layout = ninfer::plan_gdn_replay_records(extra_builder, extra_spec);
+    const std::size_t extra_bytes = extra_builder.finish(256);
+    auto extra_backing             = make_backing(extra_bytes);
+    const ninfer::GdnReplayRecords extra_records({extra_backing.get(), extra_bytes}, extra_layout);
+    failures += expect_shape(extra_records.conv, 256, 4, 20, 1, "extra conv plane");
+    failures += expect_shape(extra_records.key, 128, 2, 4, 20, "extra key plane");
+    failures += expect_shape(extra_records.value, 128, 6, 4, 20, "extra value plane");
+    failures += expect_shape(extra_records.gate, 2, 6, 4, 20, "extra gate plane");
+    failures += expect_size(extra_records.conv.bytes(),
+                            static_cast<std::size_t>(256) * 4 * 20 * sizeof(std::uint16_t),
+                            "extra conv payload");
+
+    const auto check_pass = [&](std::int32_t layer, std::int32_t pass, std::int32_t outer) {
+        const auto view = extra_records.layer_for_pass(layer, pass, 1);
+        int errors      = 0;
+        errors += expect_shape(view.conv, 256, 4, 1, 1, "pass conv slice");
+        errors += expect(view.conv.dtype == ninfer::DType::BF16, "pass conv dtype");
+        errors += expect(
+            static_cast<std::byte*>(view.conv.data) -
+                    static_cast<std::byte*>(extra_records.conv.data) ==
+                static_cast<std::ptrdiff_t>(outer * extra_records.conv.nb[2]),
+            "pass conv offset");
+        errors += expect(
+            static_cast<std::byte*>(view.key.data) -
+                    static_cast<std::byte*>(extra_records.key.data) ==
+                static_cast<std::ptrdiff_t>(outer * extra_records.key.nb[3]),
+            "pass key offset");
+        errors += expect(
+            static_cast<std::byte*>(view.value.data) -
+                    static_cast<std::byte*>(extra_records.value.data) ==
+                static_cast<std::ptrdiff_t>(outer * extra_records.value.nb[3]),
+            "pass value offset");
+        errors += expect(
+            static_cast<std::byte*>(view.gate.data) -
+                    static_cast<std::byte*>(extra_records.gate.data) ==
+                static_cast<std::ptrdiff_t>(outer * extra_records.gate.nb[3]),
+            "pass gate offset");
+        return errors;
+    };
+    failures += check_pass(0, 0, 0);
+    failures += check_pass(3, 0, 6);
+    failures += check_pass(1, 1, 8);
+    failures += check_pass(3, 1, 14);
+    failures += check_pass(1, 2, 10);
+    failures += check_pass(3, 2, 16);
+    failures += check_pass(1, 3, 12);
+    failures += check_pass(3, 3, 18);
+    failures += expect_throw([&] { (void)extra_records.layer_for_pass(2, 1, 1); },
+                             "unselected layer extra pass");
+    failures += expect_throw([&] { (void)extra_records.layer_for_pass(1, 4, 1); },
+                             "pass beyond extra capacity");
+    failures += expect_throw([&] { (void)extra_records.layer_for_pass(1, 1, 0); },
+                             "extra pass zero rows");
+    failures += expect_throw([&] { (void)extra_records.layer_for_pass(1, 1, 3); },
+                             "extra pass excess rows");
+    failures += expect_throw([&] { (void)extra_records.layer_for_pass(4, 1, 1); },
+                             "extra pass layer out of range");
+
+    const auto invalid_spec = [](ninfer::GdnReplayRecordSpec value) {
+        return expect_throw(
+            [&] {
+                ninfer::LayoutBuilder invalid;
+                (void)ninfer::plan_gdn_replay_records(invalid, value);
+            },
+            "invalid dual-bank spec");
+    };
+    ninfer::GdnReplayRecordSpec invalid = spec;
+    invalid.layers = 65;
+    failures += invalid_spec(invalid);
+    invalid = spec;
+    invalid.extra_layer_mask = 0b1000;
+    failures += invalid_spec(invalid);
+    invalid = spec;
+    invalid.extra_capacity = 5;
+    failures += invalid_spec(invalid);
+    invalid = spec;
+    invalid.extra_layer_mask = 1;
+    failures += invalid_spec(invalid);
+    invalid.extra_capacity = 4;
+    failures += invalid_spec(invalid);
+    invalid.extra_capacity = 3;
+    failures += invalid_spec(invalid);
+    invalid.extra_capacity = 11;
+    failures += invalid_spec(invalid);
+    invalid.extra_capacity = 45;
+    failures += invalid_spec(invalid);
+
+    ninfer::GdnReplayRecordSpec all_layers = spec;
+    all_layers.layers = 64;
+    all_layers.record_capacity = 1;
+    all_layers.extra_layer_mask = std::uint64_t{1} << 63;
+    all_layers.extra_capacity = 1;
+    ninfer::LayoutBuilder all_builder;
+    const auto all_layout = ninfer::plan_gdn_replay_records(all_builder, all_layers);
+    const std::size_t all_bytes = all_builder.finish(256);
+    auto all_backing = make_backing(all_bytes);
+    const ninfer::GdnReplayRecords all_records({all_backing.get(), all_bytes}, all_layout);
+    failures += expect(all_records.conv.ne[2] == 65, "64-layer extra plane extent");
+    failures += expect_throw([&] { (void)all_records.layer_for_pass(0, 1, 1); },
+                             "64-layer mask excludes layer zero");
+
     failures += expect_size(record_bytes({.layers          = 48,
                                           .record_capacity = 8,
                                           .width           = 6,

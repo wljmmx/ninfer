@@ -21,8 +21,8 @@ struct GdnReplayFoldRow {
  *
  * Replays each row's [0,commit_columns) record prefix across every registered GDN layer and
  * updates the caller-selected absolute linear-attention destination state slot. rows[b] always maps
- * to physical record row b; rows are not filtered, compressed, or reordered. The active row count
- * is rows.size() and must be in [1,records.spec.record_capacity].
+ * to physical record row b; rows are not filtered, compressed, or reordered in the single-pass
+ * form. The active row count is rows.size() and must be in [1,records.spec.record_capacity].
  *
  * source_state_slot and destination_state_slot are in [0,states.spec.slot_count). A row may be
  * in-place. Destinations are distinct and cannot overwrite another active row's source.
@@ -51,6 +51,15 @@ public:
     GdnReplayFoldPlan(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states);
 
     void execute(std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) const;
+    // Multi-pass form: rows are pass-major, rows[p * active_batch + lane]. Pass zero reads the
+    // base layer bank; extra passes read the compact layer bank selected by extra_layer_mask.
+    // active_batch is in [1,record_capacity], and active_passes is in [1,8]. Both extents must be
+    // positive and rows.size() must equal active_batch * active_passes. All rows across every pass
+    // form one active set: destinations must be globally distinct and cannot overwrite any other
+    // active row's source. The single launch creates no cross-pass dependencies, so one pass
+    // cannot consume another pass's destination in the same execute() call.
+    void execute(std::span<const GdnReplayFoldRow> rows, std::int32_t active_batch,
+                 std::int32_t active_passes, cudaStream_t stream) const;
 
 private:
     GdnReplayRecords records_;

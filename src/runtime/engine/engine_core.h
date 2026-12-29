@@ -3467,11 +3467,65 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool loop_decode_graphs_released() const noexcept {
+        return instance_.program && instance_.program->decode_graphs_released();
+    }
+
+    // Called from the control thread before a runtime loop switch parks the worker. A completed
+    // request can leave every StateImage base slot occupied by retained checkpoint replicas; a
+    // loop switch releases the whole-step families and then recaptures them on the worker, already
+    // holding execution_mutex_, so it cannot take the resize-first lock order of the normal idle
+    // slot helper. Open the capture slot here while the standard idle contract is available.
+    // Best-effort: if the engine is busy or loses its idle window, the switch still runs, and a
+    // failed capture is handed to the deferred idle recapture path (pool_graph_recapture_pending_).
+    void prepare_loop_switch_graph_recapture() noexcept {
+        if (instance_.program == nullptr || !instance_.program->decode_graphs_enabled()) {
+            return;
+        }
+        if (instance_.program->state_image_recapture_slot_available()) { return; }
+        (void)open_state_image_capture_slot_idle("loop schedule graph recapture");
+    }
+
     // Runtime loop depth changes re-fold the adapter and change the pass schedule baked into any
-    // captured whole-step decode graph. Called from the control plane while its LoopRequestGate is
-    // exclusive (no request in flight), so the release is safe; decode is eager until restart.
-    void release_decode_graphs_for_loop_depth_switch() noexcept {
-        if (instance_.program) instance_.program->release_decode_graphs_for_memory();
+    // captured whole-step decode graph. A failed release (device synchronisation failed before the
+    // families were cleared) must abort the switch before the adapter changes: otherwise the old
+    // graph would remain installed while new requests are keyed for the new depth.
+    [[nodiscard]] bool release_decode_graphs_for_loop_depth_switch() noexcept {
+        if (!instance_.program) { return true; }
+        return instance_.program->release_decode_graphs_for_memory();
+    }
+
+    // Worker-thread variant: execution_mutex_ is already held by the migration branch.
+    [[nodiscard]] bool release_decode_graphs_for_loop_schedule() noexcept {
+        if (!instance_.program) { return true; }
+        return instance_.program->release_decode_graphs_for_memory();
+    }
+
+    // Rebuild the whole-step families for the schedule currently installed in the global loop
+    // adapter. The control plane calls this after it has frozen the active requests at a token
+    // boundary and changed the adapter depth; the worker is held off by execution_mutex_ while the
+    // synchronous capture runs. A failed capture leaves the families released, so requests
+    // continue eagerly instead of replaying graphs that baked another depth.
+    [[nodiscard]] bool recapture_decode_graphs_for_loop_depth_switch() noexcept {
+        if (!instance_.program) { return false; }
+        std::unique_lock execution(execution_mutex_, std::try_to_lock);
+        if (!execution.owns_lock()) {
+            std::fprintf(stderr,
+                         "[loop] graph recapture deferred: an execution round still holds the "
+                         "engine; requests run eagerly\n");
+            std::fflush(stderr);
+            return false;
+        }
+        models::text_arch::execution::discard_layer_graph_captures();
+        return instance_.program->recapture_decode_graphs_for_memory();
+    }
+
+    // Worker-thread variant: the caller already owns execution_mutex_ and has frozen every live
+    // request, so capture can run inline as part of the switch transaction.
+    [[nodiscard]] bool recapture_decode_graphs_for_loop_schedule() noexcept {
+        if (!instance_.program) { return false; }
+        models::text_arch::execution::discard_layer_graph_captures();
+        return instance_.program->recapture_decode_graphs_for_memory();
     }
 
     // 13.5-5 / open #1: the KV half, same acceptance, same lock discipline, same verdict log.
@@ -3603,6 +3657,15 @@ public:
         std::uint32_t wddm_graph_restores = 0;
     };
 
+    struct LoopSwitchRequest {
+        bool pending = false;
+        std::uint64_t sequence = 0;
+        std::function<bool(std::string&)> apply;
+        bool done = false;
+        bool ok   = false;
+        std::string error;
+    };
+
     [[nodiscard]] std::uint64_t park_control(ControlRequest request) {
         std::uint64_t sequence = 0;
         {
@@ -3632,6 +3695,48 @@ public:
         return control_cv_.wait_for(lock, timeout, [&] {
             return control_state_.sequence >= sequence;
         });
+    }
+
+    // A runtime Loop depth change freezes the admitted requests at their next token boundary,
+    // parks their complete token ledgers in the normal Paused store, lets `apply` install the
+    // new adapter/graph generation on the worker thread, and then rebuilds every frozen request
+    // against the new loop key so the regular recovery path replays it under the new depth.
+    // Unlike the old control-plane gate this never waits for requests to finish, and it does not
+    // require the engine to be globally idle.
+    [[nodiscard]] bool request_loop_switch(std::function<bool(std::string&)> apply,
+                                           std::chrono::milliseconds timeout,
+                                           std::string& error) {
+        std::uint64_t sequence = 0;
+        {
+            std::lock_guard lock(loop_switch_mutex_);
+            if (loop_switch_.pending) {
+                error = "another loop switch is still in progress";
+                return false;
+            }
+            sequence = ++loop_switch_sequence_;
+            loop_switch_ = LoopSwitchRequest{};
+            loop_switch_.pending = true;
+            loop_switch_.sequence = sequence;
+            loop_switch_.apply = std::move(apply);
+        }
+        loop_switch_pending_.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(queue_mutex_);
+        }
+        queue_cv_.notify_all();
+        std::unique_lock lock(loop_switch_mutex_);
+        const bool finished = loop_switch_cv_.wait_for(lock, timeout, [&] {
+            return loop_switch_.sequence == sequence && loop_switch_.done;
+        });
+        if (!finished) {
+            error = "timed out waiting for the worker to switch the loop schedule";
+            return false;
+        }
+        if (!loop_switch_.ok) {
+            error = loop_switch_.error;
+            return false;
+        }
+        return true;
     }
 
     // The worker's own scheduling point for the control plane. Runs OUTSIDE execution_mutex_ and
@@ -4338,7 +4443,8 @@ public:
     // host-low/program-gate refusal.
     void note_recapture_pending_if_released(bool graphed) noexcept {
         if (!graphed && instance_.program != nullptr &&
-            instance_.program->decode_graphs_released()) {
+            instance_.program->decode_graphs_released() &&
+            !instance_.program->decode_graph_recapture_disabled()) {
             pool_graph_recapture_pending_ = true;
             pool_graph_recapture_retry_at_ms_ = 0;
         }
@@ -5974,10 +6080,11 @@ private:
                     "max_context, or serve one long prefix at a time)")));
     }
 
-    bool pause_resident(std::uint32_t lane) {
+    bool pause_resident(std::uint32_t lane, bool force_replay = false) {
         if (instance_.program->has_context_transaction()) { return false; }
         auto request       = slots_[lane];
         bool save_snapshot = false;
+        if (!force_replay) {
         if (const auto bytes = instance_.program->pause_host_bytes(*request->sequence)) {
             const auto usage = instance_.program->physical_usage();
             if (*bytes <= usage.capacity.host_bytes &&
@@ -6027,6 +6134,7 @@ private:
                 }
                 save_snapshot = true;
             }
+        }
         }
         ProgramCallScope call(*this);
         const auto pause_started = Clock::now();
@@ -7577,6 +7685,191 @@ private:
         }
     }
 
+    void rebase_request_for_loop_switch(const std::shared_ptr<Request>& request,
+                                        std::uint64_t new_loop_key) {
+        if (!request->options.execution.loop_key_pinned) {
+            request->options.execution.loop_key = new_loop_key;
+        }
+        if (request->base_plan) {
+            auto fresh = instance_.program->replan_request(*request->base_plan,
+                                                           request->options.execution);
+            request->base_plan.emplace(std::move(fresh));
+        }
+        if (request->suspended) {
+            if (!request->base_plan) {
+                throw std::logic_error("paused loop request has no request plan to rebase");
+            }
+            instance_.program->rebase_resume(*request->suspended, *request->base_plan);
+        }
+    }
+
+    // Worker-side half of a runtime loop switch. It runs while the worker owns execution_mutex_,
+    // with every admitted lane either settled or parked in paused_ (no request remains attached to
+    // a state/KV slot). The adapter/graph action executes on this worker thread; the normal
+    // recovery path then replays the parked token ledgers under the fresh plan.
+    bool advance_loop_switch(HostPhaseMeasurement& boundary) {
+        if (!loop_switch_running_) { return false; }
+        if (instance_.program->has_context_transaction()) {
+            return progress_context_transaction(boundary);
+        }
+        // A materialization is a binding transaction already in flight; finish it normally before
+        // freezing. New admissions are blocked by the running switch, so this is a bounded wait.
+        if (materializing_) { return false; }
+        (void)expire_pending_requests();
+        (void)settle_terminal_requests(boundary);
+        cancel_active_requests(snapshot_cancellations(), boundary);
+        for (auto it = paused_.begin();
+             !instance_.program->has_context_transaction() && it != paused_.end();) {
+            const auto request = *it;
+            if (!request->cancelled.load(std::memory_order_acquire)) {
+                ++it;
+                continue;
+            }
+            request->suspended.reset();
+            it = paused_.erase(it);
+            complete_cancelled(request);
+        }
+        if (instance_.program->has_context_transaction()) { return true; }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& request = slots_[lane];
+            if (!request) { continue; }
+            if (!request->sequence) { continue; }
+            if (pause_resident(lane, true)) { return true; }
+        }
+        for (const auto& request : slots_) {
+            if (request) {
+                std::fprintf(stderr,
+                             "[loop-switch] waiting to freeze req#%llu (state=%d seq=%d)\n",
+                             static_cast<unsigned long long>(request->log_id()),
+                             static_cast<int>(request->model_state),
+                             request->sequence ? 1 : 0);
+                std::fflush(stderr);
+                return false;
+            }
+        }
+
+        std::uint64_t sequence = 0;
+        std::function<bool(std::string&)> apply;
+        {
+            std::lock_guard lock(loop_switch_mutex_);
+            if (!loop_switch_.pending) {
+                loop_switch_running_ = false;
+                return false;
+            }
+            sequence = loop_switch_.sequence;
+            apply    = std::move(loop_switch_.apply);
+        }
+        bool ok = false;
+        std::string error;
+        // A request that was already parked (for example by memory pressure) may still hold a host
+        // snapshot of the old Loop generation. Such a snapshot is state for the old pass layout and
+        // must never be restored under the new generation. Revoke it before capture so the capture
+        // dry run also sees those state/KV resources free; the request will rebuild from its ledger.
+        for (const auto& request : paused_) {
+            if (!request->suspended || !request->suspended->has_snapshot()) { continue; }
+            if (!instance_.program->revoke_snapshot(*request->suspended)) {
+                error = "could not revoke a paused snapshot from the previous loop generation";
+                ok    = false;
+                apply = nullptr;
+                break;
+            }
+            request->recovery_route = GenerationRecoveryRoute::Replay;
+            observe_scheduling(request, GenerationSchedulingTransition::SnapshotRevoked);
+        }
+        try {
+            if (apply) { ok = apply(error); }
+            else if (error.empty()) { error = "loop switch had no apply action"; }
+        } catch (const std::exception& cause) {
+            ok    = false;
+            error = cause.what();
+        } catch (...) {
+            ok    = false;
+            error = "unknown exception while switching the loop schedule";
+        }
+        if (ok) {
+            const auto& adapter = ninfer::loop::loop_adapter();
+            const bool bypass   = ninfer::loop::loop_adapter_bypass();
+            const int passes    = bypass ? 1 : adapter.active_passes;
+            const std::uint64_t new_key = ninfer::loop::loop_cache_key_for(
+                adapter.loaded(), passes, adapter.cd_omega, adapter.cd_thinking,
+                adapter.think_start_id, adapter.think_end_id);
+            for (auto it = paused_.begin(); it != paused_.end();) {
+                const auto request = *it;
+                try {
+                    rebase_request_for_loop_switch(request, new_key);
+                    ++it;
+                } catch (const std::exception& cause) {
+                    it = paused_.erase(it);
+                    complete_error(request, std::make_exception_ptr(RequestError(
+                                                RequestErrorKind::Unavailable,
+                                                std::string("loop switch replay planning failed: ") +
+                                                    cause.what())));
+                }
+            }
+            std::vector<std::pair<std::shared_ptr<Request>, std::string>> failed_pending;
+            {
+                std::lock_guard queue_lock(queue_mutex_);
+                for (auto it = pending_.begin(); it != pending_.end();) {
+                    const auto request = *it;
+                    try {
+                        rebase_request_for_loop_switch(request, new_key);
+                        ++it;
+                    } catch (const std::exception& cause) {
+                        failed_pending.emplace_back(request, cause.what());
+                        it = pending_.erase(it);
+                    }
+                }
+            }
+            for (const auto& failed : failed_pending) {
+                complete_error(failed.first, std::make_exception_ptr(RequestError(
+                                                 RequestErrorKind::Unavailable,
+                                                 std::string("loop switch request planning failed: ") +
+                                                     failed.second)));
+            }
+            if (!paused_.empty() && !scheduler_.progress_owner()) {
+                try {
+                    scheduler_.require_progress(paused_.front()->id);
+                } catch (const std::exception& cause) {
+                    std::fprintf(stderr, "[loop-switch] cannot drive paused replay: %s\n",
+                                 cause.what());
+                    std::fflush(stderr);
+                }
+            }
+            admission_decision_.reset();
+            request_admission_check();
+        } else if (!paused_.empty() && !scheduler_.progress_owner()) {
+            // A failed apply leaves the old schedule installed. The frozen requests still have to
+            // be driven back through replay, or the engine would sit with paused lanes forever.
+            try {
+                scheduler_.require_progress(paused_.front()->id);
+            } catch (const std::exception& cause) {
+                std::fprintf(stderr, "[loop-switch] cannot recover paused replay: %s\n",
+                             cause.what());
+                std::fflush(stderr);
+            }
+            admission_decision_.reset();
+            request_admission_check();
+        }
+        {
+            std::lock_guard lock(loop_switch_mutex_);
+            loop_switch_.apply   = nullptr;
+            loop_switch_.pending = false;
+            loop_switch_.done    = true;
+            loop_switch_.ok      = ok;
+            loop_switch_.error   = error;
+            (void)sequence;
+        }
+        loop_switch_pending_.store(false, std::memory_order_release);
+        loop_switch_running_ = false;
+        loop_switch_cv_.notify_all();
+        std::fprintf(stderr,
+                     "[loop-switch] frozen requests=%zu queued=%zu result=%s%s%s\n",
+                     paused_.size(), pending_.size(), ok ? "applied" : "failed",
+                     ok || error.empty() ? "" : ": ", error.c_str());
+        std::fflush(stderr);
+        return true;
+    }
+
     void worker_loop() noexcept {
         // task-90: mark this thread as the engine worker for the lifetime of the loop. The
         // park_* helpers skip the wait-predicate queue_mutex_ handshake on this thread (the slow
@@ -7798,7 +8091,8 @@ private:
                     !instance_.program->has_context_transaction() && !pool_dial_pending &&
                     !kv_dial_pending && !cache_drop_pending && !qsa_dial_pending &&
                     !state_profile_qsa_due &&
-                    !control_pending_.load(std::memory_order_acquire) && !wddm_recovery_due) {
+                    !control_pending_.load(std::memory_order_acquire) &&
+                    !loop_switch_pending_.load(std::memory_order_acquire) && !wddm_recovery_due) {
                     const auto wake = [&] {
                         return stopping_ || !pending_.empty() ||
                                pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
@@ -7806,9 +8100,10 @@ private:
                                pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                                state_profile_qsa_pending_.load(std::memory_order_acquire) ||
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
-                               vision_recapture_pending_.load(std::memory_order_acquire) ||
-                               control_pending_.load(std::memory_order_acquire) ||
-                               pool_graph_recapture_due() ||
+                                vision_recapture_pending_.load(std::memory_order_acquire) ||
+                                control_pending_.load(std::memory_order_acquire) ||
+                                loop_switch_pending_.load(std::memory_order_acquire) ||
+                                pool_graph_recapture_due() ||
                                ninfer::expert_profile_runtime_pending();
                     };
                     if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
@@ -7843,6 +8138,14 @@ private:
                 idle_for_pool_dial =
                     outstanding_ == 0 && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction() &&
+                    // The idle dial branch ends with `continue`, so it must not run while a
+                    // control write or a loop switch is waiting for the scheduling point below.
+                    // Otherwise adaptive seat policy (which keeps this branch eligible) starves
+                    // the loop-switch handler: the worker spins here, wake() stays true because
+                    // loop_switch_pending_ is set, and the pending switch never advances.
+                    !control_pending_.load(std::memory_order_acquire) &&
+                    !loop_switch_pending_.load(std::memory_order_acquire) &&
+                    !loop_switch_running_ &&
                     (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                              pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                              pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
@@ -7895,6 +8198,23 @@ private:
             std::unique_lock execution_lock(execution_mutex_);
             bool executed = false;
             try {
+                if (!loop_switch_running_ &&
+                    loop_switch_pending_.load(std::memory_order_acquire)) {
+                    loop_switch_running_ = true;
+                }
+                if (loop_switch_running_) {
+                    set_host_work_class(HostWorkClass::Control);
+                    auto boundary = begin_host_phase();
+                    executed = advance_loop_switch(boundary);
+                    finish_engine_phase(boundary, EngineHostPhase::Boundary);
+                    publish_runtime_stats();
+                    execution_lock.unlock();
+                    if (!executed) {
+                        std::unique_lock lock(queue_mutex_);
+                        queue_cv_.wait_for(lock, std::chrono::milliseconds(1));
+                    }
+                    continue;
+                }
                 // v8 9.3: the serial rule is judged on the lanes actually in service, not the
                 // configured ceiling - serializing one busy lane is a no-op. One observation per
                 // scheduling pass; the model code running later in this pass reads the previous
@@ -8666,6 +8986,15 @@ private:
     ControlRequest pending_control_{};
     ControlState control_state_{};
     std::uint64_t control_sequence_      = 0;
+    // Runtime loop-depth migration (freeze -> switch/capture -> rebase -> replay). The request
+    // and completion handshake lives behind loop_switch_mutex_; loop_switch_pending_ is the wake
+    // predicate, and loop_switch_running_ is worker-thread state.
+    std::atomic<bool> loop_switch_pending_{false};
+    bool loop_switch_running_ = false;
+    mutable std::mutex loop_switch_mutex_;
+    std::condition_variable loop_switch_cv_;
+    LoopSwitchRequest loop_switch_{};
+    std::uint64_t loop_switch_sequence_ = 0;
     std::uint32_t initial_freeze_after_    = 4;
     std::uint32_t initial_freeze_reselect_ = 0;
     bool          initial_freeze_thaw_     = false;

@@ -72,12 +72,16 @@ __global__ void moe_pool_seat_mirror_kernel(const std::uint32_t* set, const std:
     const std::uint32_t fcount = *free_count;
     mirror[2] = size;
     mirror[3] = fcount;
-    std::uint32_t* mset = mirror + 4;
-    std::int32_t* mslots = reinterpret_cast<std::int32_t*>(mset + count);
-    std::uint32_t* mfree = reinterpret_cast<std::uint32_t*>(mslots + count);
+    // Fixed-capacity layout shared with the host upload service; see ninfer/ops/moe_pool_admit.h.
+    std::uint32_t* mset = mirror + kMoePoolSeatMirrorSetWord;
+    std::int32_t* mslots =
+        reinterpret_cast<std::int32_t*>(mirror + kMoePoolSeatMirrorSlotsWord);
+    std::uint32_t* mfree = mirror + kMoePoolSeatMirrorFreeWord;
     for (std::uint32_t i = 0; i < size && i < count; ++i) { mset[i] = set[i]; }
     for (std::uint32_t e = 0; e < count; ++e) { mslots[e] = slots[e]; }
-    for (std::uint32_t i = 0; i < fcount && i < free_capacity; ++i) { mfree[i] = free_slots[i]; }
+    const std::uint32_t free_limit =
+        free_capacity < kMoePoolSeatMirrorFreeSlots ? free_capacity : kMoePoolSeatMirrorFreeSlots;
+    for (std::uint32_t i = 0; i < fcount && i < free_limit; ++i) { mfree[i] = free_slots[i]; }
     *mirror_values = static_cast<std::uint32_t>(values > 0 ? values : 0);
     // task-57 P2: publish every admitted route id (the verify rectangle routes top_k * columns
     // values; the old 32-id decode cap silently hid the rest from the upload service).

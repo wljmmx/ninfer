@@ -367,6 +367,30 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             static_cast<std::size_t>(state_image_spec.linear.slot_count);
     }
     if (plan.speculative_backend != SpeculativeBackend::None) {
+        // Loop T>=2 verification records pass 0 for every GDN layer but only the core
+        // layers for extra passes (the schedule never revisits prelude/coda layers).
+        // Select that compact subset once from the physical layer types; the compact
+        // index is the same GDN layer index TextContext hands to replay_records.
+        std::uint64_t loop_extra_mask = 0;
+        const auto& loop_plan         = ninfer::loop::loop_adapter();
+        if (loop_plan.loaded()) {
+            for (std::size_t physical = 0; physical < config.layer_types.size(); ++physical) {
+                if (config.layer_types[physical] != MixerKind::LinearAttention) { continue; }
+                const std::int64_t layer = static_cast<std::int64_t>(physical);
+                if (layer < loop_plan.core_start || layer >= loop_plan.core_end) { continue; }
+                const std::uint32_t compact = config.compact_layer_indices.at(physical);
+                if (compact >= 64U) {
+                    throw std::invalid_argument(
+                        "GDN replay records support at most 64 linear-attention layers");
+                }
+                loop_extra_mask |= std::uint64_t{1} << compact;
+            }
+        }
+        const std::int32_t loop_extra_capacity =
+            loop_extra_mask != 0
+                ? static_cast<std::int32_t>(plan.max_concurrency *
+                                            static_cast<std::uint32_t>(loop_plan.num_passes - 1))
+                : 0;
         out.replay_records = plan_gdn_replay_records(
             builder,
             GdnReplayRecordSpec{
@@ -378,6 +402,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 .value_heads     = (config.gdn ? dimension(config.gdn->linear_num_value_heads) : 0),
                 .key_dim         = (config.gdn ? dimension(config.gdn->linear_key_head_dim) : 0),
                 .value_dim       = (config.gdn ? dimension(config.gdn->linear_value_head_dim) : 0),
+                .extra_layer_mask = loop_extra_mask,
+                .extra_capacity   = loop_extra_capacity,
             });
     }
     {

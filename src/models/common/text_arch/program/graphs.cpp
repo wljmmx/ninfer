@@ -134,6 +134,56 @@ DecodeGraphExecutable& DecodeGraphFamily::install(DecodeGraphProfile& profile) {
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    // Capture bakes the schedule selected by the global adapter state. A runtime depth or bypass
+    // change must release these graphs before another request can select one; this log is the
+    // capture-side record of the exact schedule each family below is built for.
+    const auto& loop = ninfer::loop::loop_adapter();
+    const bool loop_loaded = loop.loaded();
+    const bool loop_bypass = loop_loaded && ninfer::loop::loop_adapter_bypass();
+    const bool loop_active = loop_loaded && !loop_bypass;
+    const std::uint32_t loop_schedule_passes =
+        loop_active ? static_cast<std::uint32_t>(std::max(1, loop.active_passes)) : 1U;
+    std::fprintf(stderr,
+                 "[graph] capture schedule: loop_loaded=%d bypass=%d active=%d loop_T=%u "
+                 "capacity_T=%d dual_coda=%d cd_omega=%.6g cd_thinking=%d\n",
+                 loop_loaded ? 1 : 0, loop_bypass ? 1 : 0, loop_active ? 1 : 0,
+                 loop_schedule_passes, loop_loaded ? loop.num_passes : 1, loop.dual_coda ? 1 : 0,
+                 static_cast<double>(loop.cd_omega), loop.cd_thinking ? 1 : 0);
+    std::fflush(stderr);
+    // The host-leg recipe is chosen from environment flags at construction time, but whether a
+    // static host-leg partition can actually exist is a runtime property: a WDDM pool shrink or
+    // an undersized host arena makes the complement exceed the pinned tier and disables the
+    // static seat plan. Recording any whole-step graph after that silently takes the dynamic
+    // split path, whose route read-back synchronises inside capture
+    // (cudaErrorStreamCaptureUnsupported). Decide capture from the installed partition rather
+    // than from the recipe alone; eager execution is the safe fallback until restart/replan.
+    const auto host_leg_env_enabled = [](const char* name) {
+        const char* const value = std::getenv(name);
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    };
+    const bool host_leg_graph_requested =
+        host_leg_env_enabled("NINFER_HOST_LEG_GRAPH") &&
+        host_leg_env_enabled("NINFER_STATIC_PLACEMENT") &&
+        host_leg_env_enabled("NINFER_HOST_STATIC_SEATS") &&
+        host_leg_env_enabled("NINFER_HOST_FULL_PIN");
+    if (host_leg_graph_requested) {
+        bool saw_routed_stream = false;
+        bool host_leg_ready = true;
+        for (const auto& layer : parameters.text.layers) {
+            if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn)) {
+                if (moe->stream == nullptr || moe->stream->draft_block()) { continue; }
+                saw_routed_stream = true;
+                if (!moe->stream->host_leg_decode(1)) { host_leg_ready = false; }
+            }
+        }
+        if (!saw_routed_stream || !host_leg_ready) {
+            std::fprintf(stderr,
+                         "[graph] capture skipped: static host-leg partition unavailable "
+                         "(eager fallback)\n");
+            std::fflush(stderr);
+            return;
+        }
+    }
     // A static-seat replan bumps the host-tier layout generation, invalidating every stream's
     // Device copy of the host slot-offset table. Its first use publishes with a synchronous
     // host-to-device copy (DeviceBuffer::copy_from_host); if that first use is in the capture dry
@@ -341,6 +391,12 @@ void ProgramImpl::prepare_graphs() {
         for (const Tensor& tensor : controls) {
             CUDA_CHECK(cudaMemsetAsync(tensor.data, 0, tensor.bytes(), device.stream));
         }
+        // The dry-run ingress arrays below are members of the stable host-side round buffers.
+        // Leave their graph-only sticky flags clear when preparation returns; every real decode
+        // fills and copies the buffer again before launching a captured body.
+        if (ordinary_host_ingress != nullptr) { ordinary_host_ingress->loop_cd_flags.fill(0.0F); }
+        if (mtp_host_ingress != nullptr) { mtp_host_ingress->loop_cd_flags.fill(0.0F); }
+        if (dflash_host_ingress != nullptr) { dflash_host_ingress->loop_cd_flags.fill(0.0F); }
     };
     const auto zero_capture_pages =
         [&](text_arch::PagedKVCache& cache, const KVAddressSpaceStore& addresses,
@@ -435,6 +491,9 @@ void ProgramImpl::prepare_graphs() {
         if (io.dflash_decode) {
             *dflash_host_ingress       = {};
             *dflash_host_egress        = {};
+            // Exercise the post-</think> loop-coda branch in the captured verify/accept body.
+            // Runtime replays overwrite every bound column with its sticky value.
+            dflash_host_ingress->loop_cd_flags.fill(1.0F);
             const std::uint32_t extent = std::min(draft_window, capacity - frontier - 1U);
             const std::uint32_t width  = draft_window + 1U;
             for (std::uint32_t row = 0; row < batch_size; ++row) {
@@ -464,6 +523,8 @@ void ProgramImpl::prepare_graphs() {
         if (io.mtp_decode) {
             *mtp_host_ingress          = {};
             *mtp_host_egress           = {};
+            // See DFlashDecodeIngress::loop_cd_flags: one sticky gate per verify column.
+            mtp_host_ingress->loop_cd_flags.fill(1.0F);
             const std::uint32_t extent = std::min(draft_window, capacity - frontier - 1U);
             const std::uint32_t width  = draft_window + 1U;
             for (std::uint32_t row = 0; row < batch_size; ++row) {
@@ -495,6 +556,9 @@ void ProgramImpl::prepare_graphs() {
         if (io.ordinary) {
             *ordinary_host_ingress = {};
             *ordinary_host_egress  = {};
+            // Exercise the post-</think> dual-coda branch in the captured body. Runtime replays
+            // overwrite these flags with the per-token sticky values; the address stays fixed.
+            ordinary_host_ingress->loop_cd_flags.fill(1.0F);
             for (std::uint32_t row = 0; row < batch_size; ++row) {
                 ordinary_host_ingress->tokens[row] = 0;
                 ordinary_host_ingress->cache_positions[row] =
@@ -526,9 +590,11 @@ void ProgramImpl::prepare_graphs() {
     // draft cannot cover the capacity - those batches are served by the ordinary round, and without
     // this build they would have no graphs to run. Mtp is not such a case: config().draft is empty
     // for it, so its family is built exactly as before.
-    if (speculative_backend == SpeculativeBackend::None ||
-        draft_needs_ordinary_fallback(parameters, capacity) ||
-        ninfer::loop::loop_adapter().loaded()) {
+    const bool ordinary_family_requested =
+        graph_feature_enabled("NINFER_ORDINARY_GRAPH") &&
+        (speculative_backend == SpeculativeBackend::None ||
+         draft_needs_ordinary_fallback(parameters, capacity) || loop_active);
+    if (ordinary_family_requested) {
         const auto ordinary_profiles = ordinary_graph_profiles(capacity);
         validate_graph_profiles(ordinary_profiles, capacity - 1, "ordinary");
         // A row of an ordinary batch borrows one column slot of the Linear Attention state image as
@@ -549,11 +615,7 @@ void ProgramImpl::prepare_graphs() {
         // is false for wider column counts unless NINFER_HOST_LEG_PREFILL is set, and a captured
         // split body would contain the host fetch's stream sync). Capture the single-lane family
         // only; wider ordinary batches run eagerly (decode.cpp checks coverage before selecting).
-        const bool host_leg_graph_capture =
-            std::getenv("NINFER_HOST_LEG_GRAPH") != nullptr &&
-            std::getenv("NINFER_STATIC_PLACEMENT") != nullptr &&
-            std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr &&
-            std::getenv("NINFER_HOST_FULL_PIN") != nullptr;
+        const bool host_leg_graph_capture = host_leg_graph_requested;
         // NINFER_HOST_LEG_GRAPH_BATCH: the host-leg whole-token capture can cover wider ordinary
         // batches as well. Every ordinary batching profile is captured for batch 1..limit (one
         // topology class per exact batch); the default stays the measured single-lane family.
@@ -564,28 +626,16 @@ void ProgramImpl::prepare_graphs() {
             if (parsed <= 1) { return 1U; }
             return static_cast<std::uint32_t>(parsed > 8 ? 8 : parsed);
         }();
+        // Loop active T>=2 and T=1 bypass both capture the schedule currently installed by the
+        // adapter (see the capture schedule header). The state/QSA slots for every planned pass are
+        // part of the state-image layout, and the runtime must release and recapture these graphs
+        // on a depth or bypass change rather than replaying a graph baked for another T.
         const std::uint32_t ordinary_batch_limit =
-            [&] {
-                // The loop adapter's runtime depth switch flips the schedule between T=num_passes
-                // and the stock single pass without a recapture, and its extra recurrent state
-                // bindings are not available in the startup capture dry run. Keep every loaded
-                // adapter on eager ordinary decode so a depth switch always executes the schedule
-                // it asked for and an explicit NINFER_LOOP_BYPASS=0 launch can reach serving.
-                // Stock, adapter-unloaded runs are untouched.
-                if (ninfer::loop::loop_adapter().loaded()) { return 0U; }
-                return o1_graph_capture
-                           ? 1U
-                           : (host_leg_graph_capture
-                                  ? std::min({max_concurrency, conv_slots, host_leg_graph_batch})
-                                  : std::min(max_concurrency, conv_slots));
-            }();
-        if (ninfer::loop::loop_adapter().loaded() && max_concurrency > 1) {
-            std::fprintf(stderr,
-                         "[loop] graph family: loaded adapter -> ordinary batch family capped to "
-                         "%u (eager recurrence; T=1 bypass has no captured schedule)\n",
-                         ordinary_batch_limit);
-            std::fflush(stderr);
-        }
+            o1_graph_capture
+                ? 1U
+                : (host_leg_graph_capture
+                       ? std::min({max_concurrency, conv_slots, host_leg_graph_batch})
+                       : std::min(max_concurrency, conv_slots));
         if (host_leg_graph_capture && ordinary_batch_limit > 1) {
             std::fprintf(stderr,
                          "[hl-graph] host-leg graph batch family: batches 1..%u x %zu frontier "
@@ -594,10 +644,9 @@ void ProgramImpl::prepare_graphs() {
                          ordinary_profiles.size() * ordinary_batch_limit, ordinary_batch_limit);
             std::fflush(stderr);
         }
-        // T=1 bypass (or any scene with no ordinary family) must not run the graph warm-up at
-        // all: ordinary_decode_batch advances the state image/QSA state, and the rollback path
-        // does not cover the loop-capacity extra state slots. Without capture there is nothing
-        // to warm; leaving this run in was the T1 token divergence (auto graph vs --no-cuda-graph).
+        // Without an ordinary family there is nothing to warm. When a family exists, the dry run
+        // uses capture-owned state images and zeroes every planned loop pass's state/QSA slot in
+        // prepare_representative, so it cannot advance or alias a request's live state.
         if (ordinary_batch_limit != 0) {
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
@@ -606,7 +655,9 @@ void ProgramImpl::prepare_graphs() {
             state_images->continuation_hidden_slot_stride_bytes()};
         const GraphExecutionProfile code_warm = ordinary_profiles.front();
         if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
-            std::fprintf(stderr, "[graphs] ordinary warm frontier=%u batch=1\n", code_warm.min);
+            std::fprintf(stderr,
+                         "[graphs] ordinary warm frontier=%u batch=1 loop_T=%u bypass=%d\n",
+                         code_warm.min, loop_schedule_passes, loop_bypass ? 1 : 0);
             std::fflush(stderr);
         }
         prepare_representative(code_warm.min, 1);
@@ -623,24 +674,26 @@ void ProgramImpl::prepare_graphs() {
         // (Strata's `ple_stage_token`). The dummy rows give the window its shape; the requirement
         // is only that begin/await_ready/copy run before the capture names the embedding pointer,
         // and that the window stays open while the body is recorded.
-        const auto stage_capture_ple_window = [this](std::int32_t batch_size) {
+        const auto stage_capture_ple_window = [this](std::int32_t batch_size,
+                                                     std::uint32_t tokens = 1U) {
             if (ple == nullptr || !ple->present()) { return; }
             const auto rows = static_cast<std::size_t>(batch_size);
-            std::vector<std::int32_t> ids(rows, 0);
+            const auto width = static_cast<std::size_t>(tokens);
+            std::vector<std::int32_t> ids(rows * width, 0);
             std::vector<std::int32_t> slots(rows, 0);
-            std::vector<std::uint32_t> live(rows, 1);
+            std::vector<std::uint32_t> live(rows, tokens);
             const ple::PleStepWindow window{
                 .ids           = std::span<const std::int32_t>(ids.data(), ids.size()),
                 .slots         = std::span<const std::int32_t>(slots.data(), slots.size()),
                 .valid_columns = std::span<const std::uint32_t>(live.data(), live.size()),
-                .tokens        = 1};
+                .tokens        = static_cast<std::int32_t>(tokens)};
             ple->stage().set_capture_embedding(true);
             ple->stage().begin(window, device.execution_view(), /*defer_ready=*/true);
             ple->stage().await_ready(device.execution_view());
             // The body records the PLE block, which reads the Program's pass-level marker; the pass
             // that would set it is Host code and never replays, so the marker is staged and closed
             // here with the window. A capture is a dry run: no column enters the hash tail.
-            ple->window_opened(1, /*deferred=*/false);
+            ple->window_opened(static_cast<std::int32_t>(tokens), /*deferred=*/false);
             set_ple_window_preset(true);
             set_window_capture(true);
         };
@@ -653,10 +706,18 @@ void ProgramImpl::prepare_graphs() {
             ple->stage().set_capture_embedding(false);
         };
         // Every graph the family records names the same embedding address, so the capture buffer is
-        // warmed at the widest batch first; a capture below that batch copies into the wide prefix
-        // instead of re-sizing (and moving) the address an earlier capture already named.
+        // sized to the widest window of ALL captured families first; a smaller capture copies into
+        // the wide prefix instead of re-sizing (and moving) the address an earlier capture already
+        // named. The speculative verify window is wider than an ordinary token (draft_window + 1
+        // columns), so sizing only at the ordinary batch/tokens here would let the ordinary family
+        // lock the buffer below the width the verify family stages later.
         if (ple != nullptr && ple->present() && ordinary_batch_limit != 0) {
-            stage_capture_ple_window(static_cast<std::int32_t>(ordinary_batch_limit));
+            const bool speculative_family = speculative_backend != SpeculativeBackend::None;
+            const std::uint32_t widest_tokens =
+                speculative_family ? draft_window + 1U : 1U;
+            const std::uint32_t widest_batch =
+                speculative_family ? max_concurrency : ordinary_batch_limit;
+            stage_capture_ple_window(static_cast<std::int32_t>(widest_batch), widest_tokens);
             release_capture_ple_window();
         }
 
@@ -702,9 +763,10 @@ void ProgramImpl::prepare_graphs() {
                     const cudaError_t pending = cudaGetLastError();
                     std::fprintf(stderr,
                                  "[graph-capture] ordinary batch=%u profile_min=%u class=%u "
-                                 "captured pending=%s\n",
+                                 "loop_T=%u bypass=%d captured pending=%s\n",
                                  batch_size, profile.min_execution_frontier,
-                                 profile.topology_class, cudaGetErrorName(pending));
+                                 profile.topology_class, loop_schedule_passes,
+                                 loop_bypass ? 1 : 0, cudaGetErrorName(pending));
                     std::fflush(stderr);
                 }
             }
@@ -740,18 +802,30 @@ void ProgramImpl::prepare_graphs() {
             }
             device.synchronize();
         }
-    }
-    // A loaded loop adapter in T>=2 mode routes decode through the eager ordinary recurrence;
-    // its speculative verify body has no valid per-pass active bindings in the capture dry run.
-    const bool loop_active =
-        ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass();
-    if (loop_active) {
+        std::uint32_t ordinary_captured_batches = 0;
+        for (const DecodeGraphProfile& profile : ordinary_graphs.profiles) {
+            ordinary_captured_batches = std::max(ordinary_captured_batches, profile.batch_size);
+        }
         std::fprintf(stderr,
-                     "[loop] graph capture: T>=2 active -> ordinary and speculative graph "
-                     "families skipped (eager recurrence)\n");
+                     "[graph] ordinary family captured: loop_T=%u bypass=%d batches=%u profiles=%zu "
+                     "topologies=%zu\n",
+                     loop_schedule_passes, loop_bypass ? 1 : 0, ordinary_captured_batches,
+                     ordinary_graphs.profiles.size(), ordinary_graphs.topologies.size());
+        std::fflush(stderr);
+    } else if (ordinary_family_requested) {
+        std::fprintf(stderr,
+                     "[graph] ordinary family NOT captured: loop_T=%u bypass=%d "
+                     "(no representative batch fits the state/KV capture budget; ordinary decode "
+                     "runs eagerly)\n",
+                     loop_schedule_passes, loop_bypass ? 1 : 0);
         std::fflush(stderr);
     }
-    if (speculative_backend != SpeculativeBackend::None && !loop_active) {
+    // The speculative dry run uses the same active loop bindings as an eager verify round. The
+    // state and KV capture rows cover the planned T-pass layout; accepting/replaying a graph baked
+    // for another loop schedule is prevented by the release/recapture lifecycle, not by skipping
+    // capture here.
+    if (speculative_backend != SpeculativeBackend::None &&
+        graph_feature_enabled("NINFER_SPEC_GRAPH")) {
         using execution::SpeculativePhase;
         const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
         // Task132: a natural single-active-request DFlash2 run uses the batch-1 Finish graph; wider
@@ -972,9 +1046,10 @@ void ProgramImpl::prepare_graphs() {
             static std::uint64_t told = 0;
             if (told++ < 8) {
                 std::fprintf(stderr,
-                             "[spec-verify] %s batch=%u verify width=%u exceeds the device placement "
-                             "seat capacity; that batch runs eagerly\n",
-                             family_name, batch, (draft_window + 1U) * batch);
+                             "[spec-verify] %s batch=%u verify width=%u loop_T=%u exceeds the "
+                             "device placement seat capacity; that batch runs eagerly\n",
+                             family_name, batch, (draft_window + 1U) * batch,
+                             loop_schedule_passes);
                 std::fflush(stderr);
             }
         };
@@ -1003,8 +1078,11 @@ void ProgramImpl::prepare_graphs() {
                     profile.topology_class = planned.topology_class * max_concurrency + batch - 1U;
                     stage_spec_ple_window(static_cast<std::int32_t>(batch));
                     if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
-                        std::fprintf(stderr, "[spec-cap] capture round batch=%u frontier=%u..%u\n",
-                                     batch, planned.min, planned.max);
+                        std::fprintf(stderr,
+                                     "[spec-cap] capture round batch=%u frontier=%u..%u loop_T=%u "
+                                     "bypass=%d\n",
+                                     batch, planned.min, planned.max, loop_schedule_passes,
+                                     loop_bypass ? 1 : 0);
                         std::fflush(stderr);
                     }
                     // task131/task30: captures the merged Round body (verify + accept + alignment/
@@ -1045,7 +1123,9 @@ void ProgramImpl::prepare_graphs() {
                     profile.topology_class = planned.topology_class * max_concurrency + batch - 1U;
                     stage_spec_ple_window(static_cast<std::int32_t>(batch));
                     if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
-                        std::fprintf(stderr, "[spec-cap] capture finish batch=%u\n", batch);
+                        std::fprintf(stderr,
+                                     "[spec-cap] capture finish batch=%u loop_T=%u bypass=%d\n",
+                                     batch, loop_schedule_passes, loop_bypass ? 1 : 0);
                         std::fflush(stderr);
                     }
                     capture(SpeculativePhase::Finish, profile);
@@ -1140,16 +1220,19 @@ void ProgramImpl::prepare_graphs() {
             if (!family.profiles.empty()) {
                 std::fprintf(stderr,
                              "[graph] speculative family captured: backend=%s mode=%s "
-                             "batch_profiles=%u profiles=%zu families=%s\n",
+                             "loop_T=%u bypass=%d batch_profiles=%u profiles=%zu families=%s\n",
                              mtp ? "mtp" : "dflash2", mtp ? "round" : "finish(verify+accept)",
+                             loop_schedule_passes, loop_bypass ? 1 : 0,
                              mtp ? max_concurrency : dflash_captured_batches, family.profiles.size(),
                              mtp ? "round" : "finish");
                 std::fflush(stderr);
             } else {
                 std::fprintf(stderr,
-                             "[graph] speculative family NOT captured: backend=%s (device placement "
-                             "cannot cover this geometry; all batches run eagerly)\n",
-                             mtp ? "mtp" : "dflash2");
+                             "[graph] speculative family NOT captured: backend=%s loop_T=%u "
+                             "bypass=%d (device placement cannot cover this geometry; all batches "
+                             "run eagerly)\n",
+                             mtp ? "mtp" : "dflash2", loop_schedule_passes,
+                             loop_bypass ? 1 : 0);
                 std::fflush(stderr);
             }
         }

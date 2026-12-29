@@ -9,6 +9,13 @@
 
 namespace ninfer::models::text_arch::detail {
 
+void ProgramImpl::rebase_resume_request(ResumeState& resume, const RequestBasePlan& base) {
+    if (!resume.impl_ || !base.impl_) {
+        throw std::logic_error("rebase resume: missing resume state or request plan");
+    }
+    resume.impl_->control.base = base.impl_;
+}
+
 std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& state) {
     const auto frontier = state.text_kv_valid;
     if (!frontier || !state.kv) {

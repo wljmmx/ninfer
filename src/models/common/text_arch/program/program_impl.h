@@ -310,6 +310,9 @@ struct ResumeStateImpl {
 
 class ProgramImpl {
 public:
+    [[nodiscard]] RequestBasePlan replan_request_for_loop(
+        const RequestBasePlan& base, const runtime::ResolvedExecutionOptions& options);
+    void rebase_resume_request(ResumeState& resume, const RequestBasePlan& base);
     ProgramImpl(const execution::Parameters&, const SequencePlanImpl&, DeviceContext&,
                 const StartupObserver&);
     ~ProgramImpl() noexcept;
@@ -353,7 +356,8 @@ public:
     [[nodiscard]] std::uint32_t state_image_device_occupied_base_slots() const noexcept;
     [[nodiscard]] bool state_image_active_resize_preserves_decode_graphs() const noexcept;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPromptData&&,
-                                               const runtime::ResolvedExecutionOptions&);
+                                               const runtime::ResolvedExecutionOptions&,
+                                               bool request_boundary = true);
     [[nodiscard]] std::vector<float> causal_score(PreparedPromptData&&, std::uint32_t first_target);
     // The same window scan, reporting each scored position's k best candidates and the column
     // log-normalizer instead of only the observed token's logprob. Both entries share one scan:

@@ -916,7 +916,37 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         throw std::logic_error("speculative pending batch has no ReplaySSM records");
     }
 
-    std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> fold_rows{};
+    // Loop-aware verification records pass 0 in the base replay bank and every extra pass p >= 1 in
+    // the compact extra-pass bank. Fold exactly the passes the verifier executed: the active depth
+    // of the loop adapter when the loop schedule ran (T = 1 keeps the single-pass record bank and
+    // the old fold call). A physical pass-p state lives at base + p * base_slots, the same offset
+    // loop_prepare_pass_bindings binds for the recurrent passes (base_slots is the active base
+    // range, else slot_count / planned passes).
+    const auto& loop_now = ninfer::loop::loop_adapter();
+    const std::int32_t active_passes =
+        (loop_now.loaded() && !ninfer::loop::loop_adapter_bypass())
+            ? static_cast<std::int32_t>(loop_now.active_passes)
+            : 1;
+    if (active_passes < 1 || active_passes > kMaximumGdnReplayPasses) {
+        throw std::logic_error("speculative pending batch has an unsupported loop pass count");
+    }
+    std::int32_t base_state_slots = 0;
+    if (active_passes > 1) {
+        const std::int32_t planned_passes = std::max<std::int32_t>(loop_now.num_passes, 1);
+        const auto& linear_state          = state_images->linear();
+        const std::int32_t state_slots    = linear_state.slot_count();
+        if (state_slots <= 0 || state_slots % planned_passes != 0) {
+            throw std::logic_error("loop: state image slots are not divisible by the pass count");
+        }
+        base_state_slots = linear_state.active_base_slots() > 0 ? linear_state.active_base_slots()
+                                                                 : state_slots / planned_passes;
+        if (base_state_slots <= 0 || base_state_slots > state_slots / planned_passes) {
+            throw std::logic_error("loop: linear state base slots cannot carry the active passes");
+        }
+    }
+
+    const std::size_t active_batch = lanes.size();
+    std::array<ops::GdnReplayFoldRow, kMaximumConcurrency * kMaximumGdnReplayPasses> fold_rows{};
     std::array<std::int32_t, kMaximumConcurrency> hidden_selectors{};
     bool needs_hidden_correction = false;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -946,10 +976,15 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             throw std::logic_error("speculative pending row has an invalid committed prefix");
         }
         const StateImageSelectors selectors = state_selectors(sequence);
-        fold_rows[row] =
-            ops::GdnReplayFoldRow{.source_state_slot      = selectors.source,
-                                  .destination_state_slot = selectors.destination,
-                                  .commit_columns         = static_cast<std::int32_t>(committed)};
+        // Pass-major rows[p * active_batch + row]: pass p folds record row `row` of the compact
+        // layer bank written by the verifier's pass p into the pass-p copy of the sequence's slot.
+        for (std::int32_t pass = 0; pass < active_passes; ++pass) {
+            fold_rows[static_cast<std::size_t>(pass) * active_batch + row] =
+                ops::GdnReplayFoldRow{
+                    .source_state_slot = selectors.source + pass * base_state_slots,
+                    .destination_state_slot = selectors.destination + pass * base_state_slots,
+                    .commit_columns         = static_cast<std::int32_t>(committed)};
+        }
         const bool partial_terminal =
             !discarded[row] && terminal[row] && committed < pending.produced;
         hidden_selectors[row] =
@@ -960,8 +995,17 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     const auto tail_started = Clock::now();
     try {
         timing.resume_submit();
-        replay_fold->execute(std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
-                             device.stream);
+        if (active_passes == 1) {
+            replay_fold->execute(
+                std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), active_batch), device.stream);
+        } else {
+            // One fold launch over every pass: pass 0 reads the base layer bank, passes >= 1 read
+            // the compact extra-pass bank, so no pass's GDN state commit is skipped.
+            replay_fold->execute(
+                std::span<const ops::GdnReplayFoldRow>(fold_rows.data(),
+                                                       active_batch * active_passes),
+                static_cast<std::int32_t>(active_batch), active_passes, device.stream);
+        }
 
         // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend.
         if (speculative_backend == SpeculativeBackend::DFlash2) {

@@ -906,6 +906,13 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
             state.mtp_kv_valid            = tx.backend_frontier;
             state.dflash_context_frontier = tx.reuse_frontier;
             initialize_captures(tx.lane, tx.reuse_frontier, request.replay_target);
+        } else {
+            // A resume without replay keeps the live sequence and its old CaptureGroup vector
+            // from `saved.control`. That vector was built from the previous loop generation's
+            // request plan (and may already have advanced next_capture). Rebuild it from the
+            // fresh plan so checkpoint publication/capture metadata can never pair a new
+            // loop_key with an old generation's capture frontier state.
+            initialize_captures(tx.lane, tx.reuse_frontier, request.base->summary.prompt_tokens);
         }
         // Reconstruct references into the moved durable prefill object.
         if (request.prefill && request.prefill->vision_plan &&

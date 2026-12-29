@@ -147,6 +147,7 @@ struct RecurrentCoordinates {
     std::uint32_t qk_head;
     std::uint32_t dv_base;
     std::uint32_t dqk_base;
+    std::int32_t pass = 0;
 };
 
 __device__ __forceinline__ RecurrentCoordinates make_coordinates(std::int32_t batch,
@@ -160,9 +161,9 @@ __device__ __forceinline__ RecurrentCoordinates make_coordinates(std::int32_t ba
         static_cast<std::uint32_t>(heads.qk_head(static_cast<int>(value_head)));
     const std::uint32_t dv_base =
         static_cast<std::uint32_t>(state_tile * kBlockDv + warp * kDvPerWarp);
-    return {lane,    warp,       batch,
-            layer,   state_tile, value_head,
-            qk_head, dv_base,    static_cast<std::uint32_t>(lane * kQkPerLane)};
+    return {lane,    warp,       batch,          layer,
+            state_tile, value_head, qk_head,      dv_base,
+            static_cast<std::uint32_t>(lane * kQkPerLane), 0};
 }
 
 struct OutputEffects {
@@ -483,10 +484,34 @@ struct FoldAccess {
     std::int64_t conv_slot_stride;
     std::int32_t record_capacity;
     std::int32_t width;
+    std::int32_t layers;
+    std::int32_t active_batch;
+    std::int32_t active_passes;
+    std::uint64_t extra_layer_mask;
+    std::int32_t extra_capacity;
     GdnReplayFoldKernelRows rows;
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
-        const std::int32_t batch       = static_cast<std::int32_t>(blockIdx.y);
+        std::int32_t pass             = 0;
+        std::int32_t layer            = 0;
+        std::int32_t batch            = 0;
+        const std::int32_t base_rows  = active_batch * layers;
+        const std::int32_t work_index = static_cast<std::int32_t>(blockIdx.y);
+        if (work_index < base_rows) {
+            batch = work_index % active_batch;
+            layer = work_index / active_batch;
+        } else {
+            const std::int32_t selected = __popcll(extra_layer_mask);
+            const std::int32_t per_pass = active_batch * selected;
+            const std::int32_t relative = work_index - base_rows;
+            pass                        = 1 + relative / per_pass;
+            const std::int32_t in_pass  = relative % per_pass;
+            batch                       = in_pass % active_batch;
+            const std::int32_t compact  = in_pass / active_batch;
+            std::uint64_t bits          = extra_layer_mask;
+            for (std::int32_t index = 0; index < compact; ++index) { bits &= bits - 1; }
+            layer = __ffsll(static_cast<long long>(bits)) - 1;
+        }
         const std::int32_t layer_tile  = static_cast<std::int32_t>(blockIdx.z);
         const int lane                 = threadIdx.x;
         const int warp                 = threadIdx.y;
@@ -496,37 +521,48 @@ struct FoldAccess {
         const std::uint32_t qk_head    = value_head / kGroup;
         const std::uint32_t dv_base =
             static_cast<std::uint32_t>(state_tile * kBlockDv + warp * kDvPerWarp);
-        return {lane,
-                warp,
-                batch,
-                layer_tile >> 3,
-                state_tile,
-                value_head,
-                qk_head,
-                dv_base,
-                static_cast<std::uint32_t>(lane * kQkPerLane)};
+        return {lane,    warp,       batch,          layer,
+                state_tile, value_head, qk_head,      dv_base,
+                static_cast<std::uint32_t>(lane * kQkPerLane), pass};
+    }
+
+    __device__ __forceinline__ const GdnReplayFoldKernelRow&
+    row(const RecurrentCoordinates& coord) const {
+        return rows.row[coord.pass * active_batch + coord.batch];
     }
 
     __device__ __forceinline__ std::int32_t
     active_columns(const RecurrentCoordinates& coord) const {
-        return rows.row[coord.batch].commit_columns;
+        return row(coord).commit_columns;
+    }
+
+    __device__ __forceinline__ std::int32_t
+    compact_layer_index(const RecurrentCoordinates& coord) const {
+        const std::uint64_t lower =
+            extra_layer_mask & ((std::uint64_t{1} << coord.layer) - 1);
+        return __popcll(lower);
     }
 
     __device__ __forceinline__ std::int64_t record_outer(const RecurrentCoordinates& coord) const {
-        return static_cast<std::int64_t>(coord.layer) * record_capacity + coord.batch;
+        if (coord.pass == 0) {
+            return static_cast<std::int64_t>(coord.layer) * record_capacity + coord.batch;
+        }
+        return static_cast<std::int64_t>(layers) * record_capacity +
+               static_cast<std::int64_t>(compact_layer_index(coord)) * extra_capacity +
+               static_cast<std::int64_t>(coord.pass - 1) * record_capacity + coord.batch;
     }
 
     __device__ __forceinline__ const float*
     state_read_base(const RecurrentCoordinates& coord) const {
         return recurrent_layer0 + static_cast<std::int64_t>(coord.layer) * recurrent_layer_stride +
-               static_cast<std::int64_t>(rows.row[coord.batch].source_state_slot) *
+               static_cast<std::int64_t>(row(coord).source_state_slot) *
                    recurrent_slot_stride +
                static_cast<std::int64_t>(coord.value_head) * kStateDim * kStateDim;
     }
 
     __device__ __forceinline__ float* state_write_base(const RecurrentCoordinates& coord) const {
         return recurrent_layer0 + static_cast<std::int64_t>(coord.layer) * recurrent_layer_stride +
-               static_cast<std::int64_t>(rows.row[coord.batch].destination_state_slot) *
+               static_cast<std::int64_t>(row(coord).destination_state_slot) *
                    recurrent_slot_stride +
                static_cast<std::int64_t>(coord.value_head) * kStateDim * kStateDim;
     }
@@ -571,12 +607,12 @@ struct FoldAccess {
         const std::int32_t channel = tile_block * 128 + tid;
         const __nv_bfloat16* source_history =
             conv_layer0 + static_cast<std::int64_t>(coord.layer) * conv_layer_stride +
-            static_cast<std::int64_t>(rows.row[coord.batch].source_state_slot) *
+            static_cast<std::int64_t>(row(coord).source_state_slot) *
                 conv_slot_stride +
             channel;
         __nv_bfloat16* destination_history =
             conv_layer0 + static_cast<std::int64_t>(coord.layer) * conv_layer_stride +
-            static_cast<std::int64_t>(rows.row[coord.batch].destination_state_slot) *
+            static_cast<std::int64_t>(row(coord).destination_state_slot) *
                 conv_slot_stride +
             channel;
         const __nv_bfloat16* record =

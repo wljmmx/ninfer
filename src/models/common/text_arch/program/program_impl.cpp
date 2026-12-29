@@ -41,6 +41,15 @@ static_assert(std::is_nothrow_move_assignable_v<SpeculativeStats>);
 
 namespace {
 
+bool host_leg_graph_env_enabled() noexcept {
+    for (const char* const name : {"NINFER_HOST_LEG_GRAPH", "NINFER_STATIC_PLACEMENT",
+                                   "NINFER_HOST_STATIC_SEATS", "NINFER_HOST_FULL_PIN"}) {
+        const char* const value = std::getenv(name);
+        if (value == nullptr || value[0] == '\0' || value[0] == '0') { return false; }
+    }
+    return true;
+}
+
 // Keep the KV-cache payload resident in L2 across prefill chunks and decode
 // rounds. SM89 (RTX 4090, 72 MiB L2) supports per-stream access-policy
 // windows: the KV pages are re-read by every subsequent chunk's attention
@@ -175,10 +184,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                       // every expert a Device-known address (VRAM seat or mapped arena seat), so a
                       // captured decode needs no host fetch; the whole-step graph is still gated by
                       // the planner and by model_instance's structural allowance. Default off.
-                      (std::getenv("NINFER_HOST_LEG_GRAPH") != nullptr &&
-                       std::getenv("NINFER_STATIC_PLACEMENT") != nullptr &&
-                       std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr &&
-                       std::getenv("NINFER_HOST_FULL_PIN") != nullptr) ||
+                      host_leg_graph_env_enabled() ||
                       ((std::getenv("NINFER_HOST_FREEZE") == nullptr ||
                         std::getenv("NINFER_FREEZE_GRAPH") != nullptr) &&
                        std::getenv("NINFER_HOST_STATIC_SEATS") == nullptr &&
@@ -668,6 +674,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         prepare_graphs();
         graph_phase.complete();
         device.synchronize();
+        // The speculative capture dry run churns the device-seat list (verify admission), so the
+        // permanent static partition installed before capture is no longer the seat-plan
+        // complement. Rebuild it here, exactly as the runtime recapture path does, before any
+        // eager request (prefill tail, DFlash draft forward, or fallback round) uses the streams.
+        if (execution::repivot_experts_for_decode(device.stream)) { device.synchronize(); }
         const auto after_graphs = device_memory_snapshot(device.device);
         graph_prepare_increment_bytes = device_memory_growth(before_graphs, after_graphs);
         std::fprintf(stderr, "[graph] capture measured %+.1f MiB (allowance %.1f MiB)\n",

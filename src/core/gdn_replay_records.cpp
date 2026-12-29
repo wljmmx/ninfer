@@ -1,6 +1,7 @@
 #include "core/gdn_replay_records.h"
 
 #include <array>
+#include <bit>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -17,17 +18,22 @@ void require_positive(std::int32_t value, const char* label) {
     }
 }
 
-std::int32_t checked_outer_extent(const GdnReplayRecordSpec& spec) {
+std::int64_t checked_outer_extent(const GdnReplayRecordSpec& spec) {
     const auto layers   = static_cast<std::int64_t>(spec.layers);
     const auto capacity = static_cast<std::int64_t>(spec.record_capacity);
-    if (layers > std::numeric_limits<std::int32_t>::max() / capacity) {
+    const auto extra_layers = static_cast<std::int64_t>(std::popcount(spec.extra_layer_mask));
+    const auto extra        = extra_layers * static_cast<std::int64_t>(spec.extra_capacity);
+    if (layers > (std::numeric_limits<std::int32_t>::max() - extra) / capacity) {
         throw std::overflow_error("GDN replay layer/row extent exceeds int32");
     }
-    return static_cast<std::int32_t>(layers * capacity);
+    return layers * capacity + extra;
 }
 
 void validate_spec(const GdnReplayRecordSpec& spec) {
     require_positive(spec.layers, "layer count");
+    if (spec.layers > 64) {
+        throw std::invalid_argument("GDN replay layer count exceeds 64");
+    }
     require_positive(spec.record_capacity, "record capacity");
     require_positive(spec.width, "width");
     require_positive(spec.conv_channels, "convolution channel count");
@@ -38,10 +44,28 @@ void validate_spec(const GdnReplayRecordSpec& spec) {
     if (spec.record_capacity > kMaximumRecordCapacity) {
         throw std::invalid_argument("GDN replay record capacity exceeds eight rows");
     }
+    if (spec.layers < 64 && (spec.extra_layer_mask >> spec.layers) != 0) {
+        throw std::invalid_argument("GDN replay extra layer mask selects a missing layer");
+    }
+    if (spec.extra_layer_mask == 0) {
+        if (spec.extra_capacity != 0) {
+            throw std::invalid_argument("GDN replay extra capacity requires an extra layer mask");
+        }
+    } else {
+        if (spec.extra_capacity < spec.record_capacity ||
+            spec.extra_capacity % spec.record_capacity != 0 ||
+            spec.extra_capacity / spec.record_capacity > kMaximumGdnReplayPasses - 1) {
+            throw std::invalid_argument("GDN replay extra capacity is not a valid pass multiple");
+        }
+    }
     if (spec.value_heads % spec.qk_heads != 0) {
         throw std::invalid_argument("GDN replay value heads must be grouped by Q/K heads");
     }
     (void)checked_outer_extent(spec);
+}
+
+std::int32_t outer_columns_checked(const GdnReplayRecordSpec& spec) {
+    return static_cast<std::int32_t>(checked_outer_extent(spec));
 }
 
 void require_region(const TensorRegion& region, DType dtype,
@@ -74,7 +98,7 @@ void require_disjoint(const TensorRegion& a, const TensorRegion& b) {
 
 void validate_layout(const GdnReplayRecordLayout& layout) {
     validate_spec(layout.spec);
-    const std::int32_t outer = checked_outer_extent(layout.spec);
+    const std::int32_t outer = outer_columns_checked(layout.spec);
     require_region(layout.conv, DType::BF16,
                    {layout.spec.conv_channels, layout.spec.width, outer, 1}, "conv");
     require_region(layout.key, DType::BF16,
@@ -93,10 +117,24 @@ void validate_layout(const GdnReplayRecordLayout& layout) {
 
 } // namespace
 
+void validate_gdn_replay_record_spec(const GdnReplayRecordSpec& spec) { validate_spec(spec); }
+
+std::int32_t gdn_replay_outer_columns(const GdnReplayRecordSpec& spec) {
+    validate_spec(spec);
+    return outer_columns_checked(spec);
+}
+
+std::int32_t gdn_replay_compact_layer_index(std::uint64_t mask, std::int32_t layer) {
+    if (layer < 0 || layer >= 64) {
+        throw std::out_of_range("GDN replay compact layer index is out of range");
+    }
+    return static_cast<std::int32_t>(std::popcount(mask & ((std::uint64_t{1} << layer) - 1)));
+}
+
 GdnReplayRecordLayout plan_gdn_replay_records(LayoutBuilder& builder,
                                               const GdnReplayRecordSpec& spec) {
     validate_spec(spec);
-    const std::int32_t outer = checked_outer_extent(spec);
+    const std::int32_t outer = outer_columns_checked(spec);
 
     GdnReplayRecordLayout layout;
     layout.spec = spec;
@@ -136,6 +174,43 @@ GdnReplayRecordLayer GdnReplayRecords::layer(std::int32_t layer_index, std::int3
         .key   = key.slice(3, outer_begin, rows),
         .value = value.slice(3, outer_begin, rows),
         .gate  = gate.slice(3, outer_begin, rows),
+    };
+}
+
+GdnReplayRecordLayer GdnReplayRecords::layer_for_pass(std::int32_t layer_index, std::int32_t pass,
+                                                      std::int32_t rows) const {
+    if (pass == 0) { return layer(layer_index, rows); }
+    validate_spec(spec);
+    if (layer_index < 0 || layer_index >= spec.layers) {
+        throw std::out_of_range("GDN replay layer index out of range");
+    }
+    if (pass < 0 || pass >= kMaximumGdnReplayPasses) {
+        throw std::out_of_range("GDN replay pass index out of range");
+    }
+    if ((spec.extra_layer_mask & (std::uint64_t{1} << layer_index)) == 0) {
+        throw std::invalid_argument("GDN replay layer does not have an extra-pass bank");
+    }
+    if (rows <= 0 || rows > spec.record_capacity) {
+        throw std::out_of_range("GDN replay active row count out of range");
+    }
+    if (static_cast<std::int64_t>(pass - 1) * spec.record_capacity + rows >
+        spec.extra_capacity) {
+        throw std::out_of_range("GDN replay pass rows exceed extra capacity");
+    }
+    const std::int64_t base_outer =
+        static_cast<std::int64_t>(spec.layers) * spec.record_capacity;
+    const std::int64_t outer_begin =
+        base_outer +
+        static_cast<std::int64_t>(
+            gdn_replay_compact_layer_index(spec.extra_layer_mask, layer_index)) *
+            spec.extra_capacity +
+        static_cast<std::int64_t>(pass - 1) * spec.record_capacity;
+    const std::int32_t begin = static_cast<std::int32_t>(outer_begin);
+    return GdnReplayRecordLayer{
+        .conv  = conv.slice(2, begin, rows).view({spec.conv_channels, spec.width, rows}),
+        .key   = key.slice(3, begin, rows),
+        .value = value.slice(3, begin, rows),
+        .gate  = gate.slice(3, begin, rows),
     };
 }
 

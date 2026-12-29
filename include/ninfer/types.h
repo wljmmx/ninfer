@@ -475,6 +475,10 @@ struct ExecutionOptions {
     // and LoopCD settings. Unset lets the program derive it from the loaded adapter and the global
     // bypass; serving sets it explicitly so per-request loop_passes/LoopCD overrides are isolated.
     std::optional<std::uint64_t> loop_key;
+    // True when this request owns the adapter depth for its whole lifetime (explicit per-request
+    // loop_passes). A control-plane loop switch may rebase shared requests to a new loop_key but
+    // must never rebase a pinned request.
+    bool loop_key_pinned = false;
 };
 
 struct OutputOptions {

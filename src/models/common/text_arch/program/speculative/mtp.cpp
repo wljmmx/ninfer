@@ -194,6 +194,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         Tensor next_drafts        = frame.next_drafts.slice(0, 0, batch_size);
         Tensor candidate_ids      = frame.candidate_ids.slice(2, 0, batch_size);
         Tensor proposal_q         = frame.proposal_q.slice(2, 0, batch_size);
+        // Per-column Loop dual-coda gate, flat b*width+t like verify_ids (the bound tensor is
+        // [width, batch_capacity]; the leading batch_size rows are contiguous from its address).
+        Tensor loop_cd_flags      = frame.loop_cd_flags.slice(1, 0, batch_size);
         // The conditioning frames are sized for the maximum batch, so they need the same per-round
         // slice as every other tensor here: the decode-batch entry point checks an exact
         // [frame, width, batch] shape, and a max-batch buffer is not that shape when a round runs
@@ -255,6 +258,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             .host_cache_positions = host_verify_positions,
             .host_valid_columns   = host_verify_valid,
             .host_table_rows      = host_verify_rows,
+            .loop_cd_flags        = &loop_cd_flags,
         };
         if (phase == SpeculativePhase::Forward) {
             ops::speculative_prepare_verify_inputs(anchors, current_drafts, frontiers,

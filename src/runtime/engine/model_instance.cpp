@@ -3408,7 +3408,7 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(
     bool graphed = false;
     if (program) {
         program->repivot_experts_for_pool_resize();
-        if (recapture_decode_graphs && graphs_were_released) {
+        if (recapture_decode_graphs && graphs_were_released && replanned) {
             // The recapture rebuilds the permanent host-leg partition for the replanned seat table
             // before recording (and again after the dry run). Its prepared capture is safe here:
             // the caller holds the idle contract and all live StateImages are quiescent.
@@ -3424,9 +3424,11 @@ std::uint64_t ModelInstance::resize_expert_pool_with_static_replan(
                  replanned ? "replanned" : "dynamic-fallback",
                  !graphs_were_released
                      ? "none (no whole-step families)"
-                     : recapture_decode_graphs
-                           ? (graphed ? "recaptured" : "eager (recapture failed)")
-                           : "eager (recapture deferred to idle)",
+                      : recapture_decode_graphs
+                            ? (graphed ? "recaptured"
+                                       : (replanned ? "eager (recapture failed)"
+                                                    : "eager (static host-leg unavailable)"))
+                            : "eager (recapture deferred to idle)",
                  static_cast<double>(target_bytes) / 1048576.0);
     std::fflush(stderr);
     return after;
@@ -5545,6 +5547,25 @@ double ModelInstance::adaptive_pool_floor_mib() const noexcept {
     const auto& host = *expert_host_residency;
     const double current_mb = static_cast<double>(expert_pool_capacity() >> 20);
     if (selection.variant != "precision") {
+        // A captured whole-step decode graph bakes the static host-leg seat plan and the device
+        // expert-pool offsets into its node parameters.  Shrinking the pool after that point moves
+        // held_by_bank, so the host complement no longer fits its static seats and the captured
+        // bodies can no longer run.  When that geometry is actually in use, the seat plan is a
+        // hard lower bound just like the adaptive precision floor below: keep the pool at its
+        // current capacity and let the governor use its non-structural relief (retained caches,
+        // QSA geometry, KV) instead of shrinking the pool out from under the graphs.
+        const auto graph_feature_requested = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        };
+        const bool static_host_leg_graphs =
+            program && program->has_captured_decode_graphs() &&
+            graph_feature_requested("NINFER_HOST_LEG_GRAPH") &&
+            graph_feature_requested("NINFER_STATIC_PLACEMENT") &&
+            graph_feature_requested("NINFER_HOST_STATIC_SEATS") &&
+            graph_feature_requested("NINFER_HOST_FULL_PIN") &&
+            host.static_seats() && host.static_host_leg_feasible();
+        if (static_host_leg_graphs) { return current_mb; }
         // All other generation variants (q4native, q4 e2, Qwen4Exp IQ3/e2/native) may have a
         // host tier whose preheated/static complement is sized from the pool seats. The old rule
         // returned `current_mb` here, which made the WDDM governor unable to shrink at all (live:
@@ -5745,17 +5766,38 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
     // 24-id/PPL fp8 gate) auto-loading the loop adapter must not force this default or the stock
     // T=1 path fails at startup ("streamed fork supports only bf16 and rk4v4"). Such a scene
     // can still run T1; a later tN switch needs a supported KV dtype.
+    const bool loop_adapter_requested = [] {
+        const char* const value = std::getenv("NINFER_LOOP_ADAPTER");
+        return value != nullptr && *value != '\0';
+    }();
     const bool loop_streamed_kv =
         options.kv_cache == KvCacheStorage::BFloat16 ||
         options.kv_cache == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
-    if (const char* loop_adapter_env = std::getenv("NINFER_LOOP_ADAPTER");
-        loop_adapter_env != nullptr && *loop_adapter_env != '\0' && loop_streamed_kv &&
-        qsa_streamed_env_override() < 0) {
+    if (loop_adapter_requested && loop_streamed_kv && qsa_streamed_env_override() < 0) {
         set_env_default("NINFER_QSA_STREAMED", "1");
     }
     const bool qsa_stream_profile =
         qsa_streamed_enabled(controller_mode(), options.max_context);
     if (!qsa_stream_profile) { return; }
+    // Small-context loop scenes below four lanes have no explicit QSA slot default. The loop
+    // table rows double n_blocks: at C2 / 4K the runtime default is 16384 slots (1536 MiB),
+    // while a single lane at the same context already uses 8192 (768 MiB). With two lanes the
+    // doubled QSA state plus KV/StateImage leaves only ~4.1 GiB free after startup; WDDM graph
+    // capture then stalls the seat-upload worker inside a CUDA API call and the engine never
+    // finishes its startup warmup. The idle governor already targets 8192 slots, so start there
+    // for small-context C1/C2 loop scenes and let memory pressure resize down further if needed.
+    // Explicit NINFER_QSA_STREAM_SLOTS still wins; larger contexts keep the 32768 pool default.
+    if (loop_adapter_requested && loop_streamed_kv &&
+        options.max_concurrency <= 2 && options.max_context <= 8192U &&
+        std::getenv("NINFER_QSA_STREAM_SLOTS") == nullptr) {
+        set_env_default("NINFER_QSA_STREAM_SLOTS", "8192");
+        std::fprintf(stderr,
+                     "[defaults] loop small-context C%u/%uK: QSA stream slots -> 8192 "
+                     "(startup headroom; NINFER_QSA_STREAM_SLOTS env wins)\n",
+                     options.max_concurrency,
+                     (options.max_context + 1023U) / 1024U);
+        std::fflush(stderr);
+    }
     // Leave KvCapacityMode::Automatic intact. The old override set an explicit
     // max_concurrency*max_context here, which bypassed the automatic planner and its
     // kv_sizing_headroom_mib (default 1 GiB). At the vision+mtp console config that produced
@@ -6143,9 +6185,13 @@ void apply_family_decode_defaults(EngineOptions& options,
     // and at 8 lanes they no longer fit next to a resident 19.8 GiB expert set (measured:
     // text/layers/1 verify columns=2: cudaMalloc failed). Eager decode keeps c=8 workable for
     // both artifacts; single-request keeps the graph. NINFER_DECODE_GPU_GRAPH overrides.
+    const auto host_leg_graph_env = [](const char* name) {
+        const char* const value = std::getenv(name);
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    };
     if (options.max_concurrency > 1 && !ggml_expert_banks &&
         std::getenv("NINFER_DECODE_GPU_GRAPH") == nullptr &&
-        std::getenv("NINFER_HOST_LEG_GRAPH") == nullptr) {
+        !host_leg_graph_env("NINFER_HOST_LEG_GRAPH")) {
         options.use_cuda_graph = false;
     }
     // 4096 is the measured optimum for both artifact encodings (bench pp4096: precision chunk 2048
@@ -7245,11 +7291,15 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // as window_graph_host_leg, named explicitly for the host-leg form and gated on the alias
         // actually being available (NINFER_HOST_FULL_PIN publishes arena_device_base(); without
         // it host_leg_decode() is false and the capture would record the split path's sync).
+        const auto host_leg_env = [](const char* name) {
+            const char* const value = std::getenv(name);
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        };
         const bool host_leg_graph =
-            std::getenv("NINFER_HOST_LEG_GRAPH") != nullptr &&
-            std::getenv("NINFER_STATIC_PLACEMENT") != nullptr &&
-            std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr &&
-            std::getenv("NINFER_HOST_FULL_PIN") != nullptr &&
+            host_leg_env("NINFER_HOST_LEG_GRAPH") &&
+            host_leg_env("NINFER_STATIC_PLACEMENT") &&
+            host_leg_env("NINFER_HOST_STATIC_SEATS") &&
+            host_leg_env("NINFER_HOST_FULL_PIN") &&
             std::getenv("NINFER_EXPERT_PROFILE") != nullptr;
         if (graph_ok && !every_layer && !window_graph_host_leg && !o1_graph && !host_leg_graph) {
             std::fprintf(stderr,

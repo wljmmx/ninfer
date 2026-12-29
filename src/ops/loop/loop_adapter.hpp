@@ -290,7 +290,9 @@ std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interv
 inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass = false) {
     if (!la.loaded() || bypass) return true;
     const bool core = s.layer >= la.core_start && s.layer < la.core_end;
-    return core ? s.pass == la.num_passes - 1 : s.pass == 0;
+    // The schedule executes `active_passes` core passes even when the loaded capacity is larger;
+    // the tap belongs to the last pass actually run, not to the last allocated pass.
+    return core ? s.pass == la.active_passes - 1 : s.pass == 0;
 }
 
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).

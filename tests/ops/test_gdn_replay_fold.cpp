@@ -22,8 +22,11 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
+extern "C" void ninfer_layer_gpu_report() {}
 
 using namespace ninfer;
 using namespace ninfer::test;
@@ -760,6 +763,507 @@ int run_record_fold_rounds() {
     return failures;
 }
 
+int run_multipass_case() {
+    constexpr std::int32_t kLayers        = 36;
+    constexpr std::int32_t kWidth         = 5;
+    constexpr std::int32_t kBatch         = 2;
+    constexpr std::int32_t kPasses        = 3;
+    constexpr std::int32_t kValueHeads    = 24;
+    constexpr std::int32_t kQkHeads       = 8;
+    constexpr std::int32_t kConvChannels  = 5120;
+    constexpr std::uint64_t kExtraMask    = (std::uint64_t{1} << 1) |
+                                             (std::uint64_t{1} << 17) |
+                                             (std::uint64_t{1} << 35);
+    constexpr std::int32_t kExtraCapacity = kRecordCapacity * kPasses;
+    constexpr std::int32_t kSlotCount     = 3 + kPasses * kBatch;
+    const std::array<std::array<std::int32_t, kBatch>, kPasses> commits{
+        {{1, 0}, {3, 2}, {5, 4}}};
+    constexpr std::int32_t kFirstDestination = 3;
+
+    const GdnReplayRecordSpec spec{.layers           = kLayers,
+                                   .record_capacity  = kRecordCapacity,
+                                   .width            = kWidth,
+                                   .conv_channels    = kConvChannels,
+                                   .qk_heads         = kQkHeads,
+                                   .value_heads      = kValueHeads,
+                                   .key_dim          = kStateDim,
+                                   .value_dim        = kStateDim,
+                                   .extra_layer_mask = kExtraMask,
+                                   .extra_capacity   = kExtraCapacity};
+    LayoutBuilder record_builder;
+    const GdnReplayRecordLayout record_layout = plan_gdn_replay_records(record_builder, spec);
+    const std::size_t record_bytes            = record_builder.finish(256);
+    DeviceBuffer record_storage(record_bytes + 2 * kGuardBytes);
+    record_storage.fill(0xa5);
+    void* record_base = offset_pointer(record_storage.p, kGuardBytes);
+    const GdnReplayRecords records({record_base, record_bytes}, record_layout);
+
+    const auto selected = [&](std::int32_t layer, std::int32_t pass) {
+        return pass == 0 || ((kExtraMask >> layer) & 1U) != 0;
+    };
+    const auto record_outer = [&](std::int32_t layer, std::int32_t pass, std::int32_t row) {
+        if (pass == 0) return layer * kRecordCapacity + row;
+        const std::uint64_t below = kExtraMask & ((std::uint64_t{1} << layer) - 1);
+        const std::int32_t compact = std::popcount(below);
+        return kLayers * kRecordCapacity + compact * kExtraCapacity +
+               (pass - 1) * kRecordCapacity + row;
+    };
+    std::vector<std::uint16_t> conv_records(records.conv.numel(), 0xffffU);
+    std::vector<std::uint16_t> key_records(records.key.numel(), 0xffffU);
+    std::vector<std::uint16_t> value_records(records.value.numel(), 0xffffU);
+    std::vector<std::uint32_t> gate_records(records.gate.numel(), 0xffffffffU);
+    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+        for (std::int32_t pass = 0; pass < kPasses; ++pass) {
+            if (!selected(layer, pass)) continue;
+            for (std::int32_t row = 0; row < kBatch; ++row) {
+                const std::int64_t outer = record_outer(layer, pass, row);
+                for (std::int32_t token = 0; token < kWidth; ++token) {
+                    const std::int64_t column = outer * kWidth + token;
+                    for (std::int32_t channel = 0; channel < kConvChannels; ++channel) {
+                        conv_records[static_cast<std::size_t>(column) * kConvChannels + channel] =
+                            bf16_pattern(9101U + layer * 131U + pass * 53U + row * 17U + token * 7U +
+                                             channel);
+                    }
+                    for (std::int32_t head = 0; head < kQkHeads; ++head) {
+                        const std::size_t base =
+                            static_cast<std::size_t>((column * kQkHeads + head) * kStateDim);
+                        for (std::int32_t dim = 0; dim < kStateDim; ++dim) {
+                            key_records[base + dim] =
+                                bf16_pattern(9203U + layer * 197U + pass * 31U + row * 23U +
+                                                 token * 11U + head * 5U + dim,
+                                             0.08F);
+                        }
+                    }
+                    for (std::int32_t head = 0; head < kValueHeads; ++head) {
+                        const std::size_t base =
+                            static_cast<std::size_t>((column * kValueHeads + head) * kStateDim);
+                        for (std::int32_t dim = 0; dim < kStateDim; ++dim) {
+                            value_records[base + dim] =
+                                bf16_pattern(9307U + layer * 211U + pass * 37U + row * 29U +
+                                                 token * 13U + head * 7U + dim,
+                                             0.08F);
+                        }
+                        const std::size_t gate_base =
+                            static_cast<std::size_t>((column * kValueHeads + head) * 2);
+                        const float g =
+                            -0.03F -
+                            static_cast<float>(mix(9401U + layer * 31U + pass * 19U + row * 17U +
+                                                   token * 7U + head) %
+                                               900U) /
+                                1000.0F;
+                        const float beta =
+                            0.05F + static_cast<float>(mix(9503U + layer * 37U + pass * 23U +
+                                                           row * 19U + token * 11U + head) %
+                                                       900U) /
+                                        1000.0F;
+                        gate_records[gate_base]     = std::bit_cast<std::uint32_t>(g);
+                        gate_records[gate_base + 1] = std::bit_cast<std::uint32_t>(beta);
+                    }
+                }
+            }
+        }
+    }
+    cuda_check(cudaMemcpy(records.conv.data, conv_records.data(), records.conv.bytes(),
+                          cudaMemcpyHostToDevice),
+               "upload multipass conv records");
+    cuda_check(cudaMemcpy(records.key.data, key_records.data(), records.key.bytes(),
+                          cudaMemcpyHostToDevice),
+               "upload multipass key records");
+    cuda_check(cudaMemcpy(records.value.data, value_records.data(), records.value.bytes(),
+                          cudaMemcpyHostToDevice),
+               "upload multipass value records");
+    cuda_check(cudaMemcpy(records.gate.data, gate_records.data(), records.gate.bytes(),
+                          cudaMemcpyHostToDevice),
+               "upload multipass gate records");
+
+    LayoutBuilder state_builder;
+    const LinearAttentionStatePoolLayout state_layout = plan_linear_attention_state_pool(
+        state_builder, {.layers         = static_cast<std::uint32_t>(kLayers),
+                        .conv_channels  = kConvChannels,
+                        .conv_width     = 3,
+                        .value_heads    = kValueHeads,
+                        .value_head_dim = kStateDim,
+                        .key_head_dim   = kStateDim,
+                        .slot_count     = kSlotCount,
+                        .conv_dtype     = DType::BF16});
+    const std::size_t state_bytes = state_builder.finish(256);
+    DeviceBuffer state_storage(state_bytes + 2 * kGuardBytes);
+    state_storage.fill(0xa5);
+    void* state_base = offset_pointer(state_storage.p, kGuardBytes);
+    cuda_check(cudaMemset(state_base, 0, state_bytes), "initialize multipass state");
+    LinearAttentionStatePool state_pool({state_base, state_bytes}, state_layout);
+
+    const std::size_t recurrent_slot_elements =
+        static_cast<std::size_t>(kStateDim) * kStateDim * kValueHeads;
+    const std::size_t recurrent_slot_bytes = recurrent_slot_elements * sizeof(float);
+    const std::size_t conv_slot_elements =
+        static_cast<std::size_t>(kConvChannels) * 3;
+    const std::size_t conv_slot_bytes = conv_slot_elements * sizeof(std::uint16_t);
+    const auto initial_conv = [&](std::int32_t layer, std::int32_t row) {
+        std::vector<std::uint16_t> values(conv_slot_elements);
+        for (std::int32_t history = 0; history < 3; ++history) {
+            for (std::int32_t channel = 0; channel < kConvChannels; ++channel) {
+                values[static_cast<std::size_t>(history) * kConvChannels + channel] =
+                    bf16_pattern(9601U + layer * 223U + row * 41U + history * 13U + channel,
+                                 0.05F);
+            }
+        }
+        return values;
+    };
+    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+        for (std::int32_t row = 0; row < kBatch; ++row) {
+            const auto recurrent =
+                initial_recurrent_values(recurrent_slot_elements, 9701U, layer, row);
+            const Tensor recurrent_slot =
+                state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), row);
+            cuda_check(cudaMemcpy(recurrent_slot.data, recurrent.data(), recurrent_slot_bytes,
+                                  cudaMemcpyHostToDevice),
+                       "upload multipass initial recurrent");
+            const auto conv      = initial_conv(layer, row);
+            const Tensor conv_slot =
+                state_pool.conv_slot(static_cast<std::uint32_t>(layer), row);
+            cuda_check(
+                cudaMemcpy(conv_slot.data, conv.data(), conv_slot_bytes, cudaMemcpyHostToDevice),
+                "upload multipass initial conv");
+        }
+    }
+
+    const std::size_t expected_count = static_cast<std::size_t>(kLayers * kPasses * kBatch);
+    const std::size_t expected_conv_elements = expected_count * conv_slot_elements;
+    std::vector<std::uint16_t> expected_conv(expected_conv_elements, 0);
+    DeviceBuffer expected_recurrent(expected_count * recurrent_slot_bytes);
+    expected_recurrent.fill(0);
+    DeviceBuffer local_state(recurrent_slot_bytes);
+    DeviceBuffer q(static_cast<std::size_t>(kStateDim) * kQkHeads * sizeof(std::uint16_t));
+    q.fill(0);
+    DeviceBuffer out(static_cast<std::size_t>(kStateDim) * kValueHeads * sizeof(std::uint16_t));
+    DeviceBuffer g_row(static_cast<std::size_t>(kValueHeads) * kWidth * sizeof(float));
+    DeviceBuffer beta_row(g_row.bytes);
+    Tensor query(q.p, DType::BF16, {kStateDim, kQkHeads, 1});
+    Tensor local_state_tensor(local_state.p, DType::FP32, {kStateDim, kStateDim, kValueHeads});
+    Tensor output(out.p, DType::BF16, {kStateDim, kValueHeads, 1});
+    const float kScale = 1.0F / std::sqrt(128.0F);
+
+    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+        for (std::int32_t pass = 0; pass < kPasses; ++pass) {
+            if (!selected(layer, pass)) continue;
+            const GdnReplayRecordLayer layer_records =
+                records.layer_for_pass(layer, pass, kBatch);
+            for (std::int32_t row = 0; row < kBatch; ++row) {
+                const std::size_t index =
+                    static_cast<std::size_t>((layer * kPasses + pass) * kBatch + row);
+                const std::int32_t commit = commits[pass][row];
+                if (commit == 0) continue;
+                const std::int64_t outer = record_outer(layer, pass, row);
+                auto conv_expected      = initial_conv(layer, row);
+                for (std::int32_t channel = 0; channel < kConvChannels; ++channel) {
+                    const auto record_value = [&](std::int32_t token) {
+                        return conv_records[static_cast<std::size_t>(
+                                                (outer * kWidth + token) * kConvChannels) +
+                                            channel];
+                    };
+                    if (commit == 1) {
+                        conv_expected[channel] = initial_conv(layer, row)[kConvChannels + channel];
+                        conv_expected[kConvChannels + channel] =
+                            initial_conv(layer, row)[2LL * kConvChannels + channel];
+                        conv_expected[2LL * kConvChannels + channel] = record_value(0);
+                    } else if (commit == 2) {
+                        conv_expected[channel] = initial_conv(layer, row)[2LL * kConvChannels + channel];
+                        conv_expected[kConvChannels + channel]       = record_value(0);
+                        conv_expected[2LL * kConvChannels + channel] = record_value(1);
+                    } else {
+                        conv_expected[channel]                               = record_value(commit - 3);
+                        conv_expected[kConvChannels + channel]               = record_value(commit - 2);
+                        conv_expected[2LL * kConvChannels + channel]         = record_value(commit - 1);
+                    }
+                }
+                std::copy(conv_expected.begin(), conv_expected.end(),
+                          expected_conv.begin() +
+                              static_cast<std::ptrdiff_t>(index * conv_slot_elements));
+
+                const auto initial_recurrent = initial_recurrent_values(
+                    recurrent_slot_elements, 9701U, layer, row);
+                cuda_check(cudaMemcpy(local_state.p, initial_recurrent.data(),
+                                      recurrent_slot_bytes, cudaMemcpyHostToDevice),
+                           "upload multipass local reference state");
+                std::vector<float> g_host(static_cast<std::size_t>(kValueHeads) * kWidth);
+                std::vector<float> beta_host(g_host.size());
+                for (std::int32_t token = 0; token < kWidth; ++token) {
+                    for (std::int32_t head = 0; head < kValueHeads; ++head) {
+                        const std::size_t source = static_cast<std::size_t>(
+                            ((outer * kWidth + token) * kValueHeads + head) * 2);
+                        g_host[static_cast<std::size_t>(token) * kValueHeads + head] =
+                            std::bit_cast<float>(gate_records[source]);
+                        beta_host[static_cast<std::size_t>(token) * kValueHeads + head] =
+                            std::bit_cast<float>(gate_records[source + 1]);
+                    }
+                }
+                g_row.copy_from_host(g_host.data(), g_row.bytes);
+                beta_row.copy_from_host(beta_host.data(), beta_row.bytes);
+                void* expected = offset_pointer(expected_recurrent.p,
+                                                index * recurrent_slot_bytes);
+                for (int token = 0; token < kWidth; ++token) {
+                    Tensor key = layer_records.key.slice(3, row, 1)
+                                     .slice(2, token, 1)
+                                     .view({kStateDim, kQkHeads, 1});
+                    Tensor value = layer_records.value.slice(3, row, 1)
+                                       .slice(2, token, 1)
+                                       .view({kStateDim, kValueHeads, 1});
+                    Tensor g(static_cast<float*>(g_row.p) + token * kValueHeads, DType::FP32,
+                             {kValueHeads, 1});
+                    Tensor beta(static_cast<float*>(beta_row.p) + token * kValueHeads, DType::FP32,
+                                {kValueHeads, 1});
+                    ops::detail::gated_delta_net::launch_recurrent(
+                        query, key, value, g, beta, kScale, true, local_state_tensor, output,
+                        nullptr);
+                    if (token + 1 == commit)
+                        cuda_check(ninfer::core::copy_bytes_status(
+                                       expected, local_state.p, recurrent_slot_bytes,
+                                       ninfer::core::TransferDirection::DeviceToDevice, nullptr),
+                                   "save multipass snapshot");
+                }
+            }
+        }
+    }
+
+    std::vector<ops::GdnReplayFoldRow> fold_rows(
+        static_cast<std::size_t>(kPasses * kBatch));
+    for (std::int32_t pass = 0; pass < kPasses; ++pass) {
+        for (std::int32_t row = 0; row < kBatch; ++row) {
+            fold_rows[static_cast<std::size_t>(pass * kBatch + row)] = {
+                row,
+                kFirstDestination + pass * kBatch + row,
+                commits[pass][row]};
+        }
+    }
+    const ops::GdnReplayFoldPlan fold_plan(records, state_pool.all_layers_view());
+    fold_plan.execute(fold_rows, kBatch, kPasses, nullptr);
+    cuda_synchronize();
+
+    int failures = 0;
+    std::vector<float> actual_recurrent(recurrent_slot_elements);
+    std::vector<float> expected_recurrent_host(recurrent_slot_elements);
+    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
+        for (std::int32_t pass = 0; pass < kPasses; ++pass) {
+            if (!selected(layer, pass)) {
+                for (std::int32_t row = 0; row < kBatch; ++row) {
+                    const std::int32_t destination = kFirstDestination + pass * kBatch + row;
+                    const Tensor recurrent =
+                        state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), destination);
+                    if (from_device<std::uint32_t>(recurrent.data, recurrent_slot_elements) !=
+                        std::vector<std::uint32_t>(recurrent_slot_elements, 0)) {
+                        std::cerr << "multipass wrote unselected recurrent layer=" << layer
+                                  << " pass=" << pass << "\n";
+                        ++failures;
+                    }
+                    const Tensor conv =
+                        state_pool.conv_slot(static_cast<std::uint32_t>(layer), destination);
+                    if (from_device<std::uint16_t>(conv.data, conv_slot_elements) !=
+                        std::vector<std::uint16_t>(conv_slot_elements, 0)) {
+                        std::cerr << "multipass wrote unselected conv layer=" << layer
+                                  << " pass=" << pass << "\n";
+                        ++failures;
+                    }
+                }
+                continue;
+            }
+            for (std::int32_t row = 0; row < kBatch; ++row) {
+                const std::size_t index =
+                    static_cast<std::size_t>((layer * kPasses + pass) * kBatch + row);
+                const std::int32_t destination = kFirstDestination + pass * kBatch + row;
+                const Tensor actual =
+                    state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), destination);
+                cuda_check(cudaMemcpy(actual_recurrent.data(), actual.data, recurrent_slot_bytes,
+                                      cudaMemcpyDeviceToHost),
+                           "download multipass recurrent");
+                cuda_check(cudaMemcpy(expected_recurrent_host.data(),
+                                      offset_pointer(expected_recurrent.p,
+                                                     index * recurrent_slot_bytes),
+                                      recurrent_slot_bytes, cudaMemcpyDeviceToHost),
+                           "download multipass expected recurrent");
+                if (actual_recurrent != expected_recurrent_host) {
+                    std::cerr << "multipass recurrent differs layer=" << layer
+                              << " pass=" << pass << " row=" << row << "\n";
+                    ++failures;
+                }
+                const Tensor actual_conv =
+                    state_pool.conv_slot(static_cast<std::uint32_t>(layer), destination);
+                if (from_device<std::uint16_t>(actual_conv.data, conv_slot_elements) !=
+                    std::vector<std::uint16_t>(
+                        expected_conv.begin() +
+                            static_cast<std::ptrdiff_t>(index * conv_slot_elements),
+                        expected_conv.begin() +
+                            static_cast<std::ptrdiff_t>((index + 1) * conv_slot_elements))) {
+                    std::cerr << "multipass conv differs layer=" << layer
+                              << " pass=" << pass << " row=" << row << "\n";
+                    ++failures;
+                }
+            }
+        }
+        for (std::int32_t row = 0; row < kBatch; ++row) {
+            const Tensor source_state =
+                state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), row);
+            const auto source_recurrent =
+                from_device<float>(source_state.data, recurrent_slot_elements);
+            if (source_recurrent !=
+                initial_recurrent_values(recurrent_slot_elements, 9701U, layer, row)) {
+                std::cerr << "multipass modified recurrent source layer=" << layer << "\n";
+                ++failures;
+            }
+            const Tensor source_conv =
+                state_pool.conv_slot(static_cast<std::uint32_t>(layer), row);
+            if (from_device<std::uint16_t>(source_conv.data, conv_slot_elements) !=
+                initial_conv(layer, row)) {
+                std::cerr << "multipass modified conv source layer=" << layer << "\n";
+                ++failures;
+            }
+        }
+        const Tensor unused_state =
+            state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), 2);
+        if (from_device<std::uint32_t>(unused_state.data, recurrent_slot_elements) !=
+            std::vector<std::uint32_t>(recurrent_slot_elements, 0)) {
+            std::cerr << "multipass modified unused recurrent slot layer=" << layer << "\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+int run_multipass_validation_case() {
+    constexpr std::int32_t kLayers        = 36;
+    constexpr std::int32_t kBatch         = 8;
+    constexpr std::int32_t kPasses        = 8;
+    constexpr std::int32_t kWidth         = 2;
+    constexpr std::int32_t kValueHeads    = 24;
+    constexpr std::int32_t kQkHeads       = 8;
+    constexpr std::int32_t kConvChannels  = 5120;
+    constexpr std::uint64_t kExtraMask    = std::uint64_t{1} << 1;
+    constexpr std::int32_t kExtraCapacity = kRecordCapacity * (kPasses - 1);
+    constexpr std::int32_t kSlotCount     = kBatch * kPasses;
+    const GdnReplayRecordSpec spec{.layers           = kLayers,
+                                   .record_capacity  = kRecordCapacity,
+                                   .width            = kWidth,
+                                   .conv_channels    = kConvChannels,
+                                   .qk_heads         = kQkHeads,
+                                   .value_heads      = kValueHeads,
+                                   .key_dim          = kStateDim,
+                                   .value_dim        = kStateDim,
+                                   .extra_layer_mask = kExtraMask,
+                                   .extra_capacity   = kExtraCapacity};
+
+    int failures = 0;
+    {
+        LayoutBuilder record_builder;
+        const GdnReplayRecordLayout record_layout = plan_gdn_replay_records(record_builder, spec);
+        const std::size_t record_bytes            = record_builder.finish(256);
+        DeviceBuffer record_storage(record_bytes);
+        const GdnReplayRecords records({record_storage.p, record_bytes}, record_layout);
+
+        LayoutBuilder state_builder;
+        const LinearAttentionStatePoolLayout state_layout = plan_linear_attention_state_pool(
+            state_builder, {.layers         = static_cast<std::uint32_t>(kLayers),
+                            .conv_channels  = kConvChannels,
+                            .conv_width     = 3,
+                            .value_heads    = kValueHeads,
+                            .value_head_dim = kStateDim,
+                            .key_head_dim   = kStateDim,
+                            .slot_count     = kSlotCount,
+                            .conv_dtype     = DType::BF16});
+        const std::size_t state_bytes = state_builder.finish(256);
+        DeviceBuffer state_storage(state_bytes);
+        LinearAttentionStatePool state_pool({state_storage.p, state_bytes}, state_layout);
+        const ops::GdnReplayFoldPlan fold_plan(records, state_pool.all_layers_view());
+
+        std::vector<ops::GdnReplayFoldRow> rows(kBatch * kPasses);
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            rows[row] = {static_cast<std::int32_t>(row), static_cast<std::int32_t>(row), 0};
+        }
+        const auto rejects = [&](const std::vector<ops::GdnReplayFoldRow>& candidate,
+                                 std::int32_t active_batch, std::int32_t active_passes,
+                                 const char* label) {
+            try {
+                fold_plan.execute(candidate, active_batch, active_passes, nullptr);
+            } catch (const std::invalid_argument&) {
+                return 0;
+            } catch (const std::exception& error) {
+                std::cerr << "validation wrong exception for " << label << ": " << error.what()
+                          << "\n";
+                return 1;
+            }
+            std::cerr << "validation accepted invalid rows: " << label << "\n";
+            return 1;
+        };
+
+        // All-zero commits exercise descriptor validation at the maximum 64-row extent without
+        // launching the kernel or reading uninitialized device memory.
+        fold_plan.execute(rows, kBatch, kPasses, nullptr);
+
+        auto invalid = rows;
+        invalid.pop_back();
+        failures += rejects(invalid, kBatch, kPasses, "short rows");
+        auto oversized = rows;
+        oversized.push_back(rows.front());
+        failures += rejects(oversized, kBatch, kPasses, "long rows");
+        failures += rejects(rows, 0, kPasses, "zero batch");
+        failures += rejects(rows, kBatch + 1, kPasses, "excess batch");
+        failures += rejects(rows, kBatch, 0, "zero passes");
+        failures += rejects(rows, kBatch, kPasses + 1, "excess passes");
+
+        invalid = rows;
+        invalid[1].destination_state_slot = invalid[0].destination_state_slot;
+        failures += rejects(invalid, kBatch, kPasses, "duplicate destination");
+        invalid = rows;
+        invalid[0].destination_state_slot = invalid[1].source_state_slot;
+        failures += rejects(invalid, kBatch, kPasses, "overwritten source");
+        invalid = rows;
+        invalid[0].source_state_slot = -1;
+        failures += rejects(invalid, kBatch, kPasses, "negative source");
+        invalid = rows;
+        invalid[0].destination_state_slot = kSlotCount;
+        failures += rejects(invalid, kBatch, kPasses, "excess destination");
+        invalid = rows;
+        invalid[0].commit_columns = -1;
+        failures += rejects(invalid, kBatch, kPasses, "negative commit");
+        invalid = rows;
+        invalid[0].commit_columns = kWidth + 1;
+        failures += rejects(invalid, kBatch, kPasses, "excess commit");
+    }
+    {
+        GdnReplayRecordSpec limited = spec;
+        limited.extra_capacity     = 2 * kRecordCapacity;
+        LayoutBuilder record_builder;
+        const GdnReplayRecordLayout record_layout = plan_gdn_replay_records(record_builder, limited);
+        const std::size_t record_bytes            = record_builder.finish(256);
+        DeviceBuffer record_storage(record_bytes);
+        const GdnReplayRecords records({record_storage.p, record_bytes}, record_layout);
+        LayoutBuilder state_builder;
+        const LinearAttentionStatePoolLayout state_layout = plan_linear_attention_state_pool(
+            state_builder, {.layers         = static_cast<std::uint32_t>(kLayers),
+                            .conv_channels  = kConvChannels,
+                            .conv_width     = 3,
+                            .value_heads    = kValueHeads,
+                            .value_head_dim = kStateDim,
+                            .key_head_dim   = kStateDim,
+                            .slot_count     = kSlotCount,
+                            .conv_dtype     = DType::BF16});
+        const std::size_t state_bytes = state_builder.finish(256);
+        DeviceBuffer state_storage(state_bytes);
+        LinearAttentionStatePool state_pool({state_storage.p, state_bytes}, state_layout);
+        const ops::GdnReplayFoldPlan fold_plan(records, state_pool.all_layers_view());
+        std::vector<ops::GdnReplayFoldRow> rows(2 * 4);
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            rows[row] = {static_cast<std::int32_t>(row), static_cast<std::int32_t>(row), 0};
+        }
+        int rejected = 0;
+        try {
+            fold_plan.execute(rows, 2, 4, nullptr);
+        } catch (const std::invalid_argument&) { rejected = 1; }
+        if (rejected == 0) std::cerr << "validation accepted excess active passes\n";
+        failures += rejected == 0 ? 1 : 0;
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int main() {
@@ -808,6 +1312,8 @@ int main() {
     failures += run_case({36, 48, 10240}, 16, 8, {16, 15, 14, 13, 12, 11, 10, 9}, 5221U, true);
     failures += run_case({36, 48, 10240}, 16, 1, {16}, 5237U, true);
     failures += run_record_fold_rounds();
+    failures += run_multipass_case();
+    failures += run_multipass_validation_case();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";
     return failures == 0 ? 0 : 1;
 }

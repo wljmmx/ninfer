@@ -178,6 +178,12 @@ struct TargetVerifyFrameView {
     std::span<const std::int32_t> host_cache_positions;
     std::span<const std::int32_t> host_valid_columns;
     std::span<const std::int32_t> host_table_rows;
+    // Optional loop binding of the verify rectangle. `state_destination_slots` (+1 per row) binds
+    // the pass-0 destination image slot when the host supplies it; `loop_cd_flags` is the device
+    // [width, batch] FP32 tensor of per-column LoopCD-Hidden weights in the same flat column order
+    // as `ids` (b * width + t), so the loop schedule inside the verify uses the round's sticky
+    // per-token flags instead of the eager path's host values.
+    const Tensor* loop_cd_flags = nullptr;
 };
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,

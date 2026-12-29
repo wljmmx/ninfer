@@ -94,6 +94,12 @@ struct MtpDecodeIngress {
     // never change and whose bits decide the answer. `sampling[row].mask` above stays null for such
     // a row - that is what lets the acceptance kernel keep its unmasked fast path.
     std::array<ops::SamplingMask, kMaximumConcurrency> verify_masks{};
+    // Per-column sticky "</think>" gate for the loop adapter's pass-0 coda LoRA, in the flat column
+    // order of the verify rectangle: index b * width + t with width = draft_window + 1, the same
+    // order as the flat view of verify_ids. Stable device memory so the verify graph replays with
+    // the values from this round's ingress copy; the bound tensor is the configured [width, batch]
+    // prefix and unused entries stay zero. Not gated (or T = 1) it stays all zero.
+    std::array<float, kMaximumConcurrency * kMtpDecodeMaximumWidth> loop_cd_flags{};
 };
 
 struct MtpDecodeEgress {
@@ -136,6 +142,9 @@ struct DFlashDecodeIngress {
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
     // See MtpDecodeIngress::verify_masks: always bound, all-ones when the row carries no grammar.
     std::array<ops::SamplingMask, kMaximumConcurrency> verify_masks{};
+    // See MtpDecodeIngress::loop_cd_flags: per-column gate in flat b * width + t order, bound as the
+    // configured [width, batch] FP32 prefix.
+    std::array<float, kMaximumConcurrency * kDFlashDecodeMaximumWidth> loop_cd_flags{};
 };
 
 struct DFlashDecodeEgress {
@@ -293,6 +302,7 @@ struct MtpDecodeState {
     Tensor state_destination_slots;
     Tensor rope_deltas;
     const ops::SamplingConfig* sampling = nullptr;
+    Tensor loop_cd_flags;
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted_drafts;
@@ -340,6 +350,7 @@ struct DFlashDecodeState {
     Tensor state_source_slots;
     Tensor state_destination_slots;
     const ops::SamplingConfig* sampling = nullptr;
+    Tensor loop_cd_flags;
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted_drafts;

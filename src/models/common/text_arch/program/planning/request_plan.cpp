@@ -64,7 +64,8 @@ CaptureGroup RequestBasePlanImpl::capture_group(std::uint32_t frontier) const {
 }
 
 RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
-                                          const runtime::ResolvedExecutionOptions& options) {
+                                          const runtime::ResolvedExecutionOptions& options,
+                                          bool request_boundary) {
     if (prompt.token_ids.empty()) { throw std::invalid_argument("prompt must contain tokens"); }
     if (prompt.token_ids.size() > capacity) {
         throw std::invalid_argument("prompt exceeds configured context capacity");
@@ -300,8 +301,20 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
     // The model's request boundary: one accepted request is about to generate. This is the event the
     // freeze policy may act on (thaw_on_request, controller-owned); the call carries no decision, so
     // a deployment that never set the policy pays nothing but a mutex walk over empty state.
-    execution::note_expert_request_begin();
+    if (request_boundary) { execution::note_expert_request_begin(); }
     return RequestBasePlan(std::move(base));
+}
+
+RequestBasePlan ProgramImpl::replan_request_for_loop(
+    const RequestBasePlan& base, const runtime::ResolvedExecutionOptions& options) {
+    if (!base.impl_ || !base.impl_->prompt) {
+        throw std::logic_error("replan: the existing request plan has no prepared prompt");
+    }
+    PreparedPromptData prompt = *base.impl_->prompt;
+    // Replanning an already admitted request for a loop-generation change is not a new client
+    // request boundary. Firing the freeze policy here would thaw/park exactly the requests the
+    // switch is rebasing (and reset residency progress) as a side effect of a metadata rebuild.
+    return plan_request(std::move(prompt), options, false);
 }
 
 std::uint32_t ProgramImpl::initial_mtp_extent(const RequestBasePlanImpl& base) const {

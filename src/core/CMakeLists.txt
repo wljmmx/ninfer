@@ -13,8 +13,9 @@ add_library(ninfer_core STATIC
   arena.cu
 cuda_host.cpp
 memory.cpp
-memory_arena.cpp
+  memory_arena.cpp
   expert_cache.cpp
+  expert_route_adaptive.cu
   vmm_pool.cpp
 weight_bank.cpp
   device.cu

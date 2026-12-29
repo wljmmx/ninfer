@@ -15,6 +15,13 @@ namespace ninfer::models::text_arch::execution {
 void nan_probe_tensor(const char* tag, const Tensor& value, std::size_t layer, cudaStream_t stream) {
     if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
     if (value.dtype != DType::BF16) { return; }
+    // A diagnostic read-back must never touch a stream under graph capture: the copy itself (or its
+    // follow-up synchronize) would invalidate the capture and be reported far away from the probe.
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess &&
+        capture_status != cudaStreamCaptureStatusNone) {
+        return;
+    }
     const auto rows = value.ne[0], cols = value.ne[1];
     std::vector<std::uint16_t> host(static_cast<std::size_t>(rows) * cols);
     if (!core::try_copy_bytes(host.data(), value.data, host.size() * sizeof(std::uint16_t),

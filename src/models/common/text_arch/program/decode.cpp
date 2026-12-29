@@ -199,6 +199,9 @@ namespace {
 // rectangle's rows can read on the host, exactly as the ordinary host-leg decode pre-pin does.
 // Returns false when the batch's total visible prefix does not fit the mapped window: the caller
 // then runs this round eagerly (qsa_layer takes its demand branch there).
+// Loop adapter (T>=2): every recurrent pass p owns a KV table row derived from the base row
+// (row + p * max_concurrency, see text.cpp loop_prepare_pass_bindings). The verify graph runs
+// all passes, so their rows' visible prefixes are part of the pin plan and the window guard.
 template <class StreamRuntime>
 bool pre_pin_qsa_verify(StreamRuntime* runtime, const std::int32_t* table_rows,
                         const std::int32_t* last_positions, std::size_t rows,
@@ -220,6 +223,33 @@ bool pre_pin_qsa_verify(StreamRuntime* runtime, const std::int32_t* table_rows,
         if (!merged) { plan.emplace_back(table_rows[row], visible_blocks); }
     }
     if (plan.empty()) { return true; }
+    if (const std::uint32_t loop_extra = execution::loop_extra_pass_rows(); loop_extra > 0) {
+        const auto& loop_now = ninfer::loop::loop_adapter();
+        const std::uint64_t loop_passes =
+            static_cast<std::uint64_t>(std::max(1, loop_now.num_passes));
+        const std::uint64_t table_rows_total = runtime->table_rows();
+        if (table_rows_total == 0 || table_rows_total % loop_passes != 0) {
+            throw std::logic_error("loop: QSA table row count is not a multiple of the pass count");
+        }
+        const auto max_concurrency = static_cast<std::int32_t>(table_rows_total / loop_passes);
+        const std::size_t base_plan = plan.size();
+        for (std::size_t index = 0; index < base_plan; ++index) {
+            for (std::uint32_t pass = 1; pass <= loop_extra; ++pass) {
+                const std::int32_t pass_row =
+                    plan[index].first + static_cast<std::int32_t>(pass) * max_concurrency;
+                const std::uint64_t visible_blocks = plan[index].second;
+                bool pass_merged = false;
+                for (std::size_t other = base_plan; other < plan.size(); ++other) {
+                    if (plan[other].first == pass_row) {
+                        plan[other].second = std::max(plan[other].second, visible_blocks);
+                        pass_merged = true;
+                        break;
+                    }
+                }
+                if (!pass_merged) { plan.emplace_back(pass_row, visible_blocks); }
+            }
+        }
+    }
     std::uint64_t total_blocks = 0;
     for (const auto& entry : plan) { total_blocks += entry.second; }
     std::uint64_t window_blocks = 0;
@@ -443,14 +473,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
     // appendix FS: the ordinary round also serves a draft backend whose positions have left the
     // draft's trained range (decode_raw routes those batches here), so only refuse when the engine
     // as a whole was planned around the draft.
-    // task-38: when LOOP is active (loaded and not T1 bypass), the speculative verify path has no
-    // per-pass GDN/QSA replay bindings. Route decode_raw here to the ordinary round instead; the
-    // draft is intentionally disabled for this execution (the ordinary round is the existing
-    // fallback machinery, also used when the draft range is exceeded).
-    const bool loop_ordinary =
-        ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass();
     if (speculative_backend != SpeculativeBackend::None &&
-        !draft_needs_ordinary_fallback(parameters, capacity) && !loop_ordinary) {
+        !draft_needs_ordinary_fallback(parameters, capacity)) {
         throw std::logic_error("ordinary batch execution requires the ordinary backend");
     }
     if (lanes.empty() || lanes.size() > max_concurrency || budgets.size() != lanes.size()) {
@@ -1681,7 +1705,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         DecodeGraphExecutable* round  = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
             mtp_causal_attention_envelopes(maximum_frontier, draft_window, capacity);
-        if (use_cuda_graph && !decode_graphs_released) {
+        if (use_cuda_graph && !decode_graphs_released &&
+            execution::mtp_round_graph_enabled()) {
             const auto batch = static_cast<std::uint32_t>(lanes.size());
             // task-57 P2: the captured round body places its verify routes with the device-only
             // admission/seat kernels. A round whose geometry has no captured profile (capacity
@@ -1721,6 +1746,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             }
         }
 
+        const bool loop_cd_gating = execution::loop_cd_flag_gating_enabled();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = active_sequence(lanes[row]);
             const RequestControl& request     = requests[lanes[row]];
@@ -1740,6 +1766,24 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             for (std::uint32_t j = 0; j < draft_window; ++j) {
                 mtp_host_ingress->current_drafts[row * draft_window + j] =
                     j < extent ? sequence.mtp_drafts[j] : sequence.ledger.back();
+            }
+            // Loop dual-coda sticky gate, one flag per verify column in flat b*width+t order:
+            // column 0 is the anchor (the ledger already holds it, so its flag is the ledger's
+            // sticky state); column c is candidate draft c-1 and closes the gate at the first
+            // think_end token, sticky for the rest of the rectangle (the same per-token rule as
+            // prefill's loop_cd_fill_omega). Not gated (or T=1 bypass): every column stays zero.
+            const auto& loop_now = ninfer::loop::loop_adapter();
+            bool loop_closed     = loop_cd_gating && execution::loop_cd_sticky_seen(
+                                                        sequence.ledger.data(), sequence.ledger.size());
+            mtp_host_ingress->loop_cd_flags[row * width] = loop_closed ? 1.0F : 0.0F;
+            for (std::uint32_t column = 1; column < width; ++column) {
+                const TokenId token = column - 1 < extent ? sequence.mtp_drafts[column - 1]
+                                                          : sequence.ledger.back();
+                loop_closed =
+                    loop_cd_gating &&
+                    ninfer::loop::loop_think_step(loop_closed, static_cast<std::int64_t>(token),
+                                                  loop_now.think_start_id, loop_now.think_end_id);
+                mtp_host_ingress->loop_cd_flags[row * width + column] = loop_closed ? 1.0F : 0.0F;
             }
             for (std::uint32_t j = 0; j < width; ++j) {
                 const std::uint32_t position = frontier + std::min(j, extent);
@@ -2174,6 +2218,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         execution::DFlashEnvelopes envelopes = dflash_envelopes(maximum_frontier, draft_window);
         ops::CausalAttentionExecutionEnvelope target_envelope{1, maximum_target_tokens};
 
+        const bool loop_cd_gating = execution::loop_cd_flag_gating_enabled();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = active_sequence(lanes[row]);
             const RequestControl& request     = requests[lanes[row]];
@@ -2195,6 +2240,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                 const std::uint32_t position = frontier + std::min(column, extent);
                 dflash_host_ingress->target_rope_positions[row * width + column] =
                     checked_i32(position, "DFlash target RoPE position") + sequence.rope_delta;
+            }
+            // Loop dual-coda sticky gate: the anchor column is the ledger's sticky state. The
+            // candidate columns are not known on the Host yet (the proposal runs on the device in
+            // Forward), so they start at the anchor state and are refined from the host drafts
+            // once the draft handoff is ready, before the Finish launch reads them.
+            const float loop_anchor_flag =
+                loop_cd_gating && execution::loop_cd_sticky_seen(sequence.ledger.data(),
+                                                                 sequence.ledger.size())
+                    ? 1.0F
+                    : 0.0F;
+            for (std::uint32_t column = 0; column < width; ++column) {
+                dflash_host_ingress->loop_cd_flags[row * width + column] = loop_anchor_flag;
             }
             dflash_host_ingress->text_kv_table_rows[row] =
                 text_kv_addresses->bound_row(sequence.kv->text);
@@ -2329,11 +2386,50 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                 (void)fill_grammar_mask(
                     masks, row, schedule_state.host_drafts.subspan(row * draft_window, extent));
             }
-        } else if (finish != nullptr) {
+        } else if (finish != nullptr || loop_cd_gating) {
             // P4.2d: the captured Finish graph needs the PLE verify window staged on the Host, and
             // that window names this round's device-produced drafts. Wait for the draft D2H copy
             // (recorded as an external event at the end of the proposal) before reading host_drafts.
+            // Loop dual-coda gating also needs the host drafts before Finish: the per-column gate
+            // of the verify rectangle closes at the first candidate that is the think_end token.
             dflash_draft_handoff->ready.synchronize();
+        }
+        if (loop_cd_gating) {
+            // Refine the per-column gate from the host drafts: column 0 is the anchor (already in
+            // the ledger, so its flag is the ledger's sticky state); column c in 1..extent is
+            // candidate draft c-1, closing the gate at the first think_end token and staying
+            // closed for the rest of the rectangle (the same rule as prefill's per-token flags).
+            const auto& loop_now = ninfer::loop::loop_adapter();
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const TokenId anchor = dflash_host_ingress->anchors[row];
+                const auto extent    = static_cast<std::uint32_t>(std::max(
+                    0, std::min(static_cast<std::int32_t>(
+                                    dflash_host_ingress->proposal_extents[row]),
+                                static_cast<std::int32_t>(draft_window))));
+                const SequenceState& sequence = active_sequence(lanes[row]);
+                bool loop_closed              = execution::loop_cd_sticky_seen(sequence.ledger.data(),
+                                                                               sequence.ledger.size());
+                dflash_host_ingress->loop_cd_flags[row * width] = loop_closed ? 1.0F : 0.0F;
+                for (std::uint32_t column = 1; column < width; ++column) {
+                    const TokenId token =
+                        column <= extent
+                            ? schedule_state.host_drafts[static_cast<std::size_t>(row) * draft_window +
+                                                         (column - 1)]
+                            : anchor;
+                    loop_closed = ninfer::loop::loop_think_step(
+                        loop_closed, static_cast<std::int64_t>(token), loop_now.think_start_id,
+                        loop_now.think_end_id);
+                    dflash_host_ingress->loop_cd_flags[row * width + column] =
+                        loop_closed ? 1.0F : 0.0F;
+                }
+            }
+            // The Forward body copied the whole ingress (with the anchor-state approximation)
+            // into the device frame; publish the draft-refined columns before Finish reads them.
+            // This runs outside any graph capture, so a captured Finish replay sees the values.
+            core::copy_bytes(io.dflash_decode->loop_cd_flags.data,
+                             dflash_host_ingress->loop_cd_flags.data(),
+                             sizeof(dflash_host_ingress->loop_cd_flags),
+                             core::TransferDirection::HostToDevice, device.stream);
         }
         round_stamp("draft_ready");
         if (finish != nullptr && execution::o1_take_prefill_rearm()) {
@@ -2500,13 +2596,6 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_raw(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
     runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
     if (speculative_backend == SpeculativeBackend::None) {
-        return decode_ordinary_batch(lanes, budgets, failed_timing, masks);
-    }
-    // task-38: LOOP T2 under DFlash2/MTP speculative backends: the verify path has no per-pass
-    // replay/slot bindings, so run the existing ordinary batch machinery instead and disable the
-    // draft for this round (allowed tradeoff: functionality over draft throughput). T1 bypass
-    // stays on the normal speculative path, so off/auto keeps its original output.
-    if (ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass()) {
         return decode_ordinary_batch(lanes, budgets, failed_timing, masks);
     }
     // appendix FS (S-A): the masked draft is worth running only while the positions it would touch

@@ -47,14 +47,42 @@ inline constexpr std::uint32_t kPoolAdmitAbsentSlot = 0xffffffffu;
 
 void moe_pool_seat(const MoePoolSeatState& state, cudaStream_t stream);
 
-// NINFER_POOL_UPLOAD prototype: publish the seat state of one run into a mapped host-visible
-// mirror: words [0]=gen (device-incremented at the end, after a system fence), [1]=done_gen
-// (raised by the host upload service), [2]=set_size, [3]=free_count, then set[count] (u32),
-// slots[count] (i32), free_slots[free_capacity] (u32). Layout offsets: 4, 4+count,
-// 4+2*count.
-// NINFER_POOL_UPLOAD: beside the seat state the mirror also carries this step's routed ids and
-// their count, at fixed words 2624.. and 2592 in the caller's per-(layer,run) region, so the host
-// upload service can upload the routed keys that are not ready even when their slot did not move.
+// NINFER_POOL_UPLOAD: publish the seat state of one run into a mapped host-visible mirror.
+//
+// The mirror layout is a fixed compile-time capacity shared by the device publisher below and the
+// host upload service (CpuDoorbellRuntime::seat_upload_loop). It must NOT depend on the runtime
+// per-bank expert count: a previous version packed set/slots/free by `count` in the kernel while
+// the host read at offsets for 256 experts, so on a 512-expert bank the host restored set[256..511]
+// (all zero) as slots and real slots as the free list.
+//
+// Words per (layer, run) region:
+//   [0]                    gen (device-incremented at the end, after a system fence)
+//   [2]                    set_size
+//   [3]                    free_count
+//   [kSetWord, +Experts)   set[experts] (u32, unused tail ignored)
+//   [kSlotsWord, +Experts) slots[experts] (i32, -1 absent)
+//   [kFreeWord, +FreeSlots) free_slots (u32)
+//   [kDoneWord]            done_gen (host or device writes; own cache line)
+//   [kValuesWord]          routed id count
+//   [kIdWord, +MaxRoutedIds) routed ids (i32)
+inline constexpr std::uint32_t kMoePoolSeatMirrorExperts = 1024;
+inline constexpr std::uint32_t kMoePoolSeatMirrorFreeSlots = 2048;
+inline constexpr std::uint32_t kMoePoolSeatMirrorMaxRoutedIds = 1024;
+inline constexpr std::uint32_t kMoePoolSeatMirrorSetSizeWord = 2;
+inline constexpr std::uint32_t kMoePoolSeatMirrorFreeCountWord = 3;
+inline constexpr std::uint32_t kMoePoolSeatMirrorSetWord = 4;
+inline constexpr std::uint32_t kMoePoolSeatMirrorSlotsWord =
+    kMoePoolSeatMirrorSetWord + kMoePoolSeatMirrorExperts;
+inline constexpr std::uint32_t kMoePoolSeatMirrorFreeWord =
+    kMoePoolSeatMirrorSlotsWord + kMoePoolSeatMirrorExperts;
+inline constexpr std::uint32_t kMoePoolSeatMirrorDoneWord =
+    ((kMoePoolSeatMirrorFreeWord + kMoePoolSeatMirrorFreeSlots) + 15U) & ~15U;
+inline constexpr std::uint32_t kMoePoolSeatMirrorValuesWord = kMoePoolSeatMirrorDoneWord + 16U;
+inline constexpr std::uint32_t kMoePoolSeatMirrorIdWord = kMoePoolSeatMirrorValuesWord + 32U;
+inline constexpr std::uint32_t kMoePoolSeatMirrorWords =
+    kMoePoolSeatMirrorIdWord + kMoePoolSeatMirrorMaxRoutedIds;
+
+// `count` must be <= kMoePoolSeatMirrorExperts and `free_capacity` <= kMoePoolSeatMirrorFreeSlots.
 void moe_pool_seat_publish_mirror(const std::uint32_t* set, const std::uint32_t* set_size,
                                   const std::int32_t* slots, const std::uint32_t* free_slots,
                                   const std::uint32_t* free_count, const std::int32_t* ids,

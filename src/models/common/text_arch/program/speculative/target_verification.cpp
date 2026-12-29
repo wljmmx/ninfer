@@ -24,6 +24,11 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
     if (frame.replay_records == nullptr) {
         throw std::logic_error("speculative target verify has no ReplaySSM record storage");
     }
+    // An unbound destination is "no explicit base binding" for the verify, not an empty I32 {batch}
+    // tensor: the callee validates a supplied destination as I32 {batch}. A frame that carries the
+    // per-row destination mirror (every Mtp/DFlash verify frame does) binds it as pass 0's base.
+    const Tensor* destination =
+        frame.state_destination_slots.data != nullptr ? &frame.state_destination_slots : nullptr;
     card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
     if (frame.feature_sink != nullptr) {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
@@ -32,14 +37,16 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
                                  frame.target_logits, frame.target_tokens, *frame.feature_sink,
                                  frame.row_masks, frame.mask_positions,
                                  frame.host_cache_positions, frame.host_valid_columns,
-                                 frame.host_table_rows);
+                                 frame.host_table_rows, destination,
+                                 frame.loop_cd_flags);
     } else {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
                                  frame.ple_slots, envelope, frame.target_hidden,
                                  frame.target_logits, frame.target_tokens, frame.row_masks,
                                  frame.mask_positions, frame.host_cache_positions,
-                                 frame.host_valid_columns, frame.host_table_rows);
+                                 frame.host_valid_columns, frame.host_table_rows,
+                                 destination, frame.loop_cd_flags);
     }
 }
 

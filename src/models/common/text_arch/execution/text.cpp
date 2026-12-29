@@ -923,29 +923,38 @@ bool TextContext::loop_prepare_pass_bindings(int pass) {
         ops::set_i32_scalar(delta_row, row_offset, s);
         ops::offset_i32_positions(base_rows, delta_row, loop_pass_kv_rows_, s);
 
+        // The host row/slot mirrors feed only qsa_layer's host-driven demand branch (the captured
+        // verify body). An eager verify binds no host rows; the device offset ops above are the
+        // whole binding then, so an empty host span is not an error - it just publishes no host
+        // rows (loop_pass_host_count_ = 0 keeps the span bound at run_one_layer empty).
         const std::span<const std::int32_t> base_host_rows = active_qsa_table_rows_host_;
-        if (base_host_rows.size() < static_cast<std::size_t>(batch)) {
-            throw std::logic_error("loop: host KV row span is shorter than the pass batch");
-        }
-        loop_pass_host_count_ = batch;
-        for (std::int32_t row = 0; row < batch; ++row) {
-            loop_pass_host_rows_[static_cast<std::size_t>(row)] =
-                base_host_rows[static_cast<std::size_t>(row)] + row_offset;
-        }
-        if (!active_linear_state_source_slots_host_.empty() ||
-            !active_linear_state_destination_slots_host_.empty()) {
-            if (active_linear_state_source_slots_host_.size() < static_cast<std::size_t>(batch) ||
-                active_linear_state_destination_slots_host_.size() <
-                    static_cast<std::size_t>(batch)) {
-                throw std::logic_error(
-                    "loop: host state slot spans are shorter than the pass batch");
+        if (base_host_rows.empty()) {
+            loop_pass_host_count_ = 0;
+        } else {
+            if (base_host_rows.size() < static_cast<std::size_t>(batch)) {
+                throw std::logic_error("loop: host KV row span is shorter than the pass batch");
             }
+            loop_pass_host_count_ = batch;
             for (std::int32_t row = 0; row < batch; ++row) {
-                const auto i = static_cast<std::size_t>(row);
-                loop_pass_host_src_slots_[i] =
-                    active_linear_state_source_slots_host_[i] + state_offset;
-                loop_pass_host_dst_slots_[i] =
-                    active_linear_state_destination_slots_host_[i] + state_offset;
+                loop_pass_host_rows_[static_cast<std::size_t>(row)] =
+                    base_host_rows[static_cast<std::size_t>(row)] + row_offset;
+            }
+            if (!active_linear_state_source_slots_host_.empty() ||
+                !active_linear_state_destination_slots_host_.empty()) {
+                if (active_linear_state_source_slots_host_.size() <
+                        static_cast<std::size_t>(batch) ||
+                    active_linear_state_destination_slots_host_.size() <
+                        static_cast<std::size_t>(batch)) {
+                    throw std::logic_error(
+                        "loop: host state slot spans are shorter than the pass batch");
+                }
+                for (std::int32_t row = 0; row < batch; ++row) {
+                    const auto i = static_cast<std::size_t>(row);
+                    loop_pass_host_src_slots_[i] =
+                        active_linear_state_source_slots_host_[i] + state_offset;
+                    loop_pass_host_dst_slots_[i] =
+                        active_linear_state_destination_slots_host_[i] + state_offset;
+                }
             }
         }
     } else {
@@ -2329,7 +2338,9 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                                            std::int32_t mask_positions,
                                            std::span<const std::int32_t> host_cache_positions,
                                            std::span<const std::int32_t> host_valid_columns,
-                                           std::span<const std::int32_t> host_table_rows) {
+                                           std::span<const std::int32_t> host_table_rows,
+                                           const Tensor* linear_state_destination_slots,
+                                           const Tensor* loop_cd_flags) {
     // P0 (task-57): the whole verify rectangle is a wide multi-column phase. Keep its expert
     // FFN on the split path instead of the fixed host-leg partition (which is fast only for the
     // one-token k1 decode step). Load-bearing for ordinary C=4 decode too: its columns match a
@@ -2356,6 +2367,29 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
     require_tensor_shape(logits, DType::BF16, {dimension(config_.vocab_size), width, batch},
                          "target verify batch logits");
     require_tensor_shape(target_tokens, DType::I32, {width, batch}, "target verify batch tokens");
+    if (linear_state_destination_slots != nullptr) {
+        require_tensor_shape(*linear_state_destination_slots, DType::I32, {batch},
+                             "target verify batch destination slots");
+    }
+    if (loop_cd_flags != nullptr) {
+        // One flag per flat column of the verify rectangle, in the x/ids column order: x is
+        // {width, batch} with ne[0] = width fastest, so flat column b*width + t is (row b, draft
+        // position t) - the same order as flat_ids, the PLE window and the sampling bitmap.
+        if (loop_cd_flags->dtype != DType::FP32 || !loop_cd_flags->is_contiguous() ||
+            loop_cd_flags->numel() < columns) {
+            throw std::invalid_argument(
+                "target verify batch loop CD flags must be contiguous FP32 over every column");
+        }
+    }
+    // Loop pass >= 1 derives its state slots from this pass's base bindings (base + pass *
+    // base_slots). The verify rectangle never updates the base state in place for GDN (it records
+    // for replay), so without an explicit destination the read slots double as the base.
+    const bool loop_active = ninfer::loop::loop_adapter().loaded() &&
+                             !ninfer::loop::loop_adapter_bypass();
+    const Tensor* effective_destination =
+        linear_state_destination_slots != nullptr
+            ? linear_state_destination_slots
+            : (loop_active ? &linear_state_source_slots : nullptr);
 
     cudaStream_t stream = ctx_.stream;
     work_.reset();
@@ -2366,6 +2400,12 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         ScopedValue<const Tensor*> kv_binding(active_kv_table_rows_, &kv_table_rows);
         ScopedValue<const Tensor*> state_binding(active_linear_state_source_slots_,
                                                  &linear_state_source_slots);
+        std::optional<ScopedValue<const Tensor*>> destination_binding;
+        if (effective_destination != nullptr) {
+            destination_binding.emplace(active_linear_state_destination_slots_,
+                                        effective_destination);
+        }
+        ScopedValue<const Tensor*> loop_flags_binding(active_loop_cd_flags_, loop_cd_flags);
         ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
         // P4.2d: the captured verify must not read its QSA metadata back. When the caller supplies
         // the Host mirrors (speculative verify rectangles do), the streamed host-tier prepare takes
@@ -2623,12 +2663,15 @@ void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_pos
                                       std::int32_t mask_positions,
                                       std::span<const std::int32_t> host_cache_positions,
                                       std::span<const std::int32_t> host_valid_columns,
-                                      std::span<const std::int32_t> host_table_rows) {
+                                      std::span<const std::int32_t> host_table_rows,
+                                      const Tensor* linear_state_destination_slots,
+                                      const Tensor* loop_cd_flags) {
     NullTap tap;
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
                              linear_state_source_slots, ple_slots, envelope, hidden, logits,
                              target_tokens, tap, row_masks, mask_positions, host_cache_positions,
-                             host_valid_columns, host_table_rows);
+                             host_valid_columns, host_table_rows, linear_state_destination_slots,
+                             loop_cd_flags);
 }
 
 void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
@@ -2643,11 +2686,14 @@ void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_pos
                                       std::int32_t mask_positions,
                                       std::span<const std::int32_t> host_cache_positions,
                                       std::span<const std::int32_t> host_valid_columns,
-                                      std::span<const std::int32_t> host_table_rows) {
+                                      std::span<const std::int32_t> host_table_rows,
+                                      const Tensor* linear_state_destination_slots,
+                                      const Tensor* loop_cd_flags) {
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
                              linear_state_source_slots, ple_slots, envelope, hidden, logits,
                              target_tokens, sink, row_masks, mask_positions, host_cache_positions,
-                             host_valid_columns, host_table_rows);
+                             host_valid_columns, host_table_rows, linear_state_destination_slots,
+                             loop_cd_flags);
 }
 
 void TextContext::ple_commit_verify(const Tensor& accepted_columns) {
@@ -3531,7 +3577,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 if (replay_records_ == nullptr) {
                     throw std::logic_error("Replay-record GDN has no record storage");
                 }
-                GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
+                GdnReplayRecordLayer records =
+                    replay_records_->layer_for_pass(gidx, loop_pass_index_, active_sequence_batch_);
                 Tensor record_flat(records.conv.data, records.conv.dtype, {loop_C, T});
                 gdn_projection(h, p, record_flat, z_flat_hook, work_, s);
                 loop_hook_add(h, loop_N, record_flat, loop_C, ninfer::loop::LoopTarget::kGdnQkv);
@@ -3557,7 +3604,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             if (replay_records_ == nullptr) {
                 throw std::logic_error("Replay-record GDN has no record storage");
             }
-            GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
+            GdnReplayRecordLayer records =
+                replay_records_->layer_for_pass(gidx, loop_pass_index_, active_sequence_batch_);
             gdn_projection_record(projection_input, p, *config_.gdn, conv_states, valid,
                                   *active_linear_state_source_slots_, records.conv, query_output,
                                   key_output, value_output, gate_output, work_, s,
@@ -3692,7 +3740,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     dimension(config_.gdn->linear_num_value_heads), width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
-            GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
+            GdnReplayRecordLayer records =
+                replay_records_->layer_for_pass(gidx, loop_pass_index_, active_sequence_batch_);
             ops::gated_delta_net_replay_record(
                 q_batch, k_batch, v_batch, g_batch, beta_batch,
                 static_cast<float>(
@@ -4022,6 +4071,11 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const bool prefill = ph == Phase::Prefill;
     const auto nan_probe = [&](const char* tag, const Tensor& value, std::size_t layer) {
         if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
+        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx_.stream, &capture_status) == cudaSuccess &&
+            capture_status != cudaStreamCaptureStatusNone) {
+            return;
+        }
         const auto rows = value.ne[0], cols = value.ne[1];
         std::vector<std::uint16_t> host(static_cast<std::size_t>(rows) * cols);
         core::copy_bytes(host.data(), value.data, host.size() * sizeof(std::uint16_t),
@@ -4117,6 +4171,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         loop_hook_active_ = loop_adapter_now.loaded() &&
                             !loop_adapter_now.dual_coda && !ninfer::loop::loop_adapter_bypass();
         loop_hook_pass_   = step.pass;
+        loop_pass_index_  = step.pass;
         loop_hook_layer_  = step.layer;
         const std::int32_t loop_tokens = x.ne[1];
         if (loop_pass) {
@@ -4465,8 +4520,22 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 gap_stamp("post.combine", layer);
             }
             if constexpr (Tap::enabled) {
-                if (hc) { hc_tap_publish(layer, tokens); }
-                tap.capture_layer(static_cast<int>(layer), hc ? hc_.input : x, ctx_.stream);
+                // Loop target verify: a core layer's continuation state is its LAST active pass
+                // (the schedule runs the extra passes before the coda), never an earlier pass's
+                // or a prelude/coda step's intermediate residual. Non-core layers exist only in
+                // pass 0. Stock/bypass runs capture every layer as before. Same rule as
+                // loop_tap_pass, but keyed on active_passes (what build_loop_schedule runs), not
+                // the startup capacity num_passes.
+                const auto& tap_adapter = ninfer::loop::loop_adapter();
+                const bool tap_visible =
+                    !tap_adapter.loaded() || ninfer::loop::loop_adapter_bypass() ||
+                    ((step.layer >= tap_adapter.core_start && step.layer < tap_adapter.core_end)
+                         ? step.pass == tap_adapter.active_passes - 1
+                         : step.pass == 0);
+                if (tap_visible) {
+                    if (hc) { hc_tap_publish(layer, tokens); }
+                    tap.capture_layer(static_cast<int>(layer), hc ? hc_.input : x, ctx_.stream);
+                }
             }
         } catch (const std::exception& error) {
             // The arena state at the failure is the only thing that says whether the plan sized the

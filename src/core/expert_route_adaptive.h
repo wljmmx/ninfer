@@ -21,6 +21,14 @@ struct ExpertRouteAdaptiveSnapshot {
     std::vector<std::uint64_t> counts; // layers * experts, row-major
 };
 
+// Device table sampled by a kernel recorded in a captured graph (expert_route_adaptive.cu).
+// Host paths keep sampling into the atomics below; snapshot() adds both tables.
+void expert_route_adaptive_device_prepare() noexcept;
+bool expert_route_adaptive_device_note(const std::int32_t* route_ids, std::uint32_t count,
+                                       std::uint32_t layer, void* stream) noexcept;
+void expert_route_adaptive_device_counts(std::uint32_t* counts) noexcept;
+void expert_route_adaptive_device_reset() noexcept;
+
 namespace expert_route_adaptive_detail {
 constexpr std::uint32_t kMaxLayers = 128;
 // Qwen4 (256 experts) and Qwen4Exp / Flash-Next (512 experts) share this table. The old 256
@@ -91,6 +99,7 @@ struct ExpertPromptWarmWarmupScope {
 // tied to NINFER_CONTROLLER_RECIPE: bootstrap dynamic placement always collects when policy auto.
 inline void expert_route_adaptive_enable(bool enabled) noexcept {
     expert_route_adaptive_flag().store(enabled, std::memory_order_release);
+    if (enabled) { expert_route_adaptive_device_prepare(); }
 }
 
 inline void expert_route_adaptive_note(std::uint32_t layer, std::uint32_t expert) noexcept {
@@ -123,13 +132,17 @@ inline ExpertRouteAdaptiveSnapshot expert_route_adaptive_snapshot() {
     out.layers = expert_route_adaptive_detail::kMaxLayers;
     out.experts = expert_route_adaptive_detail::kMaxExperts;
     out.counts.resize(static_cast<std::size_t>(out.layers) * out.experts, 0);
+    std::vector<std::uint32_t> device(out.counts.size(), 0);
+    expert_route_adaptive_device_counts(device.data());
     auto& cells = expert_route_adaptive_detail::cells();
     for (std::uint32_t layer = 0; layer < out.layers; ++layer) {
         for (std::uint32_t expert = 0; expert < out.experts; ++expert) {
-            const auto value =
+            const std::size_t index = static_cast<std::size_t>(layer) * out.experts + expert;
+            const auto host =
                 cells[static_cast<std::size_t>(layer) * out.experts + expert].load(
                     std::memory_order_relaxed);
-            out.counts[static_cast<std::size_t>(layer) * out.experts + expert] = value;
+            const auto value = static_cast<std::uint64_t>(host) + device[index];
+            out.counts[index] = value;
             out.total += value;
         }
     }
@@ -140,6 +153,7 @@ inline void expert_route_adaptive_reset() noexcept {
     for (auto& cell : expert_route_adaptive_detail::cells()) {
         cell.store(0U, std::memory_order_relaxed);
     }
+    expert_route_adaptive_device_reset();
 }
 
 inline ExpertRouteAdaptiveSnapshot expert_route_prefill_snapshot() {
