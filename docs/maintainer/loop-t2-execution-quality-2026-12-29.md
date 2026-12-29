@@ -68,6 +68,7 @@ header/checkpoint 均未命中）：
   当时不能作为 loop 回归证据。后续专项已定位为转换器遗漏独立注意力 q|gate 行去交错并重建 v7：
   旧语料 PPL 58.1452 → 1.17145，T1/T2/T4/T8 默认采样均正确得到 756；详见
   [flashnext-attention-qgate-2026-12-29.md](flashnext-attention-qgate-2026-12-29.md)。
+  旧 v6、旧 IQ3 full 与旧 native_full 已删除（释放约 305.7 GiB），现在仅保留 v7 与 v7_full。
 - `tools/gate.cmd quick`（`ninfer_kv_seam_test`）PASS；`node tools/console/test_console_control_state.mjs`、
   `python tools/console/test_console_env.py` PASS。
 

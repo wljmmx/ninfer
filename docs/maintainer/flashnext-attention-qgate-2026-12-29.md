@@ -2,7 +2,7 @@
 
 ## 结论
 
-本机 `qwen3_8_flash_next_iq3xxs_v6.ninfer` 与旧 `qwen3_8_flash_next_iq3xxs_full.ninfer` 在 stock T=1
+本机旧 `qwen3_8_flash_next_iq3xxs_v6.ninfer` 与旧 `qwen3_8_flash_next_iq3xxs_full.ninfer` 在 stock T=1
 就输出乱码、错误算术，根因不在推理内核或 Loop 执行，而在 **GGUF → ninfer 转换器漏排了独立注意力投影的
 q|gate 行交错**：
 
@@ -62,11 +62,15 @@ C:\Python314\python.exe tools\qwen4exp\convert_gguf_to_ninfer.py ^
   --uses-from R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer --verify
 ```
 
+（转换时 v6 作为 config/resources/uses donor 尚存在；验证完成后 v6 已删除，因此上述命令只作为历史记录，
+不能按原样重跑。）
+
 结果：1096 objects、payload 70.59 GiB（`.ninfer` + part-0001/0002 共 3 文件），日志
 `attention projections kept separate: 12 layers (geometry outside the engine's fused forms)`，
 verify 386 个抽样对象（148 个 folded norms、120 个行置换）0 mismatched，450 个 transformed
-未抽样对象为转换器写入的 145 个 payload；exit 0。**旧 v6 与旧 full 文件保留未改，仍是有缺陷的
-基线，不再被门禁引用。**
+未抽样对象为转换器写入的 145 个 payload；exit 0。**旧 v6（含 `.part`）、旧 IQ3 full（含 `.part`）和
+旧 native_full 目录已按用户要求删除，共释放约 305.7 GiB；现在只保留 v7 与 v7_full（及各自
+`expert-profile.bin`），旧路径只在历史文档中保留记录，不再被门禁或运行时引用。**
 
 ## 验证
 
@@ -112,9 +116,9 @@ verify 386 个抽样对象（148 个 folded norms、120 个行置换）0 mismatc
 
 ## 边界与后续
 
-- 新工件是 `R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v7.ninfer` 与
-  `R:\model\qwen3_8_flash_next_iq3xxs_full\qwen3_8_flash_next_iq3xxs_v7_full.ninfer`；旧 v6/full 未覆盖，
-  任何以旧路径或旧 ids 做门禁的脚本都要切换到 v7。
+- 现存的 Flash-Next 工件只有 `R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v7.ninfer`
+  与 `R:\model\qwen3_8_flash_next_iq3xxs_full\qwen3_8_flash_next_iq3xxs_v7_full.ninfer`；旧 v6/full/
+  native_full 已删除，任何仍指向旧路径或旧 ids 的脚本都需要切换到 v7。
 - 本轮是转换器修复，不改动 NInfer 推理内核和 Loop 执行；`2755e2201` 的 Loop T≥2 执行修复仍然有效。
   该模型 T2/T4/T8 的 gated_workspace 路径默认 `loop_cd_omega=0.0`，不触发尚未接入的 LoopCD-Hidden。
 - 本轮没有做 full 产物的长期吞吐/质量压测；MTP/DFlash2 在 v7 full 上验证了 stock T1 的 24-id 对拍与
