@@ -310,6 +310,16 @@ public:
         // real work - the module bill is paid, and a worker-side failure surfaces on the load path.
         warmup_thread.join();
         if (warmup_failure != nullptr) { std::rethrow_exception(warmup_failure); }
+        // Auto-discovered loop adapters start in stock T=1 bypass (NINFER_LOOP_BYPASS=1).
+        // Keep the control-plane mode consistent with that effective depth: leaving it at
+        // "auto" would let a later controller-mode request call set_loop_mode("auto") and
+        // silently lift the startup bypass to default_passes (T=2) even though the operator
+        // never selected a looped depth. Explicit loop auto/tN still opt in via /control/loop.
+        loop_mode.store(ninfer::loop::loop_adapter().loaded() &&
+                                ninfer::loop::loop_adapter_bypass()
+                            ? 1
+                            : 0,
+                        std::memory_order_release);
     }
 
     ~Impl() noexcept {
