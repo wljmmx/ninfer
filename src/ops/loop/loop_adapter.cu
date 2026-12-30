@@ -2109,6 +2109,35 @@ void loop_trace_hook(int pass, int64_t layer, LoopTarget target, const LoopLoraP
 
 }  // namespace
 
+bool prepare_lora_scratch(int n_tok) {
+    const LoopAdapter& adapter = loop_adapter();
+    if (!adapter.loaded() || n_tok <= 0) { return true; }
+    long long need_x  = 0;
+    long long need_dy = 0;
+    const auto include = [&](const LoopLoraPair* pair) {
+        if (pair == nullptr || !pair->valid()) { return; }
+        need_x  = std::max(need_x, static_cast<long long>(n_tok) * pair->in_dim);
+        need_dy = std::max(need_dy, static_cast<long long>(n_tok) * pair->out_dim);
+    };
+    const int passes = std::max(1, adapter.active_passes);
+    for (int pass = 1; pass < passes; ++pass) {
+        for (int64_t layer = adapter.core_start; layer < adapter.core_end; ++layer) {
+            for (int target = 0; target < static_cast<int>(LoopTarget::kCount); ++target) {
+                include(adapter.lora(pass, layer, static_cast<LoopTarget>(target)));
+            }
+        }
+    }
+    for (int64_t layer = adapter.core_end; layer < adapter.core_end + adapter.coda_lora_layers;
+         ++layer) {
+        for (int target = 0; target < static_cast<int>(LoopTarget::kCount); ++target) {
+            include(adapter.lora(0, layer, static_cast<LoopTarget>(target)));
+        }
+    }
+    auto& scratch = bf16_scratch();
+    return ensure_float(&scratch.x, &scratch.x_cap, need_x) &&
+           ensure_float(&scratch.dy, &scratch.dy_cap, need_dy);
+}
+
 void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
                         int64_t layer, LoopTarget target, int n_tok, void* stream) {
     const LoopLoraPair* pair = nullptr;

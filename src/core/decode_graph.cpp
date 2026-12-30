@@ -215,6 +215,27 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
     cudaGraphExecUpdateResultInfo result{};
     const cudaError_t err = cudaGraphExecUpdate(exec_, definition.graph_, &result);
     if (err != cudaSuccess || result.result != cudaGraphExecUpdateSuccess) {
+        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+            const char* func_name = "<none>";
+            cudaGraphNodeType node_type = cudaGraphNodeTypeEmpty;
+            if (result.errorNode != nullptr) {
+                (void)cudaGraphNodeGetType(result.errorNode, &node_type);
+                if (node_type == cudaGraphNodeTypeKernel) {
+                    cudaKernelNodeParams params{};
+                    if (cudaGraphKernelNodeGetParams(result.errorNode, &params) == cudaSuccess) {
+                        const char* name = nullptr;
+                        if (cudaFuncGetName(&name, params.func) == cudaSuccess && name != nullptr) {
+                            func_name = name;
+                        }
+                    }
+                }
+            }
+            std::fprintf(stderr,
+                         "[graph-update] failed err=%s result=%d node_type=%d func=%s\n",
+                         cudaGetErrorName(err), static_cast<int>(result.result),
+                         static_cast<int>(node_type), func_name);
+            std::fflush(stderr);
+        }
         throw std::runtime_error(
             "CUDA Graph executable update failed: " + std::string(cudaGetErrorName(err)) +
             " (update result " + std::to_string(static_cast<int>(result.result)) + ")");

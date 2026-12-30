@@ -7401,6 +7401,7 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     // costs; the NINFER_UPLOAD_TIMING block below is the old per-window log, unchanged.
     const bool timing    = std::getenv("NINFER_UPLOAD_TIMING") != nullptr;
     const auto begin     = std::chrono::steady_clock::now();
+    const bool server_upload_now = ninfer_upload_server_active();
     std::uint64_t rounds = 0;
     std::uint64_t staged_total = 0;
     const std::uint64_t bytes_before = ninfer::core::expert_stage_stats().upload_bytes;
@@ -7414,7 +7415,7 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     // planner pumped was handed the planner's stream, so this consumer would otherwise read the pool
     // without any ordering behind those bytes - which showed up as a different token, not as a crash.
     // Re-ordering every still-pending turn here costs one wait per turn and is free once it landed.
-    if (!impl_->capture_active) {
+    if (!impl_->capture_active && !server_upload_now) {
         cudaStream_t consumer = stream != nullptr ? stream : impl_->upload_stream;
         for (std::size_t i = 0; i < impl_->upload_turns; ++i) {
             if ((impl_->turn_pending_bits & (1u << i)) == 0) { continue; }
@@ -7430,6 +7431,15 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     // DMAs lands (the ring loop below), never by clearing a shared in-flight set. That is a QUERY,
     // not a wait: an event that has not landed keeps its leases for another layer.
     std::uint32_t pending = 0;
+    if (server_upload_now) {
+        // The uploading host thread must make no CUDA call at all while the upload server is
+        // feeding the graph: on WDDM a driver submission can park behind the graph it is feeding.
+        // Every server request acknowledged already means its copies landed, so the slab events
+        // and leases from earlier turns are settled without querying or waiting.
+        impl_->turn_pending_bits     = 0;
+        impl_->last_turn_event_armed = false;
+        impl_->release_all_slab_leases();
+    } else {
     // A/B switch: NINFER_UPLOAD_TAIL_WAIT=1 restores the host tail wait this step removes, and settles
     // the arena right after it. The same binary then measures "the host follows the copies" against
     // "the consumer stream follows them", which is the one claim the ledger's table has to rest on.
@@ -7471,13 +7481,14 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
             pending = 0;
         }
     }
+    }
     impl_->turn_pending_bits      = pending;
     impl_->last_turn_event_armed  = false;
     // Ledger 294: the ring's own events. They are recorded on the same copy stream, after the feed
     // and before the pool's upload turns, so they land first; querying them here is what keeps the
     // arena's marks until the bytes really landed. No host wait.
     std::uint32_t ring_pending = impl_->ring_pending_bits;
-    for (std::size_t bit = 0; bit < impl_->ring_ready_event.size(); ++bit) {
+    for (std::size_t bit = 0; !server_upload_now && bit < impl_->ring_ready_event.size(); ++bit) {
         const std::uint32_t mask = 1U << bit;
         if ((ring_pending & mask) == 0) { continue; }
         const auto event = impl_->ring_ready_event[bit];

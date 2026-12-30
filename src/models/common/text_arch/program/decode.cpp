@@ -196,6 +196,33 @@ namespace ninfer::models::text_arch::detail {
 namespace {} // namespace
 
 namespace {
+// A captured speculative graph runs host-fed seat doorbells. Keep the GPU upload service active
+// for the graph launch and its completion poll so the uploading host thread never submits CUDA API
+// calls while WDDM has the graph parked on a doorbell. Stop it before any eager body runs.
+struct UploadServerRound {
+    bool active = false;
+    void start() {
+        const cudaError_t status = ninfer_upload_server_begin();
+        if (status != cudaSuccess) {
+            throw std::runtime_error(std::string("GPU upload server start failed: ") +
+                                     cudaGetErrorString(status));
+        }
+        active = true;
+    }
+    void stop() {
+        if (!active) { return; }
+        active = false;
+        const cudaError_t status = ninfer_upload_server_end();
+        if (status != cudaSuccess) {
+            throw std::runtime_error(std::string("GPU upload server stop failed: ") +
+                                     cudaGetErrorString(status));
+        }
+    }
+    ~UploadServerRound() {
+        if (active) { (void)ninfer_upload_server_end(); }
+    }
+};
+
 // On WDDM the main thread must not block in cudaStreamSynchronize while the captured graph is
 // still waiting on the host seat-upload thread. The upload thread's CUDA submissions can block
 // until the device makes progress; a blocked main thread cannot retire the submission that keeps
@@ -2074,12 +2101,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             (void)fill_grammar_mask(masks, row,
                                     {active_sequence(lanes[row]).mtp_drafts.data(), extent});
         }
-        struct UploadServerRound {
-            bool active = false;
-            ~UploadServerRound() {
-                if (active) { (void)ninfer_upload_server_end(); }
-            }
-        } upload_server_round;
+        UploadServerRound upload_server_round;
         if (round != nullptr) {
             auto* qsa_runtime = decoder->text_kv.qsa_stream_runtime();
             if (qsa_runtime != nullptr && qsa_runtime->enabled()) {
@@ -2225,12 +2247,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             const bool round_graph =
                 round != nullptr && execution::mtp_round_graph_enabled();
             if (round_graph) {
-                const cudaError_t upload_server_status = ninfer_upload_server_begin();
-                if (upload_server_status != cudaSuccess) {
-                    throw std::runtime_error(std::string("GPU upload server start failed: ") +
-                                             cudaGetErrorString(upload_server_status));
-                }
-                upload_server_round.active = true;
+                upload_server_round.start();
                 ::SpecVerifyGraphScope verify_scope(true);
                 execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes, round,
                                             execution::SpeculativePhase::Round);
@@ -2240,6 +2257,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                     std::fflush(stderr);
                 }
             } else {
+                if (round != nullptr) { upload_server_round.start(); }
                 {
                     ::SpecVerifyGraphScope verify_scope(round != nullptr);
                     execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes,
@@ -2253,6 +2271,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                     // the scheduling pass never returned. Poll rather than block here because this
                     // graph also has doorbell waits fed by the host seat-upload thread.
                     wait_decode_stream(device.stream);
+                    // Stop the GPU upload service before the eager Draft body submits its host-side
+                    // CUDA work. On WDDM an eager launch made while the server kernel is resident
+                    // can block behind the waiting graphics context.
+                    upload_server_round.stop();
                     if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
                         std::fprintf(stderr, "[spec-mtp] verify-accept graph completed (synced)\n");
                         std::fflush(stderr);
@@ -2281,14 +2303,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             wait_decode_stream(device.stream);
         }
         timing.end_wait();
-        if (upload_server_round.active) {
-            const cudaError_t upload_server_status = ninfer_upload_server_end();
-            upload_server_round.active = false;
-            if (upload_server_status != cudaSuccess) {
-                throw std::runtime_error(std::string("GPU upload server stop failed: ") +
-                                         cudaGetErrorString(upload_server_status));
-            }
-        }
+        upload_server_round.stop();
         if (ple != nullptr && ple->present() && ple->window_deferred()) {
             // The captured accept queued the per-layer PLE device commits; finish the Host half
             // (hash tail + stage end) now that the licensed counts are on the Host.
@@ -2800,6 +2815,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         }
         round_stamp("ple_staged");
         trace("forward");
+        UploadServerRound finish_upload_server;
+        if (finish != nullptr) { finish_upload_server.start(); }
         {
             ::SpecVerifyGraphScope verify_scope(finish != nullptr);
             execution::dflash_decode_batch(schedule_state, batch, draft_window, finish_envelopes,
@@ -2817,6 +2834,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             wait_decode_stream(device.stream);
         }
         round_stamp("device_done");
+        finish_upload_server.stop();
         trace("sync");
         timing.end_wait();
         if (ple != nullptr && ple->present() && ple->window_deferred()) {

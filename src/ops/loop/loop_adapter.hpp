@@ -312,6 +312,10 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
 /// Same LoRA add for bf16 activations (this port's layer tensors): the incoming activation is
 /// converted to fp32, the delta is computed by the fp32 kernels (same order), and the result is
 /// added back through bf16 rounding. No-op when no LoRA is registered for (pass, layer, target).
+/// `prepare_lora_scratch(n_tok)` grows the conversion scratch for that many columns ahead of a
+/// CUDA graph capture, so the first hook cannot cudaMalloc inside the captured body. Returns false
+/// only when the device allocation fails.
+[[nodiscard]] bool prepare_lora_scratch(int n_tok);
 void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
                         int64_t layer, LoopTarget target, int n_tok, void* stream);
 

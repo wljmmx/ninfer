@@ -131,6 +131,10 @@ PleLayerRuntime::PleLayerRuntime(const PleLayerWeights& weights, std::uint32_t m
 
 PleLayerRuntime::~PleLayerRuntime() = default;
 
+void PleLayerRuntime::prepare_step(std::uint32_t tokens, std::uint32_t batch) {
+    ensure_step(tokens, batch);
+}
+
 void PleLayerRuntime::ensure_step(std::uint32_t tokens, std::uint32_t batch) {
     require(tokens <= max_tokens_, "token count exceeds the constructor's capacity");
     require(batch <= max_batch_, "batch exceeds the constructor's capacity");
@@ -480,6 +484,17 @@ PleTextStage::PleTextStage(const ple::TableSource& table, std::int32_t eos,
 }
 
 PleTextStage::~PleTextStage() = default;
+
+void PleTextStage::prepare_step(std::uint32_t tokens, std::uint32_t batch) {
+    require(tokens >= 1 && tokens <= max_tokens_,
+            "the step width is outside the stage's capacity");
+    require(batch >= 1 && batch <= max_batch_, "the step batch is outside the stage's capacity");
+    require(std::uint64_t(tokens) * batch <= max_positions_,
+            "the step shape asks for more positions than the stage owns");
+    for (auto& layer : layers_) {
+        if (layer) { layer->prepare_step(tokens, batch); }
+    }
+}
 
 Tensor PleTextStage::live_columns() const {
     return Tensor(live_mask_.p, device_, DType::I32, {batch_});

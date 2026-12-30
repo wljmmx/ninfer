@@ -101,6 +101,10 @@ void PleProgramState::close_window(CudaExecutionView execution) {
     // moves by the same live columns the pool did.
     stage_->advance_tail({});
     stage_->end(execution);
+    if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+        std::fprintf(stderr, "[ple-state] close_window done\n");
+        std::fflush(stderr);
+    }
     window_closed();
 }
 

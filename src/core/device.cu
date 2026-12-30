@@ -100,6 +100,20 @@ bool ninfer_upload_server_active() noexcept {
     return g_upload_server_active.load(std::memory_order_acquire);
 }
 
+void ninfer_upload_server_debug_stats(unsigned long long* request_gen,
+                                      unsigned long long* ack_gen) noexcept {
+    if (request_gen != nullptr) {
+        *request_gen = g_upload_server_control_host != nullptr
+                           ? g_upload_server_control_host->request_gen
+                           : 0ULL;
+    }
+    if (ack_gen != nullptr) {
+        *ack_gen = g_upload_server_control_host != nullptr
+                       ? g_upload_server_control_host->ack_gen
+                       : 0ULL;
+    }
+}
+
 cudaError_t ninfer_upload_server_begin() {
     std::lock_guard<std::mutex> lock(g_upload_server_mutex);
     if (g_upload_server_active.load(std::memory_order_acquire)) { return cudaSuccess; }

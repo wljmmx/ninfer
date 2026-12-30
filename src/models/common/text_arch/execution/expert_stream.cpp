@@ -1045,6 +1045,7 @@ std::size_t ExpertStream::split_seat_host_upload_layer(
     const auto t_keys = std::chrono::steady_clock::now();
     auto t_sort = t_keys, t_prep = t_keys, t_wait = t_keys;
     const bool server_upload = ninfer_upload_server_active();
+    const bool dry_run       = warm_dry_run();
     if (!keys.empty()) {
         std::sort(keys.begin(), keys.end(), [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
             return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
@@ -1055,10 +1056,12 @@ std::size_t ExpertStream::split_seat_host_upload_layer(
         // With the GPU upload server, its acknowledgement and the following host-side done word
         // publish happen only after every copy of the turn has completed. Without the server the
         // sync below (or the device-raised done word) provides the same ordering.
-        cache_->prepare(keys, side_stream, /*same_stream_copies=*/true,
-                        /*device_gated_copies=*/server_upload || done_device != nullptr);
+        if (!dry_run) {
+            cache_->prepare(keys, side_stream, /*same_stream_copies=*/true,
+                            /*device_gated_copies=*/server_upload || done_device != nullptr);
+        }
         t_prep = std::chrono::steady_clock::now();
-        cache_->wait_for_progress(side_stream);
+        if (!dry_run) { cache_->wait_for_progress(side_stream); }
         t_wait = std::chrono::steady_clock::now();
     }
     // task-57 P2c: with a completion word the side stream raises it after the copies (opt-in
@@ -1068,7 +1071,7 @@ std::size_t ExpertStream::split_seat_host_upload_layer(
     // host sync + host write, which measured slightly faster.
     if (done_device != nullptr) {
         ops::moe_doorbell_stream_write(done_device, done_generation, side_stream);
-    } else if (!server_upload) {
+    } else if (!server_upload && !dry_run) {
         (void)cudaStreamSynchronize(side_stream);
     }
     const auto t_sync = std::chrono::steady_clock::now();

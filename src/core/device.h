@@ -14,6 +14,8 @@
 // launched just before the graph, spins on mapped host control memory, and performs the
 // staging->VRAM copies itself; the uploading host thread then only touches host memory.
 [[nodiscard]] bool ninfer_upload_server_active() noexcept;
+void ninfer_upload_server_debug_stats(unsigned long long* request_gen,
+                                      unsigned long long* ack_gen) noexcept;
 cudaError_t ninfer_upload_server_begin();
 cudaError_t ninfer_upload_server_end();
 cudaError_t ninfer_upload_server_request(const void* ops_device, int count);

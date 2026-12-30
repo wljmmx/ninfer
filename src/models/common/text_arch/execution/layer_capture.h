@@ -18,6 +18,23 @@ inline bool graph_feature_enabled(const char* name) noexcept {
     return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+// Graph warm-up dry runs (eager warm bodies and installed-graph warm replays) exist only to shape
+// scratch and execute the kernels once before capture. Their outputs are discarded and the state
+// they touch is reset afterwards, so the seat doorbells they raise during those dry runs are
+// acknowledged without copying expert bytes: the uploading host thread then submits no CUDA API at
+// all, which on WDDM is what keeps a parked doorbell graph from blocking its own uploader. Real
+// serving replays leave this flag clear and use the resident GPU upload server as before.
+inline std::atomic<bool>& warm_dry_run_flag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline void set_warm_dry_run(bool on) noexcept {
+    warm_dry_run_flag().store(on, std::memory_order_release);
+}
+inline bool warm_dry_run() noexcept {
+    return warm_dry_run_flag().load(std::memory_order_acquire);
+}
+
 namespace ninfer::models::text_arch::execution {
 
 // Whether the layer stack may be recorded into a CUDA graph.

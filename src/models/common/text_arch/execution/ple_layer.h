@@ -59,6 +59,9 @@ public:
     PleLayerRuntime(const PleLayerRuntime&)            = delete;
     PleLayerRuntime& operator=(const PleLayerRuntime&) = delete;
 
+    // Allocates the cached step scratch for (tokens, batch); no kernels are enqueued.
+    void prepare_step(std::uint32_t tokens, std::uint32_t batch);
+
     // residual := residual + gated + SiLU(conv(history, records)); normalized := Norm(residual).
     // `embedding` is BF16 [H,tokens,batch]; `valid_columns` and `slots` are I32 [batch]. The norm
     // weights belong to the block that consumes `normalized` (the next block's input norm, or the
@@ -156,6 +159,9 @@ public:
     ~PleTextStage();
     PleTextStage(const PleTextStage&)            = delete;
     PleTextStage& operator=(const PleTextStage&) = delete;
+
+    // Allocates every PLE layer's cached step scratch for (tokens, batch) without running a window.
+    void prepare_step(std::uint32_t tokens, std::uint32_t batch);
 
     // Opens one window. A row's `valid_columns[b]` in [0,tokens] bounds its live columns; every
     // row of a window is prepared even when it rejects all of them (`PlePrepareService` requires

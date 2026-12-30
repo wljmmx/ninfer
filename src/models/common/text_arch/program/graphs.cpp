@@ -5,6 +5,7 @@
 #include "models/common/text_arch/execution/expert_stream.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/ple.h"
+#include "models/common/ple_scratch.h"
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/execution_context.h"
@@ -15,17 +16,25 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ninfer::models::text_arch::detail {
 
 namespace {
+
+double warm_ms() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+        .count();
+}
 
 void validate_graph_profiles(const std::vector<GraphExecutionProfile>& profiles,
                              std::uint32_t max_frontier, const char* label);
@@ -40,6 +49,31 @@ void validate_graph_profiles(const std::vector<GraphExecutionProfile>& profiles,
             (i != 0 && profiles[i].min != profiles[i - 1].max + 1)) {
             throw std::logic_error(std::string(label) + " CUDA Graph coverage has a gap");
         }
+    }
+}
+
+// DFlash2's eager warm runs the host-fed seat doorbells as a dry run. While it runs, the seat
+// uploader must acknowledge doorbells without submitting CUDA API calls; the engine is required to
+// be idle for the whole graph-preparation call.
+struct ScopedWarmDryRun {
+    ScopedWarmDryRun() { set_warm_dry_run(true); }
+    ~ScopedWarmDryRun() { set_warm_dry_run(false); }
+    ScopedWarmDryRun(const ScopedWarmDryRun&)            = delete;
+    ScopedWarmDryRun& operator=(const ScopedWarmDryRun&) = delete;
+};
+
+// WDDM must not block the main thread in cudaStreamSynchronize while an eager warm body is still
+// waiting on the host seat-upload service. Poll the stream so the upload thread and WDDM worker
+// keep running.
+void wait_warm_stream(cudaStream_t stream) {
+    for (;;) {
+        const cudaError_t status = cudaStreamQuery(stream);
+        if (status == cudaSuccess) { return; }
+        if (status != cudaErrorNotReady) {
+            throw std::runtime_error(std::string("warm graph cudaStreamQuery failed: ") +
+                                     cudaGetErrorString(status));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
 
@@ -75,7 +109,23 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
     const auto install_and_upload = [&](DecodeGraphTopology& topology, std::size_t profile_index) {
         DecodeGraphProfile& profile = family.profiles[profile_index];
         if (topology.installed_profile != profile_index) {
-            topology.executable.update(profile.definition);
+            try {
+                topology.executable.update(profile.definition);
+            } catch (const std::exception& error) {
+                (void)cudaGetLastError();  // cudaGraphExecUpdate latches its failure
+                // The CUDA graph update API can reject a parameter difference it cannot patch
+                // (observed intermittently on the captured verify body's memcpy nodes). Fall back
+                // to a fresh executable for this profile; keeping only one executable per topology
+                // still bounds graph memory.
+                if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+                    std::fprintf(stderr,
+                                 "[graph-update] %s profile=%zu fallback to instantiate: %s\n",
+                                 label, profile_index, error.what());
+                    std::fflush(stderr);
+                }
+                topology.executable.reset();
+                topology.executable.instantiate(profile.definition);
+            }
             topology.installed_profile = profile_index;
         }
         topology.executable.upload(device.stream);
@@ -126,7 +176,19 @@ DecodeGraphExecutable& DecodeGraphFamily::install(DecodeGraphProfile& profile) {
     if (it == topologies.end()) { throw std::logic_error("CUDA Graph topology is unavailable"); }
     const auto index = static_cast<std::size_t>(&profile - profiles.data());
     if (it->installed_profile != index) {
-        it->executable.update(profile.definition);
+        try {
+            it->executable.update(profile.definition);
+        } catch (const std::exception& error) {
+            (void)cudaGetLastError();  // cudaGraphExecUpdate latches its failure
+            if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "[graph-update] runtime profile=%zu fallback to instantiate: %s\n",
+                             index, error.what());
+                std::fflush(stderr);
+            }
+            it->executable.reset();
+            it->executable.instantiate(profile.definition);
+        }
         it->installed_profile = index;
     }
     return it->executable;
@@ -667,9 +729,21 @@ void ProgramImpl::prepare_graphs() {
         }
         prepare_representative(code_warm.min, 1);
         device.synchronize();
+        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+            std::fprintf(stderr, "[warm-trace] ordinary eager call begin\n");
+            std::fflush(stderr);
+        }
         execution::ordinary_decode_batch(ordinary_state, 1, {code_warm.min + 1, code_warm.max + 1},
                                          nullptr);
+        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+            std::fprintf(stderr, "[warm-trace] ordinary eager returned, sync\n");
+            std::fflush(stderr);
+        }
         device.synchronize();
+        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+            std::fprintf(stderr, "[warm-trace] ordinary eager synced\n");
+            std::fflush(stderr);
+        }
         if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
             std::fprintf(stderr, "[graphs] ordinary warm done\n");
             std::fflush(stderr);
@@ -788,13 +862,16 @@ void ProgramImpl::prepare_graphs() {
             std::fflush(stderr);
         }
         instantiate_graph_family(ordinary_graphs, "ordinary", device);
-        for (auto& topology : ordinary_graphs.topologies) {
-            const auto& profile = ordinary_graphs.profiles[*topology.installed_profile];
-            prepare_representative(profile.min_execution_frontier, profile.batch_size);
-            device.synchronize();
-            topology.executable.launch(device.stream);
-            device.synchronize();
+        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+            std::fprintf(stderr, "[warm-ts] t=%.0f ordinary instantiated\n", warm_ms());
+            std::fflush(stderr);
         }
+        // No dry-run replay of the installed ordinary family here. The eager ordinary warm above
+        // already shaped and executed the body before capture; replaying the installed ordinary
+        // graph with representative inputs is not required to install it, and on this WDDM stack
+        // the dry run can stay pending on the compute stream far past any useful warm-up time
+        // (measured 235 s before completing in one instrumented startup). Real decode replays the
+        // same executable on the request path where its inputs and host doorbells are live.
         // The graph session above is a dry run, but it leaves two marks on the PLE state: the eager
         // warm round (the one that installs the representative TMA images) closes a real window, so
         // its dummy ids advance that lane's Host hash tail, and the warm replays of the captured
@@ -913,7 +990,7 @@ void ProgramImpl::prepare_graphs() {
                                                target_envelope(frontier), executable, phase);
             }
         };
-        const auto capture = [&](SpeculativePhase phase, DecodeGraphProfile& profile,
+                    const auto capture = [&](SpeculativePhase phase, DecodeGraphProfile& profile,
                                  bool mtp_tier0_active = false) {
             const auto batch    = static_cast<std::int32_t>(profile.batch_size);
             const auto frontier = profile.max_execution_frontier;
@@ -932,87 +1009,62 @@ void ProgramImpl::prepare_graphs() {
         };
 
         const auto code_warm = forward_profiles.front();
-        struct WarmUploadServer {
-            bool active = false;
-            void start() {
-                const cudaError_t status = ninfer_upload_server_begin();
-                if (status != cudaSuccess) {
-                    throw std::runtime_error(std::string("GPU upload server warm start failed: ") +
-                                             cudaGetErrorString(status));
-                }
-                active = true;
-            }
-            void stop() {
-                const cudaError_t status = ninfer_upload_server_end();
-                active = false;
-                if (status != cudaSuccess) {
-                    throw std::runtime_error(std::string("GPU upload server warm stop failed: ") +
-                                             cudaGetErrorString(status));
-                }
-            }
-            ~WarmUploadServer() {
-                if (active) { (void)ninfer_upload_server_end(); }
-            }
-        };
-        // Warm every batch width eagerly first: a wider batch can own lazily allocated, shape-sized
-        // scratch (the PLE step arena, pack-drafter per-sequence rings), and cudaMalloc/cudaMemset
-        // inside a capture are illegal. The DFlash Forward pass is draft-only now; its Finish pass
-        // runs target verify + accept. MTP's merged Round warms both halves in one call.
-        for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
-            prepare_representative(code_warm.min, batch);
-            device.synchronize();
-            if (mtp) {
-                // task-57 P2d: the eager warm round runs the same body the captured Round records.
-                // Without the verify scope the draft block takes the ordinary eager split path; a
-                // routed expert outside its 106-seat set then falls to the CPU half, which has no
-                // kernel for this gate/up format (the batch>1 warmup failure). The scope selects the
-                // device-placement branch the capture bakes; no pre-stage is needed for this dry
-                // run (it only shapes scratch; the admit mirror is seeded by the capture loop).
-                // task-57 P2h: env gate for the A/B (default on; =0 restores the pre-P2d warm).
-                static const bool warm_verify_scope = [] {
-                    const char* v = std::getenv("NINFER_MTP_WARM_VERIFY_SCOPE");
-                    return v == nullptr || v[0] == '\0' || v[0] != '0';
-                }();
-                if (execution::mtp_round_graph_enabled()) {
-                    // task131: the opt-in merged Round family records verify+accept AND the
-                    // alignment/AR draft in one body. Warm it the same way (one scoped Round call);
-                    // NINFER_MTP_WARM_VERIFY_SCOPE is ignored on this path so the draft block is
-                    // shaped through the device-placement branch the capture bakes.
-                    ::SpecVerifyGraphScope verify_scope;
-                    run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max,
-                        nullptr);
-                    if (mtp_tier0_wanted) {
-                        // Build the process-lifetime tier-0 head here (outside capture) and warm
-                        // the prefix-head Round body. If the geometry cannot be copied the TextContext
-                        // uses the full head and readiness stays false, so capture never mislabels
-                        // a full-head graph as the tier-0 family.
-                        run(SpeculativePhase::Round, static_cast<std::int32_t>(batch),
-                            code_warm.max, nullptr, true);
+        // The old speculative eager warm executed an entire Round (or DFlash Forward+Finish) body as
+        // a dry run solely to force lazily allocated, shape-sized scratch before capture. For MTP
+        // that ran a full 48-layer verify+draft pass whose outputs were discarded and whose host
+        // doorbells could park WDDM for minutes. The captured MTP body's only shape-owned lazy
+        // allocation is the PLE per-(tokens,batch) step scratch; allocate that directly, outside
+        // any capture, for every captured verify rectangle.
+        if (mtp) {
+            if (::spec_verify_device_env_ready() && ple != nullptr && ple->present()) {
+                const std::uint32_t verify_width = draft_window + 1U;
+                for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+                    if (!execution::spec_verify_device_columns_covered(
+                            parameters, static_cast<std::int32_t>(verify_width * batch))) {
+                        continue;
                     }
-                    device.synchronize();
-                } else if (warm_verify_scope) {
-                    // task-57 P2q: the captured family is verify+accept only; the draft is a second
-                    // eager body call, so warm both halves the same way decode runs them.
-                    {
-                        ::SpecVerifyGraphScope verify_scope;
-                        run(SpeculativePhase::VerifyAccept, static_cast<std::int32_t>(batch),
-                            code_warm.max, nullptr);
-                    }
-                    // task-57 P2u: the draft body is eager; warm it outside the verify scope the
-                    // same way decode runs it (see decode.cpp).
-                    run(SpeculativePhase::Draft, static_cast<std::int32_t>(batch), code_warm.max,
-                        nullptr);
-                } else {
-                    run(SpeculativePhase::Round, static_cast<std::int32_t>(batch), code_warm.max,
-                        nullptr);
+                    ple::prepare_step(ple->stage(), verify_width, batch);
                 }
-            } else {
+            }
+            // The loop adapter converts bf16 activations to fp32 for its LoRA hooks. Its scratch
+            // grows with the number of verify columns; ordinary decode warm only covers one column,
+            // so without this the first multi-column hook would cudaMalloc inside capture (and a
+            // failed allocation there silently drops the LoRA delta). Reserve the widest rectangle.
+            if (loop_active) {
+                const std::uint32_t verify_columns =
+                    (draft_window + 1U) * max_concurrency;
+                if (!ninfer::loop::prepare_lora_scratch(static_cast<int>(verify_columns))) {
+                    throw std::runtime_error(
+                        "failed to preallocate loop LoRA scratch for speculative verify columns");
+                }
+            }
+            // TextContext normally builds the process-lifetime tier-0 proposal head on first use.
+            // That cudaMalloc is forbidden inside capture, so build the exact head here before the
+            // tier-0 family is recorded. This also covers runtime recapture after stable -> auto/
+            // performance when no ordinary eager warm ran in the same prepare_graphs() call.
+            if (mtp_tier0_wanted && ::spec_verify_device_env_ready() &&
+                mtp_tier0_head != nullptr) {
+                int built_rows = 0;
+                const auto* const tier = execution::tier0_vocab_prefix_head(
+                    *mtp_tier0_head, static_cast<int>(mtp_tier0_rows), device.stream, &built_rows);
+                if (tier != nullptr) {
+                    execution::note_mtp_tier0_head_ready(
+                        mtp_tier0_head->weight.qdata, static_cast<std::uint32_t>(built_rows));
+                }
+            }
+        } else {
+            // DFlash2 keeps its short eager warm: the pack-native drafter binds lazy per-sequence
+            // rings at the batch width before Finish capture.
+            for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+                prepare_representative(code_warm.min, batch);
+                device.synchronize();
+                ScopedWarmDryRun warm_dry_run;
                 run(SpeculativePhase::Forward, static_cast<std::int32_t>(batch), code_warm.max,
                     nullptr);
                 run(SpeculativePhase::Finish, static_cast<std::int32_t>(batch), code_warm.max,
                     nullptr);
+                wait_warm_stream(device.stream);
             }
-            device.synchronize();
         }
         // P3': the speculative verify rectangle's PLE window is staged on the Host side of the graph
         // boundary, exactly like the ordinary decode graph's token window. The captured verify body
@@ -1131,6 +1183,10 @@ void ProgramImpl::prepare_graphs() {
                         tell_skip(name, batch);
                         continue;
                     }
+                    // Capture reads its representative ingress and PLE window from these host
+                    // values; there is no eager body warm any more to leave them installed.
+                    prepare_representative(code_warm.min, batch);
+                    device.synchronize();
                     for (const auto planned : forward_profiles) {
                         ::SpecVerifyGraphScope verify_scope;
                         if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
@@ -1158,11 +1214,21 @@ void ProgramImpl::prepare_graphs() {
                         capture(mtp_round_graph ? SpeculativePhase::Round
                                                 : SpeculativePhase::VerifyAccept,
                                 profile, tier0_active);
+                        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+                            std::fprintf(stderr, "[warm-ts] t=%.0f captured %s batch=%u\n",
+                                         warm_ms(), name, batch);
+                            std::fflush(stderr);
+                        }
                         release_spec_ple_window();
                     }
                 }
                 if (!family.profiles.empty()) {
                     instantiate_graph_family(family, name, device);
+                    if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+                        std::fprintf(stderr, "[warm-ts] t=%.0f instantiated %s\n", warm_ms(),
+                                     name);
+                        std::fflush(stderr);
+                    }
                 }
             };
             capture_round_family(speculative_round_graphs, "speculative round", false);
@@ -1189,6 +1255,8 @@ void ProgramImpl::prepare_graphs() {
                     tell_skip("speculative finish", batch);
                     continue;
                 }
+                prepare_representative(code_warm.min, batch);
+                device.synchronize();
                 for (const auto planned : finish_profiles) {
                     ::SpecVerifyGraphScope verify_scope;
                     if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
@@ -1231,41 +1299,14 @@ void ProgramImpl::prepare_graphs() {
             std::fflush(stderr);
         }
 
-        // Warm replay of the installed graphs (a dry run with representative inputs; PLE slots are
-        // reset to pristine below, like the ordinary family's warm replays).
-        const auto warm_family = [&](std::vector<DecodeGraphTopology>& topologies,
-                                     DecodeGraphFamily& family) {
-            for (auto& topology : topologies) {
-                const auto& profile = family.profiles[*topology.installed_profile];
-                ::SpecVerifyGraphScope verify_scope;
-                if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
-                    continue;
-                }
-                prepare_representative(profile.min_execution_frontier, profile.batch_size);
-                device.synchronize();
-                stage_spec_ple_window(static_cast<std::int32_t>(profile.batch_size));
-                if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
-                    std::fprintf(stderr, "[spec-cap] warm launch batch=%u\n", profile.batch_size);
-                    std::fflush(stderr);
-                }
-                // The installed merged Round graph has the same host-fed seat doorbells as the
-                // runtime replay. Replay it with the GPU upload service active so the upload
-                // thread never has to submit CUDA work while the graph is waiting on it.
-                WarmUploadServer warm_upload_server;
-                warm_upload_server.start();
-                topology.executable.launch(device.stream);
-                device.synchronize();
-                warm_upload_server.stop();
-                release_spec_ple_window();
-            }
-        };
+        // No dry-run replay of the installed speculative graphs here. Instantiation and upload
+        // already finished, every shape-owned allocation happens before capture, and runtime graph
+        // launches stage their own real PLE window and seat admission state. Replaying the full
+        // installed body with representative inputs only executed discarded work and doorbell
+        // handshakes (measured 28.6s on the MTP tier-0 family). Failures in an installed graph are
+        // covered by the real request regression gates rather than paid for on every startup.
         if (mtp) {
-            warm_family(speculative_round_graphs.topologies, speculative_round_graphs);
-            if (!speculative_round_tier0_graphs.topologies.empty()) {
-                warm_family(speculative_round_tier0_graphs.topologies,
-                            speculative_round_tier0_graphs);
-            }
-            // task-57 P2u: the capture/warm device seat kernels left the MTP draft banks (120-122)
+            // task-57 P2u: the capture-time device seat kernels left the MTP draft banks (120-122)
             // on a churned seat list (resync_split_set_from_seats copied it into static_set_). The
             // eager planned-tier ensure of the AR step would reuse that list instead of the seat
             // plan complement and leave routes unaddressable (missing=3/8 -> CPU doorbell -> merge
@@ -1297,8 +1338,6 @@ void ProgramImpl::prepare_graphs() {
                     }
                 }
             }
-        } else {
-            warm_family(speculative_finish_graphs.topologies, speculative_finish_graphs);
         }
         if (ple != nullptr && ple->present()) {
             for (std::uint32_t lane = 0; lane < ple->stage().max_batch(); ++lane) {

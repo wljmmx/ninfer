@@ -860,7 +860,9 @@ bool Program::refresh_tier0_decode_graphs_idle() noexcept {
         std::fflush(stderr);
         return false;
     }
-    execution::note_mtp_tier0_head_ready(built->weight.qdata, rows);
+    // Readiness is keyed by the full proposal head's source pointer (what prepare_graphs() and
+    // decode_mtp_batch() inspect), not by the cached prefix copy's own qdata pointer.
+    execution::note_mtp_tier0_head_ready(head->weight.qdata, rows);
     // Match every other idle recapture: release the installed families synchronously and trim
     // graph memory before rebuilding. Merely latching decode_graphs_released skips that cleanup
     // and leaves the warm-up running against the previous capture state.

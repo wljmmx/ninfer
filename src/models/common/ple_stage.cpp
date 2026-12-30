@@ -1,4 +1,5 @@
 #include "models/common/ple.h"
+#include "models/common/ple_scratch.h"
 
 #include "models/common/text_arch/execution/parameters.h"
 #include "models/common/text_arch/execution/ple_layer.h"
@@ -77,6 +78,14 @@ std::unique_ptr<Stage> make_stage(const text_arch::execution::Parameters& parame
         std::fflush(stderr);
     }
     return stage;
+}
+
+void prepare_step(Stage& stage, std::uint32_t tokens, std::uint32_t batch) {
+    auto* const concrete = dynamic_cast<text_arch::PleTextStage*>(&stage);
+    if (concrete == nullptr) {
+        throw std::logic_error("ple stage does not support step scratch preparation");
+    }
+    concrete->prepare_step(tokens, batch);
 }
 
 } // namespace ninfer::models::ple

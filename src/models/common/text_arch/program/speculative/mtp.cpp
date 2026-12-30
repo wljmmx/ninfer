@@ -125,6 +125,12 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
 auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                            MtpCausalAttentionEnvelopes envelopes, SpeculativePhase phase) {
     return [&state, batch_size, k, envelopes, phase] {
+        const bool mtp_trace = std::getenv("NINFER_SPEC_TRACE") != nullptr;
+        if (mtp_trace) {
+            std::fprintf(stderr, "[spec-body] enter batch=%d k=%u phase=%d\n", batch_size, k,
+                         static_cast<int>(phase));
+            std::fflush(stderr);
+        }
         if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency) ||
             k == 0 || k > kMtpDecodeMaximumDrafts) {
             throw std::logic_error("MTP decode batch state is incomplete");
@@ -156,6 +162,10 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                              sizeof(text_arch::MtpDecodeIngress),
                              core::TransferDirection::HostToDevice,
                              state.execution.device.stream);
+        }
+        if (mtp_trace) {
+            std::fprintf(stderr, "[spec-body] ingress staged\n");
+            std::fflush(stderr);
         }
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
@@ -283,9 +293,17 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             ops::speculative_prepare_verify_inputs(anchors, current_drafts, frontiers,
                                                    current_extents, verify_ids, target_positions,
                                                    state.execution.device.stream);
+            if (mtp_trace) {
+                std::fprintf(stderr, "[spec-body] verify inputs prepared\n");
+                std::fflush(stderr);
+            }
             nvtx::ScopedRange target_range(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp,
                                            static_cast<std::uint64_t>(width) * batch_size);
             target_verify_forward(state.execution, card, verify, envelopes.target_verify);
+            if (mtp_trace) {
+                std::fprintf(stderr, "[spec-body] target verify returned\n");
+                std::fflush(stderr);
+            }
             // Forward's workspace (partial splits, attention tiles) is dead now;
             // reset so the Finish portion reuses the same arena footprint the
             // split-phase capture was sized for.
@@ -294,6 +312,10 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         if (phase != SpeculativePhase::Draft) {
         target_accept(state.execution, state.continuation_hidden_store, verify,
                       state.continuation_hidden_slot_stride_bytes);
+        }
+        if (mtp_trace) {
+            std::fprintf(stderr, "[spec-body] target accept returned\n");
+            std::fflush(stderr);
         }
         if (verify_accept) {
             // The Host must see the accepted counts before the eager Draft body can place its
