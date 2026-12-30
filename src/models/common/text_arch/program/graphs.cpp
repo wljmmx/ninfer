@@ -1,4 +1,5 @@
 #include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/tier0_vocab.h"
 #include "models/common/text_arch/execution/capture_row_policy.h"
 #include "models/common/text_arch/execution/ffn.h"
 #include "models/common/text_arch/execution/expert_stream.h"
@@ -838,16 +839,8 @@ void ProgramImpl::prepare_graphs() {
         // merged Round body bakes the proposal head address); a mapped proposal head is never
         // eligible for the identity-row prefix copy. The controller policy enables tier-0 in auto
         // and performance; stable keeps the full head only.
-        const auto mtp_tier0_base = [&]() -> const execution::LinearParameters* {
-            if (!mtp) { return nullptr; }
-            if (parameters.proposal) {
-                if (parameters.proposal->token_ids.has_value()) { return nullptr; }
-                return &parameters.proposal->head;
-            }
-            if (parameters.mtp) { return &parameters.mtp->output_head; }
-            return nullptr;
-        };
-        const execution::LinearParameters* const mtp_tier0_head = mtp_tier0_base();
+        const execution::LinearParameters* const mtp_tier0_head =
+            mtp ? execution::mtp_tier0_proposal_head(parameters) : nullptr;
         const std::uint32_t mtp_tier0_rows = execution::mtp_tier0_vocab_rows();
         const bool mtp_tier0_wanted =
             mtp && execution::mtp_round_graph_enabled() && execution::mtp_tier0_vocab_enabled() &&
@@ -939,6 +932,28 @@ void ProgramImpl::prepare_graphs() {
         };
 
         const auto code_warm = forward_profiles.front();
+        struct WarmUploadServer {
+            bool active = false;
+            void start() {
+                const cudaError_t status = ninfer_upload_server_begin();
+                if (status != cudaSuccess) {
+                    throw std::runtime_error(std::string("GPU upload server warm start failed: ") +
+                                             cudaGetErrorString(status));
+                }
+                active = true;
+            }
+            void stop() {
+                const cudaError_t status = ninfer_upload_server_end();
+                active = false;
+                if (status != cudaSuccess) {
+                    throw std::runtime_error(std::string("GPU upload server warm stop failed: ") +
+                                             cudaGetErrorString(status));
+                }
+            }
+            ~WarmUploadServer() {
+                if (active) { (void)ninfer_upload_server_end(); }
+            }
+        };
         // Warm every batch width eagerly first: a wider batch can own lazily allocated, shape-sized
         // scratch (the PLE step arena, pack-drafter per-sequence rings), and cudaMalloc/cudaMemset
         // inside a capture are illegal. The DFlash Forward pass is draft-only now; its Finish pass
@@ -974,6 +989,7 @@ void ProgramImpl::prepare_graphs() {
                         run(SpeculativePhase::Round, static_cast<std::int32_t>(batch),
                             code_warm.max, nullptr, true);
                     }
+                    device.synchronize();
                 } else if (warm_verify_scope) {
                     // task-57 P2q: the captured family is verify+accept only; the draft is a second
                     // eager body call, so warm both halves the same way decode runs them.
@@ -1089,6 +1105,8 @@ void ProgramImpl::prepare_graphs() {
             }
         };
         std::uint32_t dflash_captured_batches = 0;
+        speculative_round_tier0_source = nullptr;
+        speculative_round_tier0_rows = 0;
         if (mtp) {
             // The runtime MTP path launches one merged Round graph per decode round. Capture the
             // full-head family and, when the controller policy enables tier-0 and the warm-up
@@ -1151,6 +1169,14 @@ void ProgramImpl::prepare_graphs() {
             if (mtp_tier0_capture) {
                 capture_round_family(speculative_round_tier0_graphs, "speculative tier0 round",
                                      true);
+            }
+            // Record the proposal source/rows this capture actually saw. The family may be empty
+            // when a batch lacks device-placement coverage; recording the attempt prevents the
+            // idle worker from recapturing in a loop until a later pool/geometry change.
+            if (mtp_tier0_wanted && mtp_tier0_head != nullptr &&
+                execution::mtp_tier0_head_ready(mtp_tier0_head->weight.qdata, mtp_tier0_rows)) {
+                speculative_round_tier0_source = mtp_tier0_head->weight.qdata;
+                speculative_round_tier0_rows = mtp_tier0_rows;
             }
         } else {
             // DFlash2: the draft phase stays eager (its pack-native context append and drafter read
@@ -1222,8 +1248,14 @@ void ProgramImpl::prepare_graphs() {
                     std::fprintf(stderr, "[spec-cap] warm launch batch=%u\n", profile.batch_size);
                     std::fflush(stderr);
                 }
+                // The installed merged Round graph has the same host-fed seat doorbells as the
+                // runtime replay. Replay it with the GPU upload service active so the upload
+                // thread never has to submit CUDA work while the graph is waiting on it.
+                WarmUploadServer warm_upload_server;
+                warm_upload_server.start();
                 topology.executable.launch(device.stream);
                 device.synchronize();
+                warm_upload_server.stop();
                 release_spec_ple_window();
             }
         };

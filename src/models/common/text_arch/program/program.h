@@ -847,7 +847,7 @@ public:
     // (definitions + executables) and keep decoding eagerly for the rest of the process. Called
     // only by the expert-pool idle contract, never during an execution round. One-way until
     // restart; no allocation is hidden. See docs section 205.
-    [[nodiscard]] bool release_decode_graphs_for_memory() noexcept;
+    [[nodiscard]] bool release_decode_graphs_for_memory(const char* reason = nullptr) noexcept;
     // True when a previous release left decode on the eager fallback path (including a failed
     // recapture). Used by deferred vision-pool recapture to avoid reporting a false success.
     [[nodiscard]] bool decode_graphs_released() const noexcept;
@@ -864,6 +864,11 @@ public:
     // Returns true when graphs are installed again. On failure decode stays eager (one-way fallback
     // logged) until restart.
     [[nodiscard]] bool recapture_decode_graphs_for_memory() noexcept;
+    // P1: the tier-0 proposal prefix rows are tunable and the controller can switch modes live.
+    // These two queries let the engine's full-idle worker build the new prefix cache and rebuild
+    // the captured families without restarting. `refresh` is a no-op unless `due` is true.
+    [[nodiscard]] bool mtp_tier0_decode_graph_refresh_due() const noexcept;
+    [[nodiscard]] bool refresh_tier0_decode_graphs_idle() noexcept;
     // task-70: return unused CUDA graph-pool blocks cached by repeated release/recapture cycles
     // to the OS. Safe at any quiescent/idle point; blocks still used by live graph execs stay.
     void trim_cuda_graph_memory_for_idle() noexcept;
@@ -914,6 +919,7 @@ public:
     [[nodiscard]] bool state_image_active_resize_preserves_decode_graphs() const noexcept;
     [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
 private:
+    [[nodiscard]] bool recapture_decode_graphs_impl(const char* owner_tag) noexcept;
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;
     std::unique_ptr<detail::ProgramImpl> impl_;
     friend std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,

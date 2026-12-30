@@ -1,5 +1,6 @@
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/execution/text.h"
+#include "core/arena.h"
 #include "models/common/text_arch/execution/attention.h"
 #include "models/common/text_arch/execution/diagnostics.h"
 #include "models/common/text_arch/execution/verify_probe.h"
@@ -2646,16 +2647,23 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
             if (ple_slots.size() != static_cast<std::size_t>(batch)) {
                 throw std::invalid_argument("text: a verify rectangle needs one PLE lane per row");
             }
-            std::vector<std::int32_t> host_ids(static_cast<std::size_t>(columns));
-            std::vector<std::int32_t> host_valid(static_cast<std::size_t>(batch));
-            core::copy_bytes(host_ids.data(), flat_ids.data,
-                             host_ids.size() * sizeof(std::int32_t),
+            // Land the verify metadata in pinned memory: these later fan out into many QSA
+            // metadata lookups, so their reads precede expert uploads. A pageable D2H copy can
+            // block in the driver and hold up the seat-upload thread on WDDM.
+            const std::size_t id_count = static_cast<std::size_t>(columns);
+            const std::size_t valid_count = static_cast<std::size_t>(batch);
+            PinnedHostBuffer id_storage(id_count * sizeof(std::int32_t));
+            PinnedHostBuffer valid_storage(valid_count * sizeof(std::int32_t));
+            auto* const host_ids = static_cast<std::int32_t*>(id_storage.data());
+            auto* const host_valid = static_cast<std::int32_t*>(valid_storage.data());
+            core::copy_bytes(host_ids, flat_ids.data,
+                             id_count * sizeof(std::int32_t),
                              core::TransferDirection::DeviceToHost, stream);
-            core::copy_bytes(host_valid.data(), valid_columns.data,
-                             host_valid.size() * sizeof(std::int32_t),
+            core::copy_bytes(host_valid, valid_columns.data,
+                             valid_count * sizeof(std::int32_t),
                              core::TransferDirection::DeviceToHost, stream);
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            std::vector<std::uint32_t> live(host_valid.size());
+            std::vector<std::uint32_t> live(valid_count);
             for (std::size_t b = 0; b < live.size(); ++b) {
                 if (host_valid[b] < 0 || host_valid[b] > width) {
                     throw std::invalid_argument(
@@ -2664,7 +2672,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                 live[b] = static_cast<std::uint32_t>(host_valid[b]);
             }
             const ple::PleStepWindow window{
-                .ids           = host_ids,
+                .ids           = std::span<const std::int32_t>(host_ids, id_count),
                 .slots         = ple_slots,
                 .valid_columns = std::span<const std::uint32_t>(live),
                 .tokens        = width};

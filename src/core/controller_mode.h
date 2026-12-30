@@ -280,29 +280,51 @@ qsa_host_tier_window_cap(ControllerMode mode, std::uint64_t n_blocks) noexcept {
 
 // P1 two-tier MTP proposal vocabulary is a deployment-mode policy, not an opt-in experiment.
 //   stable       full proposal head only: predictable acceptance and no extra weight memory.
-//   auto         tier-0 prefix enabled with the measured 12,800-row prefix; a miss holds the full
+//   auto         tier-0 prefix enabled with a 65,536-row starting prefix; a miss holds the full
 //                head for 32 rounds to avoid thrashing between the two heads.
-//   performance  tier-0 prefix enabled with a shorter 8-round hold, returning to the cheaper
+//   performance  tier-0 prefix starts at 131,072 rows with a shorter 8-round hold, returning to the
 //                prefix sooner after a rare out-of-tier token.
-// The prefix row count is deliberately identical in auto and performance: the captured merged
-// Round graph bakes that prefix head pointer, so a live mode change must not change the rows a
-// captured graph names. Operators can still override rows/hold with NINFER_MTP_TIER0_ROWS/_HOLD.
+// The starting row count is a tuning baseline, not a hard ceiling. After a licensed token falls
+// outside the active prefix, observe_mtp_tier0_tokens() promotes the process-lifetime tuned value
+// along the ladder below; the next idle window rebuilds the prefix cache and recaptures the merged
+// Round family, so neither the starting rows nor a live mode change requires a process restart.
+// Operators can lock rows/hold with NINFER_MTP_TIER0_ROWS/_HOLD.
 struct MtpTier0VocabPolicy {
     bool          enabled     = true;
-    std::uint32_t rows        = 12800;
+    std::uint32_t rows        = 65536;
     std::uint32_t hold_rounds = 32;
 };
+
+// Ladder values are whole 64-row prefixes of the Q5 [*,2560] proposal head. A promotion always
+// clears the observed token id while remaining below the model's public vocabulary.
+inline constexpr std::uint32_t mtp_tier0_vocab_rows_ladder[] = {
+    65536U, 131072U, 196608U, 248256U};
+
+[[nodiscard]] inline constexpr std::uint32_t
+mtp_tier0_vocab_next_rows(std::uint32_t current_rows, std::uint32_t maximum_token,
+                          std::uint32_t vocab_size) noexcept {
+    if (current_rows == 0 || vocab_size == 0 || maximum_token < current_rows) { return 0; }
+    for (const std::uint32_t rows : mtp_tier0_vocab_rows_ladder) {
+        if (rows > current_rows && rows > maximum_token && rows < vocab_size) { return rows; }
+    }
+    // Smaller-vocabulary heads (for example a 151,936-token model) may not fit the next rung.
+    // Fall back to the smallest 64-row prefix that still clears this observation and stays valid
+    // for the public vocabulary; the cache and graph refresh path accept any 64-row prefix.
+    const std::uint64_t wanted = (static_cast<std::uint64_t>(maximum_token) + 1ULL + 63ULL) & ~63ULL;
+    if (wanted > current_rows && wanted < vocab_size) { return static_cast<std::uint32_t>(wanted); }
+    return 0;
+}
 
 [[nodiscard]] inline constexpr MtpTier0VocabPolicy
 mtp_tier0_vocab_policy(ControllerMode mode) noexcept {
     switch (mode) {
     case ControllerMode::Stable:
-        return {.enabled = false, .rows = 12800, .hold_rounds = 32};
+        return {.enabled = false, .rows = 65536, .hold_rounds = 32};
     case ControllerMode::Performance:
-        return {.enabled = true, .rows = 12800, .hold_rounds = 8};
+        return {.enabled = true, .rows = 131072, .hold_rounds = 8};
     case ControllerMode::Auto: break;
     }
-    return {.enabled = true, .rows = 12800, .hold_rounds = 32};
+    return {.enabled = true, .rows = 65536, .hold_rounds = 32};
 }
 
 // task-18 runtime resize targets. The construction baseline is what the policy actually allocated

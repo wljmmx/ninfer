@@ -41,8 +41,11 @@ inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_fl
 // caches a prefix of the draft/proposal head and uses it while the accepted tokens stay inside
 // tier 0, promoting back to the full head for a hold window when an accepted token falls outside
 // the tier. Both heads are captured as separate merged Round graph families; decode selects the
-// matching family by the current policy/hold state. The env variables remain operator overrides
-// for experiments (VOCAB=0 disables, non-zero enables even in stable; rows/hold override tuning).
+// matching family by the current policy/hold state. Rows start from the mode policy and may be
+// raised automatically by the process-lifetime tuner below; the Program rebuilds the prefix cache
+// and recaptures the tier-0 family at the next full-idle window after a mode or rows change.
+// The env variables remain operator overrides (VOCAB=0 disables, non-zero enables even in stable;
+// a valid ROWS value locks the rows and disables the tuner; HOLD overrides the mode hold).
 inline bool mtp_tier0_vocab_enabled() noexcept {
     const auto policy = ::ninfer::mtp_tier0_vocab_policy(::ninfer::controller_mode());
     const char* const value = std::getenv("NINFER_MTP_TIER0_VOCAB");
@@ -50,19 +53,69 @@ inline bool mtp_tier0_vocab_enabled() noexcept {
     return std::strcmp(value, "0") != 0;
 }
 
-inline std::uint32_t mtp_tier0_vocab_rows() noexcept {
-    const auto policy = ::ninfer::mtp_tier0_vocab_policy(::ninfer::controller_mode());
+inline std::uint32_t mtp_tier0_vocab_rows_override() noexcept {
     const char* const value = std::getenv("NINFER_MTP_TIER0_ROWS");
-    // Qwen4Exp's Q5 proposal head [248320, 2560] routes any whole 64-row prefix through the
-    // shape-generic tiles. 12,800 keeps the cache small; larger values trade memory for fewer
-    // full-head holds (for example 65536 covers more of the vocabulary).
-    if (value == nullptr || value[0] == '\0') { return policy.rows; }
+    if (value == nullptr || value[0] == '\0') { return 0; }
     char* end = nullptr;
     const unsigned long parsed = std::strtoul(value, &end, 10);
     if (end == value || *end != '\0' || parsed == 0 || parsed > 1000000UL) {
-        return policy.rows;
+        return 0;
     }
     return static_cast<std::uint32_t>(parsed);
+}
+
+inline std::atomic<std::uint32_t>& mtp_tier0_tuned_rows() noexcept {
+    static std::atomic<std::uint32_t> rows{0};
+    return rows;
+}
+
+inline std::uint32_t mtp_tier0_vocab_rows() noexcept {
+    const auto policy = ::ninfer::mtp_tier0_vocab_policy(::ninfer::controller_mode());
+    if (const std::uint32_t override_rows = mtp_tier0_vocab_rows_override(); override_rows != 0) {
+        return override_rows;
+    }
+    // Auto starts at 65,536 rows; a performance mode baseline is 131,072. The tuned value is
+    // monotonic for the process lifetime, so a mode change never loses a prefix that already paid
+    // to cover the token distribution observed so far.
+    auto& tuned_slot = mtp_tier0_tuned_rows();
+    if (policy.enabled) {
+        // A higher mode baseline is itself a tuned row count. Record it so a later switch back
+        // to auto does not shrink the prefix and trigger an unnecessary recapture.
+        std::uint32_t observed = tuned_slot.load(std::memory_order_acquire);
+        while (observed < policy.rows &&
+               !tuned_slot.compare_exchange_weak(observed, policy.rows,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {}
+    }
+    const std::uint32_t tuned = tuned_slot.load(std::memory_order_acquire);
+    return tuned > policy.rows ? tuned : policy.rows;
+}
+
+inline void observe_mtp_tier0_tokens(const std::int32_t* tokens, std::size_t count,
+                                     std::uint32_t vocab_size) noexcept {
+    if (tokens == nullptr || count == 0 || vocab_size == 0 || !mtp_tier0_vocab_enabled()) { return; }
+    // An explicit operator B rows value is a fixed experiment setting, not a tuner input.
+    if (mtp_tier0_vocab_rows_override() != 0) { return; }
+    std::uint32_t maximum_token = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (tokens[i] < 0) { return; }
+        const auto token = static_cast<std::uint32_t>(tokens[i]);
+        if (token > maximum_token) { maximum_token = token; }
+    }
+    const std::uint32_t current = mtp_tier0_vocab_rows();
+    const std::uint32_t next =
+        ::ninfer::mtp_tier0_vocab_next_rows(current, maximum_token, vocab_size);
+    if (next == 0) { return; }
+    std::uint32_t tuned = mtp_tier0_tuned_rows().load(std::memory_order_relaxed);
+    const std::uint32_t desired = tuned > next ? tuned : next;
+    while (tuned < desired &&
+           !mtp_tier0_tuned_rows().compare_exchange_weak(
+               tuned, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+    if (tuned < desired) {
+        std::fprintf(stderr, "[mtp-tier0] tuner: rows %u -> %u (token id %u)\n", current,
+                     desired, maximum_token);
+        std::fflush(stderr);
+    }
 }
 
 inline std::uint32_t mtp_tier0_hold_rounds() noexcept {

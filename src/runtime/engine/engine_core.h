@@ -27,6 +27,7 @@
 #include "text/grammar.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/ffn.h"
+#include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/param_bus.h"
 
 #include <algorithm>
@@ -4436,6 +4437,15 @@ public:
                monotonic_ms() >= pool_graph_recapture_retry_at_ms_;
     }
 
+    // P1: a live mode change or a tier-0 rows promotion invalidates the proposal head baked into
+    // the captured tier-0 merged Round family. Rebuild the prefix cache and recapture at the next
+    // full-idle window so the process keeps its graphs and never needs a restart.
+    [[nodiscard]] bool tier0_graph_refresh_due() const noexcept {
+        if (instance_.program == nullptr) { return false; }
+        return monotonic_ms() >= tier0_graph_refresh_retry_at_ms_ &&
+               instance_.program->mtp_tier0_decode_graph_refresh_due();
+    }
+
     // task-90: if an immediate recapture after a QSA/StateImage resize (or a host-preflight
     // refusal) left the whole-step graphs released, hand the retry to the same idle deferred
     // recapture path: it owns the host reserve + StateImage slot checks, checkpoint-slot
@@ -4575,6 +4585,80 @@ public:
                          "[ctl] deferred pool-graph recapture deferred: %s\n", error.what());
             std::fflush(stderr);
         }
+    }
+
+    void try_refresh_tier0_decode_graphs_idle() {
+        if (instance_.program == nullptr || !tier0_graph_refresh_due()) { return; }
+        if (wddm_governor_active_ || wddm_recovery_.recovery_pending() ||
+            pool_graph_recapture_pending_) {
+            return;
+        }
+        const auto now = monotonic_ms();
+        // Tier-0 refresh rebuilds the process-lifetime prefix cache and recaptures the whole
+        // decode graph family. It must enter the same idle contract as the QSA/pool recapture
+        // paths: resize/execution/queue serialization plus an explicit idle recheck while those
+        // locks are held. open_state_image_capture_slot_idle() has a lock-free fast path for
+        // callers that already hold the contract (or immediately go through a checked resize);
+        // calling Program::refresh directly from the worker idle branch without the locks lets
+        // concurrent policy/submission state race the capture dry run.
+        std::lock_guard resize_serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock_for(std::chrono::milliseconds(80))) {
+            tier0_graph_refresh_retry_at_ms_ = now + 5000;
+            std::fprintf(stderr,
+                         "[ctl] tier0 decode-graph refresh deferred: engine lost its idle "
+                         "window (retry in 5 s)\n");
+            std::fflush(stderr);
+            return;
+        }
+        std::unique_lock queue(queue_mutex_);
+        IdleVerdict verdict = idle_state_held();
+        if (!verdict.idle) {
+            tier0_graph_refresh_retry_at_ms_ = now + 5000;
+            std::fprintf(stderr,
+                         "[ctl] tier0 decode-graph refresh deferred: engine lost its idle "
+                         "window (retry in 5 s)\n");
+            std::fflush(stderr);
+            return;
+        }
+        if (!instance_.program->state_image_recapture_slot_available() &&
+            !release_state_image_capture_slot_locked("tier0 decode-graph refresh")) {
+            tier0_graph_refresh_retry_at_ms_ = now + 5000;
+            std::fprintf(stderr,
+                         "[ctl] tier0 decode-graph refresh deferred: no reservable StateImage "
+                         "capture slot (retry in 5 s)\n");
+            std::fflush(stderr);
+            return;
+        }
+        device_.synchronize();
+        verdict = idle_state_held();
+        if (!verdict.idle) {
+            tier0_graph_refresh_retry_at_ms_ = now + 5000;
+            std::fprintf(stderr,
+                         "[ctl] tier0 decode-graph refresh deferred: engine lost its idle "
+                         "window (retry in 5 s)\n");
+            std::fflush(stderr);
+            return;
+        }
+        const char* const mode_name = ninfer::controller_mode_name(ninfer::controller_mode());
+        const std::uint32_t rows = models::text_arch::execution::mtp_tier0_vocab_rows();
+        std::fprintf(stderr, "[ctl] tier0 decode-graph refresh starting: mode=%s rows=%u\n",
+                     mode_name, rows);
+        std::fflush(stderr);
+        models::text_arch::execution::discard_layer_graph_captures();
+        if (instance_.program->refresh_tier0_decode_graphs_idle()) {
+            tier0_graph_refresh_retry_at_ms_ = 0;
+            std::fprintf(stderr,
+                         "[ctl] tier0 decode-graph refresh complete (mode=%s rows=%u)\n",
+                         mode_name, rows);
+        } else {
+            tier0_graph_refresh_retry_at_ms_ = now + 5000;
+            std::fprintf(stderr,
+                         "[ctl] tier0 decode-graph refresh deferred: prefix cache or graph "
+                         "recapture unavailable (retry on next idle)\n");
+            note_recapture_pending_if_released(false);
+        }
+        std::fflush(stderr);
     }
 
     // The worker's own scheduling point: apply a parked pool target while idle. Runs OUTSIDE
@@ -8104,7 +8188,8 @@ private:
                                 control_pending_.load(std::memory_order_acquire) ||
                                 loop_switch_pending_.load(std::memory_order_acquire) ||
                                 pool_graph_recapture_due() ||
-                               ninfer::expert_profile_runtime_pending();
+                                tier0_graph_refresh_due() ||
+                                ninfer::expert_profile_runtime_pending();
                     };
                     if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled() ||
                         ninfer::expert_profile_runtime_pending() ||
@@ -8151,9 +8236,10 @@ private:
                              pending_qsa_resize_.load(std::memory_order_acquire) != 0 ||
                              state_profile_qsa_pending_.load(std::memory_order_acquire) ||
                              wddm_force_cache_drop_.load(std::memory_order_acquire) ||
-                             vision_recapture_pending_.load(std::memory_order_acquire) ||
-                             pool_graph_recapture_due() ||
-                             wddm_recovery_due ||
+                              vision_recapture_pending_.load(std::memory_order_acquire) ||
+                              pool_graph_recapture_due() ||
+                              tier0_graph_refresh_due() ||
+                              wddm_recovery_due ||
                              state_ec_idle_shrink_due(monotonic_ms()) ||
                              ninfer::expert_route_adaptive_enabled() ||
                              ninfer::expert_profile_runtime_pending());
@@ -8166,6 +8252,9 @@ private:
                 // task-80: active headroom growth may have left graphs eager because resident
                 // lanes occupied every StateImage slot; rebuild them now that capture is idle.
                 try_recapture_deferred_pool_graphs_idle();
+                // P1: mode switches and adaptive row promotions rebuild the prefix cache and the
+                // tier-0 merged Round family without restarting the process.
+                try_refresh_tier0_decode_graphs_idle();
                 continue; // re-evaluate the queue before the next round starts
             }
             // T131: the control plane's own scheduling point. A parked mode/freeze write is
@@ -8920,6 +9009,8 @@ private:
     // StateImage slot. Rebuild the families at the next full idle window; worker-thread owned.
     bool pool_graph_recapture_pending_ = false;
     std::uint64_t pool_graph_recapture_retry_at_ms_ = 0;
+    // P1 tier-0 prefix cache / graph refresh retry gate (worker-thread owned).
+    std::uint64_t tier0_graph_refresh_retry_at_ms_ = 0;
     // task-85: queued state demand is waiting on a grow blocked by an admission decision,
     // capture/context transaction or materializing admission. While set, the worker defers new
     // admission/capture attempts and lets an in-flight transaction reach its safe boundary so

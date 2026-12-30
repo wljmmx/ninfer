@@ -107,36 +107,77 @@ int main() {
         const auto stable_vocab = mtp_tier0_vocab_policy(ControllerMode::Stable);
         const auto auto_vocab   = mtp_tier0_vocab_policy(ControllerMode::Auto);
         const auto perf_vocab   = mtp_tier0_vocab_policy(ControllerMode::Performance);
-        check(!stable_vocab.enabled && stable_vocab.rows == 12800 &&
+        check(!stable_vocab.enabled && stable_vocab.rows == 65536 &&
                   stable_vocab.hold_rounds == 32,
               "stable MTP policy keeps the full head only");
-        check(auto_vocab.enabled && auto_vocab.rows == 12800 && auto_vocab.hold_rounds == 32,
-              "auto MTP policy enables the 12800-row tier-0 head with 32-round hold");
-        check(perf_vocab.enabled && perf_vocab.rows == 12800 &&
+        check(auto_vocab.enabled && auto_vocab.rows == 65536 && auto_vocab.hold_rounds == 32,
+              "auto MTP policy starts at 65536 rows with a 32-round hold");
+        check(perf_vocab.enabled && perf_vocab.rows == 131072 &&
                   perf_vocab.hold_rounds == 8,
-              "performance MTP policy uses the same rows with an 8-round hold");
+              "performance MTP policy starts at 131072 rows with an 8-round hold");
 
         set_env_value("NINFER_MTP_TIER0_VOCAB", nullptr);
         set_env_value("NINFER_MTP_TIER0_ROWS", nullptr);
         set_env_value("NINFER_MTP_TIER0_HOLD", nullptr);
+        mtp_tier0_tuned_rows().store(0);
         set_controller_mode_runtime(ControllerMode::Auto);
-        check(mtp_tier0_vocab_enabled() && mtp_tier0_vocab_rows() == 12800 &&
+        check(mtp_tier0_vocab_enabled() && mtp_tier0_vocab_rows() == 65536 &&
                   mtp_tier0_hold_rounds() == 32,
               "auto mode enables P1 without an experiment env");
+        check(mtp_tier0_vocab_next_rows(65536, 65535, 248320) == 0 &&
+                  mtp_tier0_vocab_next_rows(65536, 65536, 248320) == 131072 &&
+                  mtp_tier0_vocab_next_rows(131072, 131072, 248320) == 196608 &&
+                  mtp_tier0_vocab_next_rows(196608, 196608, 248320) == 248256 &&
+                  mtp_tier0_vocab_next_rows(248256, 248255, 248320) == 0,
+              "tier-0 ladder promotes only after an out-of-tier token and stops below vocab");
+        check(mtp_tier0_vocab_next_rows(131072, 140000, 151936) == 140032,
+              "tier-0 ladder falls back to a smaller 64-row prefix for a small vocabulary");
+        observe_mtp_tier0_tokens(nullptr, 0, 248320);
+        const std::int32_t inside_tier[] = {100, 65535};
+        observe_mtp_tier0_tokens(inside_tier, 2, 248320);
+        check(mtp_tier0_vocab_rows() == 65536 && mtp_tier0_tuned_rows().load() == 65536,
+              "tokens inside the active prefix do not promote");
+        const std::int32_t out_of_tier[] = {10, 70000};
+        observe_mtp_tier0_tokens(out_of_tier, 2, 248320);
+        check(mtp_tier0_vocab_rows() == 131072 && mtp_tier0_tuned_rows().load() == 131072,
+              "an out-of-tier licensed token promotes the tier-0 rows once");
+        const std::int32_t next_tier[] = {131072};
+        observe_mtp_tier0_tokens(next_tier, 1, 248320);
+        check(mtp_tier0_vocab_rows() == 196608,
+              "further observations continue up the tier-0 ladder");
         set_controller_mode_runtime(ControllerMode::Performance);
-        check(mtp_tier0_vocab_enabled() && mtp_tier0_hold_rounds() == 8,
-              "performance mode applies its shorter hold live");
+        check(mtp_tier0_vocab_enabled() && mtp_tier0_hold_rounds() == 8 &&
+                  mtp_tier0_vocab_rows() == 196608,
+              "performance mode applies its shorter hold live and keeps tuned rows monotonic");
+        set_controller_mode_runtime(ControllerMode::Auto);
+        check(mtp_tier0_vocab_rows() == 196608,
+              "switching back to auto does not discard an already tuned prefix row count");
+        mtp_tier0_tuned_rows().store(0);
+        set_controller_mode_runtime(ControllerMode::Performance);
+        check(mtp_tier0_vocab_rows() == 131072,
+              "performance baseline becomes the tuned row count");
+        set_controller_mode_runtime(ControllerMode::Auto);
+        check(mtp_tier0_vocab_rows() == 131072,
+              "switching from performance to auto preserves its higher baseline");
+        mtp_tier0_tuned_rows().store(0);
         set_controller_mode_runtime(ControllerMode::Stable);
         check(!mtp_tier0_vocab_enabled(), "stable mode turns P1 off live");
         set_env_value("NINFER_MTP_TIER0_VOCAB", "1");
         check(mtp_tier0_vocab_enabled(), "explicit VOCAB=1 remains an operator override");
         set_env_value("NINFER_MTP_TIER0_ROWS", "65536");
         check(mtp_tier0_vocab_rows() == 65536, "explicit ROWS overrides the controller rows");
+        mtp_tier0_tuned_rows().store(0);
+        observe_mtp_tier0_tokens(out_of_tier, 2, 248320);
+        check(mtp_tier0_vocab_rows() == 65536 && mtp_tier0_tuned_rows().load() == 0,
+              "explicit ROWS locks the row count and disables automatic promotion");
         set_env_value("NINFER_MTP_TIER0_HOLD", "7");
         check(mtp_tier0_hold_rounds() == 7, "explicit HOLD overrides the controller hold");
         set_env_value("NINFER_MTP_TIER0_VOCAB", nullptr);
         set_env_value("NINFER_MTP_TIER0_ROWS", nullptr);
         set_env_value("NINFER_MTP_TIER0_HOLD", nullptr);
+        set_controller_mode_runtime(ControllerMode::Auto);
+        check(mtp_tier0_vocab_rows() == 65536,
+              "resetting the ROWS override returns to the auto policy baseline");
         set_controller_mode_runtime(ControllerMode::Auto);
     }
 

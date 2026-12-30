@@ -1,4 +1,5 @@
 #include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/tier0_vocab.h"
 #include "models/common/text_arch/execution/expert_stream.h"
 #include "models/common/text_arch/execution/ffn.h"
 #include "models/common/text_arch/execution/parameters.h"
@@ -1862,10 +1863,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
     // P1: the tier-0 proposal head is cached only as a prefix of an identity-row head
     // (token_ids==null). With a mapped proposal head the whole vocabulary mapping would be
     // needed, so the opt-in stays on the full head and the merged Round graph is not refused.
+    const execution::LinearParameters* const tier0_head =
+        execution::mtp_tier0_proposal_head(parameters);
     const std::uint32_t tier0_rows = execution::mtp_tier0_vocab_rows();
     const bool tier0_eligible =
         execution::mtp_tier0_vocab_enabled() &&
-        !(parameters.proposal && parameters.proposal->token_ids.has_value()) &&
+        tier0_head != nullptr && tier0_head->weight.qdata != nullptr &&
         static_cast<std::size_t>(tier0_rows) <
             static_cast<std::size_t>(parameters.model.resources().public_token_count);
     bool tier0_active = tier0_eligible;
@@ -1900,13 +1903,15 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // upload_one now takes a validated snapshot under both tier locks. The captured MTP
             // task-30: the merged Round graph and its placement service are engine defaults for
             // every MTP backend; NINFER_MTP_GRAPH_ROUND=0 is only the split-path opt-out.
-            // P1: choose the family whose captured proposal head matches this round's controller
-            // state. Auto/performance without a hold use the tier-0 family; stable and hold rounds
-            // use the full-head family. If the tier-0 family is unavailable (for example a process
-            // started in stable and switched to performance at run time), the full-head family
-            // still serves the round instead of degrading the merged Round launch to eager.
+            // P1: choose the family whose captured proposal head and tuned rows match this round's
+            // controller state. Auto/performance without a hold use the tier-0 family; stable,
+            // hold rounds, or a freshly changed mode/rows (before the idle refresh rebuilds the
+            // capture) use the full-head family instead of launching a stale proposal pointer.
             DecodeGraphFamily* const round_family =
-                tier0_active && speculative_round_tier0_graphs.covers(batch, maximum_frontier)
+                tier0_active && tier0_head != nullptr &&
+                        speculative_round_tier0_source == tier0_head->weight.qdata &&
+                        speculative_round_tier0_rows == tier0_rows &&
+                        speculative_round_tier0_graphs.covers(batch, maximum_frontier)
                     ? &speculative_round_tier0_graphs
                     : &speculative_round_graphs;
             if (round_family->covers(batch, maximum_frontier) &&
@@ -2318,6 +2323,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
             if (tier0_eligible) {
+                // Tune first using the rows the round was launched with; the new rows take effect
+                // for the next call, never for the hold classification of these already-produced
+                // tokens. An explicit NINFER_MTP_TIER0_ROWS override locks the tuner off.
+                execution::observe_mtp_tier0_tokens(
+                    row_tokens.data(), row_tokens.size(),
+                    static_cast<std::uint32_t>(parameters.model.resources().public_token_count));
                 bool needs_full_head = false;
                 for (const TokenId token : row_tokens) {
                     if (static_cast<std::uint32_t>(token) >= tier0_rows) {
@@ -2840,6 +2851,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
             if (tier0_eligible) {
+                execution::observe_mtp_tier0_tokens(
+                    row_tokens.data(), row_tokens.size(),
+                    static_cast<std::uint32_t>(parameters.model.resources().public_token_count));
                 bool needs_full_head = false;
                 for (const TokenId token : row_tokens) {
                     if (static_cast<std::uint32_t>(token) >= tier0_rows) {

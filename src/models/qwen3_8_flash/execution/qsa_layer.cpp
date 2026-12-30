@@ -15,6 +15,7 @@
 #include "models/common/text_arch/execution/text.h"
 
 #include "models/common/text_arch/execution/attention.h"
+#include "core/arena.h"
 #include "core/transfer.h"
 #include "models/common/text_arch/execution/diagnostics.h"
 #include "models/common/text_arch/execution/verify_probe.h"
@@ -568,24 +569,36 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                     std::fflush(stderr);
                 }
             } else {
-            std::vector<std::int32_t> pos(static_cast<std::size_t>(width) * batch);
-            std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
-            std::vector<std::int32_t> table_rows(static_cast<std::size_t>(batch));
-            if (cudaMemcpyAsync(pos.data(), batch_view.positions.data, pos.size() * 4,
+            // Pageable D2H copies block inside the CUDA driver until the stream drains. When
+            // QSA's metadata fallback runs behind expert doorbell waits, that can hold the
+            // submission path the seat-upload thread needs to arm those same doorbells (WDDM
+            // deadlock). Land the tiny metadata reads in pinned memory so the copies enqueue
+            // asynchronously and the stream synchronize below can make progress.
+            const std::size_t position_count = static_cast<std::size_t>(width) * batch;
+            const std::size_t row_count = static_cast<std::size_t>(batch);
+            PinnedHostBuffer pos_storage(position_count * sizeof(std::int32_t));
+            PinnedHostBuffer valid_storage(row_count * sizeof(std::int32_t));
+            PinnedHostBuffer table_rows_storage(row_count * sizeof(std::int32_t));
+            auto* const pos = static_cast<std::int32_t*>(pos_storage.data());
+            auto* const valid = static_cast<std::int32_t*>(valid_storage.data());
+            auto* const table_rows = static_cast<std::int32_t*>(table_rows_storage.data());
+            if (cudaMemcpyAsync(pos, batch_view.positions.data, position_count * sizeof(std::int32_t),
                                 cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-                cudaMemcpyAsync(valid.data(), batch_view.valid_columns.data, valid.size() * 4,
+                cudaMemcpyAsync(valid, batch_view.valid_columns.data,
+                                row_count * sizeof(std::int32_t),
                                 cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-                cudaMemcpyAsync(table_rows.data(), batch_view.table_rows.data,
-                                table_rows.size() * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                cudaMemcpyAsync(table_rows, batch_view.table_rows.data,
+                                row_count * sizeof(std::int32_t), cudaMemcpyDeviceToHost, s) !=
+                    cudaSuccess)
                 throw std::runtime_error("qsa_layer host-tier prepare: metadata read failed");
             if (cudaStreamSynchronize(s) != cudaSuccess)
                 throw std::runtime_error("qsa_layer host-tier prepare: metadata sync failed");
             std::vector<std::int32_t> blocks;
-            blocks.reserve(pos.size());
+            blocks.reserve(position_count);
             for (int b = 0; b < batch; ++b) {
-                const int tr = table_rows[static_cast<std::size_t>(b)];
+                const int tr = table_rows[b];
                 for (int t = 0; t < width; ++t) {
-                    if (t >= valid[static_cast<std::size_t>(b)]) break;
+                    if (t >= valid[b]) break;
                     const int p = pos[static_cast<std::size_t>(b) * width + t];
                     if (p < 0) continue;
                     const std::int64_t block =

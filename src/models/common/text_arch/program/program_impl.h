@@ -906,6 +906,11 @@ public:
     // selects this family while the controller's tier-0 vocabulary policy is active and no lane
     // holds the full head; the full family above serves holds and stable mode.
     DecodeGraphFamily speculative_round_tier0_graphs;
+    // What the captured tier-0 family was recorded against. Decode refuses the tier-0 family
+    // when the current proposal source or tuned rows differ; the idle refresh path rebuilds the
+    // cache and recaptures before selecting it.
+    const void* speculative_round_tier0_source = nullptr;
+    std::uint32_t speculative_round_tier0_rows = 0;
 
     [[nodiscard]] std::uint32_t initial_mtp_extent(const RequestBasePlanImpl&) const;
     [[nodiscard]] UnitDemand prefill_unit(std::uint32_t prompt, std::uint32_t cursor,

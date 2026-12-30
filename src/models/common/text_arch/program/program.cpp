@@ -7,6 +7,8 @@
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/expert_stream.h"
+#include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/tier0_vocab.h"
 #include "runtime/engine/recapture_host_gate.h"
 #include "ops/loop/loop_adapter.hpp"
 #include <cstdint>
@@ -561,7 +563,7 @@ MemorySummary Program::memory_summary() const noexcept { return impl_->memory_su
 
 void Program::reset_memory_peaks() noexcept { impl_->reset_memory_peaks(); }
 
-bool Program::release_decode_graphs_for_memory() noexcept {
+bool Program::release_decode_graphs_for_memory(const char* reason) noexcept {
     if (!impl_ || !impl_->use_cuda_graph || impl_->decode_graphs_released) { return true; }
     // The caller (EngineCore's idle resize contract) already synchronized the Device and holds the
     // execution/queue locks; this guard is belt-and-braces for the noexcept contract.
@@ -576,10 +578,19 @@ bool Program::release_decode_graphs_for_memory() noexcept {
     release_family(impl_->speculative_finish_graphs);
     release_family(impl_->speculative_round_graphs);
     release_family(impl_->speculative_round_tier0_graphs);
+    impl_->speculative_round_tier0_source = nullptr;
+    impl_->speculative_round_tier0_rows = 0;
     impl_->decode_graphs_released = true;
-    std::fprintf(stderr,
-                 "[wddm-governor] released whole-step decode graphs for the idle pool resize "
-                 "(controller will recapture them under the new plan)\n");
+    if (reason != nullptr) {
+        std::fprintf(stderr,
+                     "[ctl] released whole-step decode graphs for %s "
+                     "(controller will recapture them under the new plan)\n",
+                     reason);
+    } else {
+        std::fprintf(stderr,
+                     "[wddm-governor] released whole-step decode graphs for the idle pool resize "
+                     "(controller will recapture them under the new plan)\n");
+    }
     std::fflush(stderr);
     trim_cuda_graph_memory_and_log(impl_->device.device, "after graph release");
     return true;
@@ -616,6 +627,11 @@ bool Program::decode_graph_recapture_disabled() const noexcept {
 }
 
 bool Program::recapture_decode_graphs_for_memory() noexcept {
+    return recapture_decode_graphs_impl("wddm-governor");
+}
+
+bool Program::recapture_decode_graphs_impl(const char* owner_tag) noexcept {
+    if (owner_tag == nullptr) { owner_tag = "decode-graphs"; }
     if (!impl_ || !impl_->use_cuda_graph) return false;
     if (impl_->graph_recapture_disabled) return false;
     const bool has_captured_family = !impl_->ordinary_graphs.profiles.empty() ||
@@ -634,8 +650,9 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
     // the real host available value visible here and on the engine's deferred-retry logs.
     std::uint64_t host_available = ::ninfer::runtime::host_available_physical_bytes();
     std::fprintf(stderr,
-                 "[wddm-governor] decode graph recapture host available %.0f MiB (diagnostic; "
+                 "[%s] decode graph recapture host available %.0f MiB (diagnostic; "
                  "StateImage capture-slot gate owns deferral)\n",
+                 owner_tag,
                  static_cast<double>(host_available) / 1048576.0);
     std::fflush(stderr);
     // task-90: the eager warm/capture dry run below executes the host split path and reaches
@@ -655,12 +672,15 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         clear_family(impl_->speculative_finish_graphs);
         clear_family(impl_->speculative_round_graphs);
         clear_family(impl_->speculative_round_tier0_graphs);
+        impl_->speculative_round_tier0_source = nullptr;
+        impl_->speculative_round_tier0_rows = 0;
     };
     clear_all();
     impl_->decode_graphs_released = false;
     std::fprintf(stderr,
-                 "[wddm-governor] recapturing whole-step decode graphs under the new reduced "
-                 "pool/capacity plan (idle contract)...\n");
+                 "[%s] recapturing whole-step decode graphs under the current pool/capacity plan "
+                 "(idle contract)...\n",
+                 owner_tag);
     std::fflush(stderr);
     // Capture exactly the families the live schedule had captured before the resize. Do NOT turn
     // the loop bypass off here to "also build" the T>=2 ordinary family: the startup capture runs
@@ -677,7 +697,18 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         // sees the same empty window as at startup. The next request re-pins on demand.
         if (impl_->decoder != nullptr) {
             auto* qsa = impl_->decoder->text_kv.qsa_stream_runtime();
-            if (qsa != nullptr && qsa->enabled()) { qsa->drop_host_tier_window_mappings(); }
+            if (qsa != nullptr && qsa->enabled()) {
+                // Dropping the pinned window mappings is not enough on its own: the device
+                // residency map left by the previous warm-up or request still names those
+                // blocks. A QSA resize replaces that map with a cold one; a tier-0 refresh
+                // does not resize QSA, so make the map cold explicitly before the eager warm
+                // walks the resolver again.
+                qsa->drop_host_tier_window_mappings();
+                qsa->reset_replay_state(impl_->device.stream);
+                if (cudaStreamSynchronize(impl_->device.stream) != cudaSuccess) {
+                    throw std::runtime_error("QSA replay-state reset before graph recapture failed");
+                }
+            }
         }
         // The permanent host-leg partition is installed once by the startup pivot and does not
         // survive the seat churn of a graph dry run, nor every runtime QSA/StateImage resize that
@@ -706,8 +737,9 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
             impl_->decode_graphs_released = true;
             (void)cudaGetLastError();
             std::fprintf(stderr,
-                         "[wddm-governor] decode graph recapture skipped: static host-leg "
-                         "partition unavailable after pool resize (eager until restart)\n");
+                         "[%s] decode graph recapture skipped: static host-leg partition "
+                         "unavailable after pool resize (eager until restart)\n",
+                         owner_tag);
             std::fflush(stderr);
             trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture skip");
             return false;
@@ -720,8 +752,9 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
             clear_all();
             impl_->decode_graphs_released = true;
             std::fprintf(stderr,
-                         "[wddm-governor] decode graph recapture skipped: no decode graph family "
-                         "captured (eager until restart)\n");
+                         "[%s] decode graph recapture skipped: no decode graph family captured "
+                         "(eager until restart)\n",
+                         owner_tag);
             std::fflush(stderr);
             trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture skip");
             return false;
@@ -741,8 +774,9 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
             impl_->decode_graphs_released = true;
             (void)cudaGetLastError();
             std::fprintf(stderr,
-                         "[wddm-governor] decode graph recapture discarded: static host-leg "
-                         "partition not restored after recapture (eager until restart)\n");
+                         "[%s] decode graph recapture discarded: static host-leg partition not "
+                         "restored after recapture (eager until restart)\n",
+                         owner_tag);
             std::fflush(stderr);
             trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture discard");
             return false;
@@ -751,13 +785,15 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
             throw std::runtime_error("cudaDeviceSynchronize after recapture repivot failed");
         }
         std::fprintf(stderr,
-                     "[wddm-governor] decode graphs recaptured under the new pool/capacity plan "
-                     "(ordinary graph families=%zu, speculative families=%zu)\n",
+                     "[%s] decode graphs recaptured under the current pool/capacity plan "
+                     "(ordinary graph families=%zu, speculative families=%zu, tier0 rows=%u)\n",
+                     owner_tag,
                      impl_->ordinary_graphs.profiles.size(),
                      impl_->speculative_forward_graphs.profiles.size() +
                          impl_->speculative_finish_graphs.profiles.size() +
                          impl_->speculative_round_graphs.profiles.size() +
-                         impl_->speculative_round_tier0_graphs.profiles.size());
+                         impl_->speculative_round_tier0_graphs.profiles.size(),
+                     impl_->speculative_round_tier0_rows);
         std::fflush(stderr);
         trim_cuda_graph_memory_and_log(impl_->device.device, "after graph recapture");
         return true;
@@ -769,7 +805,7 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         // CUDA_CHECK does not observe the stale capture error and take the worker down.
         (void)cudaGetLastError();
         std::fprintf(stderr,
-                     "[wddm-governor] decode graph recapture failed: %s (eager until restart)\n",
+                     "[%s] decode graph recapture failed: %s (eager until restart)\n", owner_tag,
                      error.what());
         std::fflush(stderr);
         trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture failure");
@@ -779,12 +815,61 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         impl_->decode_graphs_released = true;
         (void)cudaGetLastError();
         std::fprintf(stderr,
-                     "[wddm-governor] decode graph recapture failed (unknown exception; eager "
-                     "until restart)\n");
+                     "[%s] decode graph recapture failed (unknown exception; eager until "
+                     "restart)\n",
+                     owner_tag);
         std::fflush(stderr);
         trim_cuda_graph_memory_and_log(impl_->device.device, "after recapture failure");
         return false;
     }
+}
+
+bool Program::mtp_tier0_decode_graph_refresh_due() const noexcept {
+    if (!impl_ || !impl_->use_cuda_graph || impl_->graph_recapture_disabled ||
+        impl_->decode_graphs_released) {
+        return false;
+    }
+    if (!execution::mtp_round_graph_enabled() || !execution::mtp_tier0_vocab_enabled() ||
+        !impl_->parameters.mtp.has_value()) {
+        return false;
+    }
+    const execution::LinearParameters* const head =
+        execution::mtp_tier0_proposal_head(impl_->parameters);
+    const std::uint32_t rows = execution::mtp_tier0_vocab_rows();
+    if (head == nullptr || head->weight.qdata == nullptr || rows == 0 ||
+        static_cast<std::uint64_t>(rows) >= static_cast<std::uint64_t>(head->weight.n)) {
+        return false;
+    }
+    return !(impl_->speculative_round_tier0_source == head->weight.qdata &&
+             impl_->speculative_round_tier0_rows == rows);
+}
+
+bool Program::refresh_tier0_decode_graphs_idle() noexcept {
+    if (!mtp_tier0_decode_graph_refresh_due()) { return false; }
+    const execution::LinearParameters* const head =
+        execution::mtp_tier0_proposal_head(impl_->parameters);
+    const std::uint32_t rows = execution::mtp_tier0_vocab_rows();
+    int built_rows = 0;
+    const execution::LinearParameters* built = execution::tier0_vocab_prefix_head(
+        *head, static_cast<int>(rows), impl_->device.stream, &built_rows);
+    if (built == nullptr || built->weight.qdata == nullptr ||
+        static_cast<std::uint32_t>(built_rows) != rows) {
+        std::fprintf(stderr,
+                     "[mtp-tier0] idle refresh deferred: prefix cache build failed rows=%u\n",
+                     rows);
+        std::fflush(stderr);
+        return false;
+    }
+    execution::note_mtp_tier0_head_ready(built->weight.qdata, rows);
+    // Match every other idle recapture: release the installed families synchronously and trim
+    // graph memory before rebuilding. Merely latching decode_graphs_released skips that cleanup
+    // and leaves the warm-up running against the previous capture state.
+    if (!release_decode_graphs_for_memory("the tier0 idle refresh")) {
+        std::fprintf(stderr, "[mtp-tier0] idle refresh deferred: decode graph release failed\n");
+        std::fflush(stderr);
+        return false;
+    }
+    return recapture_decode_graphs_impl("mtp-tier0");
 }
 
 void Program::repivot_experts_for_pool_resize() noexcept {
