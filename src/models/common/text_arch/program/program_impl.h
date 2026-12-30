@@ -88,6 +88,8 @@ struct PendingCandidate {
     std::uint32_t base_S        = 0;
     std::uint32_t prompt_tokens = 0;
     std::uint32_t produced      = 0;
+    // MTP draft window used by the submitted round (zero means the configured wide window).
+    std::uint32_t mtp_window    = 0;
 };
 enum class Lifecycle : std::uint8_t {
     Empty,
@@ -220,6 +222,18 @@ struct RequestControl {
     ops::SamplingConfig sampling_host;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
+    // P0 adaptive MTP window state: the window chosen for the last submitted round and per-position
+    // opportunity/acceptance counters for the rounds actually offered at each position.
+    std::uint32_t mtp_adaptive_window = 0;
+    std::vector<std::uint64_t> mtp_window_rounds;
+    std::vector<std::uint64_t> mtp_window_accepted;
+    double mtp_window_wide_seconds       = 0.0;
+    double mtp_window_low_seconds        = 0.0;
+    std::uint32_t mtp_window_wide_rounds = 0;
+    std::uint32_t mtp_window_low_rounds  = 0;
+    std::uint32_t mtp_adaptive_decisions = 0;
+    // P1 two-tier proposal vocabulary: while nonzero the next Draft round runs the full head.
+    std::uint32_t mtp_tier0_hold = 0;
     std::shared_ptr<const RequestBasePlanImpl> base;
     std::optional<UnitDemand> permit;
     std::optional<RecoveryPermit> recovery;
@@ -642,6 +656,7 @@ public:
     const ContextCacheOptions context_cache;
     const std::uint32_t prefill_chunk;
     const std::uint32_t draft_window;
+    const std::uint32_t adaptive_draft_window;
     const SpeculativeBackend speculative_backend;
     const KvCacheStorage kv_storage;
     const ProposalHead proposal_head;
@@ -724,6 +739,8 @@ public:
     std::optional<ple::PleSlotSnapshot> o1_ple_snapshot;
     std::optional<GdnReplayRecords> replay_records;
     std::optional<ops::GdnReplayFoldPlan> replay_fold;
+    std::optional<GdnReplayRecords> replay_records_low;
+    std::optional<ops::GdnReplayFoldPlan> replay_fold_low;
     std::optional<DFlashPersistentState> dflash;
     text_arch::RoundState io;
     Tensor prefill_hidden;

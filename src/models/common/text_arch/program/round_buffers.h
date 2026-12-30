@@ -30,6 +30,10 @@ struct RoundStateSpec {
     std::int32_t output_rows     = 0;
     std::uint32_t batch_capacity = 1;
     std::uint32_t draft_window   = 0;
+    // Optional second, narrower MTP decode frame. Zero keeps the single-frame layout; a value in
+    // [1, draft_window) lets the runtime submit a shorter autoregressive round without allocating
+    // or re-capturing per request. The value is fixed for the lifetime of the Program.
+    std::uint32_t adaptive_draft_window = 0;
     SpeculativeBackend backend   = SpeculativeBackend::None;
     bool causal_scoring          = false;
     // appendix FS (S-A): the ordinary decode frame is also needed by an engine whose backend is not
@@ -228,6 +232,7 @@ struct RoundStateLayout {
     std::optional<MtpPrefillStateLayout> mtp;
     std::optional<DFlashPrefillStateLayout> dflash_prefill;
     std::optional<MtpDecodeStateLayout> mtp_decode;
+    std::optional<MtpDecodeStateLayout> mtp_decode_low;
     std::optional<DFlashDecodeStateLayout> dflash_decode;
     bool complete = false;
 };
@@ -385,6 +390,7 @@ struct RoundState {
     std::optional<MtpPrefillState> mtp;
     std::optional<DFlashPrefillState> dflash_prefill;
     std::optional<MtpDecodeState> mtp_decode;
+    std::optional<MtpDecodeState> mtp_decode_low;
     std::optional<DFlashDecodeState> dflash_decode;
 
     RoundState() = default;

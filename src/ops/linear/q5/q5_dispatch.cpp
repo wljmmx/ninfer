@@ -163,6 +163,14 @@ Q5Launch select_q5_v2_prefill(std::int32_t n, std::int32_t k, std::int32_t t) {
             if (t <= 8) return launch_q5_simt_r8_c4;
             return launch_q5_mma_r64_c128;
         }
+        // MTP tier-0 draft-vocabulary prefix heads are strict row slices of the Qwen4Exp
+        // [248320,2560] proposal head. The two Q5 routes above are shape-generic over whole
+        // 64-row tiles (K=2560 is 40 whole groups), so any 64-row prefix needs no new kernel
+        // instance. Unknown shapes still have no route and keep their diagnostic.
+        if (n > 0 && (n % 64) == 0) {
+            if (t <= 8) return launch_q5_simt_r8_c4;
+            return launch_q5_mma_r64_c128;
+        }
         break;
     case 640:
         if (n == 2560) {

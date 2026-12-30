@@ -103,6 +103,8 @@ struct MtpBatchContext {
     // restored after the speculative AR chain. Empty unless the experimental QSA state exists.
     std::vector<std::vector<std::byte>>* qsa_tail_snapshots = nullptr;
     std::int64_t continuation_hidden_slot_stride_bytes = 0;
+    // P1: use the cached tier-0 proposal head during the eager Draft body.
+    bool mtp_tier0_active = false;
 };
 
 struct DFlashBatchContext {

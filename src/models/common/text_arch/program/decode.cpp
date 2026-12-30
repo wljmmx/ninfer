@@ -276,6 +276,127 @@ bool pre_pin_qsa_verify(StreamRuntime* runtime, const std::int32_t* table_rows,
     }
     return true;
 }
+
+// P0 adaptive MTP window: keep both frames resident and periodically compare expected licensed
+// tokens per second. The first few rounds on each window are an exploration phase; afterwards the
+// policy uses a 5% hysteresis and re-probes the non-selected window every 32 decisions so a change
+// in the acceptance distribution (for example a much longer context) can still be tracked.
+void mtp_adaptive_init(RequestControl& request, std::uint32_t wide, std::uint32_t low) {
+    if (low == 0) {
+        request.mtp_adaptive_window = 0;
+        return;
+    }
+    if (execution::loop_extra_pass_rows() > 0 &&
+        std::getenv("NINFER_MTP_ADAPTIVE_LOOP") == nullptr) {
+        // T>=2 loop replay is not width-invariant: a different draft window changes
+        // the greedy trajectory (draft4/7/8 already diverge in the engine). Keep the
+        // exact fixed-wide output for loop requests unless explicitly opted in.
+        request.mtp_adaptive_window = 0;
+        return;
+    }
+    const bool low_only = std::getenv("NINFER_MTP_ADAPTIVE_LOW_ONLY") != nullptr;
+    request.mtp_adaptive_window       = low_only ? low : wide;
+    request.mtp_window_rounds.assign(wide, 0);
+    request.mtp_window_accepted.assign(wide, 0);
+    request.mtp_window_wide_seconds    = 0.0;
+    request.mtp_window_low_seconds     = 0.0;
+    request.mtp_window_wide_rounds     = 0;
+    request.mtp_window_low_rounds      = 0;
+    request.mtp_adaptive_decisions     = 0;
+}
+
+double mtp_adaptive_expected_tokens(const RequestControl& request, std::uint32_t window) {
+    double expected = 1.0;
+    for (std::uint32_t j = 0; j < window && j < request.mtp_window_rounds.size(); ++j) {
+        const std::uint64_t rounds = request.mtp_window_rounds[j];
+        if (rounds != 0) {
+            const std::uint64_t accepted =
+                std::min(request.mtp_window_accepted[j], rounds);
+            expected += static_cast<double>(accepted) / static_cast<double>(rounds);
+        } else {
+            // Conservative prior for a position that has not been offered yet.
+            expected += 0.5;
+        }
+    }
+    return expected;
+}
+
+void mtp_adaptive_observe(RequestControl& request, std::uint32_t lane, std::uint32_t wide,
+                          std::uint32_t low, std::uint32_t chosen, double seconds,
+                          std::uint32_t offered, std::uint32_t accepted_count) {
+    if (low == 0) { return; }
+    if (execution::loop_extra_pass_rows() > 0 &&
+        std::getenv("NINFER_MTP_ADAPTIVE_LOOP") == nullptr) {
+        request.mtp_adaptive_window = 0;
+        return;
+    }
+    if (request.mtp_window_rounds.size() != wide ||
+        request.mtp_window_accepted.size() != wide) {
+        mtp_adaptive_init(request, wide, low);
+    }
+    offered       = std::min(offered, wide);
+    accepted_count = std::min(accepted_count, offered);
+    for (std::uint32_t j = 0; j < offered; ++j) {
+        ++request.mtp_window_rounds[j];
+        if (j < accepted_count) { ++request.mtp_window_accepted[j]; }
+    }
+    if (chosen == low) {
+        if (request.mtp_window_low_rounds != 0) {
+            request.mtp_window_low_seconds =
+                0.8 * request.mtp_window_low_seconds + 0.2 * seconds;
+        } else {
+            request.mtp_window_low_seconds = seconds;
+        }
+        ++request.mtp_window_low_rounds;
+    } else {
+        if (request.mtp_window_wide_rounds != 0) {
+            request.mtp_window_wide_seconds =
+                0.8 * request.mtp_window_wide_seconds + 0.2 * seconds;
+        } else {
+            request.mtp_window_wide_seconds = seconds;
+        }
+        ++request.mtp_window_wide_rounds;
+    }
+    ++request.mtp_adaptive_decisions;
+
+    const bool enough_wide = request.mtp_window_wide_rounds >= 4;
+    const bool enough_low  = request.mtp_window_low_rounds >= 4;
+    if (!enough_wide || !enough_low) {
+        request.mtp_adaptive_window = enough_wide ? low : wide;
+    } else {
+        const double expected_wide = mtp_adaptive_expected_tokens(request, wide);
+        const double expected_low  = mtp_adaptive_expected_tokens(request, low);
+        const double score_wide    = expected_wide /
+                                  std::max(request.mtp_window_wide_seconds, 1.0e-9);
+        const double score_low = expected_low /
+                                 std::max(request.mtp_window_low_seconds, 1.0e-9);
+        std::uint32_t next = chosen;
+        if (score_low > score_wide * 1.05) {
+            next = low;
+        } else if (score_wide > score_low * 1.05) {
+            next = wide;
+        }
+        if (request.mtp_adaptive_decisions % 32 == 0) {
+            next = chosen == wide ? low : wide;
+        }
+        if (std::getenv("NINFER_MTP_ADAPTIVE_LOW_ONLY") != nullptr) { next = low; }
+        request.mtp_adaptive_window = next;
+    }
+    if (std::getenv("NINFER_MTP_ADAPTIVE_LOW_ONLY") != nullptr) {
+        request.mtp_adaptive_window = low;
+    }
+    if (std::getenv("NINFER_MTP_ADAPTIVE_LOG") != nullptr) {
+        std::fprintf(stderr,
+                     "[draft-adaptive] lane=%u chosen=%u next=%u offered=%u accepted=%u "
+                     "wide=%.4fs/%u low=%.4fs/%u expected_wide=%.3f expected_low=%.3f\n",
+                     lane, chosen, request.mtp_adaptive_window, offered, accepted_count,
+                     request.mtp_window_wide_seconds, request.mtp_window_wide_rounds,
+                     request.mtp_window_low_seconds, request.mtp_window_low_rounds,
+                     mtp_adaptive_expected_tokens(request, wide),
+                     mtp_adaptive_expected_tokens(request, low));
+        std::fflush(stderr);
+    }
+}
 } // namespace
 
 void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& request,
@@ -289,6 +410,8 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
         .draft_window          = draft_window,
         .accepted_per_position = std::vector<std::uint64_t>(draft_window, 0),
     };
+    mtp_adaptive_init(request, draft_window, adaptive_draft_window);
+    request.mtp_tier0_hold = 0;
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
     if (penalties) { CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream)); }
@@ -1670,7 +1793,6 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         throw std::invalid_argument("MTP batch membership is invalid");
     }
 
-    const std::uint32_t width      = draft_window + 1;
     std::uint32_t maximum_frontier = 0;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
@@ -1697,6 +1819,47 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         maximum_frontier = std::max(maximum_frontier, sequence.execution_frontier);
     }
 
+    // P0: choose one decode window for the whole batch. A lane opts toward the narrow frame when
+    // its policy says so; a strict majority wins, so a single lane keeps its own choice while mixed
+    // batches stay on the wide frame. The narrow frame is eager-only; the captured family keeps
+    // covering the configured wide window.
+    const bool adaptive = adaptive_draft_window != 0 && io.mtp_decode_low.has_value();
+    std::uint32_t chosen_window = draft_window;
+    if (adaptive) {
+        std::size_t low_votes = 0;
+        for (const std::uint32_t lane : lanes) {
+            if (requests[lane].mtp_adaptive_window == adaptive_draft_window) { ++low_votes; }
+        }
+        if (low_votes * 2 > lanes.size()) { chosen_window = adaptive_draft_window; }
+    }
+    if (chosen_window != draft_window && chosen_window != adaptive_draft_window) {
+        throw std::logic_error("MTP adaptive window is not one of the planned frames");
+    }
+    text_arch::MtpDecodeState* mtp_frame = &*io.mtp_decode;
+    if (chosen_window == adaptive_draft_window) {
+        if (!io.mtp_decode_low) { throw std::logic_error("MTP adaptive frame is missing"); }
+        mtp_frame = &*io.mtp_decode_low;
+    }
+    const std::uint32_t width = chosen_window + 1U;
+    // P1: the tier-0 proposal head is cached only as a prefix of an identity-row head
+    // (token_ids==null). With a mapped proposal head the whole vocabulary mapping would be
+    // needed, so the opt-in stays on the full head and the merged Round graph is not refused.
+    const std::uint32_t tier0_rows = execution::mtp_tier0_vocab_rows();
+    const bool tier0_eligible =
+        execution::mtp_tier0_vocab_enabled() &&
+        !(parameters.proposal && parameters.proposal->token_ids.has_value()) &&
+        static_cast<std::size_t>(tier0_rows) <
+            static_cast<std::size_t>(parameters.model.resources().public_token_count);
+    bool tier0_active = tier0_eligible;
+    if (tier0_active) {
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            if (requests[lanes[row]].mtp_tier0_hold != 0) {
+                tier0_active = false;
+                break;
+            }
+        }
+    }
+
     const auto started = Clock::now();
     try {
         std::optional<nvtx::ScopedRange> submit_range;
@@ -1704,8 +1867,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* round  = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
-            mtp_causal_attention_envelopes(maximum_frontier, draft_window, capacity);
-        if (use_cuda_graph && !decode_graphs_released &&
+            mtp_causal_attention_envelopes(maximum_frontier, chosen_window, capacity);
+        if (chosen_window == draft_window && use_cuda_graph && !decode_graphs_released &&
             execution::mtp_round_graph_enabled()) {
             const auto batch = static_cast<std::uint32_t>(lanes.size());
             // task-57 P2: the captured round body places its verify routes with the device-only
@@ -1732,7 +1895,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                     std::fflush(stderr);
                 }
                 envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
-                                                           draft_window, capacity);
+                                                           chosen_window, capacity);
             } else {
                 static bool told = false;
                 if (!told) {
@@ -1755,7 +1918,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                                     ? budgets[row].generated_tokens_remaining - 1
                                                     : 0;
             const std::uint32_t extent =
-                std::min({sequence.mtp_draft_count, draft_window, max_by_budget,
+                std::min({sequence.mtp_draft_count, chosen_window, max_by_budget,
                           capacity - sequence.execution_frontier - 1});
             mtp_host_ingress->anchors[row]        = sequence.ledger.back();
             mtp_host_ingress->base_frontiers[row] = checked_i32(frontier, "MTP batch frontier");
@@ -1763,8 +1926,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 checked_i32(budgets[row].generated_tokens_remaining, "MTP batch remaining budget");
             mtp_host_ingress->current_extents[row]      = static_cast<std::int32_t>(extent);
             mtp_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1);
-            for (std::uint32_t j = 0; j < draft_window; ++j) {
-                mtp_host_ingress->current_drafts[row * draft_window + j] =
+            for (std::uint32_t j = 0; j < chosen_window; ++j) {
+                mtp_host_ingress->current_drafts[row * chosen_window + j] =
                     j < extent ? sequence.mtp_drafts[j] : sequence.ledger.back();
             }
             // Loop dual-coda sticky gate, one flag per verify column in flat b*width+t order:
@@ -1824,22 +1987,31 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 }
             }
             ensure_sequence_kv_mapped(sequence, frontier + extent + 1,
-                                      std::min(capacity, frontier + extent + draft_window));
+                                      std::min(capacity, frontier + extent + chosen_window));
         }
 
+        const GdnReplayRecords* round_replay_records =
+            replay_records ? &*replay_records : nullptr;
+        if (chosen_window != draft_window) {
+            if (!replay_records_low) {
+                throw std::logic_error("MTP adaptive frame has no low-width ReplaySSM records");
+            }
+            round_replay_records = &*replay_records_low;
+        }
         std::vector<std::vector<std::byte>> mtp_qsa_tail_snapshots;
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(),
-                                                   replay_records ? &*replay_records : nullptr, io,
+                                                   round_replay_records, io,
                                                    prefill_hidden, prefill_chunk, proposal_head,
                                                    ple.get(), draft_conf},
-                                                  decoder->text_kv,
-                                                  *decoder->mtp_cache(),
-                                                  *io.mtp_decode,
+                                                   decoder->text_kv,
+                                                   *decoder->mtp_cache(),
+                                                   *mtp_frame,
                                                   *mtp_host_ingress,
                                                   *mtp_host_egress,
                                                   state_images->continuation_hidden_store(),
                                                   &mtp_qsa_tail_snapshots,
-                                                  state_images->continuation_hidden_slot_stride_bytes()};
+                                                  state_images->continuation_hidden_slot_stride_bytes(),
+                                                  tier0_active};
 
         mark_workspace_usage(workspace_plan.mtp_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());
@@ -1856,7 +2028,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 for (std::size_t row = 0; row < lanes.size(); ++row) {
                     const std::int32_t extent = std::max(
                         0, std::min(static_cast<std::int32_t>(mtp_host_ingress->current_extents[row]),
-                                    static_cast<std::int32_t>(draft_window)));
+                                    static_cast<std::int32_t>(chosen_window)));
                     qsa_rows[row] = mtp_host_ingress->text_kv_table_rows[row];
                     qsa_last[row] = mtp_host_ingress->base_frontiers[row] + extent;
                 }
@@ -1937,14 +2109,14 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 const std::int32_t extent = std::max(
                     0, std::min(static_cast<std::int32_t>(mtp_host_ingress->current_extents[row]),
-                                static_cast<std::int32_t>(draft_window)));
+                                static_cast<std::int32_t>(chosen_window)));
                 const std::int32_t anchor = mtp_host_ingress->anchors[row];
                 for (std::uint32_t column = 0; column < width; ++column) {
                     std::int32_t token = anchor;
                     if (column >= 1 && column <= static_cast<std::uint32_t>(extent)) {
                         token = mtp_host_ingress->current_drafts[static_cast<std::size_t>(row) *
-                                                                    draft_window +
-                                                                (column - 1)];
+                                                                    chosen_window +
+                                                                 (column - 1)];
                     }
                     ids[row * width + column] = token;
                 }
@@ -1994,7 +2166,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 round != nullptr && execution::mtp_round_graph_enabled();
             if (round_graph) {
                 ::SpecVerifyGraphScope verify_scope(true);
-                execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes, round,
+                execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes, round,
                                             execution::SpeculativePhase::Round);
                 if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
                     std::fprintf(stderr,
@@ -2004,7 +2176,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             } else {
                 {
                     ::SpecVerifyGraphScope verify_scope(round != nullptr);
-                    execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes,
+                    execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes,
                                                 round, execution::SpeculativePhase::VerifyAccept);
                 }
                 if (round != nullptr) {
@@ -2029,7 +2201,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 // task-57 P2q diagnostic: NINFER_MTP_SKIP_DRAFT=1 drops the eager draft call to see
                 // whether the post-repivot crash lives in the verify+accept half or the draft half.
                 if (std::getenv("NINFER_MTP_SKIP_DRAFT") == nullptr) {
-                    execution::mtp_decode_batch(schedule_state, batch, draft_window, envelopes,
+                    execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes,
                                                 nullptr, execution::SpeculativePhase::Draft);
                 }
             }
@@ -2066,7 +2238,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             const std::int32_t next_i     = mtp_host_egress->next_extents[row];
             if (count_i <= 0 || count_i > static_cast<std::int32_t>(width) || accepted_i < 0 ||
                 accepted_i + 1 != count_i || next_i < 0 ||
-                next_i > static_cast<std::int32_t>(draft_window) ||
+                next_i > static_cast<std::int32_t>(chosen_window) ||
                 static_cast<std::uint32_t>(count_i) > budgets[row].generated_tokens_remaining ||
                 static_cast<std::uint64_t>(base_E) + static_cast<std::uint32_t>(count_i) >
                     capacity) {
@@ -2076,6 +2248,31 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
+            if (tier0_eligible) {
+                bool needs_full_head = false;
+                for (const TokenId token : row_tokens) {
+                    if (static_cast<std::uint32_t>(token) >= tier0_rows) {
+                        needs_full_head = true;
+                        break;
+                    }
+                }
+                if (needs_full_head) {
+                    const std::uint32_t previous_hold = request.mtp_tier0_hold;
+                    request.mtp_tier0_hold = execution::mtp_tier0_hold_rounds();
+                    if (previous_hold == 0 && std::getenv("NINFER_MTP_TIER0_LOG") != nullptr) {
+                        std::fprintf(stderr, "[mtp-tier0] hold set rounds=%u row=%zu\n",
+                                     request.mtp_tier0_hold, row);
+                        std::fflush(stderr);
+                    }
+                } else if (request.mtp_tier0_hold != 0) {
+                    --request.mtp_tier0_hold;
+                    if (request.mtp_tier0_hold == 0 &&
+                        std::getenv("NINFER_MTP_TIER0_LOG") != nullptr) {
+                        std::fprintf(stderr, "[mtp-tier0] hold cleared row=%zu\n", row);
+                        std::fflush(stderr);
+                    }
+                }
+            }
             if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "[spec-mtp] round-out row=%zu frontier=%u count=%d accepted=%d "
@@ -2100,12 +2297,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                         1;
                 }
             }
+            mtp_adaptive_observe(request, lanes[row], draft_window, adaptive_draft_window,
+                                 chosen_window, seconds, pcur,
+                                 accepted_i > 0 ? static_cast<std::uint32_t>(accepted_i) : 0U);
             request.pending = PendingCandidate{
                 .kind          = PendingKind::Speculative,
                 .base_E        = base_E,
                 .base_S        = base_S,
                 .prompt_tokens = 0,
                 .produced      = static_cast<std::uint32_t>(count_i),
+                .mtp_window    = chosen_window,
             };
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;

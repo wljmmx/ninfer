@@ -104,6 +104,8 @@ public:
         proposal_head_n_   = count;
     }
 
+    void set_mtp_tier0_active(bool active) noexcept { mtp_tier0_active_ = active; }
+
     void set_rope_delta(std::int32_t delta) noexcept { rope_delta_ = delta; }
 
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
@@ -534,6 +536,9 @@ private:
     const LinearParameters* proposal_head_      = nullptr;
     const std::int32_t* proposal_head_ids_      = nullptr;
     int proposal_head_n_                        = 0;
+    const LinearParameters* tier0_head_         = nullptr;
+    int tier0_n_                                = 0;
+    bool mtp_tier0_active_                      = false;
     const ops::SamplingConfig* sampling_config_ = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     // The CPU-partial producer (default off): mirrors one layer's pages, Q/positions and the row's

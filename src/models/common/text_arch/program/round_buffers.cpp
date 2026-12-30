@@ -2,6 +2,7 @@
 #include "models/load_options.h"
 #include <algorithm>
 #include <limits>
+#include <string>
 #include <stdexcept>
 #include <type_traits>
 
@@ -36,6 +37,12 @@ void validate_spec(const RoundStateSpec& spec) {
     }
     if (spec.backend == SpeculativeBackend::Mtp && spec.draft_window > kMtpDecodeMaximumDrafts) {
         throw std::invalid_argument("RoundState MTP draft window exceeds the decode frame domain");
+    }
+    if (spec.adaptive_draft_window != 0 &&
+        (spec.backend != SpeculativeBackend::Mtp ||
+         spec.adaptive_draft_window >= spec.draft_window)) {
+        throw std::invalid_argument(
+            "RoundState adaptive MTP window must be narrower than the configured draft window");
     }
     if (is_masked_draft_backend(spec.backend) &&
         (spec.draft_window == 0 || spec.draft_window > kDFlashDecodeMaximumDrafts)) {
@@ -139,9 +146,6 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
     };
     if (layout.spec.backend == SpeculativeBackend::Mtp) {
         layout.mtp.emplace();
-        const auto ar_steps =
-            checked_i32(std::max<std::uint64_t>(1ULL, layout.spec.draft_window - 1ULL),
-                        "RoundState MTP AR steps exceed int32");
         layout.mtp->position         = i32(1, "MTP prefill autoregressive position");
         layout.mtp->ar_hidden        = add_tensor(builder, DType::BF16, {sample, 1},
                                                   "MTP prefill autoregressive hidden");
@@ -152,53 +156,83 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
         layout.mtp->target_positions = i32(columns, "MTP prefill target positions");
 
         layout.mtp_decode.emplace();
-        MtpDecodeStateLayout& decode = *layout.mtp_decode;
-        decode.ingress = builder.add(sizeof(MtpDecodeIngress), kArenaAlign, "MTP decode ingress");
-        decode.egress  = builder.add(sizeof(MtpDecodeEgress), kArenaAlign, "MTP decode egress");
         const auto batch =
             checked_i32(layout.spec.batch_capacity, "RoundState MTP batch capacity exceeds int32");
-        decode.verify_ids =
-            add_tensor(builder, DType::I32, {columns, batch}, "MTP decode verify ids");
-        decode.target_positions =
-            add_tensor(builder, DType::I32, {columns, batch}, "MTP decode target positions");
-        decode.target_argmax =
-            add_tensor(builder, DType::I32, {columns, batch}, "MTP decode target argmax");
-        decode.target_logits =
-            add_tensor(builder, DType::BF16, {layout.spec.output_rows, columns, batch},
-                       "MTP decode target logits");
-        decode.target_hidden = add_tensor(
-            builder, DType::BF16, {layout.spec.hidden, columns, batch}, "MTP decode target hidden");
-        decode.target_continuation_hidden =
-            add_tensor(builder, DType::BF16, {layout.spec.hidden, batch},
-                       "MTP decode target continuation hidden");
-        decode.proposal_logits = add_tensor(builder, DType::BF16, {layout.spec.output_rows, batch},
-                                            "MTP decode proposal logits");
-        decode.candidate_ids   = add_tensor(builder, DType::I32,
-                                            {16, columns - 1, batch},
-                                            "MTP top-16 candidate ids");
-        decode.proposal_q      = add_tensor(builder, DType::FP32,
-                                             {16, columns - 1, batch},
-                                             "MTP top-16 proposal q");
-        decode.alignment_ids =
-            add_tensor(builder, DType::I32, {columns, batch}, "MTP decode alignment ids");
-        decode.alignment_hidden =
-            add_tensor(builder, DType::BF16, {sample, columns, batch},
-                       "MTP decode alignment hidden");
-        decode.alignment_conditioning =
-            add_tensor(builder, DType::BF16, {layout.spec.hidden, columns, batch},
-                       "MTP decode alignment conditioning");
-        decode.ar_hidden = add_tensor(builder, DType::BF16, {sample, batch},
-                                      "MTP decode autoregressive hidden");
-        decode.ar_conditioning = add_tensor(builder, DType::BF16, {layout.spec.hidden, batch},
-                                            "MTP decode autoregressive conditioning");
-        decode.next_hidden =
-            add_tensor(builder, DType::BF16, {sample, batch}, "MTP decode next hidden");
-        decode.ar_positions      = add_tensor(builder, DType::I32, {batch, ar_steps},
-                                              "MTP decode autoregressive positions");
-        decode.ar_rope_positions = add_tensor(builder, DType::I32, {batch, ar_steps},
-                                              "MTP decode autoregressive rope positions");
-        decode.ar_valid_columns  = add_tensor(builder, DType::I32, {batch, ar_steps},
-                                              "MTP decode autoregressive valid columns");
+        const auto plan_decode = [&](std::uint32_t window, MtpDecodeStateLayout& decode,
+                                     const char* suffix) {
+            const std::int32_t window_columns =
+                checked_i32(static_cast<std::uint64_t>(window) + 1ULL,
+                            "RoundState columns exceed int32");
+            const auto ar_steps =
+                checked_i32(std::max<std::uint64_t>(1ULL, window - 1ULL),
+                            "RoundState MTP AR steps exceed int32");
+            const auto label = [suffix](const char* base) {
+                return std::string(base) + suffix;
+            };
+            decode.ingress = builder.add(sizeof(MtpDecodeIngress), kArenaAlign,
+                                         label("MTP decode ingress").c_str());
+            decode.egress  = builder.add(sizeof(MtpDecodeEgress), kArenaAlign,
+                                         label("MTP decode egress").c_str());
+            decode.verify_ids = add_tensor(builder, DType::I32, {window_columns, batch},
+                                           label("MTP decode verify ids").c_str());
+            decode.target_positions =
+                add_tensor(builder, DType::I32, {window_columns, batch},
+                           label("MTP decode target positions").c_str());
+            decode.target_argmax =
+                add_tensor(builder, DType::I32, {window_columns, batch},
+                           label("MTP decode target argmax").c_str());
+            decode.target_logits =
+                add_tensor(builder, DType::BF16,
+                           {layout.spec.output_rows, window_columns, batch},
+                           label("MTP decode target logits").c_str());
+            decode.target_hidden =
+                add_tensor(builder, DType::BF16,
+                           {layout.spec.hidden, window_columns, batch},
+                           label("MTP decode target hidden").c_str());
+            decode.target_continuation_hidden =
+                add_tensor(builder, DType::BF16, {layout.spec.hidden, batch},
+                           label("MTP decode target continuation hidden").c_str());
+            decode.proposal_logits =
+                add_tensor(builder, DType::BF16, {layout.spec.output_rows, batch},
+                           label("MTP decode proposal logits").c_str());
+            decode.candidate_ids =
+                add_tensor(builder, DType::I32, {16, window_columns - 1, batch},
+                           label("MTP top-16 candidate ids").c_str());
+            decode.proposal_q =
+                add_tensor(builder, DType::FP32, {16, window_columns - 1, batch},
+                           label("MTP top-16 proposal q").c_str());
+            decode.alignment_ids =
+                add_tensor(builder, DType::I32, {window_columns, batch},
+                           label("MTP decode alignment ids").c_str());
+            decode.alignment_hidden =
+                add_tensor(builder, DType::BF16, {sample, window_columns, batch},
+                           label("MTP decode alignment hidden").c_str());
+            decode.alignment_conditioning =
+                add_tensor(builder, DType::BF16,
+                           {layout.spec.hidden, window_columns, batch},
+                           label("MTP decode alignment conditioning").c_str());
+            decode.ar_hidden = add_tensor(builder, DType::BF16, {sample, batch},
+                                          label("MTP decode autoregressive hidden").c_str());
+            decode.ar_conditioning =
+                add_tensor(builder, DType::BF16, {layout.spec.hidden, batch},
+                           label("MTP decode autoregressive conditioning").c_str());
+            decode.next_hidden = add_tensor(builder, DType::BF16, {sample, batch},
+                                            label("MTP decode next hidden").c_str());
+            decode.ar_positions =
+                add_tensor(builder, DType::I32, {batch, ar_steps},
+                           label("MTP decode autoregressive positions").c_str());
+            decode.ar_rope_positions =
+                add_tensor(builder, DType::I32, {batch, ar_steps},
+                           label("MTP decode autoregressive rope positions").c_str());
+            decode.ar_valid_columns =
+                add_tensor(builder, DType::I32, {batch, ar_steps},
+                           label("MTP decode autoregressive valid columns").c_str());
+        };
+        plan_decode(layout.spec.draft_window, *layout.mtp_decode, "");
+        if (layout.spec.adaptive_draft_window != 0) {
+            layout.mtp_decode_low.emplace();
+            plan_decode(layout.spec.adaptive_draft_window, *layout.mtp_decode_low, " adaptive");
+        }
     }
     if (is_masked_draft_backend(layout.spec.backend)) {
         DFlashPrefillStateLayout& prefill = layout.dflash_prefill.emplace();
@@ -432,6 +466,10 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     if (layout.mtp_decode) {
         mtp_decode.emplace(backing, *layout.mtp_decode, layout.spec.batch_capacity,
                            layout.spec.draft_window);
+    }
+    if (layout.mtp_decode_low) {
+        mtp_decode_low.emplace(backing, *layout.mtp_decode_low, layout.spec.batch_capacity,
+                               layout.spec.adaptive_draft_window);
     }
     if (layout.dflash_decode) {
         dflash_decode.emplace(backing, *layout.dflash_decode, layout.spec.batch_capacity,

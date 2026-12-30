@@ -912,7 +912,24 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         return timing.finish();
     }
 
-    if (!replay_fold) {
+    const std::uint32_t fold_window =
+        speculative_backend == SpeculativeBackend::Mtp && !lanes.empty()
+            ? requests[lanes.front()].pending.mtp_window
+            : 0U;
+    const bool low_fold = fold_window != 0 && fold_window != draft_window;
+    if (low_fold && (fold_window != adaptive_draft_window || !replay_fold_low)) {
+        throw std::logic_error("MTP pending batch has no matching low-width ReplaySSM fold");
+    }
+    if (low_fold) {
+        for (const std::uint32_t lane : lanes) {
+            if (requests[lane].pending.mtp_window != fold_window) {
+                throw std::logic_error("MTP pending batch has mixed ReplaySSM fold widths");
+            }
+        }
+    }
+    const ops::GdnReplayFoldPlan* active_fold =
+        low_fold ? &*replay_fold_low : (replay_fold ? &*replay_fold : nullptr);
+    if (!active_fold) {
         throw std::logic_error("speculative pending batch has no ReplaySSM records");
     }
 
@@ -996,12 +1013,12 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     try {
         timing.resume_submit();
         if (active_passes == 1) {
-            replay_fold->execute(
+            active_fold->execute(
                 std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), active_batch), device.stream);
         } else {
             // One fold launch over every pass: pass 0 reads the base layer bank, passes >= 1 read
             // the compact extra-pass bank, so no pass's GDN state commit is skipped.
-            replay_fold->execute(
+            active_fold->execute(
                 std::span<const ops::GdnReplayFoldRow>(fold_rows.data(),
                                                        active_batch * active_passes),
                 static_cast<std::int32_t>(active_batch), active_passes, device.stream);
@@ -1032,7 +1049,21 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             Tensor selected;
             Tensor destinations;
             if (speculative_backend == SpeculativeBackend::Mtp && io.mtp_decode) {
-                text_arch::MtpDecodeState& frame = *io.mtp_decode;
+                const std::uint32_t round_window = requests[lanes.front()].pending.mtp_window;
+                for (const std::uint32_t lane : lanes) {
+                    if (requests[lane].pending.mtp_window != round_window) {
+                        throw std::logic_error(
+                            "MTP pending batch has mixed adaptive draft windows");
+                    }
+                }
+                text_arch::MtpDecodeState* frame_ptr = &*io.mtp_decode;
+                if (round_window != 0 && round_window != draft_window) {
+                    if (round_window != adaptive_draft_window || !io.mtp_decode_low) {
+                        throw std::logic_error("MTP pending batch has no matching adaptive frame");
+                    }
+                    frame_ptr = &*io.mtp_decode_low;
+                }
+                text_arch::MtpDecodeState& frame = *frame_ptr;
                 selector_tensor                = frame.current_extents.slice(0, 0, batch);
                 hidden                         = frame.target_hidden.slice(2, 0, batch);
                 selected     = frame.target_continuation_hidden.slice(1, 0, batch);
@@ -1091,7 +1122,6 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     }
 
     const double tail_seconds = std::chrono::duration<double>(Clock::now() - tail_started).count();
-    const std::uint32_t width = draft_window + 1U;
     try {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence = active_sequence(lanes[row]);
@@ -1103,6 +1133,11 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 
             const PendingCandidate pending = request.pending;
             const std::uint32_t committed  = accepted_tokens[row];
+            const std::uint32_t pending_window =
+                speculative_backend == SpeculativeBackend::Mtp && pending.mtp_window != 0
+                    ? pending.mtp_window
+                    : draft_window;
+            const std::uint32_t width = pending_window + 1U;
             settle_state_fork(sequence);
             const TokenId* token_base =
                 speculative_backend == SpeculativeBackend::Mtp

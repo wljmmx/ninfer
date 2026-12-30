@@ -162,7 +162,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     : parameters(parameters_in), device(device_in), capacity(plan.capacity),
       kv_capacity(plan.kv_capacity), max_concurrency(plan.max_concurrency),
       context_cache(plan.context_cache), prefill_chunk(plan.prefill_chunk),
-      draft_window(plan.draft_window), speculative_backend(plan.speculative_backend),
+      draft_window(plan.draft_window), adaptive_draft_window(plan.adaptive_draft_window),
+      speculative_backend(plan.speculative_backend),
       kv_storage(plan.kv_storage), proposal_head(plan.proposal_head),
       draft_conf(plan.draft_conf),  // NINFER_DRAFT_CONF travels plan -> Program -> ExecutionCore
       vision_enabled(plan.features.vision),
@@ -397,6 +398,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         replay_records.emplace(backing, *plan.persistent.replay_records);
         replay_fold.emplace(*replay_records, state_images->linear().all_layers_view());
     }
+    if (plan.persistent.replay_records_low) {
+        replay_records_low.emplace(backing, *plan.persistent.replay_records_low);
+        replay_fold_low.emplace(*replay_records_low, state_images->linear().all_layers_view());
+    }
     if (plan.persistent.dflash) {
         auto* local = state_images->dflash_local();
         if (!local) { throw std::logic_error("StateImage has no DFlash local state"); }
@@ -578,6 +583,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (io.mtp_decode.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("MTP decode frame does not match the sequence plan");
+    }
+    if (io.mtp_decode_low.has_value() !=
+        (speculative_backend == SpeculativeBackend::Mtp && adaptive_draft_window != 0)) {
+        throw std::logic_error("adaptive MTP decode frame does not match the sequence plan");
     }
     // appendix FS (S-A): the frame's own spec decides, exactly as round_buffers.cpp laid it out - a
     // masked draft that cannot cover the capacity carries the ordinary round's frame as well.

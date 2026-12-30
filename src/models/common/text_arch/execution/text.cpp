@@ -16,6 +16,7 @@
 
 #include "core/nvtx.h"
 #include "core/transfer.h"
+#include "core/weight_view.h"
 #include "models/common/text_arch/execution/visual_scatter.h"
 #include "models/common/text_arch/execution/vision.h"
 #include "models/common/text_arch/program/vision_control.h"
@@ -63,8 +64,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -72,6 +75,140 @@
 
 namespace ninfer::models::text_arch::execution {
 namespace {
+
+// P1 two-tier MTP proposal vocabulary: a process-lifetime prefix of the draft/proposal head. The
+// source weight is a RowSplit quantized matrix whose rows are independent, so copying the first N0
+// rows of each plane yields a valid LinearParameters with the same K and encoding. The cache is
+// built during the warm-up pass (outside graph capture); a capture that reaches an unbuilt cache
+// falls back to the full head rather than calling cudaMalloc/cudaMemcpy while capturing.
+struct MtpTier0HeadEntry {
+    const void* base_source = nullptr;
+    int full_n              = 0;
+    int k                   = 0;
+    int n0                  = 0;
+    QType qtype             = QType::Q4_G64_FP16;
+    QuantLayout layout      = QuantLayout::RowSplit;
+    LinearParameters linear;
+};
+
+const LinearParameters* mtp_tier0_prefix_head(const LinearParameters& base, int rows,
+                                               cudaStream_t stream, int* out_rows) noexcept {
+    const Weight& w = base.weight;
+    if (rows <= 0 || rows >= w.n || w.k <= 0 || w.layout != QuantLayout::RowSplit ||
+        w.ndim != 2 || w.shape[0] != w.n || w.shape[1] != w.k || w.qdata == nullptr) {
+        return nullptr;
+    }
+    // The Q5 [*, 2560] shape-generic routes tile whole 64-row blocks (K=2560 is 40 whole groups), so
+    // any 64-row prefix of the proposal head has a linear route. Reject other families before
+    // building a head that would fail on the first draft.
+    if (w.qtype != QType::Q5_G64_FP16 || w.k != 2560 || (rows % 64) != 0) {
+        static bool warned_shape = false;
+        if (!warned_shape) {
+            warned_shape = true;
+            std::fprintf(stderr,
+                         "[mtp-tier0] disabled: no linear route for a %d-row prefix of qtype=%u "
+                         "k=%d; using the full proposal head\n",
+                         rows, static_cast<unsigned>(w.qtype), w.k);
+            std::fflush(stderr);
+        }
+        return nullptr;
+    }
+    static std::mutex mutex;
+    static std::deque<MtpTier0HeadEntry> entries;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto& entry : entries) {
+        if (entry.base_source == w.qdata && entry.full_n == w.n && entry.k == w.k &&
+            entry.n0 == rows && entry.qtype == w.qtype && entry.layout == w.layout) {
+            if (out_rows != nullptr) { *out_rows = entry.n0; }
+            return &entry.linear;
+        }
+    }
+    auto warn_once = [](const char* reason) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "[mtp-tier0] disabled: %s\n", reason);
+            std::fflush(stderr);
+        }
+    };
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_status) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    if (capture_status != cudaStreamCaptureStatusNone) { return nullptr; }
+    WeightGeometry geometry;
+    try {
+        const std::array<std::uint64_t, 2> shape{static_cast<std::uint64_t>(rows),
+                                                 static_cast<std::uint64_t>(w.k)};
+        geometry = weight_geometry(w.qtype, w.layout, shape);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[mtp-tier0] disabled: weight_geometry failed: %s\n", error.what());
+        std::fflush(stderr);
+        return nullptr;
+    }
+    if (geometry.bytes == 0 || geometry.bytes > static_cast<std::uint64_t>(SIZE_MAX)) {
+        warn_once("prefix geometry is empty or too large");
+        return nullptr;
+    }
+    void* memory = nullptr;
+    if (cudaMalloc(&memory, static_cast<std::size_t>(geometry.bytes)) != cudaSuccess) {
+        cudaGetLastError();
+        warn_once("cudaMalloc failed for the tier-0 proposal head");
+        return nullptr;
+    }
+    const auto plane_ok = [&](const void* source, std::uint64_t offset, std::uint64_t bytes) {
+        if (bytes == 0) { return true; }
+        if (source == nullptr) { return false; }
+        return cudaMemcpy(static_cast<std::byte*>(memory) + offset, source,
+                          static_cast<std::size_t>(bytes),
+                          cudaMemcpyDeviceToDevice) == cudaSuccess;
+    };
+    const bool ok = plane_ok(w.qdata, 0, geometry.code_bytes) &&
+                    plane_ok(w.qhigh, geometry.high_offset, geometry.high_bytes) &&
+                    plane_ok(w.scales, geometry.scale_offset, geometry.scale_bytes);
+    if (!ok) {
+        cudaGetLastError();
+        (void)cudaFree(memory);
+        warn_once("copying the tier-0 proposal head planes failed");
+        return nullptr;
+    }
+    MtpTier0HeadEntry entry;
+    entry.base_source = w.qdata;
+    entry.full_n      = w.n;
+    entry.k           = w.k;
+    entry.n0          = rows;
+    entry.qtype       = w.qtype;
+    entry.layout      = w.layout;
+    entry.linear      = base;
+    Weight& prefix    = entry.linear.weight;
+    prefix.payload            = memory;
+    prefix.payload_bytes      = geometry.bytes;
+    prefix.high_plane_bytes   = geometry.high_bytes;
+    prefix.qdata              = memory;
+    prefix.qhigh              = geometry.high_bytes != 0
+                                    ? static_cast<std::byte*>(memory) + geometry.high_offset
+                                    : nullptr;
+    prefix.scales             = static_cast<std::byte*>(memory) + geometry.scale_offset;
+    prefix.n                  = rows;
+    prefix.shape[0]           = rows;
+    prefix.padded_shape[0]    = rows;
+    prefix.scale_dtype        = DType::FP16;
+    prefix.scale_ne[0]        = static_cast<std::int32_t>(geometry.padded_columns /
+                                                           geometry.group_size);
+    prefix.scale_ne[1]        = rows;
+    prefix.scale_nb[0]        = 2;
+    prefix.scale_nb[1]        = static_cast<std::int64_t>(geometry.scale_bytes_per_row);
+    prefix.scale_nb[2]        = prefix.scale_nb[3] = prefix.scale_nb[1] * rows;
+    entries.push_back(std::move(entry));
+    if (out_rows != nullptr) { *out_rows = rows; }
+    std::fprintf(stderr,
+                 "[mtp-tier0] cached proposal head rows=%d/%d k=%d qtype=%u bytes=%llu\n", rows,
+                 w.n, w.k, static_cast<unsigned>(w.qtype),
+                 static_cast<unsigned long long>(geometry.bytes));
+    std::fflush(stderr);
+    return &entries.back().linear;
+}
 
 // NINFER_MTP_QSA_PROFILE: per-call CUDA-event attribution of the experimental MTP own-QSA
 // attention path. Only enabled for the opt-in QSA experiment; zero cost when unset.
@@ -707,6 +844,21 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
         set_proposal_head(
             &p.head, p.token_ids ? static_cast<const std::int32_t*>(p.token_ids->data) : nullptr,
             dimension(p.rows));
+    }
+    if (execution::mtp_tier0_vocab_enabled() && mtp_ != nullptr) {
+        const LinearParameters* const base =
+            proposal_head_ != nullptr ? proposal_head_ : &mtp_->output_head;
+        const auto rows = static_cast<int>(execution::mtp_tier0_vocab_rows());
+        if (proposal_head_ids_ == nullptr && base != nullptr &&
+            base->weight.layout == QuantLayout::RowSplit && rows > 0 && rows < base->weight.n) {
+            int built_rows = 0;
+            const LinearParameters* const tier =
+                mtp_tier0_prefix_head(*base, rows, ctx_.stream, &built_rows);
+            if (tier != nullptr) {
+                tier0_head_ = tier;
+                tier0_n_    = built_rows;
+            }
+        }
     }
     if (config_.ple) {
         // A config that declares PLE layers gets a Program-owned stage or an error: running the
@@ -1965,6 +2117,12 @@ void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& 
                     ops::kSamplePurposeDecode, work_, ctx_.stream);
         return;
     }
+    if (mtp_tier0_active_ && tier0_head_ != nullptr) {
+        Tensor proposal_logits = work_.alloc(DType::BF16, {tier0_n_, T});
+        project(hidden, *tier0_head_, proposal_logits, work_, ctx_.stream);
+        ops::argmax(proposal_logits, proposal_tokens, tier0_n_, ctx_.stream);
+        return;
+    }
     if (proposal_head_ != nullptr) {
         if (spec_trace) { std::fprintf(stderr, "[spec-mtp] proposal head path\n"); std::fflush(stderr); }
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, T});
@@ -3081,6 +3239,13 @@ void TextContext::mtp_propose_topk(const Tensor& hidden, Tensor& logits, Tensor&
     nvtx::ScopedRange proposal_range(nvtx::Name::MtpProposal, nvtx::Category::Mtp,
                                      static_cast<std::uint64_t>(batch));
 
+    if (mtp_tier0_active_ && tier0_head_ != nullptr) {
+        Tensor proposal_logits = work_.alloc(DType::BF16, {tier0_n_, batch});
+        project(hidden, *tier0_head_, proposal_logits, work_, ctx_.stream);
+        ops::logits_topk_softmax(proposal_logits, *candidate_ids, *proposal_q, draft_tokens,
+                                 nullptr, top_k, 0, ctx_.stream);
+        return;
+    }
     if (proposal_head_ != nullptr) {
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, batch});
         project(hidden, *proposal_head_, proposal_logits, work_, ctx_.stream);
@@ -3133,6 +3298,13 @@ void TextContext::mtp_propose_topk_strided(const Tensor& hidden, Tensor& logits,
         return;
     }
 
+    if (mtp_tier0_active_ && tier0_head_ != nullptr) {
+        Tensor proposal_logits = work_.alloc(DType::BF16, {tier0_n_, batch});
+        project(hidden, *tier0_head_, proposal_logits, work_, ctx_.stream);
+        ops::logits_topk_softmax(proposal_logits, candidate_ids, proposal_q, draft_tokens, nullptr,
+                                 top_k, column_stride, ctx_.stream);
+        return;
+    }
     if (proposal_head_ != nullptr) {
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, batch});
         project(hidden, *proposal_head_, proposal_logits, work_, ctx_.stream);

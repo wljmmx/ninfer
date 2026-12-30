@@ -76,6 +76,9 @@ struct PersistentLayout {
     // priced separately by state_image_vmm_bytes and are intentionally not part of `bytes`.
     text_arch::StateImageDeviceLayout state_images;
     std::optional<GdnReplayRecordLayout> replay_records;
+    // P0 adaptive MTP window: narrow verification rectangles record into their own contiguous
+    // ReplaySSM bank, because the wide bank's record planes are laid out for draft_window + 1.
+    std::optional<GdnReplayRecordLayout> replay_records_low;
     std::optional<DFlashPersistentLayout> dflash;
     text_arch::RoundStateLayout round;
     TensorLayout prefill_hidden;
@@ -125,6 +128,7 @@ struct SequencePlanningInputs {
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
     std::uint32_t draft_window              = 0;
+    std::uint32_t adaptive_draft_window     = 0;
     SpeculativeBackend speculative_backend  = SpeculativeBackend::None;
     KvCacheStorage kv_storage               = KvCacheStorage::BFloat16;
     ProposalHead proposal_head              = ProposalHead::Full;
@@ -153,6 +157,7 @@ struct SequencePlanImpl {
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
     std::uint32_t draft_window              = 0;
+    std::uint32_t adaptive_draft_window     = 0;
     SpeculativeBackend speculative_backend  = SpeculativeBackend::None;
     KvCacheStorage kv_storage               = KvCacheStorage::BFloat16;
     ProposalHead proposal_head              = ProposalHead::Full;

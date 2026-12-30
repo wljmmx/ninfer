@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 
 // Engine/controller-owned graph capabilities are the default for every model that supports the
@@ -34,6 +35,48 @@ inline std::atomic<bool>& layer_stack_capturable_flag() noexcept {
 inline void set_layer_stack_capturable(bool on) noexcept { layer_stack_capturable_flag().store(on); }
 inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_flag().load(); }
 
+// P1 two-tier MTP proposal vocabulary. The opt-in caches a prefix of the draft/proposal head and
+// uses it while the accepted tokens stay inside tier 0, promoting back to the full head for a hold
+// window when an accepted token falls outside the tier. The head is switched at run time, so the
+// merged MTP Round graph (which bakes the proposal weights) cannot be used with this mode; the
+// VerifyAccept capture plus eager Draft split stays available.
+inline bool mtp_tier0_vocab_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("NINFER_MTP_TIER0_VOCAB");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+inline std::uint32_t mtp_tier0_vocab_rows() noexcept {
+    static const std::uint32_t rows = [] {
+        const char* const value = std::getenv("NINFER_MTP_TIER0_ROWS");
+        // Qwen4Exp's Q5 proposal head [248320, 2560] now routes any whole 64-row prefix through the
+        // shape-generic tiles. The default 12800 keeps the cache small; larger values trade memory
+        // for fewer full-head holds (for example 65536 covers more of the vocabulary).
+        if (value == nullptr || value[0] == '\0') { return std::uint32_t{12800}; }
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end == value || *end != '\0' || parsed == 0 || parsed > 1000000UL) {
+            return std::uint32_t{12800};
+        }
+        return static_cast<std::uint32_t>(parsed);
+    }();
+    return rows;
+}
+
+inline std::uint32_t mtp_tier0_hold_rounds() noexcept {
+    static const std::uint32_t rounds = [] {
+        const char* const value = std::getenv("NINFER_MTP_TIER0_HOLD");
+        if (value == nullptr || value[0] == '\0') { return std::uint32_t{32}; }
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end == value || *end != '\0' || parsed > 100000UL) { return std::uint32_t{32}; }
+        return static_cast<std::uint32_t>(parsed);
+    }();
+    return rounds;
+}
+
 // task131/task30: merged MTP Round graph (verify + accept + alignment/AR draft) is the default
 // capability for every MTP backend. NINFER_MTP_GRAPH_ROUND=0 is only the explicit experiment
 // fallback to the VerifyAccept capture + eager Draft split. graphs.cpp captures
@@ -48,6 +91,17 @@ inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_fl
 inline bool mtp_round_graph_enabled() noexcept {
     static const bool enabled = [] {
         if (!graph_feature_enabled("NINFER_MTP_GRAPH_ROUND")) { return false; }
+        // Tier-0 draft-vocabulary switching replaces the proposal head between rounds. A captured
+        // Round graph bakes one head pointer and runs the proposal inside the graph, so the
+        // switch requires the split VerifyAccept capture + eager Draft body in BOTH graphs.cpp
+        // and decode.cpp. This shared predicate keeps capture and launch paired.
+        if (mtp_tier0_vocab_enabled()) {
+            std::fprintf(stderr,
+                         "[spec-graph] NINFER_MTP_TIER0_VOCAB is set; keeping the VerifyAccept "
+                         "capture + eager Draft path\n");
+            std::fflush(stderr);
+            return false;
+        }
         // The MTP own-QSA switch is numeric; its tail snapshot is the host synchronize Round skips.
         const char* const qsa = std::getenv("NINFER_MTP_QSA");
         const char* blocked = (qsa != nullptr && qsa[0] != '\0' && qsa[0] != '0')

@@ -405,6 +405,22 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 .extra_layer_mask = loop_extra_mask,
                 .extra_capacity   = loop_extra_capacity,
             });
+        if (plan.adaptive_draft_window != 0) {
+            out.replay_records_low = plan_gdn_replay_records(
+                builder,
+                GdnReplayRecordSpec{
+                    .layers          = dimension(config.linear_attention_layers),
+                    .record_capacity = static_cast<std::int32_t>(plan.max_concurrency),
+                    .width = static_cast<std::int32_t>(plan.adaptive_draft_window + 1U),
+                    .conv_channels   = (config.gdn ? dimension(config.gdn->conv_channels()) : 0),
+                    .qk_heads        = (config.gdn ? dimension(config.gdn->linear_num_key_heads) : 0),
+                    .value_heads     = (config.gdn ? dimension(config.gdn->linear_num_value_heads) : 0),
+                    .key_dim         = (config.gdn ? dimension(config.gdn->linear_key_head_dim) : 0),
+                    .value_dim       = (config.gdn ? dimension(config.gdn->linear_value_head_dim) : 0),
+                    .extra_layer_mask = loop_extra_mask,
+                    .extra_capacity   = loop_extra_capacity,
+                });
+        }
     }
     {
         const auto* draft =
@@ -468,6 +484,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .output_rows    = dimension(config.vocab_size),
                                          .batch_capacity = plan.max_concurrency,
                                          .draft_window   = plan.draft_window,
+                                         .adaptive_draft_window = plan.adaptive_draft_window,
                                          .backend        = plan.speculative_backend,
                                          .causal_scoring = plan.causal_scoring,
                                          // task-38: LOOP T2 under a speculative backend falls
@@ -1412,6 +1429,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->max_concurrency      = inputs.max_concurrency;
     impl->prefill_chunk        = inputs.prefill_chunk;
     impl->draft_window         = inputs.draft_window;
+    impl->adaptive_draft_window = inputs.adaptive_draft_window;
     impl->speculative_backend  = inputs.speculative_backend;
     impl->proposal_head        = inputs.proposal_head;
     impl->draft_conf           = inputs.draft_conf;
@@ -1611,6 +1629,35 @@ std::uint32_t cost_aware_draft_window(std::uint32_t requested) {
     return static_cast<std::uint32_t>(std::max(1, width));
 }
 
+// P0: keep a second, narrower MTP decode frame so the runner can trade draft rows for verify rows
+// from round to round without re-planning or re-capturing. The frame is built once at startup; the
+// default is opt-in so existing fixed-window measurements are untouched unless the switch is set.
+std::uint32_t adaptive_mtp_draft_window(const EngineOptions& options, std::uint32_t wide) {
+    if (options.speculative.backend != SpeculativeBackend::Mtp || wide <= 1) { return 0; }
+    const char* enabled = std::getenv("NINFER_MTP_ADAPTIVE");
+    if (enabled == nullptr || *enabled == '\0' || std::string_view(enabled) == "0") { return 0; }
+    std::uint32_t low = wide / 2;
+    if (const char* text = std::getenv("NINFER_MTP_ADAPTIVE_LOW");
+        text != nullptr && *text != '\0') {
+        char* end        = nullptr;
+        const long value = std::strtol(text, &end, 10);
+        if (end == text || *end != '\0' || value < 1 ||
+            value >= static_cast<long>(wide)) {
+            throw std::invalid_argument(
+                "NINFER_MTP_ADAPTIVE_LOW must be an integer in [1, draft_tokens)");
+        }
+        low = static_cast<std::uint32_t>(value);
+    }
+    if (low == 0 || low >= wide) { return 0; }
+    static const bool told = [=] {
+        std::fprintf(stderr, "[draft] adaptive MTP window wide=%u low=%u\n", wide, low);
+        std::fflush(stderr);
+        return true;
+    }();
+    (void)told;
+    return low;
+}
+
 // The draft-confidence floor is a per-round policy rather than a plan shape, so it rides the plan to
 // the round instead of resizing anything. NINFER_DRAFT_CONF overrides the option for A/Bs; zero keeps
 // every column, which is the shipped behaviour and leaves every number unchanged.
@@ -1680,12 +1727,15 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     }
     const std::size_t state_image_vmm_granularity =
         vmm_allocation_granularity(Device::cuda(device.device));
+    const std::uint32_t resolved_draft_window =
+        cost_aware_draft_window(clamped_draft_window(parameters, options));
     SequencePlanningInputs inputs{
         .parameters           = &parameters,
         .capacity             = options.max_context,
         .max_concurrency      = options.max_concurrency,
         .prefill_chunk        = std::min(options.prefill_chunk, options.max_context),
-            .draft_window         = cost_aware_draft_window(clamped_draft_window(parameters, options)),
+        .draft_window         = resolved_draft_window,
+        .adaptive_draft_window = adaptive_mtp_draft_window(options, resolved_draft_window),
         .speculative_backend  = options.speculative.backend,
         .kv_storage           = options.kv_cache,
         .proposal_head        = options.speculative.proposal_head,

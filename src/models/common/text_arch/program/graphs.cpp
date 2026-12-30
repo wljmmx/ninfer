@@ -828,6 +828,12 @@ void ProgramImpl::prepare_graphs() {
         graph_feature_enabled("NINFER_SPEC_GRAPH")) {
         using execution::SpeculativePhase;
         const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
+        // Tier-0 vocabulary switching changes the proposal head between rounds. A mapped head is
+        // never eligible for the identity prefix copy, so only refuse the merged Round graph when
+        // the switch can actually be active for this model.
+        const bool mtp_tier0_split =
+            mtp && execution::mtp_tier0_vocab_enabled() &&
+            !(parameters.proposal && parameters.proposal->token_ids.has_value());
         // Task132: a natural single-active-request DFlash2 run uses the batch-1 Finish graph; wider
         // batches avoid the multi-exec capture and stay eager. MTP's merged Round family is not
         // affected. The eager warm loop below still covers every configured lane so a wider eager
@@ -931,7 +937,7 @@ void ProgramImpl::prepare_graphs() {
                     const char* v = std::getenv("NINFER_MTP_WARM_VERIFY_SCOPE");
                     return v == nullptr || v[0] == '\0' || v[0] != '0';
                 }();
-                if (execution::mtp_round_graph_enabled()) {
+                if (execution::mtp_round_graph_enabled() && !mtp_tier0_split) {
                     // task131: the opt-in merged Round family records verify+accept AND the
                     // alignment/AR draft in one body. Warm it the same way (one scoped Round call);
                     // NINFER_MTP_WARM_VERIFY_SCOPE is ignored on this path so the draft block is
@@ -1088,7 +1094,7 @@ void ProgramImpl::prepare_graphs() {
                     // task131/task30: captures the merged Round body (verify + accept + alignment/
                     // AR draft) by default; NINFER_MTP_GRAPH_ROUND=0 (or a safety refusal for MTP
                     // QSA/probe combinations) keeps the VerifyAccept split.
-                    capture(execution::mtp_round_graph_enabled()
+                    capture(execution::mtp_round_graph_enabled() && !mtp_tier0_split
                                 ? SpeculativePhase::Round
                                 : SpeculativePhase::VerifyAccept,
                             profile);
@@ -1218,13 +1224,16 @@ void ProgramImpl::prepare_graphs() {
             const auto& family =
                 mtp ? speculative_round_graphs : speculative_finish_graphs;
             if (!family.profiles.empty()) {
+                const char* const mtp_mode =
+                    (execution::mtp_round_graph_enabled() && !mtp_tier0_split) ? "round"
+                                                                               : "verify+accept";
                 std::fprintf(stderr,
                              "[graph] speculative family captured: backend=%s mode=%s "
                              "loop_T=%u bypass=%d batch_profiles=%u profiles=%zu families=%s\n",
-                             mtp ? "mtp" : "dflash2", mtp ? "round" : "finish(verify+accept)",
+                             mtp ? "mtp" : "dflash2", mtp ? mtp_mode : "finish(verify+accept)",
                              loop_schedule_passes, loop_bypass ? 1 : 0,
                              mtp ? max_concurrency : dflash_captured_batches, family.profiles.size(),
-                             mtp ? "round" : "finish");
+                             mtp ? mtp_mode : "finish");
                 std::fflush(stderr);
             } else {
                 std::fprintf(stderr,
