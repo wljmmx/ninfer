@@ -143,13 +143,16 @@ void ProgramImpl::prepare_graphs() {
     const bool loop_active = loop_loaded && !loop_bypass;
     const std::uint32_t loop_schedule_passes =
         loop_active ? static_cast<std::uint32_t>(std::max(1, loop.active_passes)) : 1U;
-    std::fprintf(stderr,
-                 "[graph] capture schedule: loop_loaded=%d bypass=%d active=%d loop_T=%u "
-                 "capacity_T=%d dual_coda=%d cd_omega=%.6g cd_thinking=%d\n",
-                 loop_loaded ? 1 : 0, loop_bypass ? 1 : 0, loop_active ? 1 : 0,
-                 loop_schedule_passes, loop_loaded ? loop.num_passes : 1, loop.dual_coda ? 1 : 0,
-                 static_cast<double>(loop.cd_omega), loop.cd_thinking ? 1 : 0);
-    std::fflush(stderr);
+    if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "[graph] capture schedule: loop_loaded=%d bypass=%d active=%d loop_T=%u "
+                     "capacity_T=%d dual_coda=%d cd_omega=%.6g cd_thinking=%d\n",
+                     loop_loaded ? 1 : 0, loop_bypass ? 1 : 0, loop_active ? 1 : 0,
+                     loop_schedule_passes, loop_loaded ? loop.num_passes : 1,
+                     loop.dual_coda ? 1 : 0, static_cast<double>(loop.cd_omega),
+                     loop.cd_thinking ? 1 : 0);
+        std::fflush(stderr);
+    }
     // The host-leg recipe is chosen from environment flags at construction time, but whether a
     // static host-leg partition can actually exist is a runtime property: a WDDM pool shrink or
     // an undersized host arena makes the complement exceed the pinned tier and disables the
@@ -636,7 +639,8 @@ void ProgramImpl::prepare_graphs() {
                 : (host_leg_graph_capture
                        ? std::min({max_concurrency, conv_slots, host_leg_graph_batch})
                        : std::min(max_concurrency, conv_slots));
-        if (host_leg_graph_capture && ordinary_batch_limit > 1) {
+        if (host_leg_graph_capture && ordinary_batch_limit > 1 &&
+            std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "[hl-graph] host-leg graph batch family: batches 1..%u x %zu frontier "
                          "profiles (%zu definitions, %u topology classes)\n",
@@ -806,12 +810,14 @@ void ProgramImpl::prepare_graphs() {
         for (const DecodeGraphProfile& profile : ordinary_graphs.profiles) {
             ordinary_captured_batches = std::max(ordinary_captured_batches, profile.batch_size);
         }
-        std::fprintf(stderr,
-                     "[graph] ordinary family captured: loop_T=%u bypass=%d batches=%u profiles=%zu "
-                     "topologies=%zu\n",
-                     loop_schedule_passes, loop_bypass ? 1 : 0, ordinary_captured_batches,
-                     ordinary_graphs.profiles.size(), ordinary_graphs.topologies.size());
-        std::fflush(stderr);
+        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "[graph] ordinary family captured: loop_T=%u bypass=%d batches=%u "
+                         "profiles=%zu topologies=%zu\n",
+                         loop_schedule_passes, loop_bypass ? 1 : 0, ordinary_captured_batches,
+                         ordinary_graphs.profiles.size(), ordinary_graphs.topologies.size());
+            std::fflush(stderr);
+        }
     } else if (ordinary_family_requested) {
         std::fprintf(stderr,
                      "[graph] ordinary family NOT captured: loop_T=%u bypass=%d "
@@ -1247,12 +1253,14 @@ void ProgramImpl::prepare_graphs() {
                             std::fflush(stderr);
                         } else {
                             device.synchronize();
-                            std::fprintf(stderr,
-                                         "[spec-graph] draft-block seat restored from the seat plan "
-                                         "(set=%zu)\n",
-                                         stream->split_set_host(
-                                             execution::ExpertMatrixRole::Gate).size());
-                            std::fflush(stderr);
+                            if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+                                std::fprintf(stderr,
+                                             "[spec-graph] draft-block seat restored from the seat "
+                                             "plan (set=%zu)\n",
+                                             stream->split_set_host(
+                                                 execution::ExpertMatrixRole::Gate).size());
+                                std::fflush(stderr);
+                            }
                         }
                     }
                 }
@@ -1272,21 +1280,23 @@ void ProgramImpl::prepare_graphs() {
             if (!family.profiles.empty()) {
                 const char* const mtp_mode =
                     execution::mtp_round_graph_enabled() ? "round" : "verify+accept";
-                std::fprintf(stderr,
-                             "[graph] speculative family captured: backend=%s mode=%s "
-                             "loop_T=%u bypass=%d batch_profiles=%u profiles=%zu families=%s\n",
-                             mtp ? "mtp" : "dflash2", mtp ? mtp_mode : "finish(verify+accept)",
-                             loop_schedule_passes, loop_bypass ? 1 : 0,
-                             mtp ? max_concurrency : dflash_captured_batches, family.profiles.size(),
-                             mtp ? mtp_mode : "finish");
-                std::fflush(stderr);
-                if (mtp && !speculative_round_tier0_graphs.profiles.empty()) {
+                if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
                     std::fprintf(stderr,
-                                 "[graph] speculative tier0 family captured: backend=mtp mode=round "
-                                 "rows=%u profiles=%zu topologies=%zu\n",
-                                 mtp_tier0_rows, speculative_round_tier0_graphs.profiles.size(),
-                                 speculative_round_tier0_graphs.topologies.size());
+                                 "[graph] speculative family captured: backend=%s mode=%s "
+                                 "loop_T=%u bypass=%d batch_profiles=%u profiles=%zu families=%s\n",
+                                 mtp ? "mtp" : "dflash2", mtp ? mtp_mode : "finish(verify+accept)",
+                                 loop_schedule_passes, loop_bypass ? 1 : 0,
+                                 mtp ? max_concurrency : dflash_captured_batches,
+                                 family.profiles.size(), mtp ? mtp_mode : "finish");
                     std::fflush(stderr);
+                    if (mtp && !speculative_round_tier0_graphs.profiles.empty()) {
+                        std::fprintf(stderr,
+                                     "[graph] speculative tier0 family captured: backend=mtp "
+                                     "mode=round rows=%u profiles=%zu topologies=%zu\n",
+                                     mtp_tier0_rows, speculative_round_tier0_graphs.profiles.size(),
+                                     speculative_round_tier0_graphs.topologies.size());
+                        std::fflush(stderr);
+                    }
                 }
             } else {
                 std::fprintf(stderr,

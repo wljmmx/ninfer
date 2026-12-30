@@ -90,6 +90,13 @@ machine event status.
 Warnings and higher levels flush immediately. Normal shutdown flushes all sinks. A sink failure is
 reported once through the emergency stderr path; logging must not recursively log its own failure.
 
+Low-level diagnostic channels such as `NINFER_GRAPH_TRACE`, `NINFER_PREHEAT_TRACE`, and
+`NINFER_MTP_TIER0_LOG` are explicit opt-in trace/debug instruments at boundaries that do not yet
+carry typed logger events. They are silent by default, are never required for normal operation, and
+must not be enabled by default in smoke or regression harnesses. A degraded fallback or failure that
+an operator needs to know about stays visible without these variables. Enabling a low-level channel
+is a focused investigation choice, not a substitute for selecting the product log level.
+
 ## 5. Data policy
 
 Operational records may contain request IDs, protocol/model identities, non-secret configuration,

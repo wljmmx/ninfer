@@ -690,10 +690,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         if (execution::repivot_experts_for_decode(device.stream)) { device.synchronize(); }
         const auto after_graphs = device_memory_snapshot(device.device);
         graph_prepare_increment_bytes = device_memory_growth(before_graphs, after_graphs);
-        std::fprintf(stderr, "[graph] capture measured %+.1f MiB (allowance %.1f MiB)\n",
-                     static_cast<double>(graph_prepare_increment_bytes) / 1048576.0,
-                     static_cast<double>(graph_allowance_bytes) / 1048576.0);
-        std::fflush(stderr);
+        if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
+            std::fprintf(stderr, "[graph] capture measured %+.1f MiB (allowance %.1f MiB)\n",
+                         static_cast<double>(graph_prepare_increment_bytes) / 1048576.0,
+                         static_cast<double>(graph_allowance_bytes) / 1048576.0);
+            std::fflush(stderr);
+        }
     }
     work.reset();
     work.reset_peak();

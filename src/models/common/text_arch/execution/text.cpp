@@ -202,11 +202,13 @@ const LinearParameters* mtp_tier0_prefix_head(const LinearParameters& base, int 
     prefix.scale_nb[2]        = prefix.scale_nb[3] = prefix.scale_nb[1] * rows;
     entries.push_back(std::move(entry));
     if (out_rows != nullptr) { *out_rows = rows; }
-    std::fprintf(stderr,
-                 "[mtp-tier0] cached proposal head rows=%d/%d k=%d qtype=%u bytes=%llu\n", rows,
-                 w.n, w.k, static_cast<unsigned>(w.qtype),
-                 static_cast<unsigned long long>(geometry.bytes));
-    std::fflush(stderr);
+    if (std::getenv("NINFER_MTP_TIER0_LOG") != nullptr) {
+        std::fprintf(stderr,
+                     "[mtp-tier0] cached proposal head rows=%d/%d k=%d qtype=%u bytes=%llu\n", rows,
+                     w.n, w.k, static_cast<unsigned>(w.qtype),
+                     static_cast<unsigned long long>(geometry.bytes));
+        std::fflush(stderr);
+    }
     return &entries.back().linear;
 }
 

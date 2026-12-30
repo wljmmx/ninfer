@@ -1913,15 +1913,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
                 auto& profile = round_family->select(batch, maximum_frontier);
                 round         = &round_family->install(profile);
+                const bool graph_trace = std::getenv("NINFER_GRAPH_TRACE") != nullptr;
                 static bool mtp_graph_warned = false;
-                if (!mtp_graph_warned) {
+                if (graph_trace && !mtp_graph_warned) {
                     mtp_graph_warned = true;
                     std::fprintf(stderr,
                                  "[spec-graph] MTP merged Round graph enabled by default "
                                  "(NINFER_MTP_GRAPH_ROUND=0 opts back to VerifyAccept + eager Draft)\n");
                     std::fflush(stderr);
                 }
-                if (round_family == &speculative_round_tier0_graphs) {
+                if (graph_trace && round_family == &speculative_round_tier0_graphs) {
                     static bool tier0_graph_told = false;
                     if (!tier0_graph_told) {
                         tier0_graph_told = true;
@@ -1931,7 +1932,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                      batch, tier0_rows);
                         std::fflush(stderr);
                     }
-                } else if (tier0_active) {
+                } else if (graph_trace && tier0_active) {
                     static bool tier0_fallback_told = false;
                     if (!tier0_fallback_told) {
                         tier0_fallback_told = true;

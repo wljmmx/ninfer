@@ -1937,10 +1937,11 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             std::fflush(stderr);
         } else if (preload_mode) {
             const auto fill_begin = Clock::now();
+            const bool preheat_trace = std::getenv("NINFER_PREHEAT_TRACE") != nullptr;
             std::uint64_t rows = 0, addressed = 0, filled_bytes = 0;
             std::vector<std::int32_t> complement;
-            // V13-AU: startup fill visibility. A stalled volume used to leave an empty log and a
-            // frozen desktop; the last bank line now names where the load stopped.
+            // Startup progress is reported by the [preheat] begin/tier fill milestones. Per-bank
+            // rows are debug detail: set NINFER_PREHEAT_TRACE when diagnosing a stalled volume.
             std::fprintf(stderr, "[preheat] begin: %zu banks\n", descs.size());
             std::fflush(stderr);
             for (std::size_t b = 0; b < descs.size(); ++b) {
@@ -1961,10 +1962,12 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                         complement.push_back(static_cast<std::int32_t>(e));
                     }
                 }
-                std::fprintf(stderr, "[preheat] bank %zu/%zu: %zu rows%s\n", b + 1, descs.size(),
-                             complement.size(),
-                             seat_plan ? " (profile complement)" : " (id-prefix complement)");
-                std::fflush(stderr);
+                if (preheat_trace) {
+                    std::fprintf(stderr, "[preheat] bank %zu/%zu: %zu rows%s\n", b + 1,
+                                 descs.size(), complement.size(),
+                                 seat_plan ? " (profile complement)" : " (id-prefix complement)");
+                    std::fflush(stderr);
+                }
                 try {
                     // ensure() is the parallel fill (fill_parallel above kParallelFillFloor);
                     // ensure_scored() takes the single-lane locked path and measured 1.16 GB/s on the
@@ -1976,7 +1979,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                         // V13-AU: a volume that stopped completing reads must stop the load, not be
                         // retried bank after bank (each retry would block another minute on the same
                         // stalled device).
-                        std::fprintf(stderr, "[preheat] fatal: %s\n", refused.what());
+                        std::fprintf(stderr, "[preheat] fatal bank=%zu: %s\n", b + 1,
+                                     refused.what());
                         std::fflush(stderr);
                         throw;
                     }
@@ -7308,7 +7312,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             std::fflush(stderr);
             graph_ok = false;
         }
-        if (graph_ok && !every_layer && host_leg_graph && !o1_graph) {
+        const bool graph_trace = std::getenv("NINFER_GRAPH_TRACE") != nullptr;
+        if (graph_ok && !every_layer && host_leg_graph && !o1_graph && graph_trace) {
             const char* const batch = std::getenv("NINFER_HOST_LEG_GRAPH_BATCH");
             std::fprintf(stderr,
                          "[graph] host-leg allowance: capture resident host-leg decode, batch cap "
@@ -7316,7 +7321,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                          batch != nullptr ? batch : "1");
             std::fflush(stderr);
         }
-        if (graph_ok && !every_layer && o1_graph) {
+        if (graph_ok && !every_layer && o1_graph && graph_trace) {
             std::fprintf(stderr,
                          "[graph] O1 allowance: decode single-lane capture only; readback-free "
                          "split body, dirty steps replay eagerly (step gate)\n");

@@ -3695,7 +3695,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             const bool host_leg_form = streaming && moe.stream->host_leg_decode(columns);
             // Evidence for the whole-token capture: this layer is being recorded as the resident
             // host-leg form (the LayerGraphs cache is bypassed while window_capture() is set).
-            if (host_leg_form && columns == 1 && window_capture()) {
+            if (host_leg_form && columns == 1 && window_capture() &&
+                std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
                 static bool capture_announced = false;
                 if (!capture_announced) {
                     capture_announced = true;
