@@ -118,6 +118,9 @@ struct DFlashBatchContext {
     std::span<TokenId> host_drafts;
     CudaCompletionEvent& drafts_ready;
     std::int64_t continuation_hidden_slot_stride_bytes = 0;
+    // P1: propose the eager DFlash2 draft from the cached tier-0 target head. Disabled while any
+    // lane in the batch holds a token outside the prefix (see decode_dflash_batch).
+    bool dflash_tier0_active = false;
 };
 
 struct DFlashAppendContext {

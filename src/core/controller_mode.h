@@ -278,6 +278,33 @@ qsa_host_tier_window_cap(ControllerMode mode, std::uint64_t n_blocks) noexcept {
                               : policy.large_geometry_window_cap_blocks;
 }
 
+// P1 two-tier MTP proposal vocabulary is a deployment-mode policy, not an opt-in experiment.
+//   stable       full proposal head only: predictable acceptance and no extra weight memory.
+//   auto         tier-0 prefix enabled with the measured 12,800-row prefix; a miss holds the full
+//                head for 32 rounds to avoid thrashing between the two heads.
+//   performance  tier-0 prefix enabled with a shorter 8-round hold, returning to the cheaper
+//                prefix sooner after a rare out-of-tier token.
+// The prefix row count is deliberately identical in auto and performance: the captured merged
+// Round graph bakes that prefix head pointer, so a live mode change must not change the rows a
+// captured graph names. Operators can still override rows/hold with NINFER_MTP_TIER0_ROWS/_HOLD.
+struct MtpTier0VocabPolicy {
+    bool          enabled     = true;
+    std::uint32_t rows        = 12800;
+    std::uint32_t hold_rounds = 32;
+};
+
+[[nodiscard]] inline constexpr MtpTier0VocabPolicy
+mtp_tier0_vocab_policy(ControllerMode mode) noexcept {
+    switch (mode) {
+    case ControllerMode::Stable:
+        return {.enabled = false, .rows = 12800, .hold_rounds = 32};
+    case ControllerMode::Performance:
+        return {.enabled = true, .rows = 12800, .hold_rounds = 8};
+    case ControllerMode::Auto: break;
+    }
+    return {.enabled = true, .rows = 12800, .hold_rounds = 32};
+}
+
 // task-18 runtime resize targets. The construction baseline is what the policy actually allocated
 // (it may be below the cap when the constructor's allocation fallback lowered it). WDDM pressure
 // keeps half of that baseline for both the pinned window and the device slot pool; the floor is

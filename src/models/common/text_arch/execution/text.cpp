@@ -845,9 +845,11 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
             &p.head, p.token_ids ? static_cast<const std::int32_t*>(p.token_ids->data) : nullptr,
             dimension(p.rows));
     }
-    if (execution::mtp_tier0_vocab_enabled() && mtp_ != nullptr) {
+    const bool dflash2_draft = parameters_.model.config().draft.has_value();
+    if (execution::mtp_tier0_vocab_enabled() && (mtp_ != nullptr || dflash2_draft)) {
         const LinearParameters* const base =
-            proposal_head_ != nullptr ? proposal_head_ : &mtp_->output_head;
+            mtp_ != nullptr ? (proposal_head_ != nullptr ? proposal_head_ : &mtp_->output_head)
+                            : &parameters_.text.output_head;
         const auto rows = static_cast<int>(execution::mtp_tier0_vocab_rows());
         if (proposal_head_ids_ == nullptr && base != nullptr &&
             base->weight.layout == QuantLayout::RowSplit && rows > 0 && rows < base->weight.n) {
@@ -857,6 +859,10 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
             if (tier != nullptr) {
                 tier0_head_ = tier;
                 tier0_n_    = built_rows;
+                if (mtp_ != nullptr) {
+                    execution::note_mtp_tier0_head_ready(
+                        base->weight.qdata, static_cast<std::uint32_t>(built_rows));
+                }
             }
         }
     }
@@ -5458,6 +5464,11 @@ PrefillChunkResult TextContext::prefill_chunk(const text_arch::PreparedPromptDat
     const MultimodalPrefill multimodal{tokens, input.positions, &vision, begin, input.rope_delta};
     return prefill_impl(tokens.subspan(begin, nominal_length), nullptr, &multimodal, sink,
                         finalize_at_end);
+}
+
+const LinearParameters* tier0_vocab_prefix_head(const LinearParameters& base, int rows,
+                                                cudaStream_t stream, int* out_rows) noexcept {
+    return mtp_tier0_prefix_head(base, rows, stream, out_rows);
 }
 
 } // namespace ninfer::models::text_arch::execution

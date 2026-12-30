@@ -30,6 +30,14 @@
 #include <thread>
 #include <vector>
 
+struct NinferMappedCopyOp {
+    unsigned long long destination = 0;
+    unsigned long long source      = 0;
+    unsigned long long bytes       = 0;
+};
+bool ninfer_upload_server_active() noexcept;
+cudaError_t ninfer_upload_server_request(const void* ops_device, int count);
+
 namespace ninfer {
 namespace {
 
@@ -431,6 +439,9 @@ struct ExpertCache::Impl {
         void* destination  = nullptr;
         const void* source = nullptr;
         std::size_t bytes  = 0;
+        // Byte offset in the staging buffer reserved for this expert. Copy-kernel launches read every
+        // op from mapped staging; an op whose original source is not mapped is first copied here.
+        std::size_t staging_offset = 0;
     };
     // port (sm_89): smallest hot set a bank keeps when the pool cannot hold whole layers. One
     // decode step routes top_k=8 experts, so 8 lets every layer coexist even in a tiny pool; a
@@ -447,6 +458,20 @@ struct ExpertCache::Impl {
     std::uint64_t stat_coalesced = 0;
     std::uint64_t stat_cover_reads = 0;
     std::unique_ptr<PinnedHostBuffer> staging;
+    // The merged Round graph is fed by the resident upload-server kernel. Its descriptor slices
+    // and the staging source are mapped host memory so the upload thread can fill them without
+    // any CUDA call while the graph is parked on its seat doorbells.
+    // A captured-graph seat upload whose completion is raised on the copy stream itself
+    // (cuStreamWriteValue32 into the mapped doorbell word). The doorbell protocol already orders
+    // consecutive layers: the graph cannot publish layer L+1 before it has consumed layer L's
+    // written done word, which the stream raises only after every copy of L. Therefore this path
+    // must not add host-side event waits/records or a stream synchronise on the upload thread;
+    // those calls can block under WDDM while the captured graph waits on this same upload.
+    bool device_gated_copies                = false;
+    NinferMappedCopyOp* upload_copy_ops_host   = nullptr;
+    NinferMappedCopyOp* upload_copy_ops_device = nullptr;
+    void* staging_device                    = nullptr;
+    std::size_t upload_copy_ops_capacity    = 0;
     // Ring cursor for the slots above, and one event per slot recording when that slot's copy was
     // queued. Before a slot is reused its event is waited on, which is the only ordering the ring
     // needs: the data path itself is already ordered by the consumer stream.
@@ -541,6 +566,11 @@ struct ExpertCache::Impl {
     // on a foreign stream, or a wait on an event recorded outside the capture, is not capturable, so
     // the old single-stream shape is kept there and nothing about a frozen run changes.
     bool capture_active = false;
+    // Per-prepare opt-in for a caller whose stream is already a dedicated transfer stream. Copies
+    // then stay in that stream's FIFO and no cross-stream consumer/turn events are recorded. This
+    // is deliberately narrower than NINFER_UPLOAD_COPY_STREAM=0: ordinary compute-stream callers
+    // keep the copy/compute overlap.
+    bool copies_on_caller_stream = false;
     // One line a process, so a measured run states the topology it measured.
     bool copy_stream_reported = false;
     // Experts moved on the last progress() turn, for the path controller's miss estimate.
@@ -1802,6 +1832,11 @@ std::vector<std::uint64_t> bank_generation;
         stop_stager();
         stop_watchdog();
         // Ledger 305: the preparer must be gone before its mapped flags are released.
+        if (upload_copy_ops_host != nullptr) {
+            (void)cudaFreeHost(upload_copy_ops_host);
+            upload_copy_ops_host   = nullptr;
+            upload_copy_ops_device = nullptr;
+        }
         if (async_flags_host != nullptr) {
             (void)cudaFreeHost(async_flags_host);
             async_flags_host = nullptr;
@@ -1873,7 +1908,34 @@ std::vector<std::uint64_t> bank_generation;
             upload_batch * static_cast<std::size_t>((req.max_entry_bytes + kStagingAlign - 1) /
                                                     kStagingAlign * kStagingAlign);
         if (req.max_entry_bytes != 0) {
-            staging = std::make_unique<PinnedHostBuffer>(upload_turns * staging_slab_bytes);
+            staging = std::make_unique<PinnedHostBuffer>(upload_turns * staging_slab_bytes, true);
+            // One descriptor slice per staging slab. A slab cannot be picked again until the
+            // upload server has acknowledged its turn, so slices cannot be overwritten in flight.
+            upload_copy_ops_capacity = upload_turns * upload_batch;
+            const bool mapped =
+                cudaHostAlloc(reinterpret_cast<void**>(&upload_copy_ops_host),
+                              upload_copy_ops_capacity * sizeof(NinferMappedCopyOp),
+                              cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(reinterpret_cast<void**>(&upload_copy_ops_device),
+                                         upload_copy_ops_host, 0) == cudaSuccess &&
+                cudaHostGetDevicePointer(&staging_device, staging->data(), 0) == cudaSuccess;
+            if (!mapped) {
+                if (upload_copy_ops_host != nullptr) {
+                    (void)cudaFreeHost(upload_copy_ops_host);
+                    upload_copy_ops_host = nullptr;
+                }
+                upload_copy_ops_device = nullptr;
+                staging_device         = nullptr;
+                (void)cudaGetLastError();
+                std::fprintf(stderr,
+                             "[upload] mapped staging/descriptors unavailable; the GPU upload "
+                             "server cannot serve a merged Round graph\n");
+                std::fflush(stderr);
+            } else {
+                std::fprintf(stderr, "[upload] upload server staging ready (%zu descriptors)\n",
+                             upload_copy_ops_capacity);
+                std::fflush(stderr);
+            }
         }
         staging_slab_event.assign(upload_turns, nullptr);
         staging_slab_armed.assign(upload_turns, 0);
@@ -3927,7 +3989,7 @@ std::vector<std::uint64_t> bank_generation;
     // driver refused a second stream - in both of those cases the old single-FIFO shape is exactly
     // what runs, so a fallback is a loss of overlap and never of correctness.
     cudaStream_t copies_for(cudaStream_t stream) {
-        if (capture_active) { return stream; }
+        if (capture_active || copies_on_caller_stream) { return stream; }
         // A/B switch, read once: the same binary has to be able to measure the FIFO it replaces, or
         // the comparison is across builds and this box moves more than the difference being measured.
         static const bool enabled = [] {
@@ -4295,8 +4357,8 @@ std::vector<std::uint64_t> bank_generation;
                         // the DMA that reads it, exactly as for an artifact read into the slab.
                         ++stat_push;
                         note_staged();
-                        batch->push_back(
-                            {base, arena_image, static_cast<std::size_t>(arena_bytes)});
+                        batch->push_back({base, arena_image, static_cast<std::size_t>(arena_bytes),
+                                          staging_slot});
                         publish_here();
                         ++stat_arena;
                         // Keep the old diagnostic's meaning: it counted the pageable-tier reads
@@ -4353,7 +4415,8 @@ std::vector<std::uint64_t> bank_generation;
                 if (batch != nullptr) {
                     ++stat_push;
                     note_staged();
-                    batch->push_back({base, host_base, static_cast<std::size_t>(file->image_bytes)});
+                    batch->push_back({base, host_base, static_cast<std::size_t>(file->image_bytes),
+                                      staging_slot});
                     publish_here();
                     return;
                 }
@@ -4413,8 +4476,8 @@ std::vector<std::uint64_t> bank_generation;
                         copy_blocks->push_back(std::make_shared<StageBlock>());
                     }
                     note_staged();
-                    batch->push_back(
-                        {base, host_base, static_cast<std::size_t>(file->image_bytes)});
+                    batch->push_back({base, host_base, static_cast<std::size_t>(file->image_bytes),
+                                      staging_slot});
                     publish_here();
                     return;
                 }
@@ -4448,7 +4511,7 @@ std::vector<std::uint64_t> bank_generation;
                             ++stat_push;
                             batch->push_back({base + chunk.image_offset,
                                               cover_base + (chunk.file_offset - cover_lo),
-                                              chunk.bytes});
+                                              chunk.bytes, staging_slot + chunk.image_offset});
                         }
                         publish_here();
                         ++stat_coalesced;
@@ -4506,7 +4569,8 @@ std::vector<std::uint64_t> bank_generation;
                     // is complete before the turn is even handed off - no promise is needed, and the
                     // submit waits only on blocks that can still be outstanding.
                     note_staged();
-                    batch->push_back({base, host_base, static_cast<std::size_t>(file->image_bytes)});
+                    batch->push_back({base, host_base, static_cast<std::size_t>(file->image_bytes),
+                                      staging_slot});
                     publish_here();
                     return;
                 }
@@ -4532,7 +4596,8 @@ std::vector<std::uint64_t> bank_generation;
                 }
                 if (batch != nullptr) {
                     ++stat_push;
-                    batch->push_back({base + region.offset, span.data, region.bytes});
+                    batch->push_back({base + region.offset, span.data, region.bytes,
+                                      staging_slot + region.offset});
                     return;
                 }
                 const auto status = core::copy_bytes_status(base + region.offset, span.data,
@@ -6062,7 +6127,8 @@ ExpertCache::ExpertCache(std::span<const ExpertBankSpec> specs,
 
 ExpertCache::~ExpertCache() = default;
 
-void ExpertCache::prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream) {
+void ExpertCache::prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream,
+                          bool same_stream_copies, bool device_gated_copies) {
     const auto begin = std::chrono::steady_clock::now();
     // Ledger 305: a preparer failure that landed after its turn was submitted surfaces here, before
     // this layer's GEMM reads a slab a failed turn was supposed to fill.
@@ -6070,10 +6136,17 @@ void ExpertCache::prepare(std::span<const ExpertCacheKey> required, cudaStream_t
     // Experts the pool does not hold are dropped here: the caller masks them out of the GPU job and
     // serves them from the host tier, so uploading them would only evict a resident expert.
     impl_->upload_stream = stream;
+    impl_->copies_on_caller_stream = same_stream_copies;
+    impl_->device_gated_copies = device_gated_copies;
     // ledger 103: asked once a layer rather than once a turn. While the caller's stream is being
     // captured (a frozen expert table replayed as a graph) nothing may be submitted off it and no
     // wait may name an event recorded outside the capture, so the copies stay where they were.
-    {
+    if (ninfer_upload_server_active()) {
+        // The GPU upload server owns the copy leg while the merged round graph is in flight; the
+        // uploading host thread must make no CUDA calls at all (a driver submission can park behind
+        // the very graph it is feeding under WDDM). Capture is never active while it is running.
+        impl_->capture_active = false;
+    } else {
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
             capture = cudaStreamCaptureStatusNone;
@@ -6607,7 +6680,9 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     // lost the older turn's copy list that way and marked its experts ready without a DMA).
     for (;;) {
         if (!impl_->stage_inflight.empty()) {
-            if (impl_->stage_head_done()) { return {submit_upload_turn(stream), false}; }
+            if (impl_->stage_head_done()) {
+                return {submit_upload_turn(stream), false};
+            }
             // The head is still being filled. The NEXT turn's slab is free (its own DMA is
             // `upload_turns` back and already submitted), so hand the preparer one more turn now -
             // that is the overlap: the memcpy of turn k+1 runs under the DMA of turn k.
@@ -6735,7 +6810,8 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
             picked == 0 ? nullptr
                         : impl_->cover_for(pick_bank, pick_expert, picked, cover_lo, cover_end);
         seg_cover = std::chrono::steady_clock::now();
-        const bool slab_armed      = impl_->staging_slab_armed[slab] != 0;
+        const bool slab_armed = impl_->staging_slab_armed[slab] != 0 &&
+                                !impl_->device_gated_copies;
         const auto slab_sync_begin          = std::chrono::steady_clock::now();
         if (slab_armed) {
             // ledger 104: this wait is on the copy stream event of the turn that used this slab
@@ -6749,7 +6825,7 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
         // task93: a reused slab whose previous turn still carries a lease has just had its copy
         // event waited above; that event was recorded after the copies, so the source is no longer
         // being read. If the event never armed, only release when its turn event already completed.
-        if (impl_->turn_lease_token[slab] != 0) {
+        if (!ninfer_upload_server_active() && impl_->turn_lease_token[slab] != 0) {
             const auto event = impl_->turn_event[slab];
             const bool event_done =
                 event != nullptr && cudaEventQuery(event) == cudaSuccess;
@@ -6759,7 +6835,8 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
         // turn number is. Pool tokens set the high bit; the ring's tokens stay below it. A slab
         // whose previous owner could not be released yet falls back to the snapshot path.
         const bool can_lease =
-            Impl::upload_arena_lease_enabled() && impl_->arena_source != nullptr &&
+            !ninfer_upload_server_active() && Impl::upload_arena_lease_enabled() &&
+            impl_->arena_source != nullptr &&
             !impl_->capture_active && impl_->copies_for(stream) != stream &&
             impl_->turn_lease_token[slab] == 0;
         turn->arena_token =
@@ -6985,13 +7062,84 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     const std::size_t staged = staged_turn->picked;
     const std::uint64_t turn_bytes = staged_turn->bytes;
     if (staged == 0) { return 0; }
+    const bool server_upload = ninfer_upload_server_active();
+    cudaStream_t copies = stream;
+    const auto submit_begin = std::chrono::steady_clock::now();
+    if (server_upload) {
+        // The upload thread may only touch host memory while the graph is parked on its doorbells.
+        // Wait out the staging preparer on the host, build the mapped descriptor list, and hand the
+        // turn to the resident upload server kernel. No CUDA API call is made on this thread.
+        for (;;) {
+            bool done = false;
+            {
+                std::lock_guard<std::mutex> guard(staged_turn->mutex);
+                done = staged_turn->done;
+            }
+            if (done) { break; }
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard<std::mutex> guard(staged_turn->mutex);
+            if (!staged_turn->failure.empty()) {
+                const std::string failed = staged_turn->failure;
+                impl_->note_async_failure(failed);
+                throw std::runtime_error(failed);
+            }
+        }
+        if (batch.size() > impl_->upload_batch || slab >= impl_->upload_turns) {
+            throw std::runtime_error("expert cache: upload-server descriptor capacity exceeded");
+        }
+        const auto stage_base = reinterpret_cast<std::uintptr_t>(impl_->staging->data());
+        const auto stage_end  = stage_base + impl_->staging->size();
+        const auto slab_end   = stage_base + (slab + 1) * impl_->staging_slab_bytes;
+        auto* ops = impl_->upload_copy_ops_host + slab * impl_->upload_batch;
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            const auto& op     = batch[i];
+            const auto source  = reinterpret_cast<std::uintptr_t>(op.source);
+            std::uintptr_t device_source = 0;
+            if (source >= stage_base && source <= stage_end &&
+                op.bytes <= stage_end - source) {
+                device_source = reinterpret_cast<std::uintptr_t>(impl_->staging_device) +
+                                (source - stage_base);
+            } else {
+                const auto target = stage_base + op.staging_offset;
+                if (op.staging_offset < slab * impl_->staging_slab_bytes ||
+                    target < stage_base || target + op.bytes > slab_end) {
+                    throw std::runtime_error(
+                        "expert cache: upload-server staging slice does not hold the source");
+                }
+                std::memcpy(reinterpret_cast<void*>(target), op.source, op.bytes);
+                device_source = reinterpret_cast<std::uintptr_t>(impl_->staging_device) +
+                                op.staging_offset;
+            }
+            ops[i].destination =
+                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(op.destination));
+            ops[i].source = static_cast<unsigned long long>(device_source);
+            ops[i].bytes  = static_cast<unsigned long long>(op.bytes);
+        }
+        const auto status = ninfer_upload_server_request(
+            impl_->upload_copy_ops_device + slab * impl_->upload_batch,
+            static_cast<int>(batch.size()));
+        if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
+        ++impl_->stat_submits;
+        if (staged_turn->arena_token != 0) {
+            if (impl_->arena_source != nullptr) {
+                const_cast<ExpertArenaSource*>(impl_->arena_source)
+                    ->release_leases(staged_turn->arena_token);
+            }
+            staged_turn->arena_token = 0;
+            if (staged_turn->arena_lease) { staged_turn->arena_lease->token = 0; }
+        }
+        staged_turn->slots.clear();
+        impl_->slab_trace[slab].stage = "submitted";
+        impl_->slab_trace[slab].bytes = static_cast<std::size_t>(turn_bytes);
+    } else {
     // task93: take ownership of the picked turn's lease token from its StageTurn guard. From here
     // until the token is installed in the per-slab table below, any throw drains the copy stream and
     // releases the token (the StageTurn guard would release too early if copies had been issued).
     Impl::LeaseReleaseGuard lease_guard{impl_.get(), staged_turn->arena_token, nullptr,
                                         staged_turn->arena_token != 0};
     if (staged_turn->arena_lease) { staged_turn->arena_lease->token = 0; }
-    const auto submit_begin = std::chrono::steady_clock::now();
     // ledger 103: the copies leave the consumer stream here. `copies` is the uploader's own stream in
     // the normal case and the caller's stream when the caller is capturing a graph (see copies_for).
     //
@@ -7001,7 +7149,7 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     // of a layer's experts, so most destinations change hands every layer). It is a wait on the copy
     // stream and it names one event, so it costs the host nothing and it covers everything the
     // single stream covered: any compute work enqueued before this turn's copies.
-    cudaStream_t copies = impl_->copies_for(stream);
+    copies = impl_->copies_for(stream);
     lease_guard.copies = copies;
     if (copies != stream && !batch.empty()) {
         if (Impl::event_at(impl_->consumer_event)) {
@@ -7097,7 +7245,7 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     // and what it covers is the copies that read this slab - they are on the copy stream, so the
     // event is recorded there (ledger 103; before this the event named the compute stream and
     // therefore also covered that stream's queued GEMM, which is the host wait this step removes).
-    if (!staged_turn->slots.empty()) {
+    if (!staged_turn->slots.empty() && !impl_->device_gated_copies) {
         auto& event = impl_->staging_slab_event[slab];
         if (Impl::event_at(event)) {
             (void)cudaEventRecord(event, copies);
@@ -7139,6 +7287,7 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
         staged_turn->arena_token = 0;
         lease_guard.active = false;
     }
+    }
     ++impl_->staging_turn;
     // Ledger 119: the publish. Only now - the copies are on the copy stream and the consumer stream
     // is ordered after them - does an expert count as resident. `offset()` and the Device tables are
@@ -7179,7 +7328,7 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     // A/B switch: NINFER_STAGING_SYNC=1 restores the per-turn barrier the ring replaces, so the two
     // can be measured in one session against the same binary. Across sessions this box's decode rate
     // moves by more than the difference being measured.
-    if (std::getenv("NINFER_STAGING_SYNC") != nullptr) {
+    if (!server_upload && std::getenv("NINFER_STAGING_SYNC") != nullptr) {
         const auto copy_settled = cudaStreamSynchronize(copies);
         const auto settled      = cudaStreamSynchronize(stream);
         if (copy_settled != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(copy_settled)); }

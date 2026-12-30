@@ -4,6 +4,7 @@
 // logic, and the startup env writer lives in model_instance.cpp's integration path.
 
 #include "core/controller_recipe.h"
+#include "models/common/text_arch/execution/layer_capture.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
 
 #include <cstdio>
@@ -99,6 +100,45 @@ int main() {
     check(controller_wddm_governor_enabled(),
           "runtime WDDM governor stays enabled without the recipe gate");
     set_env_value("NINFER_CONTROLLER_RECIPE", "1");
+
+    // P1: the two-tier MTP proposal vocabulary is controller policy, not an opt-in experiment.
+    {
+        using namespace ninfer::models::text_arch::execution;
+        const auto stable_vocab = mtp_tier0_vocab_policy(ControllerMode::Stable);
+        const auto auto_vocab   = mtp_tier0_vocab_policy(ControllerMode::Auto);
+        const auto perf_vocab   = mtp_tier0_vocab_policy(ControllerMode::Performance);
+        check(!stable_vocab.enabled && stable_vocab.rows == 12800 &&
+                  stable_vocab.hold_rounds == 32,
+              "stable MTP policy keeps the full head only");
+        check(auto_vocab.enabled && auto_vocab.rows == 12800 && auto_vocab.hold_rounds == 32,
+              "auto MTP policy enables the 12800-row tier-0 head with 32-round hold");
+        check(perf_vocab.enabled && perf_vocab.rows == 12800 &&
+                  perf_vocab.hold_rounds == 8,
+              "performance MTP policy uses the same rows with an 8-round hold");
+
+        set_env_value("NINFER_MTP_TIER0_VOCAB", nullptr);
+        set_env_value("NINFER_MTP_TIER0_ROWS", nullptr);
+        set_env_value("NINFER_MTP_TIER0_HOLD", nullptr);
+        set_controller_mode_runtime(ControllerMode::Auto);
+        check(mtp_tier0_vocab_enabled() && mtp_tier0_vocab_rows() == 12800 &&
+                  mtp_tier0_hold_rounds() == 32,
+              "auto mode enables P1 without an experiment env");
+        set_controller_mode_runtime(ControllerMode::Performance);
+        check(mtp_tier0_vocab_enabled() && mtp_tier0_hold_rounds() == 8,
+              "performance mode applies its shorter hold live");
+        set_controller_mode_runtime(ControllerMode::Stable);
+        check(!mtp_tier0_vocab_enabled(), "stable mode turns P1 off live");
+        set_env_value("NINFER_MTP_TIER0_VOCAB", "1");
+        check(mtp_tier0_vocab_enabled(), "explicit VOCAB=1 remains an operator override");
+        set_env_value("NINFER_MTP_TIER0_ROWS", "65536");
+        check(mtp_tier0_vocab_rows() == 65536, "explicit ROWS overrides the controller rows");
+        set_env_value("NINFER_MTP_TIER0_HOLD", "7");
+        check(mtp_tier0_hold_rounds() == 7, "explicit HOLD overrides the controller hold");
+        set_env_value("NINFER_MTP_TIER0_VOCAB", nullptr);
+        set_env_value("NINFER_MTP_TIER0_ROWS", nullptr);
+        set_env_value("NINFER_MTP_TIER0_HOLD", nullptr);
+        set_controller_mode_runtime(ControllerMode::Auto);
+    }
 
     // task14/04: no recipe mode may pin NINFER_QSA_HOST_TIER_WINDOW. The old non-stable 524288
     // literal bypassed qsa_host_tier_policy(mode); leaving the env unset lets tier_window_blocks()

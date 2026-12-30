@@ -7,6 +7,7 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
 #include "core/expert_stage_stats.h"
+#include "core/device.h"
 #include "core/expert_route_adaptive.h"
 #include "core/memory_budget.h"
 #include "core/runtime_policy_observation.h"
@@ -1043,12 +1044,19 @@ std::size_t ExpertStream::split_seat_host_upload_layer(
     }
     const auto t_keys = std::chrono::steady_clock::now();
     auto t_sort = t_keys, t_prep = t_keys, t_wait = t_keys;
+    const bool server_upload = ninfer_upload_server_active();
     if (!keys.empty()) {
         std::sort(keys.begin(), keys.end(), [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
             return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
         });
         t_sort = std::chrono::steady_clock::now();
-        cache_->prepare(keys, side_stream);
+        // This is the seat upload service's own non-blocking stream, not a compute stream. Keep
+        // the turn DMAs in its FIFO instead of adding cross-stream consumer/turn event pairs.
+        // With the GPU upload server, its acknowledgement and the following host-side done word
+        // publish happen only after every copy of the turn has completed. Without the server the
+        // sync below (or the device-raised done word) provides the same ordering.
+        cache_->prepare(keys, side_stream, /*same_stream_copies=*/true,
+                        /*device_gated_copies=*/server_upload || done_device != nullptr);
         t_prep = std::chrono::steady_clock::now();
         cache_->wait_for_progress(side_stream);
         t_wait = std::chrono::steady_clock::now();
@@ -1060,7 +1068,7 @@ std::size_t ExpertStream::split_seat_host_upload_layer(
     // host sync + host write, which measured slightly faster.
     if (done_device != nullptr) {
         ops::moe_doorbell_stream_write(done_device, done_generation, side_stream);
-    } else {
+    } else if (!server_upload) {
         (void)cudaStreamSynchronize(side_stream);
     }
     const auto t_sync = std::chrono::steady_clock::now();

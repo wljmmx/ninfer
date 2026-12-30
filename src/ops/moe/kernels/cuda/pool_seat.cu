@@ -70,6 +70,10 @@ __global__ void moe_pool_seat_mirror_kernel(const std::uint32_t* set, const std:
                                            std::uint32_t free_capacity) {
     const std::uint32_t size = *set_size;
     const std::uint32_t fcount = *free_count;
+    // The upload waiter is a stream memory wait on a per-round ready word: the publisher clears it
+    // before it advances mirror[0], and the host/device upload completion sets it to 1. Clearing it
+    // here is ordered before the generation bump and therefore before the captured wait node.
+    mirror[kMoePoolSeatMirrorDoneWord] = 0;
     mirror[2] = size;
     mirror[3] = fcount;
     // Fixed-capacity layout shared with the host upload service; see ninfer/ops/moe_pool_admit.h.

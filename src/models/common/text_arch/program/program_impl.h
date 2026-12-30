@@ -902,6 +902,10 @@ public:
     // split families submit twice and the second WDDM submission stalls the GPU
     // ~2.5 ms/round on sm_89). Preferred over the split families when present.
     DecodeGraphFamily speculative_round_graphs;
+    // P1: the same merged Round bodies recorded against the cached tier-0 proposal head. Decode
+    // selects this family while the controller's tier-0 vocabulary policy is active and no lane
+    // holds the full head; the full family above serves holds and stable mode.
+    DecodeGraphFamily speculative_round_tier0_graphs;
 
     [[nodiscard]] std::uint32_t initial_mtp_extent(const RequestBasePlanImpl&) const;
     [[nodiscard]] UnitDemand prefill_unit(std::uint32_t prompt, std::uint32_t cursor,

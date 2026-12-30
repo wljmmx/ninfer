@@ -194,6 +194,20 @@ void moe_doorbell_graph_wait(const void* in_gen_device, const void* out_flag_dev
         static_cast<const std::uint32_t*>(out_flag_device));
 }
 
+void moe_doorbell_wait_ready(const void* done_device, cudaStream_t stream) {
+    // A stream memory wait does not occupy an SM while the host uploads the layer. The old spinning
+    // wait kernel could keep the WDDM command stream from retiring the upload thread's event/copy
+    // submissions, deadlocking GPU and host against each other. Capture and replay of
+    // cuStreamWaitValue32 on mapped-pinned memory are supported by the target CUDA 13.5 driver.
+    const CUresult rc = cuStreamWaitValue32(reinterpret_cast<CUstream>(stream),
+                                            reinterpret_cast<CUdeviceptr>(done_device), 1U,
+                                            CU_STREAM_WAIT_VALUE_GEQ);
+    if (rc != CUDA_SUCCESS) {
+        throw std::runtime_error(std::string("moe_doorbell_wait_ready failed: ") +
+                                 std::to_string(static_cast<int>(rc)));
+    }
+}
+
 void moe_split_mask_and3(const void* mask_gate, const void* mask_up, const void* mask_down,
                          int count, void* combined, cudaStream_t stream) {
     if (count <= 0) { return; }

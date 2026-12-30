@@ -1230,7 +1230,9 @@ bool PackDrafter::topk_from_logits(const float* logits_row_major, int rows, int 
                                    cudaStream_t stream, std::string& err) {
     Impl& i = *impl_;
     try {
-        if (rows < 1 || rows > kDrafts) { throw std::runtime_error("draft rows out of range"); }
+        if (rows < 1 || rows > kBlockRowsMax - 1) {
+            throw std::runtime_error("draft rows out of range");
+        }
         kernels::df2_topk(logits_row_major, n, nullptr, rows, i.topk_scratch_, scores_row_major,
                           ids_row_major, stream);
         check_cuda("reference head top-k");

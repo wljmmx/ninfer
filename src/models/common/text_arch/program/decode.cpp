@@ -30,6 +30,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -194,6 +195,23 @@ namespace ninfer::models::text_arch::detail {
 namespace {} // namespace
 
 namespace {
+// On WDDM the main thread must not block in cudaStreamSynchronize while the captured graph is
+// still waiting on the host seat-upload thread. The upload thread's CUDA submissions can block
+// until the device makes progress; a blocked main thread cannot retire the submission that keeps
+// that queue moving. Poll the stream instead, with a short sleep so the upload thread's calls and
+// the WDDM worker are not starved by a tight query loop.
+void wait_decode_stream(cudaStream_t stream) {
+    for (;;) {
+        const cudaError_t status = cudaStreamQuery(stream);
+        if (status == cudaSuccess) { return; }
+        if (status != cudaErrorNotReady) {
+            throw std::runtime_error(std::string("cudaStreamQuery failed: ") +
+                                     cudaGetErrorString(status));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 // P4.2d: the captured verify body runs the QSA host-tier "whole visible prefix pinned" branch
 // (tier_window_direct is fixed at capture time). Before a verify graph launch, pin the blocks the
 // rectangle's rows can read on the host, exactly as the ordinary host-leg decode pre-pin does.
@@ -1882,10 +1900,19 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // upload_one now takes a validated snapshot under both tier locks. The captured MTP
             // task-30: the merged Round graph and its placement service are engine defaults for
             // every MTP backend; NINFER_MTP_GRAPH_ROUND=0 is only the split-path opt-out.
-            if (speculative_round_graphs.covers(batch, maximum_frontier) &&
+            // P1: choose the family whose captured proposal head matches this round's controller
+            // state. Auto/performance without a hold use the tier-0 family; stable and hold rounds
+            // use the full-head family. If the tier-0 family is unavailable (for example a process
+            // started in stable and switched to performance at run time), the full-head family
+            // still serves the round instead of degrading the merged Round launch to eager.
+            DecodeGraphFamily* const round_family =
+                tier0_active && speculative_round_tier0_graphs.covers(batch, maximum_frontier)
+                    ? &speculative_round_tier0_graphs
+                    : &speculative_round_graphs;
+            if (round_family->covers(batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
-                auto& profile = speculative_round_graphs.select(batch, maximum_frontier);
-                round         = &speculative_round_graphs.install(profile);
+                auto& profile = round_family->select(batch, maximum_frontier);
+                round         = &round_family->install(profile);
                 static bool mtp_graph_warned = false;
                 if (!mtp_graph_warned) {
                     mtp_graph_warned = true;
@@ -1893,6 +1920,27 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                  "[spec-graph] MTP merged Round graph enabled by default "
                                  "(NINFER_MTP_GRAPH_ROUND=0 opts back to VerifyAccept + eager Draft)\n");
                     std::fflush(stderr);
+                }
+                if (round_family == &speculative_round_tier0_graphs) {
+                    static bool tier0_graph_told = false;
+                    if (!tier0_graph_told) {
+                        tier0_graph_told = true;
+                        std::fprintf(stderr,
+                                     "[spec-graph] MTP tier0 merged Round graph selected "
+                                     "batch=%u rows=%u\n",
+                                     batch, tier0_rows);
+                        std::fflush(stderr);
+                    }
+                } else if (tier0_active) {
+                    static bool tier0_fallback_told = false;
+                    if (!tier0_fallback_told) {
+                        tier0_fallback_told = true;
+                        std::fprintf(stderr,
+                                     "[spec-graph] tier0 Round graph unavailable for batch=%u; "
+                                     "serving the full-head family\n",
+                                     batch);
+                        std::fflush(stderr);
+                    }
                 }
                 envelopes = mtp_causal_attention_envelopes(profile.max_execution_frontier,
                                                            chosen_window, capacity);
@@ -2020,6 +2068,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             (void)fill_grammar_mask(masks, row,
                                     {active_sequence(lanes[row]).mtp_drafts.data(), extent});
         }
+        struct UploadServerRound {
+            bool active = false;
+            ~UploadServerRound() {
+                if (active) { (void)ninfer_upload_server_end(); }
+            }
+        } upload_server_round;
         if (round != nullptr) {
             auto* qsa_runtime = decoder->text_kv.qsa_stream_runtime();
             if (qsa_runtime != nullptr && qsa_runtime->enabled()) {
@@ -2165,6 +2219,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             const bool round_graph =
                 round != nullptr && execution::mtp_round_graph_enabled();
             if (round_graph) {
+                const cudaError_t upload_server_status = ninfer_upload_server_begin();
+                if (upload_server_status != cudaSuccess) {
+                    throw std::runtime_error(std::string("GPU upload server start failed: ") +
+                                             cudaGetErrorString(upload_server_status));
+                }
+                upload_server_round.active = true;
                 ::SpecVerifyGraphScope verify_scope(true);
                 execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes, round,
                                             execution::SpeculativePhase::Round);
@@ -2181,12 +2241,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 }
                 if (round != nullptr) {
                     // task-57 P2v: drain the captured verify+accept graph before the eager Draft body
-                    // submits its first host-side CUDA API call. Without this the Draft body's
+                    // submits its first host-side CUDA API call. Without this barrier the Draft body's
                     // draft-block ffn (columns=4) stopped right after route-select, in
                     // RouteIdsPipeline::issue (the first cudaEventRecord after the graph launch), and
-                    // the scheduling pass never returned. With the synchronize here the round
-                    // completes (C1: 256 tokens, accepted 158/290 = the eager acceptance).
-                    device.synchronize();
+                    // the scheduling pass never returned. Poll rather than block here because this
+                    // graph also has doorbell waits fed by the host seat-upload thread.
+                    wait_decode_stream(device.stream);
                     if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
                         std::fprintf(stderr, "[spec-mtp] verify-accept graph completed (synced)\n");
                         std::fflush(stderr);
@@ -2212,9 +2272,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         {
             nvtx::ScopedRange wait_range(nvtx::Name::DecodeMtpWait, nvtx::Category::Control,
                                          static_cast<std::uint64_t>(lanes.size()));
-            device.synchronize();
+            wait_decode_stream(device.stream);
         }
         timing.end_wait();
+        if (upload_server_round.active) {
+            const cudaError_t upload_server_status = ninfer_upload_server_end();
+            upload_server_round.active = false;
+            if (upload_server_status != cudaSuccess) {
+                throw std::runtime_error(std::string("GPU upload server stop failed: ") +
+                                         cudaGetErrorString(upload_server_status));
+            }
+        }
         if (ple != nullptr && ple->present() && ple->window_deferred()) {
             // The captured accept queued the per-layer PLE device commits; finish the Host half
             // (hash tail + stage end) now that the licensed counts are on the Host.
@@ -2402,6 +2470,25 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             std::max(maximum_target_tokens, sequence.execution_frontier + extent + 1U);
     }
 
+    // P1: the eager DFlash2 draft can propose from the cached prefix of the target output head.
+    // The same prefix head is shared with MTP; a lane that has produced a token outside the prefix
+    // holds the batch on the full head for a few rounds (see the resolution below).
+    const std::uint32_t tier0_rows = execution::mtp_tier0_vocab_rows();
+    const bool tier0_eligible =
+        execution::mtp_tier0_vocab_enabled() &&
+        !(parameters.proposal && parameters.proposal->token_ids.has_value()) &&
+        static_cast<std::size_t>(tier0_rows) <
+            static_cast<std::size_t>(parameters.model.resources().public_token_count);
+    bool dflash_tier0_active = tier0_eligible;
+    if (dflash_tier0_active) {
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            if (requests[lanes[row]].mtp_tier0_hold != 0) {
+                dflash_tier0_active = false;
+                break;
+            }
+        }
+    }
+
     const auto started = Clock::now();
     try {
         std::optional<nvtx::ScopedRange> submit_range;
@@ -2523,6 +2610,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             dflash_draft_handoff->tokens(),
             dflash_draft_handoff->ready,
             state_images->continuation_hidden_slot_stride_bytes()};
+        schedule_state.dflash_tier0_active = dflash_tier0_active;
 
         mark_workspace_usage(workspace_plan.dflash_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());
@@ -2714,7 +2802,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         {
             nvtx::ScopedRange wait_range(nvtx::Name::DecodeDFlashWait, nvtx::Category::Control,
                                          static_cast<std::uint64_t>(lanes.size()));
-            device.synchronize();
+            wait_decode_stream(device.stream);
         }
         round_stamp("device_done");
         trace("sync");
@@ -2750,6 +2838,31 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
+            if (tier0_eligible) {
+                bool needs_full_head = false;
+                for (const TokenId token : row_tokens) {
+                    if (static_cast<std::uint32_t>(token) >= tier0_rows) {
+                        needs_full_head = true;
+                        break;
+                    }
+                }
+                if (needs_full_head) {
+                    const std::uint32_t previous_hold = request.mtp_tier0_hold;
+                    request.mtp_tier0_hold = execution::mtp_tier0_hold_rounds();
+                    if (previous_hold == 0 && std::getenv("NINFER_MTP_TIER0_LOG") != nullptr) {
+                        std::fprintf(stderr, "[dflash2-tier0] hold set rounds=%u row=%zu\n",
+                                     request.mtp_tier0_hold, row);
+                        std::fflush(stderr);
+                    }
+                } else if (request.mtp_tier0_hold != 0) {
+                    --request.mtp_tier0_hold;
+                    if (request.mtp_tier0_hold == 0 &&
+                        std::getenv("NINFER_MTP_TIER0_LOG") != nullptr) {
+                        std::fprintf(stderr, "[dflash2-tier0] hold cleared row=%zu\n", row);
+                        std::fflush(stderr);
+                    }
+                }
+            }
             if (extent == 0) {
                 request.speculative_stats.fallback_steps += 1;
             } else {

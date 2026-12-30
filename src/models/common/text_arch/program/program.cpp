@@ -575,6 +575,7 @@ bool Program::release_decode_graphs_for_memory() noexcept {
     release_family(impl_->speculative_forward_graphs);
     release_family(impl_->speculative_finish_graphs);
     release_family(impl_->speculative_round_graphs);
+    release_family(impl_->speculative_round_tier0_graphs);
     impl_->decode_graphs_released = true;
     std::fprintf(stderr,
                  "[wddm-governor] released whole-step decode graphs for the idle pool resize "
@@ -602,7 +603,8 @@ bool Program::has_captured_decode_graphs() const noexcept {
            (!impl_->ordinary_graphs.profiles.empty() ||
             !impl_->speculative_forward_graphs.profiles.empty() ||
             !impl_->speculative_finish_graphs.profiles.empty() ||
-            !impl_->speculative_round_graphs.profiles.empty());
+            !impl_->speculative_round_graphs.profiles.empty() ||
+            !impl_->speculative_round_tier0_graphs.profiles.empty());
 }
 
 void Program::disable_decode_graph_recapture() noexcept {
@@ -619,7 +621,8 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
     const bool has_captured_family = !impl_->ordinary_graphs.profiles.empty() ||
                                      !impl_->speculative_forward_graphs.profiles.empty() ||
                                      !impl_->speculative_finish_graphs.profiles.empty() ||
-                                     !impl_->speculative_round_graphs.profiles.empty();
+                                     !impl_->speculative_round_graphs.profiles.empty() ||
+                                     !impl_->speculative_round_tier0_graphs.profiles.empty();
     if (!impl_->decode_graphs_released && has_captured_family) {
         return true; // already captured for the current plan
     }
@@ -651,6 +654,7 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         clear_family(impl_->speculative_forward_graphs);
         clear_family(impl_->speculative_finish_graphs);
         clear_family(impl_->speculative_round_graphs);
+        clear_family(impl_->speculative_round_tier0_graphs);
     };
     clear_all();
     impl_->decode_graphs_released = false;
@@ -752,7 +756,8 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
                      impl_->ordinary_graphs.profiles.size(),
                      impl_->speculative_forward_graphs.profiles.size() +
                          impl_->speculative_finish_graphs.profiles.size() +
-                         impl_->speculative_round_graphs.profiles.size());
+                         impl_->speculative_round_graphs.profiles.size() +
+                         impl_->speculative_round_tier0_graphs.profiles.size());
         std::fflush(stderr);
         trim_cuda_graph_memory_and_log(impl_->device.device, "after graph recapture");
         return true;

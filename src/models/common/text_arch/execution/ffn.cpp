@@ -8,6 +8,7 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/text_arch/execution/verify_probe.h"
+#include "core/device.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "ops/moe/ggml/ggml_experts.h"
 #include "core/expert_route_adaptive.h"
@@ -2051,9 +2052,10 @@ public:
                         auto* const m =
                             mirrors + (layer_slot * 3 + static_cast<std::size_t>(r)) *
                                           kSeatMirrorWords;
-                        ops::moe_doorbell_graph_wait(
-                            reinterpret_cast<const void*>(m),
-                            reinterpret_cast<const void*>(layer_done), stream);
+                        ops::moe_doorbell_wait_ready(
+                            reinterpret_cast<const void*>(
+                                wait_fuse ? layer_done : m + kSeatMirrorDoneWord),
+                            stream);
                     }
                 }
             }
@@ -2418,7 +2420,7 @@ private:
                 if (es == nullptr) {
                     for (int r = 0; r < 3; ++r) {
                         std::atomic_thread_fence(std::memory_order_release);
-                        ms[r][kSeatMirrorDoneWord] = gen;
+                        ms[r][kSeatMirrorDoneWord] = 1;
                     }
                     continue;
                 }
@@ -2461,8 +2463,9 @@ private:
                     // seat stream raises the gate run's done word with cuStreamWriteValue32 after
                     // the copies; measured correct but slightly slower than the host write, so the
                     // default stays host sync.
+                    const bool server_upload = ninfer_upload_server_active();
                     void* const done_device =
-                        done_device_env
+                        (done_device_env && !server_upload)
                             ? static_cast<std::uint8_t*>(seat_mirror_.dev) +
                                   ((layer_slot * 3) * kSeatMirrorWords + kSeatMirrorDoneWord) *
                                       sizeof(std::uint32_t)
@@ -2507,7 +2510,7 @@ private:
                 if (!async_done) {
                     for (int r = 0; r < 3; ++r) {
                         std::atomic_thread_fence(std::memory_order_release);
-                        ms[r][kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
+                        ms[r][kSeatMirrorDoneWord] = 1; // ready, own cacheline
                         std::atomic_thread_fence(std::memory_order_seq_cst);
                     }
                 }

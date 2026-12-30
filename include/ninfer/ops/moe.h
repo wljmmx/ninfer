@@ -288,6 +288,11 @@ void moe_doorbell_graph_signal(void* in_gen_device, void* ring_tail_device,
                                std::uint32_t slot, cudaStream_t stream);
 void moe_doorbell_graph_wait(const void* in_gen_device, const void* out_flag_device,
                              cudaStream_t stream);
+// Stream-ordered wait for the seat-upload completion protocol. The publisher clears the mapped
+// done word before bumping the generation, and the uploader raises it to 1 after its copies have
+// completed. Unlike the spinning wait kernel above this is a stream memory node: it is capturable
+// (thread-local capture) and does not hold an SM while the host upload service runs.
+void moe_doorbell_wait_ready(const void* done_device, cudaStream_t stream);
 
 // O1 skip on the split (gate/up/down) form: the three per-run resident masks combined into the one
 // 0/1 "every run has an address" mask the masked routed pass takes. Run inside the captured body so

@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "core/controller_mode.h"
+
 // Engine/controller-owned graph capabilities are the default for every model that supports the
 // backend. Environment variables that used to opt in are now only explicit experiment opt-outs:
 // exactly "0" turns one off; absence (or any other value) reads as enabled. Callers still decide
@@ -35,46 +37,62 @@ inline std::atomic<bool>& layer_stack_capturable_flag() noexcept {
 inline void set_layer_stack_capturable(bool on) noexcept { layer_stack_capturable_flag().store(on); }
 inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_flag().load(); }
 
-// P1 two-tier MTP proposal vocabulary. The opt-in caches a prefix of the draft/proposal head and
-// uses it while the accepted tokens stay inside tier 0, promoting back to the full head for a hold
-// window when an accepted token falls outside the tier. The head is switched at run time, so the
-// merged MTP Round graph (which bakes the proposal weights) cannot be used with this mode; the
-// VerifyAccept capture plus eager Draft split stays available.
+// P1 two-tier MTP proposal vocabulary. The controller policy (stable=off, auto/performance=on)
+// caches a prefix of the draft/proposal head and uses it while the accepted tokens stay inside
+// tier 0, promoting back to the full head for a hold window when an accepted token falls outside
+// the tier. Both heads are captured as separate merged Round graph families; decode selects the
+// matching family by the current policy/hold state. The env variables remain operator overrides
+// for experiments (VOCAB=0 disables, non-zero enables even in stable; rows/hold override tuning).
 inline bool mtp_tier0_vocab_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* const value = std::getenv("NINFER_MTP_TIER0_VOCAB");
-        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
+    const auto policy = ::ninfer::mtp_tier0_vocab_policy(::ninfer::controller_mode());
+    const char* const value = std::getenv("NINFER_MTP_TIER0_VOCAB");
+    if (value == nullptr || value[0] == '\0') { return policy.enabled; }
+    return std::strcmp(value, "0") != 0;
 }
 
 inline std::uint32_t mtp_tier0_vocab_rows() noexcept {
-    static const std::uint32_t rows = [] {
-        const char* const value = std::getenv("NINFER_MTP_TIER0_ROWS");
-        // Qwen4Exp's Q5 proposal head [248320, 2560] now routes any whole 64-row prefix through the
-        // shape-generic tiles. The default 12800 keeps the cache small; larger values trade memory
-        // for fewer full-head holds (for example 65536 covers more of the vocabulary).
-        if (value == nullptr || value[0] == '\0') { return std::uint32_t{12800}; }
-        char* end = nullptr;
-        const unsigned long parsed = std::strtoul(value, &end, 10);
-        if (end == value || *end != '\0' || parsed == 0 || parsed > 1000000UL) {
-            return std::uint32_t{12800};
-        }
-        return static_cast<std::uint32_t>(parsed);
-    }();
-    return rows;
+    const auto policy = ::ninfer::mtp_tier0_vocab_policy(::ninfer::controller_mode());
+    const char* const value = std::getenv("NINFER_MTP_TIER0_ROWS");
+    // Qwen4Exp's Q5 proposal head [248320, 2560] routes any whole 64-row prefix through the
+    // shape-generic tiles. 12,800 keeps the cache small; larger values trade memory for fewer
+    // full-head holds (for example 65536 covers more of the vocabulary).
+    if (value == nullptr || value[0] == '\0') { return policy.rows; }
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed == 0 || parsed > 1000000UL) {
+        return policy.rows;
+    }
+    return static_cast<std::uint32_t>(parsed);
 }
 
 inline std::uint32_t mtp_tier0_hold_rounds() noexcept {
-    static const std::uint32_t rounds = [] {
-        const char* const value = std::getenv("NINFER_MTP_TIER0_HOLD");
-        if (value == nullptr || value[0] == '\0') { return std::uint32_t{32}; }
-        char* end = nullptr;
-        const unsigned long parsed = std::strtoul(value, &end, 10);
-        if (end == value || *end != '\0' || parsed > 100000UL) { return std::uint32_t{32}; }
-        return static_cast<std::uint32_t>(parsed);
-    }();
-    return rounds;
+    const auto policy = ::ninfer::mtp_tier0_vocab_policy(::ninfer::controller_mode());
+    const char* const value = std::getenv("NINFER_MTP_TIER0_HOLD");
+    if (value == nullptr || value[0] == '\0') { return policy.hold_rounds; }
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed > 100000UL) { return policy.hold_rounds; }
+    return static_cast<std::uint32_t>(parsed);
+}
+
+// The cached tier-0 head is process-lifetime and built during the eager warm-up, outside capture.
+// Capture must know that the exact source/rows pair actually produced a prefix head; otherwise it
+// would record the full head under the tier-0 family name.
+inline std::atomic<const void*>& mtp_tier0_ready_source() noexcept {
+    static std::atomic<const void*> source{nullptr};
+    return source;
+}
+inline std::atomic<std::uint32_t>& mtp_tier0_ready_rows() noexcept {
+    static std::atomic<std::uint32_t> rows{0};
+    return rows;
+}
+inline void note_mtp_tier0_head_ready(const void* source, std::uint32_t rows) noexcept {
+    mtp_tier0_ready_rows().store(rows, std::memory_order_relaxed);
+    mtp_tier0_ready_source().store(source, std::memory_order_release);
+}
+inline bool mtp_tier0_head_ready(const void* source, std::uint32_t rows) noexcept {
+    return source != nullptr && mtp_tier0_ready_source().load(std::memory_order_acquire) == source &&
+           mtp_tier0_ready_rows().load(std::memory_order_acquire) == rows;
 }
 
 // task131/task30: merged MTP Round graph (verify + accept + alignment/AR draft) is the default
@@ -91,17 +109,6 @@ inline std::uint32_t mtp_tier0_hold_rounds() noexcept {
 inline bool mtp_round_graph_enabled() noexcept {
     static const bool enabled = [] {
         if (!graph_feature_enabled("NINFER_MTP_GRAPH_ROUND")) { return false; }
-        // Tier-0 draft-vocabulary switching replaces the proposal head between rounds. A captured
-        // Round graph bakes one head pointer and runs the proposal inside the graph, so the
-        // switch requires the split VerifyAccept capture + eager Draft body in BOTH graphs.cpp
-        // and decode.cpp. This shared predicate keeps capture and launch paired.
-        if (mtp_tier0_vocab_enabled()) {
-            std::fprintf(stderr,
-                         "[spec-graph] NINFER_MTP_TIER0_VOCAB is set; keeping the VerifyAccept "
-                         "capture + eager Draft path\n");
-            std::fflush(stderr);
-            return false;
-        }
         // The MTP own-QSA switch is numeric; its tail snapshot is the host synchronize Round skips.
         const char* const qsa = std::getenv("NINFER_MTP_QSA");
         const char* blocked = (qsa != nullptr && qsa[0] != '\0' && qsa[0] != '0')

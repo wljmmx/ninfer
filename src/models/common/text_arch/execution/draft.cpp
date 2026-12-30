@@ -11,6 +11,8 @@
 #include <numeric>
 #include <vector>
 #include "models/common/text_arch/execution/verify_probe.h"
+#include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/tier0_vocab.h"
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/program/execution_context.h"
 #include "models/common/text_arch/execution/workspace.h"
@@ -23,6 +25,7 @@
 #include "ninfer/ops/rmsnorm_rope.h"
 #include "ninfer/ops/rmsnorm_pack_tail.h"
 #include "ninfer/ops/linear_topk.h"
+#include "ninfer/ops/logits_topk.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/embedding.h"
@@ -1135,10 +1138,39 @@ void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeSta
             Tensor scores =
                 work.alloc(DType::FP32, {dimension(config.dflash2->selector_top_k), mask_columns});
             if (state.execution.proposal_head == ProposalHead::Full) {
-                ops::linear_topk(
-                    hidden, state.execution.parameters.draft->output_head.weight,
-                    dimension(state.execution.parameters.model.resources().public_token_count),
-                    ids_flat, scores, work, stream);
+                const auto& full_head = state.execution.parameters.draft->output_head;
+                const LinearParameters* tier0_head = nullptr;
+                std::int32_t tier0_rows             = 0;
+                if (state.dflash_tier0_active) {
+                    const auto requested_rows =
+                        static_cast<std::int32_t>(execution::mtp_tier0_vocab_rows());
+                    if (requested_rows > 0 && requested_rows < full_head.weight.n) {
+                        int built_rows = 0;
+                        tier0_head = execution::tier0_vocab_prefix_head(
+                            full_head, requested_rows, stream, &built_rows);
+                        if (tier0_head != nullptr) { tier0_rows = built_rows; }
+                    }
+                }
+                if (tier0_head != nullptr) {
+                    Tensor logits = work.alloc(DType::BF16, {tier0_rows, mask_columns});
+                    project(hidden, *tier0_head, logits, work, stream);
+                    Tensor log_normalizer = work.alloc(DType::FP32, {mask_columns});
+                    // The selector's edge is a constant shift away from the raw head score when
+                    // the unary term is this column's log-softmax, so the softmax (or argmax) over
+                    // the selected candidates is invariant to that shift. The candidate ids/order,
+                    // however, come from the BF16 prefix projection and can differ from the full
+                    // head's FP32 fused top-k; a smaller tier-0 therefore changes DFlash2's draft
+                    // trajectory, which this backend already does not guarantee bit-identical to
+                    // no-spec (see docs/maintainer/dflash.md).
+                    ops::logits_topk(logits, tier0_rows,
+                                     dimension(config.dflash2->selector_top_k), ids_flat, scores,
+                                     log_normalizer, stream);
+                } else {
+                    ops::linear_topk(
+                        hidden, full_head.weight,
+                        dimension(state.execution.parameters.model.resources().public_token_count),
+                        ids_flat, scores, work, stream);
+                }
             } else {
                 const auto& head = *state.execution.parameters.proposal;
                 if (head.token_ids) {
@@ -1289,12 +1321,27 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
             "NINFER_DFLASH2_PACK_HEAD=linear supports at most eight draft columns (the reference "
             "head A/B arm); unset it for wide 16-row windows");
     }
+    // The controller's tier-0 vocabulary policy also covers the pack's Q5 target head. The prefix
+    // is shared with MTP, and the reference top-k path already accepts the wide block's real rows.
+    // Explicit NINFER_DFLASH2_PACK_HEAD=linear stays an uncached full-head A/B arm.
+    const LinearParameters* tier0_head = nullptr;
+    std::int32_t tier0_rows = 0;
+    if (!linear_head && state.dflash_tier0_active) {
+        const auto& full_head = state.execution.parameters.text.output_head;
+        const auto requested_rows = static_cast<std::int32_t>(execution::mtp_tier0_vocab_rows());
+        if (requested_rows > 0 && requested_rows < full_head.weight.n) {
+            int built_rows = 0;
+            tier0_head = execution::tier0_vocab_prefix_head(full_head, requested_rows, stream,
+                                                            &built_rows);
+            if (tier0_head != nullptr) { tier0_rows = built_rows; }
+        }
+    }
     Tensor candidate_real;
     Tensor score_real;
     Tensor q_real = work.alloc(DType::FP32, {top_k, real_columns});
     Tensor drafts_all = frame.draft_tokens.slice(1, 0, batch).view({mask_columns});
     pack_subphase_timing().mark(PackSubphaseTiming::kHeadStart, stream);
-    if (!linear_head) {
+    if (!linear_head && tier0_head == nullptr) {
         candidate_real = work.alloc(DType::I32, {top_k, real_columns});
         score_real     = work.alloc(DType::FP32, {top_k, real_columns});
         ops::linear_topk(head_input, state.execution.parameters.text.output_head.weight, vocab_rows,
@@ -1315,20 +1362,24 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
         // carry every head row), compacted to the reference's FP32 row-major [rows][public] domain,
         // then the vendored reference `df2_topk`. Its top-k outputs are [rows][16], the same linear
         // order our candidate/proposal tensors use.
+        const bool use_tier0 = tier0_head != nullptr;
         const std::int32_t head_rows =
-            state.execution.parameters.text.output_head.weight.n;
+            use_tier0 ? tier0_rows : state.execution.parameters.text.output_head.weight.n;
+        const std::int32_t public_rows = use_tier0 ? tier0_rows : vocab_rows;
+        const LinearParameters& head =
+            use_tier0 ? *tier0_head : state.execution.parameters.text.output_head;
         Tensor logits = work.alloc(DType::BF16, {head_rows, real_columns});
-        project(head_input, state.execution.parameters.text.output_head, logits, work, stream);
-        Tensor logits32 =
-            work.alloc(DType::FP32, {static_cast<std::int32_t>(real_columns) * vocab_rows});
-        drafter->head_logits_compact(logits.data, real_columns, head_rows, vocab_rows,
+        project(head_input, head, logits, work, stream);
+        Tensor logits32 = work.alloc(
+            DType::FP32, {static_cast<std::int32_t>(real_columns) * public_rows});
+        drafter->head_logits_compact(logits.data, real_columns, head_rows, public_rows,
                                      static_cast<float*>(logits32.data), stream);
         candidate_real = work.alloc(DType::I32, {top_k * real_columns});
         score_real     = work.alloc(DType::FP32, {top_k * real_columns});
         if (!drafter->topk_from_logits(static_cast<const float*>(logits32.data), real_columns,
-                                       vocab_rows, static_cast<std::int32_t*>(candidate_real.data),
+                                       public_rows, static_cast<std::int32_t*>(candidate_real.data),
                                        static_cast<float*>(score_real.data), stream, error)) {
-            throw std::runtime_error("DFlash2 pack reference head failed: " + error);
+           throw std::runtime_error("DFlash2 pack reference head failed: " + error);
         }
         pack_subphase_timing().mark(PackSubphaseTiming::kHeadDone, stream);
         if (pack_probe) { std::fprintf(stderr, "[pack-probe] topk(ref) ok\n"); std::fflush(stderr); }

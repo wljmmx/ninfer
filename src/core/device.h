@@ -8,6 +8,16 @@
 #include <cstdint>
 #include <stdexcept>
 
+// GPU upload server used inside a captured-graph replay. Under WDDM a host thread that issues
+// copy/event/kernel submissions while the graph is parked on a doorbell can block inside the
+// driver, leaving the graph waiting for the very upload that is stuck. The server kernel is
+// launched just before the graph, spins on mapped host control memory, and performs the
+// staging->VRAM copies itself; the uploading host thread then only touches host memory.
+[[nodiscard]] bool ninfer_upload_server_active() noexcept;
+cudaError_t ninfer_upload_server_begin();
+cudaError_t ninfer_upload_server_end();
+cudaError_t ninfer_upload_server_request(const void* ops_device, int count);
+
 namespace ninfer {
 
 // Only Device allocations use this error; pinned Host allocation failures stay distinct, so a

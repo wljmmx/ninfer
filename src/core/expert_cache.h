@@ -130,8 +130,13 @@ public:
 // Declares the experts the next layer needs; they are uploaded by progress(). `stream` is the
 // stream the consumer runs on: uploads queued there are ordered before the kernels that read them,
 // so no device-wide synchronisation is needed.
-void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nullptr);
-
+// `same_stream_copies` keeps each turn's DMAs on `stream` instead of handing them to the shared
+// copy stream. It is for callers whose stream is already a dedicated transfer stream (the seat
+// upload service): there is no compute FIFO to bypass, and avoiding the consumer/turn event pair
+// keeps the upload thread from blocking on cross-stream ordering while a captured graph spins on
+// its doorbell. Ordinary layers keep the default copy stream for compute/transfer overlap.
+void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nullptr,
+             bool same_stream_copies = false, bool device_gated_copies = false);
     // P3p: the prediction hook's own upload. Same picks/staging/submission as `prepare`, but it never
     // rewrites the live `required` vector - that vector is what `progress()` answers
     // `required_published` from, so a prefetch replacing it would let the layer still in flight
@@ -499,7 +504,3 @@ private:
 };
 
 } // namespace ninfer
-
-
-
-
