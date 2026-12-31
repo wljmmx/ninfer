@@ -589,9 +589,12 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     add("NINFER_PREFILL_HOST_ALIAS", "1");
     add("NINFER_PLE_PREFETCH", "0");
     add("NINFER_CPU_SPLIT_FAST", "1");
-    // NINFER_QSA_INDEX_LEAF_HOST / NINFER_QSA_INDEX_COARSE_HOST are left unset here so the
-    // LOOP graph plan can request them before the QSA runtime is constructed; an explicit
-    // operator value still wins through set_env_default.
+    // Keep the v1.2.1 Device-resident leaf index default for the stock T=1 startup. The mapped
+    // host leaf/coarse planes (cd081272f, v1.4.0) are requested by model_instance.cpp only when
+    // the LOOP startup actually selects a T>=2 schedule and therefore needs the full-KV graph
+    // plan; an explicit operator NINFER_QSA_INDEX_LEAF_HOST/COARSE_HOST value still wins through
+    // set_env_default.
+    add("NINFER_QSA_INDEX_LEAF_HOST", "0");
     add("NINFER_QSA_REFINE_SPLIT", "16");
     add("NINFER_QSA_TIER_GROUP0", "2048");
     add("NINFER_QSA_RESOLVE_PARALLEL", "1");

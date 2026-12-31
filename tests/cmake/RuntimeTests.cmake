@@ -146,3 +146,16 @@ ninfer_add_test(ninfer_qsa_resize_refusal_test
 # model capability and the VRAM scratch grant are present. Pure tree16_state.h header.
 ninfer_add_test(ninfer_tree16_captured_chain_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_tree16_captured_chain.cpp")
+
+# task-70: LMCache byte-record publishability: only 0 < valid_tokens < prompt_tokens is
+# publishable. Pins the live "cache 0%" policy half: near-tail capture yes, prompt-frontier
+# capture (== prompt) and finish/continuation records (> prompt) are skipped as "needs a suffix".
+ninfer_add_test(ninfer_cache_prefix_publish_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_cache_prefix_publish.cpp")
+
+# task-69: LOOP auto-discovery index placement. The stock auto-loaded adapter starts in T=1 bypass
+# and must keep the recipe's Device leaf index; only an explicit T>=2 startup requests the
+# mapped-host leaf/coarse planes that pay for the full-KV graph plan.
+ninfer_add_test(ninfer_loop_index_placement_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_loop_index_placement.cpp"
+  LIBRARIES ninfer_engine ninfer_runtime_support ninfer_core)

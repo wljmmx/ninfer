@@ -627,4 +627,30 @@ qsa_streamed_enabled(ControllerMode mode, std::uint32_t max_context) noexcept {
     return qsa_streamed_default(mode, max_context);
 }
 
+// LOOP startup depth request. loop_runtime_from_env() keeps the adapter loaded in the stock T=1
+// bypass when NINFER_LOOP_BYPASS is non-empty and does not start with '0'; otherwise the startup
+// depth is NINFER_LOOP_DEFAULT_PASSES, defaulting to NINFER_LOOP_PASSES (2..8, default 2). The
+// auto-discovery path writes BYPASS=1 and DEFAULT_PASSES=1 before this is consulted, so an
+// auto-loaded adapter resolves to T=1 unless the operator explicitly requests T>=2. The mapped
+// host QSA index default and the full-KV graph plan it pays for are keyed on this request, not on
+// loop_adapter().loaded(): the loaded capacity alone does not mean a looped schedule runs.
+[[nodiscard]] inline bool loop_startup_looped_requested() noexcept {
+    const char* const bypass = std::getenv("NINFER_LOOP_BYPASS");
+    if (bypass != nullptr && *bypass != '\0' && *bypass != '0') { return false; }
+    long capacity = 2;
+    if (const char* const passes_env = std::getenv("NINFER_LOOP_PASSES");
+        passes_env != nullptr && *passes_env != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(passes_env, &end, 10);
+        if (end != passes_env && *end == '\0') { capacity = parsed; }
+    }
+    if (capacity < 2) { return false; }
+    const char* const default_env = std::getenv("NINFER_LOOP_DEFAULT_PASSES");
+    if (default_env == nullptr || *default_env == '\0') { return true; }
+    char* end = nullptr;
+    const long parsed = std::strtol(default_env, &end, 10);
+    if (end == default_env || *end != '\0') { return false; }
+    return parsed >= 2;
+}
+
 } // namespace ninfer

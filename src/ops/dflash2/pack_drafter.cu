@@ -1425,6 +1425,15 @@ Tree16VerifyFrameView PackDrafter::tree16_verify_frame(int sequence) const {
     return view;
 }
 
+void PackDrafter::invalidate_tree16_frame() noexcept {
+    Impl& i = *impl_;
+    const int seq = i.bound_;
+    if (seq >= 0 && seq < kMaxSequences) {
+        i.vf_columns_[seq] = 0;
+        i.vf_rows_[seq] = 0;
+    }
+}
+
 void PackDrafter::head_logits_compact(const void* logits_bf16_planar, int rows, int head_rows,
                                       int public_rows, float* logits_f32,
                                       cudaStream_t stream) const {

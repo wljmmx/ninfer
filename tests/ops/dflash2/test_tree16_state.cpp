@@ -27,6 +27,7 @@ using ninfer::models::text_arch::execution::Tree16DfsStep;
 using ninfer::models::text_arch::execution::Tree16GreedyAccept;
 using ninfer::models::text_arch::execution::Tree16DenseKeyPlan;
 using ninfer::models::text_arch::execution::Tree16CaptureRoundFacts;
+using ninfer::models::text_arch::execution::Tree16ProposalRoundFacts;
 using ninfer::models::text_arch::execution::Tree16PleHistorySource;
 using ninfer::models::text_arch::execution::Tree16RoundReadiness;
 using ninfer::models::text_arch::execution::Tree16StateGate;
@@ -44,6 +45,7 @@ using ninfer::models::text_arch::execution::tree16_dfs_stack_bound;
 using ninfer::models::text_arch::execution::tree16_greedy_accept;
 using ninfer::models::text_arch::execution::tree16_attention_kv_supported;
 using ninfer::models::text_arch::execution::tree16_capture_bypass_eligible;
+using ninfer::models::text_arch::execution::tree16_proposal_selector_allowed;
 using ninfer::models::text_arch::execution::tree16_env_default_on_value;
 using ninfer::models::text_arch::execution::tree16_qsa_dense_subset_supported;
 using ninfer::models::text_arch::execution::tree16_qsa_dense_subset_visible_limit;
@@ -898,6 +900,47 @@ void test_capture_bypass() {
     (void)tree16_streamed_qsa_device_ready; // placeholder now; replaced by the QSA streamed marker
 }
 
+// T16 task-67: the Forward selector/frame work and the Finish valid_nodes synchronize are skipped
+// for rounds that fail the cheap host gate (long context outside the dense-equivalent QSA subset,
+// non-greedy, grammar, partial extent, no headroom grant, env off / capture / warm). The chain
+// proposal is unaffected; the selector never writes drafts/proposal_q.
+void test_proposal_gate() {
+    Tree16ProposalRoundFacts f;
+    f.env_on = true;
+    f.headroom_granted = true;
+    f.all_rows_greedy = true;
+    f.any_grammar_masked = false;
+    f.full_extent = true;
+    f.indexed_attention_present = false;
+    f.qsa_subset_ok = true;
+    check(tree16_proposal_selector_allowed(f),
+          "proposal gate: tree env on + headroom + greedy + full extent -> selector allowed");
+    { Tree16ProposalRoundFacts g = f; g.env_on = false;
+      check(!tree16_proposal_selector_allowed(g),
+            "proposal gate: NINFER_DF2_TREE16_CAL=0/capture/warm -> selector skipped"); }
+    { Tree16ProposalRoundFacts g = f; g.headroom_granted = false;
+      check(!tree16_proposal_selector_allowed(g),
+            "proposal gate: no tree scratch headroom grant -> selector skipped"); }
+    { Tree16ProposalRoundFacts g = f; g.all_rows_greedy = false;
+      check(!tree16_proposal_selector_allowed(g),
+            "proposal gate: non-greedy round -> selector skipped"); }
+    { Tree16ProposalRoundFacts g = f; g.any_grammar_masked = true;
+      check(!tree16_proposal_selector_allowed(g),
+            "proposal gate: grammar-constrained round -> selector skipped"); }
+    { Tree16ProposalRoundFacts g = f; g.full_extent = false;
+      check(!tree16_proposal_selector_allowed(g),
+            "proposal gate: partial proposal extent -> selector skipped"); }
+    { Tree16ProposalRoundFacts g = f; g.indexed_attention_present = true; g.qsa_subset_ok = false;
+      check(!tree16_proposal_selector_allowed(g),
+            "proposal gate: QSA frontier+width over 4*S (long context) -> selector skipped"); }
+    { Tree16ProposalRoundFacts g = f; g.indexed_attention_present = true; g.qsa_subset_ok = true;
+      check(tree16_proposal_selector_allowed(g),
+            "proposal gate: indexed pack inside the dense-equivalent subset -> selector allowed"); }
+    // Conservative width arithmetic: frontier + width <= 4 * selection_blocks.
+    check(42 + 13 <= 4 * 512, "proposal gate: short prefix 42 + d12 width 13 inside S=512 subset");
+    check(!(60000 + 13 <= 4 * 512), "proposal gate: 60k prefix outside S=512 subset");
+}
+
 } // namespace
 
 int main() {
@@ -910,6 +953,7 @@ int main() {
     test_readiness();
     test_default_on();
     test_capture_bypass();
+    test_proposal_gate();
     if (g_fail == 0) {
         std::printf("tree16_state_test: OK (%d checks: budget + geometry + exhaustive/random DFS "
                     "schedule + greedy accept vs walk + tier gate + dense helpers)\n",

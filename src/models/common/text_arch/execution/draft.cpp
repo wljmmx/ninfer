@@ -1262,7 +1262,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeSta
 // distribution stay ours (the artifact's own Q5 target head and the one-hot proposal entry), which is
 // the same split the reference uses: the pack owns the drafter, the target owns the head.
 void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
-                              int k) {
+                              int k, bool tree16_proposal_allowed) {
     const auto& target = state.execution.parameters.model.config().text;
     const auto& config = *state.execution.parameters.model.config().draft;
     constexpr int batch = 1;
@@ -1411,7 +1411,7 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
     // [1, 14]; wider windows stay on the chain path.
     // NINFER_DF2_TREE16_PROBE=1 prints one line per round from a host readback of the plan (it
     // synchronizes the stream; diagnostics only).
-    if (ninfer::dflash2::tree16_enabled() && real_columns >= 1 &&
+    if (tree16_proposal_allowed && ninfer::dflash2::tree16_enabled() && real_columns >= 1 &&
         real_columns <= ninfer::dflash2::PackDrafter::kTree16MaxRows) {
         static const bool tree16_probe = [] {
             const char* value = std::getenv("NINFER_DF2_TREE16_PROBE");
@@ -1426,6 +1426,10 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                 static_cast<const std::int32_t*>(candidate_real.data), real_columns,
                 static_cast<const std::int32_t*>(anchors.data), tree16_nodes, stream, error,
                 tree16_row_major)) {
+            // T16 task-67: a failed selector must not leave this lane's previous round frame
+            // readable (`vf_columns_` from an earlier round); Finish would otherwise treat the
+            // stale frame as current. Invalidate so the round stays on the chain verifier.
+            drafter->invalidate_tree16_frame();
             static std::atomic<bool> tree16_warned{false};
             if (!tree16_warned.exchange(true)) {
                 std::fprintf(stderr,
@@ -1477,6 +1481,12 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                 }
             }
         }
+    } else {
+        // T16 task-67: the selector/frame did not run for this lane this round (round is not
+        // tree-eligible, or the window is outside the selector's rows). Drop the lane's previous
+        // frame so Finish's `frame.columns == width` check keeps the chain verifier instead of
+        // verifying with a stale plan from an earlier round. Host-only; chain drafts are untouched.
+        drafter->invalidate_tree16_frame();
     }
     // Land the real rectangle in the round's tensors (both are [candidate][column] with the same
     // candidate-fastest per-column order, so the real prefix is one contiguous copy) and fill the
@@ -1511,9 +1521,62 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
 // single-sequence (one block rectangle); each row binds its own lane rings and writes its own
 // [candidate][column] slice of the round tensors. The scratch workspace is reset between rows.
 void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame, int batch,
-                          int k) {
+                          int k, bool capturing) {
     if (batch <= 0 || batch > ninfer::dflash2::PackDrafter::kMaxSequences) {
         throw std::invalid_argument("pack-native DFlash2 batch is outside kMaxSequences");
+    }
+    // T16 task-67: the selector/frame kernels are only useful when this round can actually enter
+    // the tree verifier. Evaluate the cheap host-visible conditions first (the same Finish
+    // readiness re-checks): tree env on, not capture/warm, headroom granted, all rows greedy with
+    // no grammar, full proposal extent, and (for indexed-attention packs) every row's frontier +
+    // verify width inside the dense-equivalent QSA subset. Long-context rounds (frontier + width >
+    // 4*selection_blocks) skip the per-lane selector, hidden-projection GEMM, unary reorder and
+    // verify-frame build entirely; the chain proposal below is unchanged either way.
+    bool tree16_proposal_allowed =
+        !capturing && !warm_dry_run() && ninfer::dflash2::tree16_enabled() &&
+        state.execution.tree16_scratch_headroom_bytes != 0;
+    if (tree16_proposal_allowed) {
+        const auto& tree_text = state.execution.parameters.model.config().text;
+        Tree16ProposalRoundFacts facts;
+        facts.env_on = true;
+        facts.headroom_granted = true;
+        facts.all_rows_greedy = true;
+        facts.any_grammar_masked = false;
+        facts.full_extent = true;
+        facts.indexed_attention_present = tree_text.indexed_attention_layers != 0;
+        facts.qsa_subset_ok = true;
+        const std::int64_t verify_width = static_cast<std::int64_t>(k) + 1;
+        for (int row = 0; row < batch; ++row) {
+            const auto r = static_cast<std::size_t>(row);
+            const auto& sampling = state.host_ingress.sampling[r];
+            if (!(sampling.temperature <= 0.0f) || sampling.presence_penalty != 0.0f ||
+                sampling.frequency_penalty != 0.0f) {
+                facts.all_rows_greedy = false;
+            }
+            if (sampling.mask.words != nullptr) { facts.any_grammar_masked = true; }
+            const std::int32_t extent = state.host_ingress.proposal_extents[r];
+            if (extent < 0 || static_cast<std::int64_t>(extent) + 1 != verify_width) {
+                facts.full_extent = false;
+            }
+            const int lane = state.host_ingress.active_lanes[r];
+            if (lane < 0 || lane >= ninfer::dflash2::PackDrafter::kMaxSequences) {
+                facts.full_extent = false;
+            }
+        }
+        if (facts.indexed_attention_present) {
+            const int selection_blocks = tree_text.indexer.has_value()
+                ? static_cast<int>(tree_text.indexer->selection_blocks()) : 0;
+            const std::int64_t limit = tree16_qsa_dense_subset_visible_limit(selection_blocks);
+            facts.qsa_subset_ok = limit > 0;
+            for (int row = 0; row < batch && facts.qsa_subset_ok; ++row) {
+                const std::int64_t frontier =
+                    state.host_ingress.execution_frontiers[static_cast<std::size_t>(row)];
+                if (frontier < 0 || frontier + verify_width > limit) {
+                    facts.qsa_subset_ok = false;
+                }
+            }
+        }
+        tree16_proposal_allowed = tree16_proposal_selector_allowed(facts);
     }
     const cudaStream_t stream = state.execution.device.stream;
     auto* drafter             = pack_drafter_instance(dflash_state(state), state.execution);
@@ -1540,18 +1603,19 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
         if (!drafter->bind_sequence(lanes[static_cast<std::size_t>(row)], stream, bind_error)) {
             throw std::runtime_error("DFlash2 pack sequence bind failed: " + bind_error);
         }
-        propose_dflash2_pack_one(state, row_frame, k);
+        propose_dflash2_pack_one(state, row_frame, k, tree16_proposal_allowed);
     }
 }
 
 void propose_batch_impl(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
-                        std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes) {
+                        std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes,
+                        bool capturing) {
     const auto& draft_config = *state.execution.parameters.model.config().draft;
     if (draft_config.dflash2) {
         nvtx::ScopedRange proposal_range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
                                          static_cast<std::uint64_t>(k + 1U) * batch_size);
         if (draft_config.pack_native) {
-            propose_dflash2_pack(state, frame, batch_size, k);
+            propose_dflash2_pack(state, frame, batch_size, k, capturing);
         } else {
             propose_dflash2_batch(state, frame, batch_size, k, envelopes);
         }
@@ -1859,7 +1923,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             pack_subphase_timing().mark(PackSubphaseTiming::kContext, state.execution.device.stream);
 
             pack_subphase_timing().mark(PackSubphaseTiming::kProposeStart, state.execution.device.stream);
-            propose_batch_impl(state, frame, batch_size, k, envelopes);
+            propose_batch_impl(state, frame, batch_size, k, envelopes, capturing);
             pack_subphase_timing().mark(PackSubphaseTiming::kProposeEnd, state.execution.device.stream);
             const auto draft_count = static_cast<std::size_t>(k) * batch_size;
             if (state.host_drafts.size() < draft_count) {
@@ -2057,6 +2121,45 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                        ninfer::dflash2::PackDrafter::kMaxSequences>
                 tree_frames{};
             std::array<std::int32_t, ninfer::dflash2::PackDrafter::kMaxSequences> tree_live_pre{};
+            // T16 task-67: the per-row valid_nodes D2H + stream synchronize below only runs when
+            // the cheap host-visible conditions already allow a tree round. Eager Finish rounds
+            // (every batch above the Finish graph limit, and --no-cuda-graph runs) otherwise paid
+            // one synchronize per row every round even for long-context rounds that can never use
+            // the dense-equivalent tree subset. This mirrors the Forward selector gate.
+            if (facts.env_on) {
+                bool tree16_host_possible =
+                    facts.all_rows_greedy && !facts.any_grammar_masked && facts.plan_fits &&
+                    facts.gdn_tree_supported && facts.ple_tree_supported &&
+                    facts.dense_kv_bf16_supported && facts.indexed_tree_supported &&
+                    tree_headroom != 0;
+                const std::int64_t verify_width = static_cast<std::int64_t>(width);
+                for (std::int32_t row = 0; row < batch_size && tree16_host_possible; ++row) {
+                    const auto r = static_cast<std::size_t>(row);
+                    const std::int32_t extent = state.host_ingress.proposal_extents[r];
+                    if (extent < 0 || static_cast<std::int64_t>(extent) + 1 != verify_width) {
+                        tree16_host_possible = false;
+                    }
+                    const int lane = state.host_ingress.active_lanes[r];
+                    if (lane < 0 || lane >= ninfer::dflash2::PackDrafter::kMaxSequences) {
+                        tree16_host_possible = false;
+                    }
+                }
+                if (tree16_host_possible && facts.indexed_attention_present) {
+                    const int selection_blocks = tree_text.indexer.has_value()
+                        ? static_cast<int>(tree_text.indexer->selection_blocks()) : 0;
+                    const std::int64_t limit =
+                        tree16_qsa_dense_subset_visible_limit(selection_blocks);
+                    tree16_host_possible = limit > 0;
+                    for (std::int32_t row = 0; row < batch_size && tree16_host_possible; ++row) {
+                        const std::int64_t frontier =
+                            state.host_ingress.execution_frontiers[static_cast<std::size_t>(row)];
+                        if (frontier < 0 || frontier + verify_width > limit) {
+                            tree16_host_possible = false;
+                        }
+                    }
+                }
+                facts.env_on = tree16_host_possible;
+            }
             if (facts.plan_fits) {
                 for (std::int32_t row = 0; row < batch_size; ++row) {
                     // The tree verifier always evaluates the full `width` node rectangle and

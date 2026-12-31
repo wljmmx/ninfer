@@ -1009,13 +1009,20 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                                     : std::min<int>(
                                           width,
                                           active_valid_columns_host_[static_cast<std::size_t>(b)]);
+                            // task-68: one dirty mark per 4-token block instead of one per live
+                            // token (positions are consecutive inside a live row, so a block's
+                            // tokens are adjacent; marking is idempotent and order-independent).
+                            std::uint64_t last_block = ~std::uint64_t(0);
                             for (int t = 0; t < live; ++t) {
                                 const int p = active_qsa_positions_host_[
                                     static_cast<std::size_t>(b) * width + t];
                                 if (p < 0) continue;
-                                tier->mark_dirty_global(
+                                const std::uint64_t block =
                                     static_cast<std::uint64_t>(tr) * blocks_per_row +
-                                    static_cast<std::uint64_t>(p / 4));
+                                    static_cast<std::uint64_t>(p / 4);
+                                if (block == last_block) continue;
+                                last_block = block;
+                                tier->mark_dirty_global(block);
                             }
                         }
                     } else {

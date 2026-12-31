@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1014,6 +1015,31 @@ public:
                          "[lmcache] publish skipped: record covers %u of %zu token(s); a byte "
                          "record needs a suffix\n",
                          effective_valid, tokens.size());
+            // task-70: a record covering the whole prompt (finish/continuation frontier >
+            // prompt, or a prompt-frontier capture == prompt) cannot seed the byte cache; only a
+            // mid-prompt capture with frontier < prompt is publishable. When no such capture
+            // reaches this cache the prefix never gets stored and every request re-prefills the
+            // whole prompt. That is the live C8 auto/performance scene: the recipe default sets
+            // NINFER_PREFILL_KEEP_TAIL_CAPTURE=0 and prefill merge folds the near-tail capture
+            // group (request_plan.cpp near-tail fold), leaving only finish records here. Say so
+            // once (bounded) so the log names the cause instead of only the symptom.
+            static std::atomic<std::uint32_t> skipped_hint_prints{0};
+            if (skipped_hint_prints.fetch_add(1, std::memory_order_relaxed) < 3) {
+                const char* const role =
+                    summary.role == runtime::CheckpointRole::Continuation
+                        ? "finish/continuation"
+                        : "prompt-frontier/other";
+                std::fprintf(stderr,
+                             "[lmcache] note: skipped %s record frontier=%u >= prompt=%zu; if no "
+                             "record with frontier < prompt reaches the cache, nothing is stored. "
+                             "A publishable record is a mid-prompt capture; with prefill merge the "
+                             "near-tail capture group is folded while "
+                             "NINFER_PREFILL_KEEP_TAIL_CAPTURE=0 (C8 auto/performance recipe "
+                             "default). Set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1 (explicit env wins "
+                             "over the recipe) to keep the near-tail capture\n",
+                             role, effective_valid, tokens.size());
+                std::fflush(stderr);
+            }
             std::fflush(stderr);
             return;
         }

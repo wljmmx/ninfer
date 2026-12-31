@@ -634,4 +634,28 @@ struct Tree16CaptureRoundFacts {
 inline constexpr bool tree16_streamed_qsa_device_ready =
     ninfer::ops::detail::qsa::qsa_tree16_streamed_device_ready;
 
+// T16 task-67: host-only gate for the per-round Tree-16 selector/frame work in the DFlash2
+// proposal (Forward) and for the per-row valid_nodes readback in Finish. Rounds that fail these
+// cheap host conditions can never run the tree verifier (long context beyond the dense-equivalent
+// QSA subset, non-greedy, grammar-constrained, partial extent, no headroom grant, capture/warm),
+// so skipping the selector kernels (and, in Finish, the D2H synchronize) removes pure overhead
+// without changing the chain proposals: `select_tree16` never writes the chain drafts or
+// proposal_q, and Finish rejects a lane whose frame was not rebuilt this round.
+struct Tree16ProposalRoundFacts {
+    bool env_on = false;               // tree env on && !capturing && !warm_dry_run()
+    bool headroom_granted = false;     // tree16_scratch_headroom_bytes != 0
+    bool all_rows_greedy = false;
+    bool any_grammar_masked = true;
+    bool full_extent = false;          // every row proposal_extent + 1 == width
+    bool indexed_attention_present = false;
+    bool qsa_subset_ok = true;         // every row frontier + width <= 4*selection_blocks
+};
+
+[[nodiscard]] inline constexpr bool tree16_proposal_selector_allowed(
+    const Tree16ProposalRoundFacts& facts) noexcept {
+    return facts.env_on && facts.headroom_granted && facts.all_rows_greedy &&
+           !facts.any_grammar_masked && facts.full_extent &&
+           (!facts.indexed_attention_present || facts.qsa_subset_ok);
+}
+
 } // namespace ninfer::models::text_arch::execution

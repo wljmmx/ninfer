@@ -3494,12 +3494,13 @@ std::filesystem::path find_loop_safetensors(const std::filesystem::path& dir,
 //
 // Auto-loaded adapters start in stock T=1 bypass and default to T=1 (`auto` resolves to
 // default_passes=1; explicit t2..tN still selects a looped depth). The startup plan still reserves
-// the T=2 capacity (a second StateImage / KV table-row set and a 2x QSA host-tier). On large
-// streamed-QSA C8 scenes the auto KV residency cap would otherwise leave the logical KV pages
-// host-backed, which makes the graph guard skip capture; when LOOP is loaded the planner keeps
-// those KV pages fully device-resident and trims the expert cache to preserve free-VRAM headroom.
-// That keeps T=1 and runtime T=2 graph-capturable. NINFER_LOOP_AUTOLOAD=0 restores the stock
-// geometry opt-out.
+// the capacity (a second StateImage / KV table-row set and a 2x QSA host-tier). On large
+// streamed-QSA C8 scenes the auto KV residency cap leaves the extra logical KV pages host-backed
+// when the startup is T=1, so the stock plan keeps the v1.2.1 Device-resident QSA index and runs
+// eager (the graph guard skips capture). A startup that actually requests a looped T>=2 schedule
+// takes the mapped-host index planes, keeps those KV pages fully device-resident and trims the
+// expert cache so T>=2 is graph-capturable. NINFER_LOOP_AUTOLOAD=0 restores the stock geometry
+// opt-out.
 void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_path) {
     if (std::getenv("NINFER_LOOP_ADAPTER") != nullptr || artifact_path.empty()) { return; }
     const char* autoload = std::getenv("NINFER_LOOP_AUTOLOAD");
@@ -3546,11 +3547,15 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
     if (!explicit_passes) { set_env_default("NINFER_LOOP_DEFAULT_PASSES", "1"); }
     const std::string auto_cap_text = std::to_string(auto_cap);
     set_env_default("NINFER_LOOP_MAX_PASSES", auto_cap_text.c_str());
-    // The streamed QSA index planes are ~1.3 GB at 262K and are already read through the
-    // graph-safe host-tier path. Move them to mapped host memory before the QSA runtime is
-    // constructed, so the full-KV graph plan fits without a large expert-cache cut.
-    set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
-    set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
+    // The mapped-host QSA index planes (cd081272f, v1.4.0) are ~1.6 GB at 262K and pay for the
+    // looped T>=2 full-KV graph plan. The auto-loaded default starts in stock T=1 bypass, where
+    // the v1.2.1 Device-resident index is both faster (no per-layer PCIe index reads) and fits
+    // because the T=1 plan does not force full-KV residency. Request host index only when the
+    // startup actually selects a looped T>=2 schedule; an explicit operator value still wins.
+    if (ninfer::loop_startup_looped_requested()) {
+        set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
+        set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
+    }
     std::fprintf(stderr,
                  "[loop] auto-discovered adapter %s (stock T=1 bypass by default; "
                  "default depth T=1, capacity T=%d; /control/loop can switch modes; "
@@ -3564,10 +3569,13 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
 EngineOptions normalize_engine_options(EngineOptions options) {
     host_context_budget_was_derived = false;
     discover_loop_adapter_for_artifact(options.artifact_path);
-    // Explicit NINFER_LOOP_ADAPTER launches skip discovery; give them the same QSA index
-    // host default so their full-KV graph plan also fits. An explicit operator value wins.
+    // Explicit NINFER_LOOP_ADAPTER launches skip discovery. Their startup depth defaults to
+    // NINFER_LOOP_PASSES (>=2) unless NINFER_LOOP_BYPASS=1 or NINFER_LOOP_DEFAULT_PASSES=1, so
+    // only a genuinely looped startup takes the mapped-host index default for the T>=2 graph
+    // plan. An explicit operator value wins.
     if (const char* adapter = std::getenv("NINFER_LOOP_ADAPTER");
-        adapter != nullptr && *adapter != '\0') {
+        adapter != nullptr && *adapter != '\0' &&
+        ninfer::loop_startup_looped_requested()) {
         set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
         set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
     }
@@ -7837,9 +7845,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // the Device-resident set at the curve minimum (one lane's max_context) and let the existing
     // residency/host-KV/SSD-spill machinery back the extra lanes from the Host arena. Explicit
     // capacity, non-tiered plans and non-streamed scenes keep their existing residency.
-    // A loaded LOOP adapter that wants graph capture overrides that cap: full KV residency is
-    // what clears the model_instance.cpp graph guard below, and the expert cache is trimmed to
-    // pay for the extra resident pages without pushing the card into WDDM pressure.
+    // A loaded LOOP adapter with mapped-host QSA index planes overrides that cap: full KV
+    // residency is what clears the model_instance.cpp graph guard below, and the expert cache is
+    // trimmed to pay for the extra resident pages without pushing the card into WDDM pressure.
     bool loop_graph_full_kv = false;
     if (options.kv_capacity.mode == KvCapacityMode::Automatic && tiered_mode &&
         qsa_streamed_enabled(controller_mode(), options.max_context)) {
@@ -7847,8 +7855,17 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const bool qsa_host_tier_on =
             qsa_host_tier != nullptr && qsa_host_tier[0] != '\0' && qsa_host_tier[0] != '0';
         if (qsa_host_tier_on) {
+            // Full-KV Device residency plus the expert-cache trim below is only paid for by the
+            // mapped-host QSA index planes. Key it on the effective placement rather than on
+            // loop.loaded() alone: the stock T=1 bypass keeps the v1.2.1 Device index planes and
+            // the automatic device-KV residency cap, so it must not overcommit VRAM for a graph
+            // plan it does not need. T>=2 / explicit host-index launches keep the full-KV plan.
+            const bool index_planes_host =
+                tier_env_truthy("NINFER_QSA_INDEX_LEAF_HOST") &&
+                tier_env_truthy("NINFER_QSA_INDEX_COARSE_HOST");
             loop_graph_full_kv =
-                ninfer::loop::loop_adapter().loaded() && options.use_cuda_graph;
+                ninfer::loop::loop_adapter().loaded() && options.use_cuda_graph &&
+                index_planes_host;
             if (!loop_graph_full_kv) {
                 strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
             }

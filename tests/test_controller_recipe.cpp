@@ -1016,6 +1016,9 @@ int main() {
     check(env_value(applied_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
           "startup profile keeps QSA stream slots auto after auto-safe");
     check_env(applied_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+    check_env(applied_env, "NINFER_QSA_INDEX_LEAF_HOST", "0");
+    check(env_value(applied_env, "NINFER_QSA_INDEX_COARSE_HOST") == nullptr,
+          "task-69 recipe keeps the Device leaf index default and leaves coarse placement alone");
     check_env(applied_env, "NINFER_AHEAD_BARRIER", "1");
 
     // task-44: the startup record must expose the true-8 C8 near geometry so /control/state.recipe
@@ -1036,6 +1039,9 @@ int main() {
     const auto c8_started_env = controller_recipe_env_defaults(c8_started_profile);
     check_env(c8_started_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "8");
     check_env(c8_started_env, "NINFER_EXPERT_CACHE_MB", "12800");
+    check_env(c8_started_env, "NINFER_QSA_INDEX_LEAF_HOST", "0");
+    check(env_value(c8_started_env, "NINFER_QSA_INDEX_COARSE_HOST") == nullptr,
+          "task-69 C8 recipe restores the v1.2.1 device leaf index default");
     check(env_value(c8_started_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
           "task-44 C8 startup profile keeps QSA stream slots auto");
     check(controller_recipe_c8_qsa_stream_slots_default(
@@ -1053,6 +1059,39 @@ int main() {
           "startup profile shows C8 loop keep-tail override");
     check_env(controller_recipe_env_defaults(loop_applied),
               "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
+
+    // task-69: only a LOOP startup that actually selects T>=2 gets the mapped-host QSA index
+    // default (and the full-KV graph plan it pays for). Auto-discovery writes BYPASS=1 /
+    // DEFAULT_PASSES=1, so the stock T=1 path stays on the recipe's Device leaf index; an explicit
+    // bypass=0 + default depth>=2, or an explicit adapter without bypass/default=1, is looped.
+    {
+        set_env_value("NINFER_LOOP_BYPASS", nullptr);
+        set_env_value("NINFER_LOOP_PASSES", nullptr);
+        set_env_value("NINFER_LOOP_DEFAULT_PASSES", nullptr);
+        check(loop_startup_looped_requested(),
+              "explicit adapter defaults to T>=2 (no bypass, default depth = passes >= 2)");
+        set_env_value("NINFER_LOOP_PASSES", "4");
+        check(loop_startup_looped_requested(), "NINFER_LOOP_PASSES=4 is a T>=2 startup");
+        set_env_value("NINFER_LOOP_PASSES", "1");
+        check(!loop_startup_looped_requested(), "NINFER_LOOP_PASSES=1 is not a looped startup");
+        set_env_value("NINFER_LOOP_PASSES", nullptr);
+        set_env_value("NINFER_LOOP_BYPASS", "1");
+        set_env_value("NINFER_LOOP_DEFAULT_PASSES", "2");
+        check(!loop_startup_looped_requested(),
+              "NINFER_LOOP_BYPASS=1 keeps stock T=1 even with DEFAULT_PASSES=2");
+        set_env_value("NINFER_LOOP_BYPASS", "0");
+        set_env_value("NINFER_LOOP_DEFAULT_PASSES", "2");
+        check(loop_startup_looped_requested(),
+              "BYPASS=0 + DEFAULT_PASSES=2 is an explicit T>=2 startup");
+        set_env_value("NINFER_LOOP_DEFAULT_PASSES", "1");
+        check(!loop_startup_looped_requested(), "BYPASS=0 + DEFAULT_PASSES=1 stays T=1");
+        set_env_value("NINFER_LOOP_BYPASS", nullptr);
+        set_env_value("NINFER_LOOP_DEFAULT_PASSES", "1");
+        check(!loop_startup_looped_requested(),
+              "auto-discovery DEFAULT_PASSES=1 resolves to the stock T=1 schedule");
+        set_env_value("NINFER_LOOP_DEFAULT_PASSES", nullptr);
+        set_env_value("NINFER_LOOP_BYPASS", nullptr);
+    }
 
     if (failures == 0) {
         std::printf("controller recipe: ok\n");

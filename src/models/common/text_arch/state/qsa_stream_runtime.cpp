@@ -685,6 +685,17 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
         std::fprintf(stderr,
                      "[qsa-stream] leaf_index_host=1 mapped_pinned_leaf_mib=%.1f\n",
                      double(indexed_layers) * double(n_blocks_) * 132.0 / 1048576.0);
+    if (coarse_index) {
+        // task-68 diagnostics: make the index-plane placement explicit for prefill/decode
+        // attribution. Host-mapped leaf/coarse planes are read by the streamed indexer/refine
+        // kernels (and written by prepare) over PCIe; device planes use VRAM instead.
+        std::fprintf(stderr,
+                     "[qsa-stream] index_planes leaf=%s coarse=%s (host=mapped pinned UVA over "
+                     "PCIe; device=VRAM; leaf_host_env=%d coarse_host_env=%d)\n",
+                     index_leaf_host_enabled() ? "host" : "device",
+                     index_coarse_host_enabled() ? "host" : "device",
+                     index_leaf_host_enabled() ? 1 : 0, index_coarse_host_enabled() ? 1 : 0);
+    }
     if (host_tiered && !device_resident_) {
         const auto mode = ninfer::controller_mode();
         const auto policy = ninfer::qsa_host_tier_policy(mode);

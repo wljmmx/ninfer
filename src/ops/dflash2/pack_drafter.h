@@ -216,6 +216,12 @@ public:
     // Device view of the frame built for `sequence` (all-null / zero when none was built).
     [[nodiscard]] Tree16VerifyFrameView tree16_verify_frame(int sequence) const;
 
+    // T16 task-67: mark the bound lane's verify frame as not built for the current round. The
+    // DFlash2 proposal calls this when it skipped `select_tree16` (round cannot be tree-eligible),
+    // so Finish's `frame.columns == width` check rejects the lane instead of reading a frame left
+    // over from a previous round. Host-only; no device work.
+    void invalidate_tree16_frame() noexcept;
+
     // Tree verify VRAM scratch (default off: nothing is allocated until the tree path is active).
     // `lane_bytes` is the exact plan_tree16_state total for one lane (KV + GDN + PLE), `kv_offset`
     // its KV region offset, `kv_layer_bytes` one attention layer's K/V columns and `kv_layers` the

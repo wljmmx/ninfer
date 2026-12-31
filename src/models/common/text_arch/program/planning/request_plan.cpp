@@ -281,14 +281,34 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
                    adapter.active_passes >= 2;
         }();
         if (merging && !keep_tail_capture) {
-            const auto before = base->capture_groups.size();
-            std::erase_if(base->capture_groups, [&](const auto& group) {
-                return group.frontier < base->summary.prompt_tokens &&
-                       base->summary.prompt_tokens - group.frontier < kMergeTailFoldTokens;
-            });
-            if (std::getenv("NINFER_PREFILL_BATCH") != nullptr) {
-                std::fprintf(stderr, "[capture-fold] prompt=%u groups %zu -> %zu\n",
-                             base->summary.prompt_tokens, before, base->capture_groups.size());
+            // Folding exists to let a merged pass carry a request that ALSO wants a checkpoint near
+            // the prompt end. A single-message chat prompt whose ONLY capture group is the
+            // template's near-tail recovery replan (the prompt-frontier group is not added when a
+            // rewrite_checkpoint exists) must keep that capture: erasing it leaves capture_groups
+            // empty, so no capture record is ever published, LMCache stays empty and every
+            // growing agent turn re-prefills the whole 50k-60k prompt (cache 0%, TTFT 24-27 s).
+            // Only fold when another (prompt-frontier or non-near-tail) capture remains.
+            const bool has_other_capture = std::any_of(
+                base->capture_groups.begin(), base->capture_groups.end(), [&](const auto& group) {
+                    return group.frontier >= base->summary.prompt_tokens ||
+                           base->summary.prompt_tokens - group.frontier >= kMergeTailFoldTokens;
+                });
+            if (has_other_capture) {
+                const auto before = base->capture_groups.size();
+                std::erase_if(base->capture_groups, [&](const auto& group) {
+                    return group.frontier < base->summary.prompt_tokens &&
+                           base->summary.prompt_tokens - group.frontier < kMergeTailFoldTokens;
+                });
+                if (std::getenv("NINFER_PREFILL_BATCH") != nullptr) {
+                    std::fprintf(stderr, "[capture-fold] prompt=%u groups %zu -> %zu\n",
+                                 base->summary.prompt_tokens, before, base->capture_groups.size());
+                    std::fflush(stderr);
+                }
+            } else if (!base->capture_groups.empty() &&
+                       std::getenv("NINFER_PREFILL_BATCH") != nullptr) {
+                std::fprintf(stderr,
+                             "[capture-fold] prompt=%u kept sole near-tail capture f=%u\n",
+                             base->summary.prompt_tokens, base->capture_groups.front().frontier);
                 std::fflush(stderr);
             }
         } else if (!keep_tail_capture && std::getenv("NINFER_PREFILL_BATCH") != nullptr) {
