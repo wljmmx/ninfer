@@ -627,3 +627,28 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   QSA 遥测仍有 `kv_spill_need`/`vram.used_mib`/`vram.reserve_mib`/`expert_pinned/pageable`
   未观测；SSD grow 拒绝在 commit phase 仍回退 fail-all、`checkpoints.cpp` 仍用 raw
   backend_frontier；`NINFER_REPEATABLE` 未做性能统计。
+
+### 12.8 提交、发布与 live（第三轮）
+
+- 提交：`965ab26f8aa075de11d2ffb2a94d6827d74b3a23`
+  （`feat(tier): closeout 3 - tier telemetry, SSD refusal mapping, QSA A7 layer2/3, GPU gates`）。
+- 发布 `R:\infer-a3b-release-20261224-final7`（manifest **task212**，SHA256SUMS 已同步，四项核对一致）：
+  - `ninfer-serve.exe 06e6b6bd0df2bc2cdb63addb4ae0059775c390280446c647268ea289c45e11a0`
+  - `ninfer.exe de1ebdcd7c42f25c32926ec24d5a920f021f2c52e885ec986baa1b82764bc179`
+  - `ninfer-perplexity.exe 0dd65a9f2f9224aeb1bfe1d94dfbb8194a779d225ec57faa6305713755123ea9`
+  - `ninfer_bench.exe 9282dc7bc9ab297b172d2b931499898471dc58fcd5d5def0a9f20907070b515f`
+- console pid 63828（`http://127.0.0.1:8099/` HTTP 200）；live 经 `/api/launch` 重启：
+  pid **79976**，port 11438，`/health ok`；默认 T1 `graph=True loaded=True bypass=True
+  active=1 max=2 default=1 wddm=False`；`[tier-plan] ... kv_grant=2669 ec_grant=12224
+  used=20934 free_after=3116 rejected=0`；`[qsa-tier-plan] slots=16384 window=32768`；
+  `[tier-plan] ssd store=qsa ... qsa_req=grant=21760`。
+- `/control/state.tiers` 实测：`unobserved` 缩至 5 项（vram.used_mib/reserve_mib、
+  ram.expert_pinned/pageable、counters.kv_spill_need）；`vram.target_free_mib=1300`、
+  `ram.expert_arena_mib=19000`、`ram.qsa_slot_table_mib=40`、`ram.qsa_index_host_mib=1650`、
+  `counters.qsa_slot_misses=0`、`qsa_window_hits=0`、`qsa_backing_reads=183360`、
+  `kv_spill_freed=0`、`checkpoint_replica_dropped=0`；`ssd` 字段正常（qsa_capacity/allocated
+  21760、spill_capacity 2853.17、written 随后端请求增长）。
+- 同一 ~1003 提示/64 输出请求连发 3 次均 HTTP 200（2.24/0.76/0.76s），第 2/3 次 cache 997
+  （99.4%，checkpoint），decode 100.4/100.8 tok/s，mtp accepted 40/75（53.3%）。
+- T=2：`graph=True active=2 max=2 bypass=False wddm=False`；切回 off：`active=1 bypass=True`；
+  两次短请求 200（0.60s/0.38s）。
