@@ -449,7 +449,30 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 ### 11.4 最终构建/部署/运行
 
 - 四程序 + 14 个 host 测试全部重编 exit 0；14 个测试全部 exit 0。
-- live 将在全部修复完成后由 console `/api/launch` 重新启动并验证（结果见下方追加记录）。
+- 提交：`9a3a3de9f1e3830dbec1402f0dac3e37ab6f87be`（gate 软基线修复 + SSD 遥测转发 + 文档）。
+- 发布 `R:\infer-a3b-release-20261224-final7`（manifest task211，SHA256SUMS 已同步）：
+  - `ninfer-serve.exe f0aac0f436dd58336bfd61db211f71eb9da0c21a5a36a4e055d0ed81bb5cfe35`
+  - `ninfer.exe 85be2bd37a56820e6534d44f8762e33df52508c2061a70fb462be9714aa5833b`
+  - `ninfer-perplexity.exe cf2987400156db98954a8c64ffdef2c229c181c29a4be0f528b4954bde290f09`
+  - `ninfer_bench.exe 3ebc5dd6a06290e2a906841a78a819a2aa020eb23942d43722ed22f022e4c749`
+- console pid 63828 运行中，`http://127.0.0.1:8099/` HTTP 200 且含 `const defaultVal` 回退。
+- live 经 console `/api/launch` 重启：pid **50624**，port 11438，`/health ok`；默认 T1
+  `graph=True loaded=True bypass=True active=1 max=2 default=1 wddm=False`；
+  `[host-context] tier-plan host pre-reservation kept`：arena 19000 MiB 先占，host KV
+  23266→19963 MiB，resolved 2396800 tokens；`[tier-plan]` `kv_grant=2669 ec_grant=12224
+  used=20934 free_after=3116 rejected=0`；`ssd-gc executed=1 roots=1 scanned=360 live=0 stale=0`；
+  `[tier-plan] ssd store=qsa ... free=81227.1 usable=79179.1 qsa_req=grant=21760`;
+  `[qsa-stream] host_tier window=32768 pinned_host_total=2370 sparse=0 grow=fixed
+  qsa_logical=21760`；`[spill] auto capacity=2853 MiB ... lazy`。
+- `/control/state.tiers.ssd` 已有实时值：`dir=<temp>\ninfer-run-50624\qsa`、
+  `free_mib=81227.1`、`headroom_mib=2048`、`qsa_capacity_mib=qsa_allocated_mib=21760`、
+  `qsa_written_mib` 请求后 427.4、`spill_capacity_mib=2853.17`、`spill_written_mib=0`、
+  `stale_files=0`；vram.free_mib≈1331.9、qsa_slots=16384、qsa_slot_mib=340、window=680。
+- 同一 ~1003 提示/64 输出请求连发 3 次：HTTP 200（2.21/0.86/0.81s），第 2/3 次 cache 997
+  （99.4%，checkpoint），decode 97.0/99.6 tok/s，mtp accepted 41/72（56.9%）；cleanup 首次丢弃
+  1 host-backed checkpoint 副本、随后 0 host-backed + 1 unreferenced DeviceOnly（既有已记录行为）。
+- T=2 切换：`graphs=recaptured graph=True active=2 max=2 bypass=False wddm=False`；切回 `off`：
+  `loaded=True active=1 bypass=True default=1 mode=off`；两次短请求 200（0.34s/0.44s）。
 - **仍未完成（不在本轮修复范围）**：Tree-16 T16-D..F 端到端（attention/GDN/PLE/program forward、
   QSA tree-aware，默认 OFF）；A7 Layer 2/3；HC wide / L39 prune / Q8 Phase0 / batch-MTP C2/C4 的
   GPU 门禁矩阵；`NINFER_REPEATABLE=1` 的 GPU 实测；QSA stats 计数器转发；SSD grow 拒绝向上层
