@@ -1,0 +1,290 @@
+# ninfer Qwen4 三层内存（VRAM / RAM / SSD）统一设计与未完成项重排
+
+日期：2026-12-31（下轮实施起点）。适用：RTX 4090 24 GB / 64 GB RAM / Windows WDDM，
+Qwen4-35B-A3B q4native，默认 262K/C8、MTP k7、LOOP 可切 T=2。
+
+本文把此前按子系统拆开的未完成项（task-19、task-28..32 及遗留限制）重新放回
+**显存（VRAM）→ 内存（RAM）→ SSD** 的同一套预算、驻留、换入换出、回写与观测框架中分析，
+并给出下一轮团队任务。**不改变既有默认标准**：Auto expert-pool 稳态空闲带约 1300 MiB
+（[1200,1300]）、WDDM governor LOW/HIGH 850/1100 MiB、auto KV sizing headroom 1024 MiB、
+residency slack C1 ~2046 MiB / C>1 512 MiB、host expert arena 19000 MiB、full-pin=1、
+QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
+
+## 1. 现状盘点
+
+### 1.1 三层资产与预算
+
+| 层 | 资产 | 当前持有者/来源 | 默认或实测预算 | 当前策略/缺口 |
+|---|---|---|---|---|
+| **VRAM** | 权重、workspace、CUDA graphs、MoE/hc 临时区 | model_instance / programs | 24 GB 卡；稳态空闲带 **[1200,1300] MiB**；WDDM LOW/HIGH 850/1100 | 图捕获/恢复/专家池 shrink 由 WDDM governor 与 pool_headroom_policy 驱动；#8817 主动驱逐、F14 shrink/regrow 只落了 helper |
+| VRAM | Expert Cache（EC） | `ExpertCache` / `VmmPool` | live 262K recipe EC 12224 MiB（12800 trim 576）；pool 12109.5 MiB | 672 KiB/slot，路由驱动；与 host expert arena 是不同集合 |
+| VRAM | QSA streamed KV device slots + page table/seen | `KvStreamDeviceState` | live C8 262K slots=16384（recipe/auto），C8+1M auto 8192；page 2176 B/4-token block/10 层 | device slots 是 **cache**；window 之外由 host tier 承载；direct 分支要求 n_slots ≥ visible_blocks |
+| VRAM | legacy paged KV device 页 | `DeviceKVPagePool` | streamed 下仅保留 `resident_cap_page_groups=minimum_main_page_groups`（C8+1M 16384 页，约 592 MB） | 真实 KV 在 QSA host tier；legacy 只是辅助平面 |
+| VRAM | StateImage 池 | `state-slot-major` / context cache | C8 实测 16 slots、992 MiB 保留；单 image 64,405,504 B | mapped/VRAM + host/磁盘副本；存在冗余 device 副本清理日志 |
+| VRAM | QSA index 平面 | `QsaStreamRuntime` | 262K 小；C8+1M leaf+coarse host 时仍计入 `streamed_device_mib` 上界 | leaf/coarse 可 host 映射，避免挤占 VRAM；需统一记账 |
+| RAM | Host expert arena | `host_expert_residency` / `model_instance` | **19000 MiB**（full-pin=1；mapped alias/freeze 保持整块 pin） | `[host-context]` 先于 arena 定价；`later_host_bytes` 目前只有 opt-in `NINFER_HOST_KV_EXPERT_RESERVE=1` |
+| RAM | Host KV（legacy） | `HostContextArena` + `HostKVExtentStore` | 派生默认 ≈ 空闲物理 RAM 1/2 再经 commit/WDDM ceiling；实测 23373 MiB→opt-in 预占后 22415 MiB | 派生时在 expert arena 之前；与 QSA pinned 内存不在同一求解器 |
+| RAM | QSA host tier pinned window + slot table + leaf/coarse host index | `KvStreamHostTier` / `QsaStreamRuntime` | C8+1M：window 680 MiB + slot table 80 MiB + leaf 2640 MiB + coarse 660 MiB = **4060 MiB pinned**；window cap 32768 blocks（auto/stable；≤262144 n_blocks 时 131072；performance 可 131072） | 与 host arena/host KV 分账；A7 pin 拒绝回退还缺 Program 层 |
+| RAM | pageable/OS page cache | file-mapped QSA backing、pageable host KV、PLE、prefill host stage（216 MiB）、MTP staging（KB 级） | OS 可回收；不固定 malloc | 不是固定预算；需要明确“只计 pinned/commit，不计 file cache” |
+| RAM | 外部 LMCache | WSL 侧服务（console：L1 10 GB） | 外部 RAM；引擎通过 6555/18080 接入 | 引擎预算不应把它当自有 host KV；需在遥测中分离；LMCache restore/checkpoint 生命周期已修 500 |
+| **SSD** | QSA backing file | `KvStreamHostTier` | C8+1M 10 层 ×2,097,152 块 ×2176 B = **42.5 GiB**；每层建文件要求 `free ≥ 本层 bytes + 2 GiB` | **SetLength 立即整文件占盘**（NTFS）；无启动 GC（仅 warning）；与 legacy spill 各自检查空间 |
+| SSD | legacy KV spill | `KVSpillFile` / `HostKVExtentStore` | auto 容量 = logical KV + host payload（C8+1M legacy 平面约 0.7 GiB）；显式 MB；2 GiB headroom；free-slot only | lazy 创建；异常退出残留；与 QSA backing 分目录/分策略 |
+| SSD | 只读 artifact / profile / 日志 | R:/C: 磁盘 | 非运行时缓存 | 不属于三层替换；不能被运行期 tier 抢占 |
+
+### 1.2 当前实际控制链（按时间顺序）
+
+1. `normalize_engine_options()` 在模型布局之前派生 host KV 预算（1/2 free RAM、floor、
+   Windows commit/WDDM ceiling）；`later_host_bytes=0`。
+2. `construct_model_once()` 规划 VRAM：weights → 策略/控制器 → KV/state/QSA → expert pool
+   → graph/workspace；auto KV 可在 1024 MiB headroom 装不下时按 1300 MiB 带降档一次。
+3. `attach_expert_cache()` 才分配 19000 MiB host expert arena（pinned prefix 受 WDDM/guard
+   上限约束，tail pageable；full-pin 时整块权限）。
+4. Program 构造时按 `NINFER_QSA_HOST_TIER*` 建 QSA host tier（pinned window+index）及
+   legacy KV spill（lazy）。
+5. WDDM governor / controller dynamic hot-set / expert path control 在运行期继续调整 EC、
+   graph 与 QSA window。
+
+问题：**第 1 步看不到第 3/4 步的 RAM/SSD 需求**；VRAM、RAM、SSD 三处各自做局部决策，
+缺少一个可测试、可解释、可回放的统一计划。
+
+## 2. 三层统一设计的核心原则
+
+1. **每类对象只有一个权威层（authority）和明确的上层缓存**；缓存淘汰不得丢数据，
+   除非显式设计为可重算（如临时 workspace）。
+2. **预算先算后用**：启动时输出一份 `TierBudgetPlan`（VRAM/RAM/SSD 各自 request、grant、
+   reserve、fallback），后续分配只能使用该 plan；运行期 governor/hot-set 是 plan 的
+   受控调整，不能绕过硬不变量。
+3. **硬不变量**（任何 mode 都不破）：
+   - Auto expert-pool 稳态空闲显存约 **1300 MiB**（带 [1200,1300]）；WDDM 不得长期低于
+     LOW 850 MiB；`--kv-capacity auto` 1024 MiB headroom 与 1300 带规则不变。
+   - 显式 pin/host arena/host KV/EC/QSA slots/window/SSD env **优先**，plan 只对其做拒绝或
+     告警，不悄悄改写。
+   - pinned host 不超过实测 WDDM/shared/commit 许可且留 ≥1 GiB 物理空闲；不得引入无界
+     malloc/固定大 RAM cache；OS page cache 仅作可回收 RAM 层。
+   - SSD 每个 store 建文件前 `free ≥ 容量 + 2 GiB`（统一后仍保持 2 GiB headroom 语义）；
+     不允许静默覆盖旧槽，不允许写满目标卷。
+   - 数值正确性优先：KV/state 的换层必须逐字节保真；会改变数学路径的自适应（CPU 专家
+     拷贝 vs GPU、KV eviction 窗口改变可见历史）在 repeatable 模式禁用。
+4. **模式即策略表**：auto / stable / performance / repeatable 只改变策略参数（窗口上限、
+   是否允许 demand/direct、EC/host 偏好、是否允许自适应 swap/spill），不改变上面的硬约束。
+5. **可观测**：每个 tier 有占用/上限/命中/未命中/换入换出计数；每请求有层级归因；日志
+   key=value 结构化，控制台/JSONL 可直接读取。
+
+## 3. 数据对象的三层协议
+
+### 3.1 KV 与 QSA（主 KV 路径）
+
+| 对象 | 权威层 | 缓存层 | 写回/一致性 | 换入换出 |
+|---|---|---|---|---|
+| QSA streamed 4-token block（2176 B/块） | **host tier backing**（pageable RAM 映射 / ≥512 MiB 时 SSD file mapping；OS page cache 是 RAM 层） | VRAM slots（`n_slots`）；RAM pinned window（`window_blocks`）+ slot table | prepare 写 pinned window（dirty 标记）；release/evict dirty 块写回 backing；decode/MTP/DFlash captured replay 在 launch 前标 dirty；direct 分支必须按 host 位置标 dirty | VRAM slot：resolver 分配/淘汰；RAM window：`pin_blocks`/`flush_block`/demand；SSD↔RAM：OS page cache + demand resolve 读到 pinned window 再 upload |
+| QSA leaf/coarse index | 各自 host/device 平面 | leaf/coarse host pinned（大几何）或 device | 只读索引，无回写 | 由预算决定 host 或 device；属于 pinned host 记账 |
+| legacy paged KV（streamed 关闭/辅助平面） | 逻辑页 + checkpoint | VRAM `DeviceKVPagePool`（resident cap）→ RAM `HostKVExtentStore` → SSD `KVSpillFile` | host extent 权威；spill 是唯一副本的冷备份；满文件只拒绝不覆盖 | Device↔Host↔SSD：page-in/evict；spill/restore 均逐字节；release_unreferenced 回收 |
+
+**QSA 关键策略**：
+
+- **direct 分支资格**：仅当 `visible_blocks ≤ n_slots` 且 pinned window 覆盖整个可见前缀、
+  无 resolver overflow 时才走 direct；否则**必须走 demand 分组路径**（resolver overflow
+  自动分组已有），默认不允许以 `slot<0` 的 host UVA fallback 作为正常路径（仅保留
+  `NINFER_QSA_SAFE_HOST_FALLBACK=1` 作为正确性兜底并计数）。
+- **n_slots / window 由预算求解**：`n_slots` = min(可见块需求, VRAM 可给 QSA 的预算/2176B/层)；
+  `window_blocks` = min(策略上限, pinned RAM 预算/2176B/层)；auto/stable 沿用
+  `qsa_host_tier_policy` 上限，performance 可在剩余 pinned 预算内提高但不能抢走 19000 MiB
+  host arena 或 1300 带。C8 大上下文不要求 n_slots 覆盖全部逻辑块，走 demand + window。
+- **A3 分块**：仅作为 `NINFER_QSA_OVERFLOW_CHUNK=1` 的诊断/安全网；默认修复应是“资格判定 +
+  demand 路由 / 预算内增大 n_slots”，不得接受 878 vs 1613 tok/s 的默认退化。
+- **A7 pin 被拒回退**：按层级降级：缩小 pinned window → pageable/file-backed host tier →
+  若 Program 必须回退，则回退**非 streamed paged KV**（RAM host KV + SSD spill），而不是
+  无条件全 VRAM KV。仅当统一 VRAM 求解器在保留 1300 带与 EC 后仍能放下 C1 262K
+  ≈2.72 GiB 时，才允许 device-resident KV；C8 262K ≈21.8 GiB 明确不可行，应重规划或报错。
+
+### 3.2 权重/专家（SSD → RAM → VRAM）
+
+- 权威层：只读 artifact（SSD/R:）。RAM host expert arena 是**完整的 host 驻留集合/补集**；
+  VRAM Expert Cache 是**路由热集缓存**；miss 从 host arena 上传，host 不存在时再读 artifact。
+- 不应重复读：host preheat 只 fill complement 专家；GPU pool 从 host arena 取（unified
+  startup pass 在 ninfer 无重复读收益，已评估不移植，除非未来出现 all-expert host preload
+  挤占窗口）。
+- 预算：host expert arena 先按显式/recipe 19000 MiB 计价，再给 host KV/QSA pinned；VRAM EC
+  由“总 VRAM − 固定项 − KV/state/workspace − 1300 带”给出；hot-set/adaptive 只在该 EC
+  预算内调整，不越界。
+- 换层：VRAM→RAM 只丢 VRAM 副本（host arena 存权威）；RAM→SSD 通过 artifact 重读（无写回）；
+  CPU-half 路径会改变数值，repeatable 模式禁用。
+
+### 3.3 StateImage / checkpoint / LMCache
+
+- 权威：checkpoint/continuation 记录（含 text KV、backend KV、state image、PLE/n-gram
+  sidecar）由 checkpoint cache/LMCache 持有；VRAM state pool 是映射副本，Host/SSD 是后备。
+- 约束：**先检查可发布/可复用，再 export_state**，避免 `publish skipped` 前把 Continuation
+  state 变成 Device+Host 双副本再被 cleanup 丢掉（task-20 遗留的冗余写/64 MB 拷贝）。
+- 记账：state image 大小（C8 16 slots ×64 MiB=992 MiB）必须计入 VRAM 计划；host-backed
+  checkpoint replica 计入 RAM；`checkpoint_footprint()/host_bytes_released()` 须排除已
+  spilled 的页（当前会高估 host 可释放字节）。
+- LMCache 是**外部可选层**（WSL L1 约 10 GB RAM，服务可能另有 L2/磁盘）：引擎 plan 不把
+  它折算成自有 RAM；遥测单独列 `external.lmcache`，并保留 500 修复后的 release 语义。
+
+### 3.4 PLE / staging / 临时区
+
+- PLE n-gram/hash 表与 sidecar：主要是只读表 + 请求状态；host/disk 由既有 PLE reader 管理，
+  计入 RAM 的可回收/固定部分需单列（见下轮 telemetry）。
+- Prefill host staging：216 MiB arena（VRAM 不够时启用），是 RAM 常驻临时区，plan 需为其
+  预留/说明归属；不得与 host KV/QSA pinned 抢同一块预算。
+- CUDA graph/workspace：VRAM 固定项；Tree-16 verify frame、HC wide `work_` scratch、
+  QSA tree staging 都要在 `TierBudgetPlan` 的 workspace/Vram reserve 中显式列出。
+
+## 4. 统一预算求解器（TierBudgetPlan）
+
+### 4.1 输入（只读事实 + 请求）
+
+- VRAM：total、free、weights/workspace/graph/state 固定占用、KV/QSA 需求、EC 请求、
+  governor LOW/HIGH、目标空闲带 [1200,1300]、auto KV headroom 1024、显式 EC/KV/slots。
+- RAM：total/free physical、commit avail、WDDM shared budget/usage、OS reserve、
+  host arena 请求（19000）、host KV 请求（或 auto）、QSA pinned window/index 请求、
+  state host、staging 216 MiB、显式 `--host-context-mib`/`NINFER_HOST_*`。
+- SSD：目标卷 free、QSA backing 需求（layers×n_blocks×block_bytes）、legacy spill 需求、
+  headroom（2 GiB/store）、显式 `NINFER_QSA_HOST_TIER_DIR`/`NINFER_KV_SPILL_DIR`/容量。
+- 模式：auto/stable/performance/repeatable；backend（MTP/DFlash2/Tree-16）、loop T。
+
+### 4.2 求解顺序（确定性、无环）
+
+1. **VRAM 固定项**：weights + workspace（含 max prefill chunk、HC wide、tree verify 预留）
+   + state images（按 slots）+ graphs 预算。
+2. **VRAM 可变项**：QSA/legacy KV 的 device 部分与 EC。优先满足显式指定；auto 下先用
+   KV/state 的最低需求（resident cap、QSA slots 策略下限），再给 EC：
+   `EC = total − fixed − KV_device − state − workspace − reserve(1300)`，夹在
+   `[min_ec, explicit_ec]`；不足时依次降 EC（不低于策略下限）→ 降 KV device（走 host/demand）
+   → 降 graph/workspace（失败则拒绝启动并给原因）。`direct` 资格只在实际分配到
+   `n_slots ≥ visible_blocks` 时成立。
+3. **RAM 分配**：先固定 pinned QSA window/slot table/host index + prefill staging + state
+   host 预算，再分配 host expert arena（19000 或显式）与 host KV：
+   - `later_host_bytes` **始终生效**（不再只在 opt-in env 下）：用 Strata 的 fit/spill 两条
+     分支（full experts fit → KV 只拿剩余；否则 40% spill share），计算 host KV 上限；
+   - 叠加 Windows commit reserve（commit_avail − reserve）与 WDDM shared ceiling
+     （budget − usage − 3 GiB headroom，DXGI 不可用时 total/2 − 3 GiB）；
+   - 若 QSA pinned 请求导致 host KV 或 arena 被挤压：按权重顺序（显式 > QSA 窗口策略 >
+     host KV/qsa index > EC 偏好）回退：缩 QSA window（不低于策略下限）→ 降 host KV →
+     降 EC/触发 legacy spill。输出 `pin_plan`（pinned prefix vs pageable tail）与
+     `host_kv_budget`、`arena_bytes`。
+4. **SSD 分配**：QSA backing 与 legacy spill 共享卷配额/余量：
+   - 每个 store 目标容量 = min(请求容量, 卷可用 − 2 GiB headroom − 其他已承诺 store)；
+   - 优先采用 sparse/lazy 物理增长（见 §5），但**逻辑上限**仍按 worst-case 完整容量计算并
+     记录；任何增长前检查卷余量，失败则拒绝该次 spill（不中断已在 RAM 的页）。
+5. **汇总**：输出一份 `[tier-plan]` 日志和 `/control/state.tiers`；任何 fallback 必须带
+   原因码（`vram_low`/`ram_pin_refused`/`ssd_free_low`/`explicit_override` 等）。
+
+### 4.3 不变式与回退
+
+- 显式 operator env 优先；plan 不得静默改写 `19000 MiB`、`full-pin=1`、`1300 MiB`、
+  `NINFER_QSA_HOST_TIER_WINDOW`、`NINFER_KV_SPILL_MB` 等显式值，只能在不可行时拒绝并报
+  具体差距。
+- `--host-context-mib` 显式时不进入 auto `later_host_bytes` 调整（保持现有契约）；
+  但日志要给出全局三层差额。
+- Auto 下若计划无法满足 `max_context`：按既有契约先回退 base host KV（而不是把请求
+  静默降级），并记录失败原因；不应在请求期因换层失败而 500（除显式拒绝）。
+- 运行期 governor/hot-set 必须读取同一 plan 的硬上限；EC/QSA window 的动态调整只能
+  在 plan 给定的范围内。
+
+## 5. SSD 层设计（重点补齐）
+
+当前两套独立 store（QSA backing、legacy spill）是最大碎片化点，设计：
+
+1. **统一目录与命名**：新增 `NINFER_TIER_SSD_DIR` 作为三层统一 SSD 根目录（兼容旧
+   `NINFER_QSA_HOST_TIER_DIR` / `NINFER_KV_SPILL_DIR`，优先级：专用旧 env > 新 env > temp）。
+   每引擎实例在根下建 `ninfer-run-<pid>/`，内含 `qsa/` 与 `legacy-spill/`；默认仍可用
+   temp（保持现有行为），推荐数据 SSD（R:）并在控制台提示。
+2. **配额与 headroom**：统一 `SsdTierPolicy` 计算每 store 的 `logical_capacity` 与实际可
+   承诺容量；保留每文件 `free ≥ bytes + 2 GiB` 语义；同时限制全部 store 总和不超过卷可用
+   − 2 GiB（或单 store 余量语义的可配置超集，默认不降低安全性）。
+3. **延迟物理分配**：QSA backing 42.5 GiB 当前启动即 SetLength 全占盘。设计为：
+   - 首选 Windows sparse file（`FSCTL_SET_SPARSE`）+ 固定长度映射，物理簇随写入增长；
+     写之前预算检查卷余量，不足则拒绝写回/按冷页淘汰；无法 sparse 时回退现有定长；
+   - 或按 256 MiB–1 GiB chunk 文件追加映射；chunk 方案涉及虚拟地址连续性，作为 fallback；
+   - legacy spill 已是 lazy 建文件，保持并按需增长/固定两档。
+   验收：4K 请求时 QSA backing 只占实际已写页面附近空间（不再启动即 42.5 GiB），
+   262K/C8 满写时仍能安全保住 2 GiB headroom，文件总长度/逻辑容量与恢复一致。
+4. **GC/残留**：启动时扫描统一根目录下 `ninfer-run-*`/旧 `ninfer_qsa_tier_*.bin` /
+   `ninfer-kv-spill-*.bin`，解析 PID，非存活进程的文件安全删除（或移入 quarantine 并
+   提示）；正常析构仍 DELETE_ON_CLOSE；显式目录不误删只读/非本工具文件。
+5. **换层策略**：SSD 只存冷数据——QSA backing 的未驻留块与 legacy spill 的唯一 host
+   copy；有 Device/RAM 副本的页不得优先写盘（dedupe/redundant spill 先回收）；
+   restore/page-in 优先热页，避免 thrash；`kv_spill_status()` + QSA tier 统计纳入统一
+   `tiers.ssd`；按控制器模式：stable 禁自适应 spill（仅按已定 plan），performance 可
+   预取/异步写，repeatable 固定 plan 且禁止会改变数值的 spill（保留逐字节 KV 的 tier）。
+6. **I/O 与锁**：KVSpillFile 单 fstream 无锁；统一 manager 明确串行/线程安全契约；后台写
+   必须与 export/spill 互斥或每线程句柄。
+
+## 6. 三层遥测与验收
+
+### 6.1 `/control/state.tiers`（建议 schema）
+
+```json
+{
+  "vram": {"used_mib":0,"free_mib":0,"target_free_mib":1300,"reserve_mib":0,
+           "expert_pool_mib":0,"kv_device_mib":0,"qsa_slots":0,"qsa_slot_mib":0,
+           "state_images_mib":0,"workspace_mib":0,"graphs_mib":0},
+  "ram":  {"expert_arena_mib":0,"expert_pinned_mib":0,"expert_pageable_mib":0,
+           "host_kv_mib":0,"host_kv_used_mib":0,"qsa_window_mib":0,"qsa_slot_table_mib":0,
+           "qsa_index_host_mib":0,"state_host_mib":0,"staging_mib":0},
+  "ssd":  {"dir":"","free_mib":0,"headroom_mib":2048,"qsa_capacity_mib":0,
+           "qsa_allocated_mib":0,"qsa_written_mib":0,"spill_capacity_mib":0,
+           "spill_allocated_mib":0,"spill_written_mib":0,"stale_files":0},
+  "policy": {"mode":"auto","source":"auto","fallbacks":[],"explicit":[]},
+  "counters": {"qsa_slot_misses":0,"qsa_window_hits":0,"qsa_backing_reads":0,
+               "kv_spill_need":0,"kv_spill_freed":0,"kv_restored":0,
+               "checkpoint_replica_dropped":0}
+}
+```
+
+### 6.2 请求/日志遥测
+
+- JSONL 追加（typed，不破坏现有 pretty/log 契约）：`speculative.draft_ms`、
+  `memory.kv_in_vram_bytes`、`memory.copies_declined`、`cpu_experts`（按请求，
+  C>1 尽量分 lane）、`tier_fallback`（如 `qsa_demand`/`host_uva`/`spill_restore`）。
+- `[tier-plan]` 启动行（key=value）与 `[qsa-tier]`/`[spill]` 现有行统一前缀/字段。
+
+### 6.3 验收门（本轮/下轮）
+
+1. 默认 262K/C8/T1 graph，稳态 free≈1300 MiB 带、WDDM inactive；T2 重捕获后回 T1。
+2. QSA 262K/C8/C1 生产路径无 `slot<0` UVA fallback（`slot_misses=0` 且 direct 资格正确）；
+   demand 路径吞吐不低于旧路径，默认不出现 878 vs 1613 的退化。
+3. RAM：pinned host 总量不超过许可、物理剩余 ≥1 GiB；`later_host_bytes` 默认生效后
+   host KV 预算与 expert arena 不再重复计算；显式 `--host-context-mib`/`NINFER_HOST_*`
+   保持不变。
+4. SSD：4K 请求下 QSA backing 不立即可占 42.5 GiB（sparse/lazy 生效）；崩溃残留启动 GC；
+   满盘/配额不足安全拒绝；legacy spill + QSA backing 总和不越卷余量。
+5. 数值：24-id/PPL/长上下文门禁；Tree-16/HC wide/预填充裁剪默认 OFF 时逐位不变。
+6. 状态画像：重复相同请求 200、无 checkpoint requirement/KV reservable 错误、无冗余
+   device state 副本日志（或明确计数）、LMCache 外部用量单独计量。
+7. 性能：默认 decode/prefill 不退化；各开关/门禁 A/B 与显式 override 记录。
+
+## 7. 未完成项的三层重排
+
+| 原项 | 三层归因 | 重排后的定位/任务 |
+|---|---|---|
+| **task-19 Tree-16 T16-D..F** | VRAM：verify frame 的 per-node KV 列（≤16）与 GDN/PLE 状态必须暂存在 VRAM scratch/临时 slots，不能写坏持久 KV；RAM/SSD：不应把树中间节点的 KV/state 写进 host/SSD 权威层；接受后仅提交接受路径 | task-19（继续）：先完成 per-node KV/GDN/PLE scratch state + column-addressed staging + greedy tree accept（新 ops/header 优先，`execution/text.cpp` 接线由 lead 最后合并）；预算必须把 tree verify scratch 列入 `TierBudgetPlan`、不改变 1300 带；default 仍 blocked |
+| **task-28 QSA 溢出/A7** | VRAM：`n_slots` 不足导致可见前缀溢出；现状默认降到 host UVA window → 266ms/layer；A3 分块正确但 878 tok/s；RAM：pinned window/索引归属未入统一预算；SSD：回退层级缺失 | task-28（qsa-prompt）：做“direct 资格 + demand 路由 + 预算内 n_slots/window 自动选择”，默认不接受 UVA fallback；A3 保留 opt-in；A7 按 §3.1 分层回退（pinned→pageable→非 streamed paged KV），全 VRAM 仅由 VRAM 求解器批准（C1 2.72GiB 可行需先腾 EC；C8 不可行） |
+| **task-20 遗留** | VRAM/RAM：state Device+Host 双副本在 publish skipped 前冗余拷贝，cleanup 丢 device replica；RAM：checkpoint footprint 把 spilled 当 host bytes；SSD：spill 容量/回读 | task-35（kv-fix）：`lmcache_publishable_prefix` 检查前置到 export_state；state 副本生命周期/计数；`checkpoint_footprint/host_bytes_released` 扣除 spilled；`planning/source.cpp` 对 spilled run 估算修正；E2E 复验 |
+| **task-29 L39 + hc_tap_publish** | 计算路径为主，不改变三层数据归属；但裁剪 chunk 必须仍更新 KV/index/tail（VRAM/host/SSD 各自 tier），graph key 与 MTP/final/capture 排除 | task-29（prefill-opt）：先实现 `hc_tap_publish` wants_layer guard（约 20 LOC，35/40 层死工作量），L39 Phase1 按文档实现 opt-in + host predicate；验收包含 KV/index/tail 字节 hash、24-id/PPL、32K/262K prefill 吞吐 |
+| **task-30 HC wide** | VRAM：wide scratch ≤850 KiB，需确保在 `work_` 预算内（必要时 startup.cpp 预留）；RAM/SSD：无新增常驻；数值需模型级门禁 | task-30（ada-gdn）：模型级 24-id/PPL/长上下文/C1/C4/C8 门禁 + `NINFER_ALLOC_DEBUG=1` scratch 确认；默认保持 OFF，过门禁后由 lead 决策 |
+| **task-31 N5 repeatable + 遥测** | 三层策略：repeatable 固定 tier plan，禁用改变数值的 adaptive swap/CPU spill/prefetch 变体；遥测新增 tier 字节/命中/副本计数 | task-31（longchat）：接入 pure repeatable policy 到归一化层（默认 OFF），输出三层 plan/遥测字段与 typed JSONL；与 task-33 协调 model_instance 接线（由 lead 合并） |
+| **task-32 Q8 TC + batch-MTP** | VRAM/RAM：Q8 dense 目前全 SIMT（无 TC），Q8_1 激活量化会改数值/带宽；batch-MTP C2/C4 增加 per-lane KV/state 占用（device slots/state/host KV/window） | task-32（q8-tc）：Phase 0 NINFER_NAN_PROBE=1 统计 GGML_Q8_0 N/K/T 分布与基线；C2/C4 A/B 采集三层占用+吞吐+WDDM/graph/hash；只产出命令/脚本/分析，不默认改 |
+| **#8817 / F14 / F19（WDDM）** | VRAM 准入：低显存 graph 实例化前驱逐旧 graph（<192MiB）、restore 前 <256MiB 跳过；瞬时读取退避；OOM shrink/regrow；RAM：WDDM pin/commit 已由 host budget 覆盖 | 并入新 task-33（wddm-pin）：把 #8817/F14 接入统一 VRAM 准入，F19 已接线；不得改变 1300 带/默认阈值；补测试与 A/B |
+| **SSD 统一/残留** | SSD：QSA backing 全量占盘、legacy spill 独立、无启动 GC、容量/余量双轨 | 新 task-34（tier-ssd）：`SsdTierPolicy` 纯策略+测试（配额/headroom/目录优先级/GC 规则/统计），sparse/lazy 设计评审与 opt-in 实现；先不改 qsa 文件，由 task-28 接线 |
+| **Tree-16 默认（d539b6847/04a7b45f8）** | VRAM/RAM：tree verify 的临时 state/注意力 mask 预算必须过统一 plan；默认仅在 ≥20GiB、auto 非 defaults026、req_spec≥8、`--draft-conf==0` 且三层门禁通过 | 仍 blocked（依赖 task-19）；新增条件写入 task-19 验收，默认由 lead 决定 |
+| **未完成基础项** | 既有默认标准、WDDM guard、QSA window 策略、state/checkpoint、LMCache 外部层、legacy spill 记账 | 由 task-33/34/28/37/30/31 对应归属；不重复造轮子，优先复用现有结构（host_arena_budget.h、controller_mode.h、qsa host tier、KVSpillFile） |
+
+## 8. 下一轮团队任务（已建）
+
+| 新任务 | 负责人 | 三层职责 | 交付 |
+|---|---|---|---|
+| **task-33** | wddm-pin | VRAM+RAM 统一求解：`TierBudgetPlan` 纯策略（VRAM 固定/EC/KV/slots/workspace/1300 带；RAM arena/host KV/QSA pinned/commit/WDDM）；`later_host_bytes` 默认生效；#8817/F14 接入 VRAM 准入 | 新 `tier_budget.h` + 测试 + model_instance/host_arena_budget 接线；报告约束/回退 |
+| **task-34** | tier-ssd（新） | SSD 统一策略：目录/配额/2GiB headroom/GC/sparse-lazy 设计/统计；纯策略与测试 | 新 `ssd_tier_policy.h` + 单测 + 设计文档；不修改 qsa/**（与 task-28 接口约定） |
+| **task-28** | qsa-prompt | QSA 三层策略：direct 资格/demand 默认、预算内 slots/window、A7 分层回退、A3 opt-in、slot_misses 遥测 | qsa_layer/qsa_stream_runtime + 测试/文档；不改 model_instance（给 lead patch 设计） |
+| **task-19**（继续） | dflash-tree | Tree-16 T16-D..F：per-node KV/GDN/PLE scratch state、column-addressed staging、greedy accept、VRAM scratch 预算 | 新 tree ops/header + host/GPU 测试 + 接线清单；默认 OFF |
+| **task-35** | kv-fix | state/checkpoint 冗余副本消除 + spilled 记账/恢复估算修正 | checkpoint/export/planning 代码 + 测试 + E2E 复验 |
+| **task-29** | prefill-opt | `hc_tap_publish` wants_layer guard（P2）+ L39 Phase1 opt-in | hc/prefill/text 改动 + host predicate/测试 + 门禁 |
+| **task-30** | ada-gdn | HC wide 模型级三层门禁与 scratch 预留确认 | GPU 门禁脚本/结果文档 + 必要时 startup.cpp |
+| **task-31** | longchat | repeatable 三层策略接入 + `/control/state.tiers`/typed JSONL 字段 | repeatable_mode/telemetry 代码/测试/文档；默认 OFF |
+| **task-32** | q8-tc | Q8 TC Phase0 + batch-MTP C2/C4 三层实测准备 | profile 命令/脚本/分析文档；不默认改 |
+
+共同约束：不改默认预算/预留标准；显式 env 优先；不提交 commit；GPU 运行由 lead 统一执行；
+新增默认/门禁由 lead 在 A/B 通过后决定。
