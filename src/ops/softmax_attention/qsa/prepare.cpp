@@ -153,7 +153,12 @@ void qsa_prepare_streamed(const QsaProjectionView& p, const QsaPrepareParameters
     v.require(layout.block_bytes > 0 && cache.blocks_per_row > 0, "stream cache geometry");
     const bool linear_host = cache.host_blocks != nullptr;
     const bool paged_host = cache.host_slot_table != nullptr && cache.host_window != nullptr;
-    v.require(linear_host || paged_host, "stream host storage");
+    // task-22 (A7 fallback): the device-resident streamed KV mode writes every 4-token block
+    // straight into its own device slot (identity residency map) and has no host authority.
+    const bool device_only = cache.host_blocks == nullptr && cache.host_window == nullptr &&
+                             cache.host_slot_table == nullptr && cache.device_slots != nullptr &&
+                             cache.slot_table != nullptr;
+    v.require(linear_host || paged_host || device_only, "stream host storage");
     v.require(!linear_host || reinterpret_cast<std::uintptr_t>(cache.host_blocks) % 16 == 0,
               "stream host blocks");
     if (paged_host) {

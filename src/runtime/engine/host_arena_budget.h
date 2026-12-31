@@ -451,4 +451,114 @@ inline std::uint64_t host_kv_budget_ceiling(const HostKvBudgetFacts& facts) {
     return cap;
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Low-priority WDDM startup/robustness policy (Strata chunk-8: 177e1136f F21, 965ae966b #8817,
+// 3c6f02830 F14/F19). Pure arithmetic so the thresholds can be unit-tested without a GPU.
+//
+//   * F21 (177e1136f): on Windows WDDM CUDA at >100K active context, large automatic prefill
+//     chunks (>= 4096) intermittently stalled/faulted in batched prefill; Strata caps the auto
+//     chunk to 2048. ninfer's concurrency profile already clamps to 2048 and single-request 262K
+//     measured 4096 stable, so the cap is OPT-IN here: NINFER_WIN_LONG_CHUNK names the token cap
+//     ("auto" = 2048, or a number >= 512); unset/0 disables it and keeps ninfer's measured chunk.
+//   * #8817 (965ae966b): on Windows WDDM CUDA, instantiating a new graph with <192 MiB free VRAM
+//     can push WDDM into page-out / Event 153; evict older graphs first. Conversation-cache
+//     restore is skipped when any card has <256 MiB free so post-restore graph capture keeps its
+//     headroom. Ninfer's graph instantiate (src/core/decode_graph.cpp:201 / program/graphs.cpp)
+//     and restore admission (runtime/engine/context_cache/resource_manager.h) are outside
+//     task-24's write scope; these predicates are the tested policy for that wiring.
+//   * F19 (3c6f02830): a transient <16 MiB free-VRAM reading (WDDM/driver hiccup) is retried
+//     after 50/100/200 ms with a cudaDeviceSynchronize before treating the reading as final;
+//     ninfer's free==0 throw and current_free_device_bytes() callers use this retry. After an
+//     early shrink, Strata regrows the expert cache once when free VRAM rebounds >512 MiB above
+//     `want`; ninfer has no startup shrink loop (its fallback is resident->streamed and the
+//     runtime pool growth is controller-owned), so the regrow arithmetic is provided/tested for
+//     a future load-retry loop and not wired here.
+//   * F14 (3c6f02830): Strata's startup OOM retry shrinks 15/16 for the first 16 attempts then
+//     3/4 up to 32 attempts instead of stopping at ~35.6%. Same note as the regrow rule: ninfer
+//     has no equivalent iterative load-shrink loop, so the step arithmetic is provided/tested
+//     without changing startup behavior.
+inline constexpr std::uint64_t kWddmWinLongContextTokens     = 100000;
+inline constexpr std::uint32_t kWddmWinLongChunkDefault      = 2048;
+inline constexpr std::uint32_t kWddmWinLongChunkMinCap       = 512;
+inline constexpr std::uint64_t kWddmTransientLowVramBytes    = 16ull << 20;
+inline constexpr std::uint32_t kWddmTransientRetryDelaysMs[3] = {50, 100, 200};
+inline constexpr std::uint32_t kWddmOomShrinkFastAttempts    = 16;
+inline constexpr std::uint32_t kWddmOomShrinkMaxAttempts     = 32;
+inline constexpr std::uint64_t kWddmRegrowFreeSurplusBytes   = 512ull << 20;
+inline constexpr std::uint64_t kWddmRegrowKeepFreeBytes      = 128ull << 20;
+inline constexpr std::uint64_t kWddmRegrowMinGainBytes       = 256ull << 20;
+inline constexpr std::uint64_t kWddmGraphEvictFloorBytes     = 192ull << 20;
+inline constexpr std::uint64_t kWddmRestoreVramFloorBytes    = 256ull << 20;
+
+inline bool wddm_transient_low_vram(std::uint64_t free_bytes) noexcept {
+    return free_bytes < kWddmTransientLowVramBytes;
+}
+
+// NINFER_WIN_LONG_CHUNK value -> token cap; 0 = disabled. "auto" (or any word starting with 'a')
+// means 2048; otherwise a plain decimal token count >= 512 (small numbers are rejected rather
+// than capping a prefill to a handful of tokens).
+inline std::uint32_t wddm_win_long_chunk_env_cap(const char* env_value) noexcept {
+    if (env_value == nullptr || *env_value == '\0') { return 0; }
+    if (env_value[0] == 'a' || env_value[0] == 'A') { return kWddmWinLongChunkDefault; }
+    std::uint64_t value = 0;
+    for (const char* p = env_value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') { return 0; }
+        value = value * 10 + static_cast<unsigned>(*p - '0');
+        if (value > std::numeric_limits<std::uint32_t>::max()) { return 0; }
+    }
+    if (value < kWddmWinLongChunkMinCap) { return 0; }
+    return static_cast<std::uint32_t>(value);
+}
+
+// F21: effective prefill chunk for the opt-in Windows >100K guard. Never grows the chunk and
+// never changes the non-Windows / non-generation / <=100K paths.
+inline std::uint32_t wddm_win_long_prefill_chunk(std::uint32_t current_chunk, bool windows_host,
+                                                 bool generation, std::uint64_t max_context,
+                                                 std::uint32_t env_cap_tokens) noexcept {
+    if (!windows_host || !generation || max_context <= kWddmWinLongContextTokens) {
+        return current_chunk;
+    }
+    if (env_cap_tokens == 0) { return current_chunk; }
+    return current_chunk > env_cap_tokens ? env_cap_tokens : current_chunk;
+}
+
+// F14: next expert-cache size after an OOM at `failed_attempts` (0-based count before this
+// shrink): 15/16 for attempts 0..15, then 3/4 for 16..31. Returns 0 once the retry budget is
+// exhausted (the caller stops as before).
+inline std::uint64_t wddm_oom_shrink_next(std::uint64_t current_bytes,
+                                          std::uint32_t failed_attempts) noexcept {
+    if (failed_attempts >= kWddmOomShrinkMaxAttempts) { return 0; }
+    if (failed_attempts < kWddmOomShrinkFastAttempts) {
+        return (current_bytes / 16) * 15 + ((current_bytes % 16) * 15) / 16;
+    }
+    return (current_bytes / 4) * 3 + ((current_bytes % 4) * 3) / 4;
+}
+
+// F19 regrow decision: returns the new expert-cache byte target (or current_bytes when no
+// regrow is warranted). One-shot regrow toward the original allocation after an early shrink,
+// when free VRAM has rebounded more than `kWddmRegrowFreeSurplusBytes` above `want_bytes`.
+inline std::uint64_t wddm_expert_cache_regrow_target(std::uint64_t free_bytes,
+                                                     std::uint64_t want_bytes,
+                                                     std::uint64_t current_bytes,
+                                                     std::uint64_t original_bytes) noexcept {
+    if (current_bytes >= original_bytes) { return current_bytes; }
+    if (free_bytes <= host_kv_saturating_add(want_bytes, kWddmRegrowFreeSurplusBytes)) {
+        return current_bytes;
+    }
+    const std::uint64_t surplus = free_bytes - want_bytes - kWddmRegrowKeepFreeBytes;
+    const std::uint64_t target =
+        std::min(original_bytes, host_kv_saturating_add(current_bytes, surplus));
+    return target > host_kv_saturating_add(current_bytes, kWddmRegrowMinGainBytes) ? target
+                                                                                 : current_bytes;
+}
+
+// #8817: graph-instantiate / conversation-restore WDDM headroom policy (Windows only).
+inline bool wddm_graph_needs_eviction(std::uint64_t free_bytes, bool windows_host) noexcept {
+    return windows_host && free_bytes < kWddmGraphEvictFloorBytes;
+}
+
+inline bool wddm_restore_vram_ok(std::uint64_t free_bytes, bool windows_host) noexcept {
+    return !windows_host || free_bytes >= kWddmRestoreVramFloorBytes;
+}
+
 } // namespace ninfer::runtime

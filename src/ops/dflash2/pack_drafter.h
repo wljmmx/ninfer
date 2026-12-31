@@ -86,6 +86,23 @@ struct Tree16HostPlan {
     float reach[16] = {};
 };
 
+// Device view of the per-lane Tree-16 verify frame built by `build_tree16_verify_frame` (T16-C).
+// One column per tree node in best-first order (column 0 = anchor). `columns` is the verify width
+// the row asks for; `valid_nodes` is a device I32 [1] holding T (the live node count, which is the
+// row's valid_columns). `ids`, `cache_positions` (= base + depth, not monotone in column order),
+// `rope_positions` (= rope base + depth) and `visible` are device arrays of `columns` entries;
+// `visible[u]` is the in-tree attention band (bit c set iff column c is an ancestor of u or u
+// itself; tail columns 0). Committed context before the base position is outside the band.
+struct Tree16VerifyFrameView {
+    int rows = 0;
+    int columns = 0;
+    const std::int32_t* ids = nullptr;
+    const std::int32_t* cache_positions = nullptr;
+    const std::int32_t* rope_positions = nullptr;
+    const std::uint32_t* visible = nullptr;
+    const std::int32_t* valid_nodes = nullptr;
+};
+
 // Process-cached operator switch for the experimental Tree-16 drafter path: true when
 // NINFER_DF2_TREE16_CAL (or the upstream alias STRATA_DF2_TREE16_CAL) is truthy, default false.
 // See dflash2_tree16.h. Nothing changes when this is false.
@@ -177,6 +194,22 @@ public:
     // `stream`. Intended for diagnostics, the NINFER_DF2_TREE16_PROBE dump and tests; not a hot-path
     // readback.
     bool read_tree16_plan(Tree16HostPlan& out, cudaStream_t stream, std::string& err) const;
+
+    // T16-C: materialise the Tree-16 verify frame for the currently bound sequence from the most
+    // recent select_tree16() plan: ids, cache positions (base + depth; non-monotone in column
+    // order), rope positions (rope base + depth), the per-column ancestor visibility band, and the
+    // live node count. `base_position` is device I32 [1] (the row's execution frontier);
+    // `base_rope_position` is device I32 [1] (the row's target RoPE position at column 0) or null to
+    // reuse the cache base. `max_columns` is the verify width (clamped to [1, 16]; normally k + 1);
+    // the frame is stored per engine lane, so a batched Forward keeps one frame per row. Requires a
+    // successful select_tree16(). Does not alter the chain verify path: tree attention/state/
+    // accept are the T16-C..E gaps in docs/maintainer/dflash2-tree16-t16c-verify-frame.md.
+    bool build_tree16_verify_frame(const std::int32_t* base_position,
+                                   const std::int32_t* base_rope_position, int max_columns,
+                                   cudaStream_t stream, std::string& err);
+
+    // Device view of the frame built for `sequence` (all-null / zero when none was built).
+    [[nodiscard]] Tree16VerifyFrameView tree16_verify_frame(int sequence) const;
 
     // The reference's head/top-k shape for an A/B: FP32 row-major [rows][n] logits and the vendored
     // reference `df2_topk`, writing row-major [rows][top_k] values and token ids.

@@ -403,6 +403,118 @@ void test_host_kv_budget_ceiling_saturates() {
     check(host_kv_budget_ceiling(f) == 0, "saturating later_host/fit arithmetic never wraps");
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Low-priority WDDM policy helpers (Strata chunk-8: 177e1136f F21, 965ae966b #8817, 3c6f02830
+// F14/F19). These pin the thresholds and opt-in env parsing; the GPU call sites are in
+// model_instance.cpp (transient retry, F21) or documented for wiring outside task-24 (graph/restore).
+using ninfer::runtime::kWddmGraphEvictFloorBytes;
+using ninfer::runtime::kWddmOomShrinkFastAttempts;
+using ninfer::runtime::kWddmOomShrinkMaxAttempts;
+using ninfer::runtime::kWddmRestoreVramFloorBytes;
+using ninfer::runtime::kWddmTransientLowVramBytes;
+using ninfer::runtime::kWddmTransientRetryDelaysMs;
+using ninfer::runtime::kWddmWinLongChunkDefault;
+using ninfer::runtime::kWddmWinLongContextTokens;
+using ninfer::runtime::wddm_expert_cache_regrow_target;
+using ninfer::runtime::wddm_graph_needs_eviction;
+using ninfer::runtime::wddm_oom_shrink_next;
+using ninfer::runtime::wddm_restore_vram_ok;
+using ninfer::runtime::wddm_transient_low_vram;
+using ninfer::runtime::wddm_win_long_chunk_env_cap;
+using ninfer::runtime::wddm_win_long_prefill_chunk;
+
+void test_wddm_win_long_chunk_env_and_cap() {
+    check(wddm_win_long_chunk_env_cap(nullptr) == 0, "unset NINFER_WIN_LONG_CHUNK disables the cap");
+    check(wddm_win_long_chunk_env_cap("") == 0, "empty NINFER_WIN_LONG_CHUNK disables the cap");
+    check(wddm_win_long_chunk_env_cap("0") == 0, "0 disables the cap");
+    check(wddm_win_long_chunk_env_cap("1") == 0, "a token count below 512 is rejected");
+    check(wddm_win_long_chunk_env_cap("511") == 0, "511 is below the minimum cap");
+    check(wddm_win_long_chunk_env_cap("512") == 512, "512 is the smallest accepted cap");
+    check(wddm_win_long_chunk_env_cap("2048") == 2048, "a numeric token cap is parsed");
+    check(wddm_win_long_chunk_env_cap("auto") == kWddmWinLongChunkDefault,
+          "auto selects Strata's 2048 default");
+    check(wddm_win_long_chunk_env_cap("AUTO") == kWddmWinLongChunkDefault,
+          "auto is case-insensitive");
+    check(wddm_win_long_chunk_env_cap("2048x") == 0, "trailing garbage rejects the cap");
+    check(wddm_win_long_chunk_env_cap("999999999999999999999") == 0, "overflow rejects the cap");
+
+    check(wddm_win_long_prefill_chunk(4096, true, true, 262144, 2048) == 2048,
+          "Windows >100K auto chunk 4096 is capped to 2048");
+    check(wddm_win_long_prefill_chunk(4096, true, true, 262144, 0) == 4096,
+          "the cap is opt-in: 0 keeps the measured chunk");
+    check(wddm_win_long_prefill_chunk(4096, false, true, 262144, 2048) == 4096,
+          "non-Windows keeps the chunk");
+    check(wddm_win_long_prefill_chunk(4096, true, false, 262144, 2048) == 4096,
+          "non-Generation purposes keep the chunk");
+    check(wddm_win_long_prefill_chunk(4096, true, true, kWddmWinLongContextTokens, 2048) == 4096,
+          "exactly 100K context is not capped");
+    check(wddm_win_long_prefill_chunk(4096, true, true, kWddmWinLongContextTokens + 1, 2048) ==
+              2048,
+          "one token past 100K enables the cap");
+    check(wddm_win_long_prefill_chunk(1024, true, true, 262144, 2048) == 1024,
+          "the cap never grows a smaller chunk");
+    check(wddm_win_long_prefill_chunk(2048, true, true, 262144, 2048) == 2048,
+          "a chunk already at the cap is unchanged");
+}
+
+void test_wddm_transient_low_vram_and_retry_schedule() {
+    check(wddm_transient_low_vram(0), "a zero free-VRAM reading is transient-low");
+    check(wddm_transient_low_vram(kWddmTransientLowVramBytes - 1),
+          "one byte below 16 MiB is transient-low");
+    check(!wddm_transient_low_vram(kWddmTransientLowVramBytes),
+          "exactly 16 MiB is not transient-low");
+    check(!wddm_transient_low_vram(1024 * kMib), "a healthy reading is not transient-low");
+    check(kWddmTransientRetryDelaysMs[0] == 50 && kWddmTransientRetryDelaysMs[1] == 100 &&
+              kWddmTransientRetryDelaysMs[2] == 200,
+          "F19 retry backoff is 50/100/200 ms");
+}
+
+void test_wddm_oom_shrink_and_regrow_arithmetic() {
+    check(kWddmOomShrinkFastAttempts == 16 && kWddmOomShrinkMaxAttempts == 32,
+          "F14 retry budget is 16 fast then 16 quarter steps");
+    const std::uint64_t cache = 16 * kGib;
+    check(wddm_oom_shrink_next(cache, 0) == 15 * kGib, "attempt 0 shrinks 15/16");
+    check(wddm_oom_shrink_next(cache, 15) == 15 * kGib, "attempt 15 is still 15/16");
+    check(wddm_oom_shrink_next(cache, 16) == 12 * kGib, "attempt 16 switches to 3/4");
+    check(wddm_oom_shrink_next(cache, 31) == 12 * kGib, "attempt 31 is still 3/4");
+    check(wddm_oom_shrink_next(cache, 32) == 0, "attempt 32 exhausts the retry budget");
+    check(wddm_oom_shrink_next(1000, 0) == 937, "15/16 floors exactly like current*15/16");
+    check(wddm_oom_shrink_next(1000, 16) == 750, "3/4 floors exactly like current*3/4");
+
+    const std::uint64_t want    = 10 * kGib;
+    const std::uint64_t current = 8 * kGib;
+    const std::uint64_t original = 20 * kGib;
+    check(wddm_expert_cache_regrow_target(want + (512 * kMib), want, current, original) == current,
+          "regrow requires strictly more than 512 MiB free above want");
+    check(wddm_expert_cache_regrow_target(want + (512 * kMib) + 1, want, current, original) ==
+              current + (384 * kMib) + 1,
+          "rebound regrows by free - want - 128 MiB");
+    check(wddm_expert_cache_regrow_target(100 * kGib, want, current, original) == original,
+          "regrow never exceeds the original cache bytes");
+    check(wddm_expert_cache_regrow_target(100 * kGib, want, current, current + (100 * kMib)) ==
+              current,
+          "a gain below 256 MiB is not worth a regrow");
+    check(wddm_expert_cache_regrow_target(100 * kGib, want, original, original) == original,
+          "an unshrunk cache never regrows");
+}
+
+void test_wddm_graph_and_restore_headroom() {
+    check(kWddmGraphEvictFloorBytes == 192 * kMib, "#8817 graph floor is 192 MiB");
+    check(kWddmRestoreVramFloorBytes == 256 * kMib, "#8817 restore floor is 256 MiB");
+    check(wddm_graph_needs_eviction(0, true), "Windows zero free VRAM needs graph eviction");
+    check(wddm_graph_needs_eviction(kWddmGraphEvictFloorBytes - 1, true),
+          "one byte below 192 MiB needs graph eviction");
+    check(!wddm_graph_needs_eviction(kWddmGraphEvictFloorBytes, true),
+          "exactly 192 MiB is enough for graph instantiate");
+    check(!wddm_graph_needs_eviction(0, false), "non-Windows never applies the WDDM graph floor");
+    check(!wddm_restore_vram_ok(0, true), "Windows zero free VRAM rejects restore");
+    check(!wddm_restore_vram_ok(kWddmRestoreVramFloorBytes - 1, true),
+          "one byte below 256 MiB rejects restore");
+    check(wddm_restore_vram_ok(kWddmRestoreVramFloorBytes, true),
+          "exactly 256 MiB allows restore");
+    check(wddm_restore_vram_ok(0, false), "non-Windows never applies the WDDM restore floor");
+}
+
 } // namespace
 
 int main() {
@@ -427,6 +539,10 @@ int main() {
     test_host_kv_budget_ceiling_without_later_host();
     test_host_kv_budget_ceiling_later_host_fit_and_spill();
     test_host_kv_budget_ceiling_saturates();
+    test_wddm_win_long_chunk_env_and_cap();
+    test_wddm_transient_low_vram_and_retry_schedule();
+    test_wddm_oom_shrink_and_regrow_arithmetic();
+    test_wddm_graph_and_restore_headroom();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

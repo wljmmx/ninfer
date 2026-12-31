@@ -80,3 +80,17 @@ ninfer_add_op_test(ninfer_qsa_eager_pin_test
 ninfer_add_op_test(ninfer_qsa_rk4v4_i8_math_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_rk4v4_i8.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: streamed-KV slot-budget chunk planner (task-22, Strata f4206a902 A3) - the
+# selected_blocks+2 budget, kv_stream_max_rows_per_chunk, and the 262K bench overflow threshold
+# (n_slots=32768 -> 131072 tokens) that the direct branch's chunked resolve/attention fixes.
+ninfer_add_op_test(ninfer_qsa_kv_stream_chunk_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_chunk_plan.cpp"
+  LIBRARIES ninfer_ops)
+
+# Host-only: streamed-KV host-pin fallback policy (task-22, Strata 71d0c1038 A7 part 3) -
+# NINFER_QSA_DEVICE_RESIDENT / NINFER_QSA_HOST_PIN_FALLBACK precedence over explicit geometry envs
+# and the device-resident slot-bytes arithmetic.
+ninfer_add_op_test(ninfer_qsa_kv_stream_pin_fallback_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_pin_fallback.cpp"
+  LIBRARIES ninfer_ops)

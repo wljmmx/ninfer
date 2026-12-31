@@ -82,6 +82,16 @@ std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks);
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks);
 using Clock = std::chrono::steady_clock;
 
+// Strata 3c6f02830 F19: one raw free-VRAM reading, retried after 50/100/200 ms when a WDDM /
+// driver hiccup reports a transient <16 MiB value (or cudaMemGetInfo fails). Defined next to
+// current_free_device_bytes() below; the attach path calls it through this declaration.
+struct DeviceFreeReading {
+    cudaError_t status      = cudaSuccess;
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+};
+DeviceFreeReading read_device_free_sample(std::size_t low_threshold_bytes);
+
 // Same-thread hand-off from normalize_engine_options() to construct_model_once(): true when
 // ContextCacheOptions::host_capacity_bytes was derived by the normalizer rather than named by the
 // operator/CLI. Only the derived default may take the construct-time Q4-74 later_host_bytes cap.
@@ -427,9 +437,19 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                      static_cast<unsigned long long>(probe_total2 >> 20));
         std::fflush(stderr);
     }    std::size_t free_bytes = 0, total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes == 0) {
-        throw std::runtime_error("expert cache sizing cannot read device memory");
+    {
+        // Strata 3c6f02830 F19: a transient <16 MiB / failed WDDM reading is retried at
+        // 50/100/200 ms before the pool split treats the box as unreadable. A zero reading that
+        // survives the retries still throws below, exactly as before.
+        const DeviceFreeReading reading =
+            read_device_free_sample(static_cast<std::size_t>(kWddmTransientLowVramBytes));
+        if (reading.status != cudaSuccess || reading.free_bytes == 0) {
+            throw std::runtime_error("expert cache sizing cannot read device memory");
+        }
+        free_bytes  = reading.free_bytes;
+        total_bytes = reading.total_bytes;
     }
+    (void)total_bytes;
     // Graph capture and the staging buffers still need room after the pool takes its share; that
     // allowance is the configurable startup planning headroom (not the KV sizing headroom, which
     // resolve_kv_capacity already left free when the arena was planned).
@@ -3007,11 +3027,60 @@ void set_environment_value(const char* name, const std::string& value) {
 #endif
 }
 
+// Strata 3c6f02830 F19: a transient <16 MiB free-VRAM reading (WDDM / driver hiccup) is retried
+// after 50/100/200 ms with a cudaDeviceSynchronize before the caller treats it as final. The
+// first reading is returned untouched when it is healthy (>= low_threshold_bytes), so the normal
+// path costs no sleep and no extra query. Enabled by default on Windows; NINFER_WDDM_TRANSIENT_RETRY
+// names it explicitly (0 disables, non-zero enables on other platforms too).
+DeviceFreeReading read_device_free_sample(std::size_t low_threshold_bytes) {
+    DeviceFreeReading reading;
+    reading.status = cudaMemGetInfo(&reading.free_bytes, &reading.total_bytes);
+    const char* env = std::getenv("NINFER_WDDM_TRANSIENT_RETRY");
+    bool        retry = true;
+    if (env != nullptr && *env != '\0') {
+        retry = !(env[0] == '0' && env[1] == '\0');
+    } else {
+#if defined(_WIN32)
+        retry = true;
+#else
+        retry = false;
+#endif
+    }
+    if (!retry) { return reading; }
+    const bool low = reading.status != cudaSuccess ||
+                     reading.free_bytes < low_threshold_bytes;
+    if (!low) { return reading; }
+    const std::size_t first_free = reading.free_bytes;
+    for (int r = 0; r < 3; ++r) {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(kWddmTransientRetryDelaysMs[r]));
+        (void)cudaDeviceSynchronize();
+        reading.status = cudaMemGetInfo(&reading.free_bytes, &reading.total_bytes);
+        if (reading.status == cudaSuccess && reading.free_bytes >= low_threshold_bytes) {
+            std::fprintf(stderr,
+                         "[device] transient low-VRAM read recovered to %llu MiB free after retry "
+                         "(was %llu MiB)\n",
+                         static_cast<unsigned long long>(reading.free_bytes >> 20),
+                         static_cast<unsigned long long>(first_free >> 20));
+            std::fflush(stderr);
+            return reading;
+        }
+    }
+    if (reading.status != cudaSuccess) { (void)cudaGetLastError(); }
+    return reading;
+}
+
 std::size_t current_free_device_bytes(bool wddm_evictable_budget = false,
                                      std::size_t weights_bytes = 0) {
-    std::size_t free_bytes  = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    // A raw zero/transient reading is retried; the optimistic WDDM-evictable arm only retries on
+    // a zero/failed raw read (its own budget is computed from total/weights afterwards).
+    const DeviceFreeReading reading = read_device_free_sample(
+        wddm_evictable_budget ? std::size_t{1}
+                              : static_cast<std::size_t>(kWddmTransientLowVramBytes));
+    CUDA_CHECK(reading.status);
+    std::size_t free_bytes  = reading.free_bytes;
+    std::size_t total_bytes = reading.total_bytes;
+    (void)total_bytes;
 #if defined(_WIN32)
     // Allow WDDM to evict background apps down to a 512 MiB non-evictable DWM display floor.
     constexpr std::size_t kMinDwmHeadroom = 512ULL * 1024ULL * 1024ULL;
@@ -7035,6 +7104,36 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // max_context policy; an explicit NINFER_QSA_STREAMED=0/1 still wins.
     apply_family_decode_defaults(options, plan.config().text, options.artifact_path,
                                  ggml_expert_banks, per_expert_objects);
+    // Strata 177e1136f F21 (Windows >100K long-context auto prefill chunk): opt-in here because
+    // ninfer's concurrency profile already clamps to 2048 and its single-request 262K arm measured
+    // the 4096 chunk stable. NINFER_WIN_LONG_CHUNK names the cap in tokens ("auto" = 2048, or a
+    // number >= 512); unset/0 keeps the measured chunk, so default behavior is unchanged.
+    if (const char* long_chunk_env = std::getenv("NINFER_WIN_LONG_CHUNK");
+        long_chunk_env != nullptr && *long_chunk_env != '\0') {
+#if defined(_WIN32)
+        constexpr bool kWindowsHost = true;
+#else
+        constexpr bool kWindowsHost = false;
+#endif
+        const std::uint32_t cap_tokens = wddm_win_long_chunk_env_cap(long_chunk_env);
+        const std::uint32_t before_chunk = options.prefill_chunk;
+        options.prefill_chunk = wddm_win_long_prefill_chunk(
+            before_chunk, kWindowsHost, options.purpose == EnginePurpose::Generation,
+            static_cast<std::uint64_t>(options.max_context), cap_tokens);
+        if (options.prefill_chunk != before_chunk) {
+            std::fprintf(stderr,
+                         "[defaults] Windows WDDM long-context prefill chunk %u -> %u (>100K "
+                         "context, NINFER_WIN_LONG_CHUNK=%s; default keeps the measured chunk)\n",
+                         before_chunk, options.prefill_chunk, long_chunk_env);
+            std::fflush(stderr);
+        } else if (cap_tokens == 0) {
+            std::fprintf(stderr,
+                         "[defaults] NINFER_WIN_LONG_CHUNK=%s ignored (use \"auto\" or a token cap "
+                         ">= 512)\n",
+                         long_chunk_env);
+            std::fflush(stderr);
+        }
+    }
     // The user's graph intent is read AFTER the family defaults: those defaults turn the whole-step
     // graph off for a multi-lane streamed plan (line 2700), and reading the flag before that made
     // the later graph_ok decision resurrect the graph while the capacity curve had already been

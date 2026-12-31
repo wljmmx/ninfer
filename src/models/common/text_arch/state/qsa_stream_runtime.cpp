@@ -3,6 +3,7 @@
 #include "core/controller_mode.h"
 #include "ops/softmax_attention/qsa/kv_stream.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+#include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 
 #include <cstdlib>
@@ -116,15 +117,20 @@ std::uint64_t next_tier_window(std::uint64_t current) {
 
 QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
                                              std::uint64_t block_bytes, bool tiered,
-                                             std::uint64_t tier_window_blocks)
-    : host(tiered ? nullptr
-                  : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
-      host_tier(tiered ? std::make_unique<ops::detail::qsa::KvStreamHostTier>(
-                             n_blocks, block_bytes,
-                             tier_window_blocks)
-                       : nullptr),
+                                             std::uint64_t tier_window_blocks,
+                                             bool device_resident_mode)
+    : host(device_resident_mode || tiered
+               ? nullptr
+               : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
+      host_tier(!device_resident_mode && tiered
+                    ? std::make_unique<ops::detail::qsa::KvStreamHostTier>(n_blocks, block_bytes,
+                                                                           tier_window_blocks)
+                    : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
-          static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
+          static_cast<std::int32_t>(n_blocks),
+          device_resident_mode ? static_cast<std::int32_t>(n_blocks) : n_slots, block_bytes,
+          !device_resident_mode)),
+      device_resident(device_resident_mode) {
     const int bits = index_key_bits_enabled();
     index_key_bits = static_cast<std::uint8_t>(bits);
     // The hierarchical path keeps only the superblock plane on the device; the full-resolution
@@ -226,6 +232,14 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
             std::fflush(stderr);
         }
     }
+    if (device_resident) {
+        // task-22 (A7 fallback): every 4-token block already owns its device slot; publish the
+        // identity residency map before any streamed op can run against this layer.
+        state->reset_identity(nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess)
+            throw std::runtime_error(
+                "QSA stream runtime: device-resident identity map init failed");
+    }
 }
 
 QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
@@ -287,32 +301,88 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     layers_.reserve(indexed_layers);
     const bool host_tiered = env_positive("NINFER_QSA_HOST_TIER") > 0;
     std::uint64_t attempt_window = tier_window_blocks(static_cast<std::uint64_t>(n_blocks_), table_rows);
-    for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
-        for (;;) {
-            try {
-                layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
-                    static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered,
-                    attempt_window));
-                break;
-            } catch (const std::exception& error) {
-                // A smaller pinned window cannot fix a backing-store (directory/free-space) or
-                // host temp-path failure; report it directly instead of retrying the same
-                // geometry twice with misleading "retrying with window=..." lines.
-                const std::string what = error.what();
-                if (!host_tiered || attempt_window <= 32768 ||
-                    what.find("backing") != std::string::npos ||
-                    what.find("temp directory") != std::string::npos)
-                    throw;
-                const std::uint64_t next = next_tier_window(attempt_window);
-                std::fprintf(stderr,
-                             "[qsa-stream] host-tier window=%llu failed on layer=%u (%s); "
-                             "retrying with window=%llu\n",
-                             static_cast<unsigned long long>(attempt_window), layer, error.what(),
-                             static_cast<unsigned long long>(next));
-                std::fflush(stderr);
-                attempt_window = next;
+    // task-22 (port of Strata 71d0c1038 A7 part 3, #10942): when the OS/driver refuses to pin the
+    // host copy of the streamed KV (cudaHostAllocMapped / mapped slot table / mapped resolver
+    // control block), the runtime used to abort startup. Retry once with the KV fully resident in
+    // device slots instead: n_slots = n_blocks, every block owns its slot (identity residency
+    // map), no host pool, no host tier, no pinned control block. Only attempted when it can help
+    // and the operator has not pinned the geometry:
+    //   * NINFER_QSA_DEVICE_RESIDENT=1      forces the device-resident mode from the start;
+    //   * NINFER_QSA_HOST_PIN_FALLBACK=0    disables the automatic retry (default on);
+    //   * explicit NINFER_QSA_STREAM_SLOTS / NINFER_QSA_HOST_TIER_WINDOW win: no silent override.
+    // A failed retry (e.g. the device cannot hold every block resident) rethrows the original
+    // pin-refusal error with the retry failure appended.
+    const auto residency_policy = ops::detail::qsa::kv_stream_residency_policy_from_env();
+    bool pin_fallback_pending = false;
+    std::string pin_failure;
+    if (!residency_policy.use_device_resident_from_start()) {
+        for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
+            for (;;) {
+                try {
+                    layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
+                        static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered,
+                        attempt_window));
+                    break;
+                } catch (const std::exception& error) {
+                    // A smaller pinned window cannot fix a backing-store (directory/free-space) or
+                    // host temp-path failure; report it directly instead of retrying the same
+                    // geometry twice with misleading "retrying with window=..." lines.
+                    const std::string what = error.what();
+                    const bool pin_refused =
+                        dynamic_cast<const ops::detail::qsa::KvStreamHostPinRefused*>(&error) !=
+                        nullptr;
+                    const bool window_floor = !host_tiered || attempt_window <= 32768;
+                    if (pin_refused && window_floor && residency_policy.allow_pin_fallback()) {
+                        // The window-halving retries are exhausted (or there was no host tier):
+                        // switch to the device-resident fallback instead of aborting startup.
+                        pin_fallback_pending = true;
+                        pin_failure = what;
+                        break;
+                    }
+                    if (!host_tiered || attempt_window <= 32768 ||
+                        what.find("backing") != std::string::npos ||
+                        what.find("temp directory") != std::string::npos)
+                        throw;
+                    const std::uint64_t next = next_tier_window(attempt_window);
+                    std::fprintf(stderr,
+                                 "[qsa-stream] host-tier window=%llu failed on layer=%u (%s); "
+                                 "retrying with window=%llu\n",
+                                 static_cast<unsigned long long>(attempt_window), layer,
+                                 error.what(), static_cast<unsigned long long>(next));
+                    std::fflush(stderr);
+                    attempt_window = next;
+                }
             }
+            if (pin_fallback_pending) break;
         }
+    }
+    if (residency_policy.use_device_resident_from_start() || pin_fallback_pending) {
+        layers_.clear();
+        const std::uint64_t resident_bytes = ops::detail::qsa::kv_stream_device_resident_bytes(
+            static_cast<std::uint64_t>(n_blocks_), block_bytes_, indexed_layers);
+        std::fprintf(stderr,
+                     "[qsa-stream] %s; retrying with KV fully resident in device slots: "
+                     "n_slots=n_blocks=%lld layers=%u slot_bytes_mib=%.1f\n",
+                     pin_fallback_pending ? "KV host pin refused (A7 fallback)"
+                                          : "NINFER_QSA_DEVICE_RESIDENT forced",
+                     static_cast<long long>(n_blocks_), indexed_layers,
+                     static_cast<double>(resident_bytes) / 1048576.0);
+        std::fflush(stderr);
+        try {
+            for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
+                layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
+                    static_cast<std::uint64_t>(n_blocks_),
+                    static_cast<std::int32_t>(n_blocks_), block_bytes_, false, 0, true));
+            }
+        } catch (const std::exception& error) {
+            layers_.clear();
+            throw std::runtime_error(
+                "QSA stream runtime: device-resident KV retry failed: " +
+                std::string(error.what()) +
+                (pin_fallback_pending ? " (host pin failure: " + pin_failure + ")" : ""));
+        }
+        n_slots_ = static_cast<std::int32_t>(n_blocks_);
+        device_resident_ = true;
     }
     std::fprintf(stderr,
                  "[qsa-stream] layers=%u blocks_per_row=%lld n_blocks=%lld n_slots=%d "
@@ -320,7 +390,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  indexed_layers, static_cast<long long>(blocks_per_row_),
                  static_cast<long long>(n_blocks_), n_slots_,
                  static_cast<unsigned long long>(block_bytes_),
-                 host_tiered ? 1 : 0,
+                 (host_tiered && !device_resident_) ? 1 : 0,
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_blocks_) *
@@ -335,7 +405,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
         std::fprintf(stderr,
                      "[qsa-stream] leaf_index_host=1 mapped_pinned_leaf_mib=%.1f\n",
                      double(indexed_layers) * double(n_blocks_) * 132.0 / 1048576.0);
-    if (host_tiered) {
+    if (host_tiered && !device_resident_) {
         const auto mode = ninfer::controller_mode();
         const auto policy = ninfer::qsa_host_tier_policy(mode);
         std::fprintf(stderr,
@@ -477,6 +547,14 @@ QsaStreamRuntime::CapacitySnapshot QsaStreamRuntime::qsa_stream_capacity() const
 QsaStreamRuntime::CapacitySnapshot
 QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_window_blocks) {
     if (!enabled()) throw std::logic_error("QSA stream runtime: resize on a disabled runtime");
+    if (device_resident_) {
+        // task-22 (A7): device-resident KV has an identity residency map and no host window;
+        // changing the slot count or window would break that contract.
+        if (new_slots == 0 && new_window_blocks == 0) return qsa_stream_capacity();
+        throw std::logic_error(
+            "QSA stream runtime: device-resident KV keeps every block in its own slot; resize is "
+            "not supported in this mode");
+    }
     if (new_slots < 0 || new_slots > n_blocks_)
         throw std::invalid_argument("QSA stream runtime: slot target out of range");
     const std::size_t layer_count = layers_.size();
@@ -621,7 +699,14 @@ void QsaStreamRuntime::drop_host_tier_window_mappings() {
 
 void QsaStreamRuntime::reset_replay_state(cudaStream_t stream) {
     for (const auto& layer : layers_) {
-        if (layer != nullptr && layer->state != nullptr) { layer->state->reset(stream); }
+        if (layer == nullptr || layer->state == nullptr) { continue; }
+        if (layer->device_resident) {
+            // task-22 (A7): the identity map is the device-resident residency contract; a cold
+            // reset would turn every block into a host-fallback read.
+            layer->state->reset_identity(stream);
+        } else {
+            layer->state->reset(stream);
+        }
     }
 }
 
@@ -835,17 +920,28 @@ void QsaStreamRuntime::copy_checkpoint_row_kv_to(std::uint32_t row, std::uint32_
     for (const auto& layer : layers_) {
         for (std::uint32_t g = 0; g < blocks; ++g) {
             const std::uint64_t global = base + g;
-            const std::byte* source = nullptr;
-            if (layer->host_tier) {
-                // The pinned window may hold the only up-to-date copy of this block.
-                layer->host_tier->flush_block(global);
-                source = reinterpret_cast<const std::byte*>(layer->host_tier->backing_block(global));
-            } else if (layer->host) {
-                source = reinterpret_cast<const std::byte*>(layer->host->block(global));
+            if (layer->device_resident) {
+                // task-22 (A7): the device slot payload is the only authority (identity map:
+                // slot = global block).
+                if (cudaMemcpy(out, layer->state->slots() + global * block_bytes_,
+                               static_cast<std::size_t>(block_bytes_), cudaMemcpyDeviceToHost) !=
+                    cudaSuccess)
+                    throw std::runtime_error(
+                        "QSA checkpoint row: device-resident KV copy failed");
             } else {
-                throw std::logic_error("QSA checkpoint row: layer has no host authority");
+                const std::byte* source = nullptr;
+                if (layer->host_tier) {
+                    // The pinned window may hold the only up-to-date copy of this block.
+                    layer->host_tier->flush_block(global);
+                    source =
+                        reinterpret_cast<const std::byte*>(layer->host_tier->backing_block(global));
+                } else if (layer->host) {
+                    source = reinterpret_cast<const std::byte*>(layer->host->block(global));
+                } else {
+                    throw std::logic_error("QSA checkpoint row: layer has no host authority");
+                }
+                std::memcpy(out, source, static_cast<std::size_t>(block_bytes_));
             }
-            std::memcpy(out, source, static_cast<std::size_t>(block_bytes_));
             out += block_bytes_;
         }
     }
@@ -863,7 +959,13 @@ void QsaStreamRuntime::copy_checkpoint_row_kv_from(std::uint32_t row, std::uint3
     for (const auto& layer : layers_) {
         for (std::uint32_t g = 0; g < blocks; ++g) {
             const std::uint64_t global = base + g;
-            if (layer->host_tier) {
+            if (layer->device_resident) {
+                if (cudaMemcpy(layer->state->slots() + global * block_bytes_, in,
+                               static_cast<std::size_t>(block_bytes_), cudaMemcpyHostToDevice) !=
+                    cudaSuccess)
+                    throw std::runtime_error(
+                        "QSA checkpoint row: device-resident KV restore failed");
+            } else if (layer->host_tier) {
                 // Backing is the authority; write_backing_block also refreshes the pinned window
                 // when this global is currently mapped.
                 layer->host_tier->write_backing_block(

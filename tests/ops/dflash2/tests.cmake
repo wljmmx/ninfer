@@ -4,3 +4,9 @@
 ninfer_add_op_test(ninfer_tree16_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_plan.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: Tree-16 T16-C verify frame + visibility/ancestor mask contract (chain degeneration,
+# branching mask, non-monotone positions, random selector plans, tail/clamp, gate cases).
+ninfer_add_op_test(ninfer_tree16_verify_frame_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_verify_frame.cpp"
+  LIBRARIES ninfer_ops)

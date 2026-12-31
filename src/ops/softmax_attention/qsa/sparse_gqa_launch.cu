@@ -714,9 +714,13 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
         float elapsed_ms = 0.0f;
         (void)cudaEventElapsedTime(&elapsed_ms, time_begin, time_end);
         static int streamed_time_calls = 0;
+        static double streamed_time_total_ms = 0.0;
         const int call                 = streamed_time_calls++;
+        streamed_time_total_ms += static_cast<double>(elapsed_ms);
         // Bound the log: 4096 prompt-shaped launches cover a 262K prefill at chunk 4096
-        // (64 chunks x up to 40 layers) with margin; later calls stay silent.
+        // (64 chunks x up to 40 layers) with margin; later per-call lines stay silent. The
+        // cumulative summary below keeps printing, so a run whose slot-budget chunking (task-22
+        // A3) multiplies the launch count still yields a total kernel time.
         if (call < 4096) {
             std::fprintf(
                 stderr,
@@ -729,6 +733,13 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
                 int(plan.instance), plan.partial ? 1 : 0, vector_cache ? 1 : 0, variant.storage,
                 variant.kind, variant.keys, variant.warps, variant.slices, variant.single_kv,
                 variant.load, variant.cache, variant.z, static_cast<double>(elapsed_ms));
+            std::fflush(stderr);
+        }
+        if (((call + 1) & 255) == 0) {
+            std::fprintf(stderr,
+                         "[qsa-time-sum] streamed=1 calls=%d total_ms=%.3f avg_ms=%.3f\n",
+                         call + 1, streamed_time_total_ms,
+                         streamed_time_total_ms / static_cast<double>(call + 1));
             std::fflush(stderr);
         }
         (void)cudaEventDestroy(time_begin);

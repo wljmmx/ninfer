@@ -1,5 +1,6 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
+#include "models/common/text_arch/program/storage/checkpoint_backend_requirement.h"
 #include "core/device.h"
 
 #include <algorithm>
@@ -94,10 +95,17 @@ void ProgramImpl::refresh_history_requirements(const std::shared_ptr<KVHistory>&
                                                bool trim_unused) {
     if (!history) { return; }
     std::uint32_t main = 0, backend = 0;
+    const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
     for (const auto& slot : checkpoints) {
         if (!slot.value || slot.value->kv != history) { continue; }
         main    = std::max(main, slot.value->frontier);
-        backend = std::max(backend, slot.value->backend_frontier);
+        // MTP binds through frontier - 1 whatever the record stored: a record imported without
+        // a backend keeps backend_frontier == 0 after its history gains one. Truncating the
+        // backend address to that stale value left the next binding's activation frontier above
+        // its committed frontier ("KV address space is not reservable for activation").
+        backend = std::max(backend,
+                           checkpoint_backend_requirement(mtp, slot.value->frontier,
+                                                          slot.value->backend_frontier));
     }
     text_kv_addresses->set_checkpoint_requirement(history->text, main);
     if (trim_unused && main && !text_kv_addresses->active(history->text) &&
@@ -114,10 +122,25 @@ void ProgramImpl::refresh_history_requirements(const std::shared_ptr<KVHistory>&
         }
     }
     if (history->backend) {
-        backend_kv_addresses->set_checkpoint_requirement(*history->backend, backend);
-        if (trim_unused && !backend_kv_addresses->active(*history->backend) &&
-            backend < backend_kv_addresses->committed_frontier(*history->backend)) {
-            backend_kv_addresses->truncate_inactive_prefix(*history->backend, backend);
+        // Never register more backend coverage than the address has committed. A history that
+        // just gained its backend in this binding reports frontier - 1 while the address is
+        // still at committed 0 (the prefill has not written it yet); registering 651 there threw
+        // "KV checkpoint requirement exceeds committed frontier" for the first restored request.
+        // The computed value is what a future reuse will ask for, so it is clamped — not
+        // dropped — and once prefill/decode has committed the draft KV the next refresh keeps
+        // frontier - 1 and the trim below stops cutting the address below it.
+        const std::uint32_t committed =
+            backend_kv_addresses->committed_frontier(*history->backend);
+        const std::uint32_t requirement =
+            clamp_checkpoint_backend_requirement(backend, committed);
+        backend_kv_addresses->set_checkpoint_requirement(*history->backend, requirement);
+        // `requirement == 0` means nothing is protected yet (or no surviving checkpoint declares
+        // backend coverage) — not that the history's backend address holds nothing. Truncating
+        // to 0 freed every backend page a retained checkpoint still needs (the text side has
+        // always guarded `main &&`).
+        if (trim_unused && requirement && !backend_kv_addresses->active(*history->backend) &&
+            requirement < committed) {
+            backend_kv_addresses->truncate_inactive_prefix(*history->backend, requirement);
         }
     }
     if (trim_unused && host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }

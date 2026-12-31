@@ -1,5 +1,6 @@
 #include "ops/softmax_attention/qsa/kv_stream.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+#include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -724,12 +725,12 @@ KvStreamHostPool::KvStreamHostPool(std::uint64_t n_blocks, std::uint64_t block_b
     const std::size_t bytes = static_cast<std::size_t>(n_blocks * block_bytes);
     void* host = nullptr;
     if (cudaHostAlloc(&host, bytes, cudaHostAllocMapped) != cudaSuccess) {
-        throw std::runtime_error("kv stream host pool: cudaHostAllocMapped failed");
+        throw KvStreamHostPinRefused("kv stream host pool: cudaHostAllocMapped failed");
     }
     void* dev = nullptr;
     if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess) {
         cudaFreeHost(host);
-        throw std::runtime_error("kv stream host pool: cudaHostGetDevicePointer failed");
+        throw KvStreamHostPinRefused("kv stream host pool: cudaHostGetDevicePointer failed");
     }
     data_        = static_cast<std::uint8_t*>(host);
     device_view_ = static_cast<std::uint8_t*>(dev);
@@ -762,8 +763,8 @@ KvStreamHostPool& KvStreamHostPool::operator=(KvStreamHostPool&& other) noexcept
 namespace ninfer::ops::detail::qsa {
 
 KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_slots,
-                                         std::uint64_t block_bytes)
-    : block_bytes_(block_bytes) {
+                                         std::uint64_t block_bytes, bool host_visible_control)
+    : block_bytes_(block_bytes), control_mapped_(host_visible_control) {
     if (n_blocks <= 0 || n_slots <= 0 || n_slots > n_blocks || block_bytes == 0) {
         throw std::invalid_argument("kv stream device state: invalid geometry");
     }
@@ -778,11 +779,11 @@ KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_s
     auto alloc_mapped = [](std::int32_t** device, std::int32_t** host, std::size_t count) {
         void* h = nullptr;
         if (cudaHostAlloc(&h, count * sizeof(std::int32_t), cudaHostAllocMapped) != cudaSuccess)
-            throw std::runtime_error("kv stream device state: mapped allocation failed");
+            throw KvStreamHostPinRefused("kv stream device state: mapped allocation failed");
         void* d = nullptr;
         if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
             (void)cudaFreeHost(h);
-            throw std::runtime_error("kv stream device state: mapped device view failed");
+            throw KvStreamHostPinRefused("kv stream device state: mapped device view failed");
         }
         *host = static_cast<std::int32_t*>(h);
         *device = static_cast<std::int32_t*>(d);
@@ -792,9 +793,20 @@ KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_s
     // The resolver's control block and miss list are written on device and read by the host
     // batch pager right after a stream synchronization: keep them in mapped pinned memory so
     // no D2H copies are needed.
-    alloc_mapped(&map_.ctl, &ctl_host_, 8);
-    alloc_mapped(&map_.miss_block, &miss_block_host_, ns);
-    alloc_mapped(&map_.miss_slot, &miss_slot_host_, ns);
+    if (host_visible_control) {
+        alloc_mapped(&map_.ctl, &ctl_host_, 8);
+        alloc_mapped(&map_.miss_block, &miss_block_host_, ns);
+        alloc_mapped(&map_.miss_slot, &miss_slot_host_, ns);
+    } else {
+        // task-22 (A7 fallback): device-resident KV never runs the host-visible resolver path;
+        // keep the same control block in device memory so no host pin is needed.
+        ctl_host_ = nullptr;
+        miss_block_host_ = nullptr;
+        miss_slot_host_ = nullptr;
+        alloc(&map_.ctl, 8);
+        alloc(&map_.miss_block, ns);
+        alloc(&map_.miss_slot, ns);
+    }
     alloc(&map_.work, 4);
     if (cudaMalloc(reinterpret_cast<void**>(&slots_), std::size_t(n_slots) * block_bytes) != cudaSuccess) {
         throw std::runtime_error("kv stream device state: cudaMalloc slots failed");
@@ -806,21 +818,27 @@ KvStreamDeviceState::~KvStreamDeviceState() {
     auto free_one = [](void* p) { if (p != nullptr) { (void)cudaFree(p); } };
     free_one(map_.page_table); free_one(map_.slot_block); free_one(map_.slot_ref);
     free_one(map_.slot_stamp); free_one(map_.seen_stamp); free_one(map_.work); free_one(slots_);
-    if (ctl_host_ != nullptr) (void)cudaFreeHost(ctl_host_);
-    if (miss_block_host_ != nullptr) (void)cudaFreeHost(miss_block_host_);
-    if (miss_slot_host_ != nullptr) (void)cudaFreeHost(miss_slot_host_);
+    if (control_mapped_) {
+        if (ctl_host_ != nullptr) (void)cudaFreeHost(ctl_host_);
+        if (miss_block_host_ != nullptr) (void)cudaFreeHost(miss_block_host_);
+        if (miss_slot_host_ != nullptr) (void)cudaFreeHost(miss_slot_host_);
+    } else {
+        // Device-only control block: the map_ pointers are the cudaMalloc owners.
+        free_one(map_.ctl); free_one(map_.miss_block); free_one(map_.miss_slot);
+    }
 }
 
 KvStreamDeviceState::KvStreamDeviceState(KvStreamDeviceState&& other) noexcept
     : map_(other.map_), ctl_host_(other.ctl_host_), miss_block_host_(other.miss_block_host_),
       miss_slot_host_(other.miss_slot_host_), slots_(other.slots_),
-      block_bytes_(other.block_bytes_) {
+      block_bytes_(other.block_bytes_), control_mapped_(other.control_mapped_) {
     other.map_ = {};
     other.ctl_host_ = nullptr;
     other.miss_block_host_ = nullptr;
     other.miss_slot_host_ = nullptr;
     other.slots_ = nullptr;
     other.block_bytes_ = 0;
+    other.control_mapped_ = true;
 }
 
 KvStreamDeviceState& KvStreamDeviceState::operator=(KvStreamDeviceState&& other) noexcept {
@@ -840,6 +858,39 @@ void KvStreamDeviceState::reset(cudaStream_t stream) {
     (void)cudaMemsetAsync(map_.seen_stamp, 0, std::size_t(n_blocks) * 4, stream);
     (void)cudaMemsetAsync(map_.ctl, 0, 8 * 4, stream);
     (void)cudaMemsetAsync(map_.work, 0, 4 * 4, stream);
+}
+
+namespace {
+// task-22 (A7): identity residency map for the device-resident streamed KV fallback.
+__global__ void kv_stream_identity_kernel(KvStreamDeviceMap map) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < map.n_blocks) {
+        map.page_table[i] = i;
+        map.seen_stamp[i] = 0;
+    }
+    if (i < map.n_slots) {
+        map.slot_block[i] = i;
+        map.slot_ref[i] = 1;
+        map.slot_stamp[i] = 0;
+        map.miss_block[i] = 0;
+        map.miss_slot[i] = 0;
+    }
+    if (i < 8) map.ctl[i] = 0;
+    if (i < 4) map.work[i] = 0;
+}
+} // namespace
+
+void KvStreamDeviceState::reset_identity(cudaStream_t stream) {
+    if (map_.n_blocks <= 0 || map_.n_slots != map_.n_blocks)
+        throw std::logic_error(
+            "kv stream device state: identity map requires n_slots == n_blocks");
+    const int threads = 256;
+    const int blocks = (map_.n_blocks + threads - 1) / threads;
+    kv_stream_identity_kernel<<<blocks, threads, 0, stream>>>(map_);
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("kv stream device state: identity map launch failed: ") +
+                                 cudaGetErrorString(status));
 }
 
 } // namespace ninfer::ops::detail::qsa

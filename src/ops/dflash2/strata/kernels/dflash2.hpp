@@ -145,4 +145,23 @@ void df2_select_tree16_calibrated(const float* hp, const float* unary, const int
                                   uint32_t* out_anc, float* out_reach, void* stream, bool q4_cb = false,
                                   const float* log_z_tail = nullptr);
 
+/// Tree-16 verify frame (T16-C): materialises the per-node verify inputs from a plan produced by
+/// df2_select_tree16_calibrated. One column per tree node in best-first order; node 0 is the anchor.
+///   slots    - plan slots written by the selector (<= 16; the admitted-node predicate matches
+///              strata::spec::tree16_plan_from_selector_slots: parent[u] < u, depth[u] in [1, rows],
+///              reach[u] > 0, prefix-valid);
+///   columns  - verify width to write (<= 16, >= slots); columns past T are inert tail;
+///   rows     - selector rows (1..14);
+///   base_position / base_rope_position - device I32 [1] scalars (rope null = same base);
+/// writes out_ids, out_cache_positions (= base + depth), out_rope_positions (= rope base + depth),
+/// out_visible (bit c set iff column c is an ancestor of u or u itself; tail 0) and
+/// out_valid_nodes (T, device I32 [1]). Host reference: execution/tree16_verify.h
+/// build_tree16_verify_frame. Outputs are device arrays of `columns` entries.
+void df2_tree16_build_verify_frame(const int32_t* tok, const int32_t* parent, const int32_t* depth,
+                                   const uint32_t* anc_mask, const float* reach, int rows, int slots,
+                                   int columns, const int32_t* base_position,
+                                   const int32_t* base_rope_position, int32_t* out_ids,
+                                   int32_t* out_cache_positions, int32_t* out_rope_positions,
+                                   uint32_t* out_visible, int32_t* out_valid_nodes, void* stream);
+
 }  // namespace strata::kernels

@@ -1,5 +1,6 @@
 // This family's indexed mixer: the same Q/K/V/gate projection the dense mixer runs plus the two
 #include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_chunk_plan.h"
 #include "ops/softmax_attention/qsa/kv_stream_demand_plan.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
@@ -364,12 +365,13 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     Tensor prepared_query      = projected.query;
     Tensor prepared_index_query = projected.index_query;
     bool tier_window_direct = false;
+    std::uint64_t tier_visible_blocks = 0;  // tiered prepare's host-visible prefix, in 4-token blocks
     if (streamed) {
         ops::QsaPrepareStreamCache stream_prepare{
             stream_runtime->storage(),
             stream_runtime->kv_heads(),
             stream_runtime->blocks_per_row(),
-            stream_layer->tiered()
+            stream_layer->tiered() || stream_layer->device_resident
                 ? nullptr
                 : static_cast<std::uint8_t*>(stream_layer->host->device_view()),
             stream_layer->state->slots(),
@@ -408,6 +410,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             }
             const std::uint64_t visible_blocks =
                 pass_visible_host > 0 ? (static_cast<std::uint64_t>(pass_visible_host) + 3) / 4 : 0;
+            tier_visible_blocks = visible_blocks;
             // task-83: the host-tier direct branch only needs the rows an active state lane can
             // address. A shrunken StateImage residency (state1..2) makes the startup C8 table
             // (max_concurrency x loop capacity = 16 rows) behave like the C1/C2 equivalent (2..4
@@ -449,8 +452,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             }();
             bool direct_allowed = conservative && !no_tier_window_direct;
             if (direct_allowed && tier_direct_guard && width > 1) {
-                const std::uint64_t per_query_cap =
-                    static_cast<std::uint64_t>(config_.indexer->selection_blocks()) + 1;
+                // task-22 (Strata f4206a902 A3): max_pages_per_q +1 -> +2. One query's selected
+                // read set is `selected_blocks` ids plus its partial tail block; the slot-budget
+                // bound keeps the same one-block margin Strata added to its page budget.
+                const std::uint64_t per_query_cap = static_cast<std::uint64_t>(
+                    ops::detail::qsa::kv_stream_query_block_budget(
+                        config_.indexer->selection_blocks()));
                 const std::uint64_t union_bound =
                     static_cast<std::uint64_t>(batch) *
                     std::min<std::uint64_t>(
@@ -868,7 +875,9 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 stream_layer->tiered()
                     ? static_cast<const std::uint8_t*>(
                           stream_layer->host_tier->window_device_base())
-                    : static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
+                    : stream_layer->device_resident
+                          ? static_cast<const std::uint8_t*>(stream_layer->state->slots())
+                          : static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
             };
             // NINFER_QSA_SAFE_HOST_FALLBACK=1 (env-gated, default unchanged): address the slot<0
             // host fallback through the pinned-window slot table instead of using the logical block
@@ -877,10 +886,126 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             // window[block] (out of range when window<n_blocks; a different block otherwise).
             if (safe_host_fallback && stream_layer->tiered())
                 stream_gqa.host_slot_table = stream_layer->host_tier->device_slot_table();
+            // task-22 (Strata f4206a902 A3): proactive slot-budget chunking. One resolve+attention
+            // pass can only keep `n_slots` blocks resident; when the pass's worst-case
+            // selected-block union exceeds the pool, the resolver overflows, uploads nothing and
+            // the sparse GQA read falls back to the host window for every unresolved block (the
+            // 262K bench measured 266 ms/layer against 12 ms with zero misses). Split the
+            // rectangle into row chunks of at most `kv_chunk` queries and resolve+upload+attend
+            // each chunk before the next chunk can evict its slots.
+            //
+            // The split only engages when the conservative union bound exceeds the pool: a pass
+            // whose whole-rectangle bound fits is provably overflow-free and keeps the original
+            // single resolve + single GQA launch, so default behaviour is unchanged, including
+            // every decode/verify width whose bound fits. The bound uses the same
+            // `selected_blocks + 2` per-query budget as the direct guard above.
+            const std::int32_t n_slots = stream_layer->state->n_slots();
+            const std::int64_t kv_rows = std::int64_t(width) * batch;
+            const std::int32_t kv_chunk =
+                ops::detail::qsa::kv_stream_max_rows_per_chunk(n_slots, selection_blocks);
+            const std::uint64_t per_query_budget = static_cast<std::uint64_t>(
+                ops::detail::qsa::kv_stream_query_block_budget(selection_blocks));
+            const std::uint64_t whole_union_bound =
+                tier_window_direct
+                    ? static_cast<std::uint64_t>(batch) *
+                          std::min<std::uint64_t>(
+                              tier_visible_blocks,
+                              static_cast<std::uint64_t>(width) * per_query_budget)
+                    : static_cast<std::uint64_t>(kv_rows) * per_query_budget;
+            // Lead integration (2026-12-31): the conservative slot-budget split makes the
+            // 262K eager pp262144 bench bit-correct with zero slot misses, but 66 x 63-query
+            // launches cost 878.22 tok/s against 1612.96 tok/s for the pre-existing path (host
+            // UVA fallback after the overflow, correct but slow). Keep the new path opt-in so an
+            // unguarded direct branch does not regress by default; the live recipe already routes
+            // through NINFER_QSA_TIER_DIRECT_GUARD=1 (demand path), where this split is not used.
+            static const bool overflow_chunk_enabled = [] {
+                const char* value = std::getenv("NINFER_QSA_OVERFLOW_CHUNK");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            const bool slot_chunked = overflow_chunk_enabled && kv_rows > kv_chunk &&
+                                      whole_union_bound > static_cast<std::uint64_t>(n_slots);
+            // One chunk uses the same per-(batch row, token range) slicing as the demand loop, so
+            // positions/valid/table rows and the [cap][tokens][batch] ids stay consistent.
+            // `tiered_direct` selects the GPU-only window upload; otherwise the full-pinned host
+            // pool upload (`kv_stream_resolve_qsa_step`). Attention is per query row and a chunk's
+            // blocks are all uploaded before its attention, so chunking is bit-identical to a
+            // fitting single pass.
+            const auto streamed_chunked_attention = [&](bool tiered_direct) {
+                for (int sb = 0; sb < batch; ++sb) {
+                    for (std::int32_t t0 = 0; t0 < width;) {
+                        const std::int32_t len = std::min<std::int32_t>(kv_chunk, width - t0);
+                        Tensor q_sub = prepared_query.slice(3, sb, 1).slice(2, t0, len);
+                        Tensor gate_sub = gated_query.slice(3, sb, 1).slice(2, t0, len);
+                        Tensor out_sub = attention.slice(3, sb, 1).slice(2, t0, len);
+                        Tensor pos_sub =
+                            batch_view.positions.slice(1, sb, 1).slice(0, t0, len);
+                        Tensor valid_sub = batch_view.valid_columns.slice(0, sb, 1);
+                        Tensor rows_sub = batch_view.table_rows.slice(0, sb, 1);
+                        Tensor ids_sub =
+                            selected.block_ids.slice(2, sb, 1).slice(1, t0, len);
+                        Tensor counts_sub =
+                            selected.block_counts.slice(1, sb, 1).slice(0, t0, len);
+                        ops::QsaBatchView sub_batch{pos_sub, valid_sub, rows_sub};
+                        ops::QsaBlockSelection sub_selected{ids_sub, counts_sub};
+                        if (tiered_direct) {
+                            ops::detail::qsa::kv_stream_resolve_qsa_serial(
+                                stream_layer->state->map(),
+                                static_cast<const std::int32_t*>(ids_sub.data),
+                                static_cast<const std::int32_t*>(counts_sub.data),
+                                static_cast<const std::int32_t*>(pos_sub.data),
+                                static_cast<const std::int32_t*>(valid_sub.data),
+                                static_cast<const std::int32_t*>(rows_sub.data), len, 1,
+                                stream_runtime->blocks_per_row(), selection_blocks, s);
+                            ops::detail::qsa::kv_stream_upload_missed_window(
+                                stream_layer->state->map(),
+                                stream_layer->host_tier->device_slot_table(),
+                                stream_layer->host_tier->window_device_base(),
+                                stream_layer->state->slots(),
+                                stream_layer->host_tier->block_bytes(), s);
+                        } else {
+                            ops::detail::qsa::kv_stream_resolve_qsa_step(
+                                *stream_layer->state, *stream_layer->host,
+                                static_cast<const std::int32_t*>(ids_sub.data),
+                                static_cast<const std::int32_t*>(counts_sub.data),
+                                static_cast<const std::int32_t*>(pos_sub.data),
+                                static_cast<const std::int32_t*>(valid_sub.data),
+                                static_cast<const std::int32_t*>(rows_sub.data), len, 1,
+                                stream_runtime->blocks_per_row(), selection_blocks, s);
+                        }
+                        ops::qsa_sparse_gqa_streamed(q_sub, gate_sub, stream_gqa, sub_batch,
+                                                     sub_selected, gqa_envelope, work_, out_sub,
+                                                     execution);
+                        t0 += len;
+                    }
+                }
+                if (tiered_direct) stream_layer->host_tier->record_window_release(s);
+                if (std::getenv("NINFER_QSA_TIER_EVENTS") != nullptr) {
+                    static int chunk_notice = 0;
+                    if (chunk_notice < 64) {
+                        ++chunk_notice;
+                        std::fprintf(
+                            stderr,
+                            "[qsa-chunk] layer=%d width=%d batch=%d rows=%lld n_slots=%d "
+                            "kv_chunk=%d union_bound=%llu branch=%s -> slot-chunked "
+                            "resolve/attention\n",
+                            fidx, width, batch, static_cast<long long>(kv_rows), n_slots, kv_chunk,
+                            static_cast<unsigned long long>(whole_union_bound),
+                            tiered_direct ? "tier-direct" : "host-pool");
+                        std::fflush(stderr);
+                    }
+                }
+            };
             bool gqa_done = false;
             if (stream_layer->tiered()) {
                 if (qsa_tier_timing) (void)cudaEventRecord(qsa_tier_ev0, s);
                 if (tier_window_direct) {
+                    if (slot_chunked) {
+                        // The whole rectangle's union can exceed the slot pool (with n_slots =
+                        // 32768 the 262K bench overflows from 131072 tokens on): chunk before
+                        // resolving instead of letting the resolver overflow into host reads.
+                        streamed_chunked_attention(true);
+                        gqa_done = true;
+                    } else {
                     ops::detail::qsa::kv_stream_resolve_qsa_serial(
                         stream_layer->state->map(),
                         static_cast<const std::int32_t*>(selected.block_ids.data),
@@ -895,6 +1020,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                         stream_layer->host_tier->window_device_base(),
                         stream_layer->state->slots(), stream_layer->host_tier->block_bytes(), s);
                     stream_layer->host_tier->record_window_release(s);
+                    }
                 } else {
                     if (stream_layer->host_tier->demand_paging_enabled()) {
                         ops::detail::qsa::kv_stream_resolve_qsa_serial(
@@ -1124,6 +1250,11 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                     }
                 }
                 if (qsa_tier_timing) (void)cudaEventRecord(qsa_tier_ev1, s);
+            } else if (stream_layer->device_resident) {
+                // task-22 (A7 fallback): device-resident streamed KV publishes an identity
+                // residency map at construction (page_table[b] = b, slot_block[s] = s), so every
+                // selected block is already in its own device slot; there is nothing to resolve
+                // or upload. The sparse GQA call below reads the slots directly.
             } else if (stream_timing) {
                 (void)cudaEventCreate(&resolve_begin);
                 (void)cudaEventCreate(&resolve_mid);
@@ -1158,6 +1289,10 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 (void)cudaEventDestroy(resolve_mid);
                 (void)cudaEventDestroy(resolve_end);
             } else {
+                if (slot_chunked) {
+                    streamed_chunked_attention(false);
+                    gqa_done = true;
+                } else {
                 ops::detail::qsa::kv_stream_resolve_qsa_step(
                     *stream_layer->state, *stream_layer->host,
                     static_cast<const std::int32_t*>(selected.block_ids.data),
@@ -1166,6 +1301,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                     static_cast<const std::int32_t*>(batch_view.valid_columns.data),
                     static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
                     stream_runtime->blocks_per_row(), selection_blocks, s);
+                }
             }
             if (!gqa_done) {
                 ops::qsa_sparse_gqa_streamed(prepared_query, gated_query, stream_gqa, batch_view,

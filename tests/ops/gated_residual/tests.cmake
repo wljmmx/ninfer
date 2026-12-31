@@ -21,3 +21,12 @@ ninfer_add_op_test(ninfer_hc_mix_test
 ninfer_add_op_test(ninfer_hc_mix_q5_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mix_q5.cpp"
   LIBRARIES ninfer_hc_test_support)
+# Opt-in wide BF16-TC fused pair (T=9..24, NG4 T=25..32): pure host policy checks.
+ninfer_add_op_test(ninfer_hc_fused_wide_host_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fused_wide_host.cpp"
+  LIBRARIES ninfer_ops)
+# Opt-in wide BF16-TC fused pair: GPU parity against the unfused route, FUSE_RED and
+# injection-input alias checks (T=9..32, widths 512/2048/2560, ranks 64/256/320).
+ninfer_add_op_test(ninfer_hc_fused_wide_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fused_wide.cpp"
+  LIBRARIES ninfer_hc_test_support)

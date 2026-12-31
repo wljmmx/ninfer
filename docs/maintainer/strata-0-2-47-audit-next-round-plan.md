@@ -148,3 +148,31 @@ follow-up improvements`）。
 - 另：Tree-16 T16-B 的 host 测试已注册进 `tests/ops/dflash2/tests.cmake`（include 自
   `tests/ops/tests.cmake`）为 `ninfer_tree16_plan_test`，构建并运行通过
   （`tree16_plan_test: OK (slot roundtrip + sentinel/cutoff + best spine)`）。
+
+## 6. 下一轮（task-19..27）落地与集成结果
+
+### 已完成并集成（本轮）
+
+| 任务 | 结果 | 集成验证 |
+|---|---|---|
+| task-19 Tree-16 T16-C | 新增 `execution/tree16_verify.h`（`Tree16VerifyFrame`、`build_tree16_verify_frame*`、祖先可见性 band、gate：非 greedy/grammar masked 留在 chain）、`dflash2_tree16.cu` 设备 builder、`PackDrafter` 每 lane frame、`draft.cpp` 发布 frame；`test_tree16_verify_frame.cpp` 注册为 `ninfer_tree16_verify_frame_test`。T16-D..F 仍开放（KV/GDN/PLE per-node state、tree accept/采样、FullCap/default）。 | host 测试 PASS；默认 OFF，verify 仍走 chain。 |
+| task-20 KV 500 | 根因：LMCache restore 的 LongAnchor `backend_frontier=0`，MTP 却按 `frontier-1` 取用；旧代码 `refresh_history_requirements` 据此把 backend 截断到 0（且缺 `backend &&` 守卫）→ req#2 activation 失败。最终修复：`checkpoints.cpp` 用 `checkpoint_backend_requirement()` 聚合（MTP=frontier-1）并按 `min(required, committed)` clamp；`requirement != 0` 才 trim；`binding.cpp` 保持 HEAD（不再提前写 stored 值）。 | `ninfer_checkpoint_backend_requirement_test` ALL PASS；build-win serve 同一 658/64 请求连续 3 次全部 HTTP 200（1.71s / 0.79s / 0.78s；req#2/3 cache 99.1%，decode ~109–112 tok/s），无 `not reservable` / `exceeds committed`。遗留：cleanup 仍丢冗余 state device 副本并打日志（性能小项，非正确性）。 |
+| task-21/27 HC BF16TC wide | 新增 `wide_pair_policy.h`/`wide_pair.{h,cu}`/`fused_gr_wide.cu(h)`、`hc.cpp` 接线（`NINFER_HC_BF16TC` T=9..24、`_NG4` T=25..32、`_FUSE_RED`，默认 OFF；T=1 SIMT 与 T=2..8 unfused 路径不变）；host + GPU parity 测试注册。 | `ninfer_hc_fused_wide_host_test` PASS；`ninfer_hc_fused_wide_test` PASS（T=9/16/17/24/25/32、三种几何；residual exact、normalized 2e-5/4e-3、injection 2e-6/2e-5、FUSE_RED 逐位、in-place；`block_input` 容差改为 5e-3/1e-2 以容纳 wide 与 unfused 的 FP32 累加顺序差异，实测 max|d|≤7.8e-3）。仍需模型级 24-id/PPL/长上下文门禁后才能考虑默认。 |
+| task-22 QSA A3/A7 | A3 主动分块 + `kv_stream_chunk_plan.h`/host 测试；A7 pin 失败回退 device-resident streamed KV（identity map/device-only control）+ `kv_stream_pin_fallback.h`/host 测试/`test_qsa_stream_runtime_resize` GPU 臂。**A3 实测性能**：262K/4096/C1/eager bench 分块后 `pp262144` 878.22 tok/s vs 分块前 1612.96 tok/s（63-query 小块 launch 开销大），因此 lead 将 A3 加 opt-in 开关 `NINFER_QSA_OVERFLOW_CHUNK=1`（默认关；live 走 recipe `NINFER_QSA_TIER_DIRECT_GUARD=1` demand 路径不受影响）。INT8 IMMA 结论 NO-GO（干净 kernel 外推≈4.9% wall <5–8%；ncu 低 occupancy/latency、DRAM 9.5%）。 | host 两测试 PASS；`ninfer_qsa_stream_runtime_resize_test` PASS（含 device-resident 臂）；`ninfer_qsa_streamed_gqa_test` PASS（一次瞬时失败重建后连续两次 PASS，判为前序 HC 测试崩溃后的 GPU 状态噪声，非确定回归）。 |
+| task-23 long-chat/determinism | 分析文档 + 未接线的纯策略 `src/runtime/engine/repeatable_mode.h`（N5：14 项 env 覆盖、draft clamp≤7；默认 OFF）+ `ninfer_repeatable_mode_test`。S2 有 partial 覆盖（OpenAI/Anthropic 关闭自动 shared prefix 是 opt-in gap）；S5 不适用；S1-b 不移植；N7 建议补 typed JSONL 字段而非文本格式。 | `ninfer_repeatable_mode_test` PASS；未接入 `normalize_engine_options`，默认行为不变。 |
+| task-24 WDDM/unified startup | unified startup pass 评估为不移植（ninfer host preheat 只读 complement 专家、GPU pool 从 host arena 取，无重复读）；F19 瞬时低显存重试已接线（Windows 默认开，`NINFER_WDDM_TRANSIENT_RETRY=0` 关闭；50/100/200ms retry，free==0 不再直接抛）；F21 `NINFER_WIN_LONG_CHUNK` opt-in（默认关）；#8817/F14 只加纯策略 helper+测试，未接线。 | `ninfer_host_arena_budget_test` PASS（含新增策略单测）；默认 19000MiB/full-pin/1300MiB 与配方不变。 |
+| task-25 Q8 TC/SoA | 仅新文档 `strata-0-2-47-q8-tc-dflash2-eval.md`。纠正：ninfer dense `GGML_Q8_0` 目前所有 T 走 SIMT（未走 cuBLAS/dp4a）；DFlash2 Q8 head/Q8_G32 已有 TC 或不适用；建议先 Phase 0 profile，再决定是否做 4–6 人日 opt-in exact v2（T=5..16），0082 原地 SoA 不做。 | 文档，无代码。 |
+| task-26 prefill 裁剪 | 仅新文档 `task26-qwen4-prefill-deadwork-eval.md`。结论：`PRUNE_L39` 唯一 P1（非 drop-in，约 200–250 LOC / 1.5–3 人日，需处理 tail_hidden/graph key/MTP+final chunk 排除）；`SKIP_DEAD_R16` N/A；`ASYNC_PLE` 不建议；`GDN_L2_ORDER` 已覆盖；额外发现 DFlash2 下 `hc_tap_publish` 35/40 层死工作（约 20 LOC，P2）。 | 文档，无代码。 |
+
+### 构建与测试（lead）
+
+- 重建 `ninfer` / `ninfer-serve` / `ninfer-perplexity` / `ninfer_bench` 与全部新测试：exit 0。
+- 新增/更新的 host 测试全部 PASS：`ninfer_tree16_plan_test`、`ninfer_tree16_verify_frame_test`、
+  `ninfer_repeatable_mode_test`、`ninfer_checkpoint_backend_requirement_test`、
+  `ninfer_qsa_kv_stream_chunk_plan_test`、`ninfer_qsa_kv_stream_pin_fallback_test`、
+  `ninfer_hc_fused_wide_host_test`，以及既有 `ninfer_host_arena_budget_test`、
+  `ninfer_mtp_cost_window_test`、`ninfer_qsa_rk4v4_i8_math_test`、GDN records/fold。
+- GPU 测试：`ninfer_hc_fused_wide_test` PASS、`ninfer_qsa_stream_runtime_resize_test` PASS、
+  `ninfer_qsa_streamed_gqa_test` PASS；修复了 `test_fused_wide.cpp` 的临时 `DeviceContext{}`
+  生命周期 bug 与 `block_input` 容差。
+- 发布与 live 结果见 §7（待更新）。

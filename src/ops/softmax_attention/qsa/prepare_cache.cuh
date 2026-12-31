@@ -356,7 +356,9 @@ __device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, i
         const int host_slot = a.stream_host_slot_table[block];
         if (host_slot >= 0)
             host = a.stream_host_window + std::int64_t(host_slot) * l.block_bytes;
-    } else {
+    } else if (a.stream_host_blocks != nullptr) {
+        // task-22 (A7 fallback): a device-resident stream has no host plane at all; only the
+        // device slot below is written.
         host = a.stream_host_blocks + block * l.block_bytes;
     }
     std::uint8_t* slot = nullptr;

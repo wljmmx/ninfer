@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <vector>
 
 using ninfer::KvCacheStorage;
@@ -187,6 +188,102 @@ int main() {
         check(restored.window_blocks_min == baseline.window_blocks_min &&
                   restored.window_blocks_max == baseline.window_blocks_max,
               "restored window");
+
+        // task-22 (A7 part 3): forced device-resident KV (the all-VRAM retry target, also the
+        // NINFER_QSA_DEVICE_RESIDENT=1 override). Every block owns its slot (identity map), there
+        // is no host authority or pinned control block, replay reset keeps the identity map,
+        // resize is refused, and checkpoint row KV round-trips through the device slots.
+#if defined(_WIN32)
+        _putenv_s("NINFER_QSA_DEVICE_RESIDENT", "1");
+#else
+        ::setenv("NINFER_QSA_DEVICE_RESIDENT", "1", 1);
+#endif
+        {
+            QsaStreamRuntime dr(layers, max_context, kv_heads, KvCacheStorage::BFloat16,
+                                table_rows);
+            const std::int32_t dr_slots = static_cast<std::int32_t>(dr.n_blocks());
+            check(dr.enabled() && dr.device_resident(), "device-resident runtime enabled/forced");
+            check(dr.n_slots() == dr_slots, "device-resident n_slots == n_blocks");
+            const auto dr_cap = dr.qsa_stream_capacity();
+            check(dr_cap.slots == dr_slots &&
+                      dr_cap.n_blocks == static_cast<std::uint64_t>(dr_slots),
+                  "device-resident capacity snapshot");
+            check(dr_cap.window_blocks_max == 0 && dr_cap.window_blocks_min == 0,
+                  "device-resident has no host window");
+            auto& dl = dr.layer(0);
+            check(dl.device_resident && dl.host == nullptr && dl.host_tier == nullptr &&
+                      dl.state != nullptr && !dl.tiered(),
+                  "device-resident layer has no host authority");
+            if (!dl.device_resident || dl.state == nullptr) return 1;
+            check(!dl.state->control_host_visible(),
+                  "device-resident control block is device-only");
+            check(dl.state->n_slots() == dr_slots && dl.state->map().n_slots == dr_slots,
+                  "device-resident state has one slot per block");
+            const std::uint64_t dr_block_bytes = dl.state->block_bytes();
+            const std::uint64_t dr_n_blocks = static_cast<std::uint64_t>(dr.n_blocks());
+            std::vector<std::int32_t> el_page(static_cast<std::size_t>(dr_n_blocks));
+            std::vector<std::int32_t> el_slot(static_cast<std::size_t>(dr_n_blocks));
+            const auto read_identity = [&]() {
+                check(cudaMemcpy(el_page.data(), dl.state->map().page_table,
+                                 el_page.size() * sizeof(std::int32_t),
+                                 cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "device-resident page table readback");
+                check(cudaMemcpy(el_slot.data(), dl.state->map().slot_block,
+                                 el_slot.size() * sizeof(std::int32_t),
+                                 cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "device-resident slot block readback");
+            };
+            const auto is_identity = [&]() {
+                for (std::uint64_t i = 0; i < dr_n_blocks; ++i)
+                    if (el_page[std::size_t(i)] != static_cast<std::int32_t>(i) ||
+                        el_slot[std::size_t(i)] != static_cast<std::int32_t>(i))
+                        return false;
+                return true;
+            };
+            read_identity();
+            check(is_identity(), "device-resident map is the identity map");
+            // Replay reset keeps the identity residency contract instead of a cold map.
+            dr.reset_replay_state(nullptr);
+            check(cudaDeviceSynchronize() == cudaSuccess, "device-resident reset sync");
+            read_identity();
+            check(is_identity(), "device-resident reset_replay_state keeps the identity map");
+            // Resize is refused in this mode.
+            bool resize_threw = false;
+            try {
+                (void)dr.resize_capacity(16, 0);
+            } catch (const std::logic_error&) {
+                resize_threw = true;
+            }
+            check(resize_threw, "device-resident resize is refused");
+            check(dr.n_slots() == dr_slots, "device-resident refused resize leaves slots");
+            // Checkpoint row KV reads/writes the device slots directly (row 0, 4 blocks).
+            constexpr std::uint32_t ck_blocks = 4;
+            std::vector<std::uint8_t> ck_in(std::size_t(ck_blocks) * dr_block_bytes);
+            std::vector<std::uint8_t> ck_out(std::size_t(ck_blocks) * dr_block_bytes, 0);
+            for (std::uint32_t g = 0; g < ck_blocks; ++g) {
+                const auto p = pattern(100 + g, static_cast<std::size_t>(dr_block_bytes));
+                std::memcpy(ck_in.data() + std::size_t(g) * dr_block_bytes, p.data(),
+                            static_cast<std::size_t>(dr_block_bytes));
+                if (cudaMemcpy(dl.state->slots() + std::size_t(g) * dr_block_bytes, p.data(),
+                               static_cast<std::size_t>(dr_block_bytes),
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    std::fprintf(stderr, "device-resident slot seed failed\n");
+                    return 1;
+                }
+            }
+            dr.copy_checkpoint_row_kv_to(0, ck_blocks, ck_out.data());
+            check(ck_in == ck_out, "device-resident checkpoint row KV readback");
+            for (auto& byte : ck_out) byte ^= 0x3c;
+            dr.copy_checkpoint_row_kv_from(0, ck_blocks, ck_out.data());
+            std::vector<std::uint8_t> ck_verify(ck_out.size(), 0);
+            dr.copy_checkpoint_row_kv_to(0, ck_blocks, ck_verify.data());
+            check(ck_verify == ck_out, "device-resident checkpoint row KV restore");
+        }
+#if defined(_WIN32)
+        _putenv_s("NINFER_QSA_DEVICE_RESIDENT", "");
+#else
+        ::unsetenv("NINFER_QSA_DEVICE_RESIDENT");
+#endif
 
         if (failures == 0) {
             std::printf("QSA stream runtime resize: PASS\n");

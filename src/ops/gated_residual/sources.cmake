@@ -9,4 +9,6 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/mix/plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/mix/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/mix/launch_q5.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/kernel/fused_gr.cu")
+  "${CMAKE_CURRENT_LIST_DIR}/kernel/fused_gr.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/wide_pair.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kernel/fused_gr_wide.cu")

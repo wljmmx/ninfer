@@ -490,6 +490,51 @@ __global__ void __launch_bounds__(512, 1) df2_select_tree16_from_lattice_kernel(
     }
 }
 
+// ---- Tree-16 verify frame (T16-C) -------------------------------------------------------------
+// Materialises the Tree-16 verify-frame contract (execution/tree16_verify.h) for one row from the
+// selector's plan slots: one column per tree node in best-first order, positions base + depth (which
+// are not monotone in column order), and the per-column visibility band (strict ancestors | self).
+// Tail columns repeat the last live position and carry visible = 0 (inert; the causal attention op
+// contract requires tail columns to repeat the last live position and produce exact zero).
+__global__ void df2_tree16_build_verify_frame_kernel(
+    const int32_t* __restrict__ tok, const int32_t* __restrict__ parent,
+    const int32_t* __restrict__ depth, const uint32_t* __restrict__ anc_mask,
+    const float* __restrict__ reach, int rows, int slots, int columns,
+    const int32_t* __restrict__ base_position, const int32_t* __restrict__ base_rope_position,
+    int32_t* __restrict__ out_ids, int32_t* __restrict__ out_cache_positions,
+    int32_t* __restrict__ out_rope_positions, uint32_t* __restrict__ out_visible,
+    int32_t* __restrict__ out_valid_nodes) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+    const int base = *base_position;
+    const int rope_base = base_rope_position != nullptr ? *base_rope_position : base;
+    // Same admitted-node prefix the host normalizer (tree16_plan_from_selector_slots) uses.
+    int T = 1;
+    for (int u = 1; u < slots; ++u) {
+        const bool admitted = parent[u] >= 0 && parent[u] < u && depth[u] >= 1 &&
+                              depth[u] <= rows && reach[u] > 0.0f;
+        if (!admitted) { break; }
+        T = u + 1;
+    }
+    const uint32_t live_mask = (T >= 32) ? 0xffffffffu : ((1u << T) - 1u);
+    const int tail_pos = base + depth[T - 1];
+    const int tail_rope = rope_base + depth[T - 1];
+    for (int u = 0; u < columns; ++u) {
+        if (u < T) {
+            out_ids[u] = tok[u];
+            out_cache_positions[u] = base + depth[u];
+            out_rope_positions[u] = rope_base + depth[u];
+            const uint32_t ancestors = (u == 0) ? 0u : anc_mask[u];
+            out_visible[u] = (ancestors | (1u << u)) & live_mask;
+        } else {
+            out_ids[u] = tok[0];
+            out_cache_positions[u] = tail_pos;
+            out_rope_positions[u] = tail_rope;
+            out_visible[u] = 0u;
+        }
+    }
+    *out_valid_nodes = T;
+}
+
 } // namespace
 
 void df2_select_tree16_calibrated(const float* hp, const float* unary, const int32_t* tok,
@@ -522,6 +567,31 @@ void df2_select_tree16_calibrated(const float* hp, const float* unary, const int
         unary, tok, prob_lattice, rows, max_nodes, anchor_tok, gamma, out_tok, out_parent,
         out_depth, out_anc, out_reach);
     check("df2_select_tree16_calibrated");
+}
+
+void df2_tree16_build_verify_frame(const int32_t* tok, const int32_t* parent, const int32_t* depth,
+                                   const uint32_t* anc_mask, const float* reach, int rows, int slots,
+                                   int columns, const int32_t* base_position,
+                                   const int32_t* base_rope_position, int32_t* out_ids,
+                                   int32_t* out_cache_positions, int32_t* out_rope_positions,
+                                   uint32_t* out_visible, int32_t* out_valid_nodes, void* stream) {
+    if (rows < 1 || rows > 14) {
+        throw std::invalid_argument("df2_tree16_build_verify_frame: rows must be in [1, 14]");
+    }
+    if (slots < 1 || slots > 16 || columns < slots || columns > 16) {
+        throw std::invalid_argument("df2_tree16_build_verify_frame: slots/columns out of range");
+    }
+    if (tok == nullptr || parent == nullptr || depth == nullptr || anc_mask == nullptr ||
+        reach == nullptr || base_position == nullptr || out_ids == nullptr ||
+        out_cache_positions == nullptr || out_rope_positions == nullptr || out_visible == nullptr ||
+        out_valid_nodes == nullptr) {
+        throw std::invalid_argument("df2_tree16_build_verify_frame: null argument");
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    df2_tree16_build_verify_frame_kernel<<<1, 32, 0, st>>>(
+        tok, parent, depth, anc_mask, reach, rows, slots, columns, base_position, base_rope_position,
+        out_ids, out_cache_positions, out_rope_positions, out_visible, out_valid_nodes);
+    check("df2_tree16_build_verify_frame");
 }
 
 } // namespace strata::kernels

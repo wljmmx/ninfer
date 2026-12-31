@@ -13,6 +13,7 @@
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/tier0_vocab.h"
+#include "models/common/text_arch/execution/tree16_verify.h"
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/program/execution_context.h"
 #include "models/common/text_arch/execution/workspace.h"
@@ -1424,22 +1425,48 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                              error.c_str());
                 std::fflush(stderr);
             }
-        } else if (tree16_probe) {
-            ninfer::dflash2::Tree16HostPlan host_plan;
-            if (drafter->read_tree16_plan(host_plan, stream, error)) {
-                const strata::spec::TreePlan16 plan =
-                    strata::spec::tree16_plan_from_selector_slots(
-                        host_plan.rows, host_plan.nodes, host_plan.tok, host_plan.parent,
-                        host_plan.depth, host_plan.anc_mask, host_plan.reach);
-                std::int32_t spine[16] = {};
-                const int spine_n = strata::spec::tree16_best_spine(plan, host_plan.rows, spine);
-                std::fprintf(
-                    stderr,
-                    "[tree16] rows=%d budget=%d T=%d anchor=%d spine=%d first=%d,%d,%d\n",
-                    host_plan.rows, host_plan.nodes, plan.T, plan.tok[0], spine_n,
-                    spine_n > 0 ? spine[0] : -1, spine_n > 1 ? spine[1] : -1,
-                    spine_n > 2 ? spine[2] : -1);
-                std::fflush(stderr);
+        } else {
+            // T16-C: materialise this lane's tree verify frame on device from the plan (ids,
+            // base+depth cache positions, rope base+depth positions, ancestor visibility band and
+            // live node count). `frontiers` is the row's execution frontier (device I32 [1]);
+            // `frame.target_rope_positions` was sliced to this row in propose_dflash2_pack, so its
+            // column 0 is the row's target RoPE base (frontier + rope_delta). Nothing consumes the
+            // frame yet (masked attention/state/accept are the T16-C..E gaps), so this is still a
+            // plan/frame-acquisition step on the default-off path and the verified proposals stay
+            // the chain drafts above.
+            const std::int32_t* rope_base =
+                frame.target_rope_positions.data != nullptr
+                    ? static_cast<const std::int32_t*>(frame.target_rope_positions.data)
+                    : nullptr;
+            if (!drafter->build_tree16_verify_frame(
+                    static_cast<const std::int32_t*>(frontiers.data), rope_base, tree16_nodes,
+                    stream, error)) {
+                static std::atomic<bool> tree16_frame_warned{false};
+                if (!tree16_frame_warned.exchange(true)) {
+                    std::fprintf(stderr,
+                                 "[tree16] verify frame build failed (%s); chain verify remains\n",
+                                 error.c_str());
+                    std::fflush(stderr);
+                }
+            }
+            if (tree16_probe) {
+                ninfer::dflash2::Tree16HostPlan host_plan;
+                if (drafter->read_tree16_plan(host_plan, stream, error)) {
+                    const strata::spec::TreePlan16 plan =
+                        strata::spec::tree16_plan_from_selector_slots(
+                            host_plan.rows, host_plan.nodes, host_plan.tok, host_plan.parent,
+                            host_plan.depth, host_plan.anc_mask, host_plan.reach);
+                    std::int32_t spine[16] = {};
+                    const int spine_n =
+                        strata::spec::tree16_best_spine(plan, host_plan.rows, spine);
+                    std::fprintf(
+                        stderr,
+                        "[tree16] rows=%d budget=%d T=%d anchor=%d spine=%d first=%d,%d,%d\n",
+                        host_plan.rows, host_plan.nodes, plan.T, plan.tok[0], spine_n,
+                        spine_n > 0 ? spine[0] : -1, spine_n > 1 ? spine[1] : -1,
+                        spine_n > 2 ? spine[2] : -1);
+                    std::fflush(stderr);
+                }
             }
         }
     }
@@ -1496,6 +1523,11 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
         row_frame.draft_tokens        = frame.draft_tokens.slice(1, row, 1);
         row_frame.candidate_ids       = frame.candidate_ids.slice(2, row, 1);
         row_frame.proposal_q          = frame.proposal_q.slice(2, row, 1);
+        // T16-C: expose this row's target RoPE column 0 (frontier + rope_delta) to the tree verify
+        // frame builder as a device I32 [1] base. Only read by propose_dflash2_pack_one in tree mode.
+        if (frame.target_rope_positions.data != nullptr) {
+            row_frame.target_rope_positions = frame.target_rope_positions.slice(1, row, 1);
+        }
         std::string bind_error;
         if (!drafter->bind_sequence(lanes[static_cast<std::size_t>(row)], stream, bind_error)) {
             throw std::runtime_error("DFlash2 pack sequence bind failed: " + bind_error);

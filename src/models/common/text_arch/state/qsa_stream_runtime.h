@@ -22,7 +22,8 @@ namespace ninfer::models::text_arch {
 struct QsaStreamLayerRuntime {
     QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
                           std::uint64_t block_bytes, bool tiered = false,
-                          std::uint64_t tier_window_blocks = 0);
+                          std::uint64_t tier_window_blocks = 0,
+                          bool device_resident_mode = false);
     ~QsaStreamLayerRuntime();
 
     QsaStreamLayerRuntime(const QsaStreamLayerRuntime&) = delete;
@@ -31,6 +32,10 @@ struct QsaStreamLayerRuntime {
     std::unique_ptr<ops::detail::qsa::KvStreamHostPool> host;
     std::unique_ptr<ops::detail::qsa::KvStreamHostTier> host_tier;
     std::unique_ptr<ops::detail::qsa::KvStreamDeviceState> state;
+    // task-22 (A7 part 3 fallback): every 4-token block owns its device slot (n_slots = n_blocks,
+    // identity residency map); host and host_tier are null and no resolver/upload runs for this
+    // layer. Set only by the QsaStreamRuntime device-resident construction.
+    bool device_resident = false;
     std::uint8_t* index_keys = nullptr;
     float* index_key_scales = nullptr;
     std::uint8_t index_key_bits = 0; // 0 = BF16, 8 = int8, 4 = packed int4
@@ -135,6 +140,10 @@ public:
     [[nodiscard]] std::int32_t n_slots() const noexcept { return n_slots_; }
     [[nodiscard]] KvCacheStorage storage() const noexcept { return storage_; }
     [[nodiscard]] std::int32_t kv_heads() const noexcept { return kv_heads_; }
+    // task-22 (A7 part 3): true when the runtime runs in the device-resident KV mode (strata's
+    // "KV fully resident in VRAM" retry after a refused host pin, or the explicit
+    // NINFER_QSA_DEVICE_RESIDENT=1 override). n_slots() then equals n_blocks().
+    [[nodiscard]] bool device_resident() const noexcept { return device_resident_; }
 
     [[nodiscard]] QsaStreamLayerRuntime& layer(std::uint32_t index);
     [[nodiscard]] const QsaStreamLayerRuntime& layer(std::uint32_t index) const;
@@ -219,6 +228,7 @@ private:
     std::int32_t n_slots_ = 0;
     KvCacheStorage storage_ = KvCacheStorage::BFloat16;
     std::int32_t kv_heads_ = 0;
+    bool device_resident_ = false;
 };
 
 } // namespace ninfer::models::text_arch

@@ -222,6 +222,29 @@ Strata（`v0.2.47:engine/src/kernels/cuda/qsa_prompt_attn.cu`）：
 
 ## 4. rk4v4 INT8 IMMA prompt kernel 设计（下一轮实现；本轮未落地）
 
+### 4.0 结论（2026-12-31，lead 的 262K profile + ncu）：**NO-GO，本轮不写 INT8 kernel**
+
+lead 在 RTX 4090 / q4native / rk4v4 / `--no-cuda-graph` / pp262144 上测得（prefill 1612.96 tok/s，
+单 pass wall ≈162.5 s）：
+
+- `[qsa-time] streamed=1` 共 1280 条（2 pass × 64 chunks × 10 QSA 层），变体全部为
+  `{kind=mma keys=16 warps=1 slices=1 single_kv=1 load=inplace cache=1 z=1}`、`storage=rk4v4`、
+  `plan={rows=32 splits=1 inst=0 partial=0}`；pass2 合计 74.36 s ≈ wall 的 45.8%。
+- 但 `NINFER_QSA_FALLBACK_PROBE=1` 显示 1280 个 launch 中 523 个有 ~0.7–1.4M `slot_misses`（首条非零在
+  call=320，即 131072 token 之后），avg 266.15 ms；零 miss 的 757 个 avg 12.26 ms。pass2 的 74.36 s 中
+  69.77 s（93.8%）来自非零 slot_misses 的 host UVA fallback，**零 miss 的 kernel 总时间仅 4.60 s**；
+  若全部 zero-miss，640×12.3 ms ≈ 7.9 s，仅约 4.9% wall（低于 5–8% 门槛）。根因与修复见 task-22 的
+  `docs/maintainer/qsa-a3-a7-streamed-kv-verification-2026-12-31.md`（n_slots=32768 不足 + direct 分支
+  resolver overflow；A3 chunking 修复，不是 INT8 能解决的问题）。
+- ncu（pp8192 单 kernel，grid 8192×1、32 threads）：gpu time 14.99 ms，`dram__bytes_read` 136.84 MB，
+  DRAM throughput 9.48% peak，SM throughput 33.44%，warps_active 10.32%，255 regs/thread，shared-mem
+  occupancy limit 5 blocks。**低 occupancy / latency 受限，不是 DRAM 饱和**；但 INT8 IMMA 不减少 rk4v4
+  读取字节（码/scale 平面 2176 B/块不变），只能省片上解包/计算，而 `rk4v4_i8.h` host 测试显示的误差优势
+  无法抵消"零 miss 基线只有 4.9% wall"的上限。
+
+**决定**：保留 `rk4v4_i8.h` 算术核心/本设计文档作为规格；不写 CUDA kernel，不加 `NINFER_QSA_RK4V4_I8`
+的行为分支（仍只打印一次提示）。真正的优化点是 host fallback 本身（A3/A7，task-22）。
+
 ### 4.1 分派与前置条件
 
 - 只在 `NINFER_QSA_RK4V4_I8=1` 时尝试；默认走现有 R0 f16 路径，**decode/T2 图零改动**。

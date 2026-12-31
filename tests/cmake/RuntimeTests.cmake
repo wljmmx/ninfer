@@ -91,3 +91,15 @@ ninfer_add_test(ninfer_draft_window_test
 # Pure host policy, so the acceptance/cost/context-bucket table is asserted without a Device.
 ninfer_add_test(ninfer_mtp_cost_window_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_mtp_cost_window.cpp")
+
+# task-20: repeated cached request HTTP 500 "KV address space is not reservable for activation".
+# A record imported without a backend keeps backend_frontier == 0 after its history gains one;
+# under MTP the backend requirement is frontier - 1. Pure header, so the trim/activation
+# arithmetic is pinned without a Device.
+ninfer_add_test(ninfer_checkpoint_backend_requirement_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_checkpoint_backend_requirement.cpp")
+
+# task-23: pure N5 repeatable-mode policy (opt-in default OFF; not wired into normalize yet).
+# Header only, so the env override list, draft clamp and conflict report are pinned on host.
+ninfer_add_test(ninfer_repeatable_mode_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_repeatable_mode.cpp")

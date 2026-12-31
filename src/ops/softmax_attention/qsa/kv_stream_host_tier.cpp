@@ -1,4 +1,5 @@
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+#include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
 #include "core/controller_mode.h"
 
 #include <cuda_runtime.h>
@@ -264,11 +265,13 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         }
         if (cudaHostAlloc(reinterpret_cast<void**>(&window_host_), window_bytes(),
                           cudaHostAllocMapped) != cudaSuccess) {
-            throw std::runtime_error("kv stream host tier: cudaHostAllocMapped failed");
+            // task-22 (A7 part 3): classified so QsaStreamRuntime can retry with the KV fully
+            // resident in device slots instead of aborting startup. Message unchanged.
+            throw KvStreamHostPinRefused("kv stream host tier: cudaHostAllocMapped failed");
         }
         void* dev = nullptr;
         if (cudaHostGetDevicePointer(&dev, window_host_, 0) != cudaSuccess) {
-            throw std::runtime_error("kv stream host tier: cudaHostGetDevicePointer failed");
+            throw KvStreamHostPinRefused("kv stream host tier: cudaHostGetDevicePointer failed");
         }
         window_device_ = static_cast<std::uint8_t*>(dev);
         // The slot table is read by GPU kernels (window upload) and updated by the host paging
@@ -277,11 +280,11 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         if (cudaHostAlloc(reinterpret_cast<void**>(&slot_table_host_),
                           static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
                           cudaHostAllocMapped) != cudaSuccess) {
-            throw std::runtime_error("kv stream host tier: slot table allocation failed");
+            throw KvStreamHostPinRefused("kv stream host tier: slot table allocation failed");
         }
         if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&slot_table_device_), slot_table_host_,
                                      0) != cudaSuccess) {
-            throw std::runtime_error("kv stream host tier: slot table device view failed");
+            throw KvStreamHostPinRefused("kv stream host tier: slot table device view failed");
         }
         slot_block_ = static_cast<std::int32_t*>(
             std::malloc(static_cast<std::size_t>(window_blocks_) * sizeof(std::int32_t)));
@@ -598,11 +601,11 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
     void* new_device_view = nullptr;
     if (cudaHostAlloc(reinterpret_cast<void**>(&new_host), new_window_blocks * block_bytes_,
                       cudaHostAllocMapped) != cudaSuccess) {
-        throw std::runtime_error("kv stream host tier: window resize allocation failed");
+        throw KvStreamHostPinRefused("kv stream host tier: window resize allocation failed");
     }
     if (cudaHostGetDevicePointer(&new_device_view, new_host, 0) != cudaSuccess) {
         (void)cudaFreeHost(new_host);
-        throw std::runtime_error("kv stream host tier: window resize device view failed");
+        throw KvStreamHostPinRefused("kv stream host tier: window resize device view failed");
     }
     std::int32_t* new_slot_block = static_cast<std::int32_t*>(
         std::malloc(static_cast<std::size_t>(new_window_blocks) * sizeof(std::int32_t)));

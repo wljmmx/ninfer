@@ -92,7 +92,11 @@ private:
 // qsa_layer will hold per indexed layer; the host authority is `KvStreamHostPool`.
 class KvStreamDeviceState {
 public:
-    KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_slots, std::uint64_t block_bytes);
+    // `host_visible_control` (task-22 A7 fallback): false allocates the resolver control block and
+    // miss arrays in device memory only (no mapped pinned allocation), for the device-resident
+    // streamed KV mode where the host never reads them and the OS may refuse host pinning.
+    KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_slots, std::uint64_t block_bytes,
+                        bool host_visible_control = true);
     ~KvStreamDeviceState();
     KvStreamDeviceState(const KvStreamDeviceState&)            = delete;
     KvStreamDeviceState& operator=(const KvStreamDeviceState&) = delete;
@@ -109,7 +113,15 @@ public:
     [[nodiscard]] const std::int32_t* host_ctl() const noexcept { return ctl_host_; }
     [[nodiscard]] const std::int32_t* host_miss_block() const noexcept { return miss_block_host_; }
     [[nodiscard]] const std::int32_t* host_miss_slot() const noexcept { return miss_slot_host_; }
+    // task-22 (A7): number of resolver control-block/miss arrays allocated in device memory
+    // rather than mapped pinned memory (false for the ordinary host-visible mode).
+    [[nodiscard]] bool control_host_visible() const noexcept { return control_mapped_; }
     void reset(cudaStream_t stream = nullptr);
+    // task-22 (A7): device-resident streamed KV. Requires n_slots == n_blocks and writes the
+    // identity residency map: page_table[b] = b, slot_block[s] = s, slot_ref = 1, stamps/ctl/work
+    // zero. Every 4-token block already owns its device slot, so no resolver/upload runs and the
+    // sparse GQA read consumes the slots directly. The launch is asynchronous on `stream`.
+    void reset_identity(cudaStream_t stream = nullptr);
 
 private:
     KvStreamDeviceMap map_{};
@@ -118,6 +130,7 @@ private:
     std::int32_t* miss_slot_host_ = nullptr;
     std::uint8_t* slots_ = nullptr;
     std::uint64_t block_bytes_ = 0;
+    bool control_mapped_ = true;
 };
 
 // Host-driven Phase B upload: synchronize the resolver, read the small miss list to the host,

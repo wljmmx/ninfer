@@ -11,6 +11,7 @@
 #include "models/common/text_arch/execution/workspace.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/rmsnorm.h"
+#include "ops/gated_residual/wide_pair.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -27,6 +28,13 @@ namespace {
 bool hc_fused_enabled() {
     static const bool enabled = std::getenv("NINFER_HC_FUSED") != nullptr;
     return enabled;
+}
+
+// Opt-in wide BF16-TC pair (T=9..24; NG4 T=25..32). Default OFF: the policy reads its env
+// switches on every call, so without NINFER_HC_BF16TC this is false and nothing changes.
+bool hc_wide_eligible(std::int32_t tokens) {
+    const auto& geometry = ops::detail::hc::hc_geometry();
+    return ops::detail::hc::wide_policy::eligible(tokens, geometry.width, geometry.rank);
 }
 } // namespace
 
@@ -57,6 +65,34 @@ void TextContext::hc_stem(Tensor& embedding, std::int32_t tokens) {
 }
 
 void TextContext::hc_mix_into(const HcParameters& weights, std::int32_t tokens) {
+    // Opt-in wide BF16-TC pair: only when the pending fold was created for this same token
+    // count and the caller holds the compact BF16 pair. T=1 is never wide-eligible, so the
+    // existing one-column fast path below is unaffected.
+    if (hc_fused_pending_ && hc_pending_tokens_ == tokens && weights.compact() &&
+        hc_pending_product_.data != nullptr && hc_wide_eligible(tokens)) {
+        const auto width   = dimension(config_.hidden_size);
+        const auto streams = dimension(config_.hc->count);
+        Tensor residual    = hc_.residual.view({width, streams, tokens});
+        Tensor normed      = hc_.normalized.view({width, streams, tokens});
+        Tensor norm_weight = hc_pending_norm_.view({width, streams});
+        const ops::HcMixWeights mix_weights{*weights.down_fused, weights.up};
+        if (ops::detail::hc::hc_fused_pair_wide(
+                residual, hc_pending_product_, hc_.injection, norm_weight, config_.rms_norm_eps,
+                mix_weights, work_, residual, normed, hc_.input, hc_.injection,
+                ctx_.execution_view())) {
+            hc_fused_pending_ = false;
+            const int step = verify_dump_step()++;
+            verify_dump("hc-normalized", hc_.normalized, width * streams,
+                        static_cast<std::int32_t>(hc_.normalized.nb[1]), tokens, step,
+                        ctx_.stream);
+            verify_dump("hc-input", hc_.input, width,
+                        static_cast<std::int32_t>(hc_.input.nb[1]), tokens, step, ctx_.stream);
+            nan_probe_tensor("hc-mix-pre", hc_.input, 300, ctx_.stream);
+            return;
+        }
+        // The wide pair declined (e.g. NG4 dynamic shared memory opt-in unavailable) without
+        // touching any output; fall through to the pending flush + unfused hc_mix below.
+    }
     if (hc_fused_enabled() && hc_fused_pending_ && tokens == 1 && weights.compact() &&
         hc_pending_product_.data != nullptr) {
         const auto width   = dimension(config_.hidden_size);
@@ -98,7 +134,12 @@ void TextContext::hc_mix_into(const HcParameters& weights, std::int32_t tokens) 
 
 void TextContext::hc_combine(const Tensor& product, const Tensor& norm_weight,
                              std::int32_t tokens) {
-    if (hc_fused_enabled() && mtp_ == nullptr && tokens == 1) {
+    // Opt-in wide window: defer the pair whenever the wide policy accepts this column count
+    // (T=9..24, or 25..32 with NG4). It also applies to MTP verify frames (mtp_ != nullptr).
+    // hc_flush_pending() views the pending rectangle with hc_pending_tokens_, so a pending that
+    // never meets a compact hc_mix_into still flushes through hc_combine_norm unchanged.
+    const bool wide_pending = hc_wide_eligible(tokens);
+    if ((hc_fused_enabled() && mtp_ == nullptr && tokens == 1) || wide_pending) {
         if (hc_fused_pending_) hc_flush_pending();
         hc_pending_product_ = product;
         hc_pending_norm_    = norm_weight;
