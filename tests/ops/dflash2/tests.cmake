@@ -10,3 +10,9 @@ ninfer_add_op_test(ninfer_tree16_plan_test
 ninfer_add_op_test(ninfer_tree16_verify_frame_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_verify_frame.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: Tree-16 T16-D per-node state contract (35B 16-column KV/GDN/PLE VRAM scratch budget,
+# exhaustive/random DFS schedule replay, greedy accept vs walk_tree16_greedy, tier budget gate).
+ninfer_add_op_test(ninfer_tree16_state_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_state.cpp"
+  LIBRARIES ninfer_ops)

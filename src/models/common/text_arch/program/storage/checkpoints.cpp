@@ -1,5 +1,6 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
+#include "models/common/text_arch/program/storage/checkpoint_accounting.h"
 #include "models/common/text_arch/program/storage/checkpoint_backend_requirement.h"
 #include "core/device.h"
 
@@ -597,10 +598,12 @@ ProgramImpl::checkpoint_footprint(std::span<const CheckpointHandle> handles) con
             if (visited) { continue; }
             visited = 1;
             device_pages += pages.device_resident(page) ? 1U : 0U;
-            if (pages.host_resident(page)) {
-                usage.host_bytes += (&pages == text_kv_pages.get() ? text_host_kv_page_stride
-                                                                   : backend_host_kv_page_stride);
-            }
+            // task-35: a spilled page reports host_resident() through its spill marker but holds
+            // no Host arena bytes; do not count it as releasable RAM.
+            usage.host_bytes +=
+                host_arena_page_bytes(pages.host_resident(page), pages.spilled(page),
+                                      &pages == text_kv_pages.get() ? text_host_kv_page_stride
+                                                                    : backend_host_kv_page_stride);
         }
     };
     for (const auto handle : handles) {
@@ -651,22 +654,30 @@ CheckpointSummary ProgramImpl::checkpoint_summary(CheckpointHandle handle) const
     }
     const auto scan = [&](const KVAddressSpaceStore& addresses, const LogicalKVPageStore& pages,
                           KVAddressSpaceHandle address, std::uint32_t frontier,
-                          std::uint32_t& evictable) {
+                          std::uint32_t& evictable, std::uint32_t& spilled_pages) {
+        const std::size_t stride = &pages == text_kv_pages.get() ? text_host_kv_page_stride
+                                                                 : backend_host_kv_page_stride;
         for (std::uint32_t index = 0; index < kv_pages_for_frontier(frontier); ++index) {
             const auto page = addresses.logical_page(address, index);
             if (unpinned && page_evictable(pages, page)) { ++evictable; }
-            if (releasable && pages.host_resident(page) && pages.source_pins(page) == 0) {
+            const bool spilled = pages.spilled(page);
+            if (spilled) {
+                // task-35: spilled bytes live in the SSD file, not in the Host arena. Report
+                // them in their own fields and keep them out of evictable host_bytes.
+                ++spilled_pages;
+                out.spilled_kv_bytes += stride;
+            }
+            if (releasable && pages.source_pins(page) == 0) {
                 out.evictable_resources.host_bytes +=
-                    (&pages == text_kv_pages.get() ? text_host_kv_page_stride
-                                                   : backend_host_kv_page_stride);
+                    host_arena_page_bytes(pages.host_resident(page), spilled, stride);
             }
         }
     };
     scan(*text_kv_addresses, *text_kv_pages, record.kv->text, record.frontier,
-         out.evictable_resources.main_kv_pages);
+         out.evictable_resources.main_kv_pages, out.spilled_main_kv_pages);
     if (record.kv->backend) {
         scan(*backend_kv_addresses, *backend_kv_pages, *record.kv->backend, record.backend_frontier,
-             out.evictable_resources.backend_kv_pages);
+             out.evictable_resources.backend_kv_pages, out.spilled_backend_kv_pages);
     }
     return out;
 }
@@ -753,10 +764,12 @@ std::size_t ProgramImpl::host_bytes_released(std::span<const CheckpointHandle> h
             if (pages.source_pins(entry.page) || pages.active_address_references(entry.page)) {
                 return false;
             }
-            if (pages.host_resident(entry.page)) {
-                bytes += (&pages == text_kv_pages.get() ? text_host_kv_page_stride
-                                                        : backend_host_kv_page_stride);
-            }
+            // task-35: a spilled page has its Host replica marker but no arena extent, so
+            // releasing the checkpoint returns no Host arena bytes for it.
+            bytes += host_arena_page_bytes(
+                pages.host_resident(entry.page), pages.spilled(entry.page),
+                &pages == text_kv_pages.get() ? text_host_kv_page_stride
+                                              : backend_host_kv_page_stride);
         }
         return true;
     };

@@ -60,6 +60,7 @@ void test_default_is_off() {
     check(!policy.active, "default: inactive");
     check(!policy.requested_by_flag, "default: flag not reported");
     check(!policy.requested_by_env, "default: env not reported");
+    check(!policy.tier_plan.fixed, "default: tier plan not fixed");
     check(policy.overrides.empty(), "default: no env override");
     check(policy.draft_tokens == 15U, "default: draft width untouched");
     check(!policy.draft_tokens_clamped, "default: no clamp reported");
@@ -80,6 +81,16 @@ void test_env_enables_and_clamps() {
     check(policy.draft_tokens == 7U, "env=1: 15 draft rows clamp to 7 (8 verify rows)");
     check(policy.draft_tokens_clamped, "env=1: clamp reported");
     check(!policy.expert_spill_pct_present, "env=1: no spill pct conflict by default");
+    check(policy.tier_plan.fixed, "env=1: fixed tier plan armed");
+    check(!policy.tier_plan.allow_adaptive_swaps, "env=1: adaptive swaps disabled");
+    check(!policy.tier_plan.allow_adaptive_profile, "env=1: adaptive profile disabled");
+    check(!policy.tier_plan.allow_adaptive_prefetch, "env=1: adaptive prefetch disabled");
+    check(!policy.tier_plan.allow_cpu_expert_spill, "env=1: CPU expert spill disabled");
+    check(!policy.tier_plan.allow_cpu_prefill_share, "env=1: prefill CPU share disabled");
+    check(!policy.tier_plan.allow_prefill_segmented, "env=1: segmented prefill disabled");
+    check(!policy.tier_plan.allow_adaptive_verify_window, "env=1: adaptive verify window disabled");
+    check(!policy.tier_plan.allow_tree16_verify, "env=1: Tree-16 verify disabled");
+    check(!policy.tier_plan.allow_cpu_kv_partial, "env=1: CPU KV partial disabled");
 
     static constexpr struct {
         const char* name;
@@ -87,6 +98,7 @@ void test_env_enables_and_clamps() {
     } expected[] = {
         {"NINFER_PREFILL_CPU_SHARE", "0"},
         {"NINFER_PREFILL_SEGMENTED", "0"},
+        {"NINFER_PREFILL_CPU_HALF", "0"},
         {"NINFER_MTP_SPEC_COST", "0"},
         {"NINFER_MTP_ADAPTIVE", "0"},
         {"NINFER_MTP_SPEC_COST_PROBS", "0"},
@@ -95,6 +107,11 @@ void test_env_enables_and_clamps() {
         {"NINFER_HEAT_POLICY", "0"},
         {"NINFER_HEAT_SWAP_BUDGET", "0"},
         {"NINFER_EXPERT_PROFILE_ADAPTIVE", "0"},
+        {"NINFER_EXPERT_LAYER_WINDOW", "0"},
+        {"NINFER_PREFETCH", "0"},
+        {"NINFER_PRED_RING", "0"},
+        {"NINFER_HOST_FILL_AHEAD", "0"},
+        {"NINFER_HOST_FILL_ASYNC", "0"},
         {"NINFER_CPU_PATH_POLICY", "off"},
         {"NINFER_CPU_LEG_ACT", "off"},
         {"NINFER_KV_CPU_PARTITION", "-1"},
@@ -118,8 +135,12 @@ void test_flag_enables_and_wins_over_off_env() {
     check(!policy.requested_by_env, "flag: env=0 is not reported");
     check(policy.draft_tokens == 5U, "flag: MTP 5 draft rows are already <= 8 verify rows");
     check(!policy.draft_tokens_clamped, "flag: 5 drafts not clamped");
+    check(policy.tier_plan.fixed, "flag: fixed tier plan armed");
     check(has_override(policy, "NINFER_MTP_SPEC_COST", "0"), "flag: adaptive MTP window off");
     check(has_override(policy, "NINFER_HEAT_POLICY", "0"), "flag: adaptive swaps off");
+    check(has_override(policy, "NINFER_CPU_PATH_POLICY", "off"), "flag: CPU path off");
+    check(has_override(policy, "NINFER_PREFETCH", "0"), "flag: prefetch variants off");
+    check(has_override(policy, "NINFER_HOST_FILL_AHEAD", "0"), "flag: host fill ahead off");
     check(has_override(policy, "NINFER_EXPERT_SPILL_SLOTS", "64"), "flag: 64 overflow slots");
 }
 

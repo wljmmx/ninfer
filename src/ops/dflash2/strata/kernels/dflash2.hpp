@@ -154,7 +154,8 @@ void df2_select_tree16_calibrated(const float* hp, const float* unary, const int
 ///   rows     - selector rows (1..14);
 ///   base_position / base_rope_position - device I32 [1] scalars (rope null = same base);
 /// writes out_ids, out_cache_positions (= base + depth), out_rope_positions (= rope base + depth),
-/// out_visible (bit c set iff column c is an ancestor of u or u itself; tail 0) and
+/// out_visible (bit c set iff column c is an ancestor of u or u itself; tail 0), out_parent (plan
+/// parent for live nodes, -1 for the anchor and tail; consumed by the greedy tree accept) and
 /// out_valid_nodes (T, device I32 [1]). Host reference: execution/tree16_verify.h
 /// build_tree16_verify_frame. Outputs are device arrays of `columns` entries.
 void df2_tree16_build_verify_frame(const int32_t* tok, const int32_t* parent, const int32_t* depth,
@@ -162,6 +163,22 @@ void df2_tree16_build_verify_frame(const int32_t* tok, const int32_t* parent, co
                                    int columns, const int32_t* base_position,
                                    const int32_t* base_rope_position, int32_t* out_ids,
                                    int32_t* out_cache_positions, int32_t* out_rope_positions,
-                                   uint32_t* out_visible, int32_t* out_valid_nodes, void* stream);
+                                   uint32_t* out_visible, int32_t* out_parent,
+                                   int32_t* out_valid_nodes, void* stream);
+
+/// Greedy Tree-16 accept (T16-E): walk the tree from the anchor (column 0) following the target's
+/// per-node token (`target_tokens` device I32 [columns], the verifier's greedy token for each
+/// column). `tree_tok`/`tree_parent` are the frame's ids/parent arrays (tail parent -1, so
+/// `active_T` may be the verify width `columns` without a device readback of the live count).
+/// Writes the accepted node columns out_path[0..a] (path[0] = 0, strictly increasing), the emitted
+/// target tokens out_emitted[0..a], out_accepted = a, out_licensed_count = a + 1 and
+/// out_licensed_tokens[columns] = emitted path tokens then zeros. Host reference:
+/// execution/tree16_state.h tree16_greedy_accept / strata::spec::walk_tree16_greedy. Greedy-only:
+/// non-greedy rows stay on the chain verifier (tree16_verify_gate).
+void df2_tree16_accept_greedy(const int32_t* tree_tok, const int32_t* tree_parent,
+                              const int32_t* target_tokens, int active_T, int columns,
+                              int32_t* out_path, int32_t* out_emitted, int32_t* out_accepted,
+                              int32_t* out_licensed_count, int32_t* out_licensed_tokens,
+                              void* stream);
 
 }  // namespace strata::kernels

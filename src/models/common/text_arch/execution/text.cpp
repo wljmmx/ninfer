@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "models/common/text_arch/execution/attention.h"
 #include "models/common/text_arch/execution/diagnostics.h"
+#include "models/common/text_arch/execution/prefill_last_layer_prune.h"
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "models/common/text_arch/execution/gdn.h"
 #include "models/common/text_arch/execution/ffn.h"
@@ -731,6 +732,10 @@ FeatureCopyTiming& feature_copy_timing() {
 }
 
 } // namespace
+
+bool DFlashFeatureSink::wants_layer(int layer) const noexcept {
+    return prefill_tap_reads_layer(layers, layer);
+}
 
 void DFlashFeatureSink::begin(const Tensor& value) {
     const bool prefill = features != nullptr && positions != nullptr && batch_features == nullptr;
@@ -4452,6 +4457,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         const auto kind     = config_.layer_types[layer];
         const bool full     = attention_mixer(kind);
         const bool indexed  = kind == MixerKind::IndexedAttention;
+        // task-29: only the flagged last block of an opt-in single-lane prefill chunk runs the
+        // state-only path. Every other layer and phase keeps the full mixer + FFN.
+        const bool prune_last =
+            prune_last_layer_ && indexed && layer + 1 == parameters_.text.layers.size();
         const auto compact  = dimension(config_.compact_layer_indices[layer]);
         loop_hook_compact_  = compact;
         const bool hc       = hc_enabled();
@@ -4549,7 +4558,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     // the indexer's selection; NINFER_QSA_FORCE_FULL keeps the old dense mixer as
                     // the reference arm of both QSA gates.
                     if (indexed && !qsa_dense_arm()) {
-                        if (!(skip_mixer && tokens == 1) && !(skip_qsa && tokens == 1)) { qsa_mix(block, product, compact, ph, folded); }
+                        if (!(skip_mixer && tokens == 1) && !(skip_qsa && tokens == 1)) {
+                            qsa_mix(block, product, compact, ph, folded,
+                                    /*state_only=*/prune_last);
+                        }
                     } else {
                         if (indexed) { note_dense_indexed_arm(); }
                         if (!(skip_mixer && tokens == 1)) { attn_mix(block, product, compact, ph, folded); }
@@ -4564,6 +4576,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 mx_attn_done = std::chrono::steady_clock::now();
                 gap_stamp("mixer.attn", layer);
                 prefill_gpu_mark(2, ctx_.stream);
+                if (prune_last) {
+                    // task-29: the state-only last layer left hc_.output untouched. The
+                    // post-attention correction and the post-mixer probes read that hidden, so
+                    // skip them; mark 3 closes the mixer span for the GPU report.
+                    prefill_gpu_mark(3, ctx_.stream);
+                } else {
                 if (hc) {
                     if (loop_lora_applies(step)) {
             loop_lora_add_block(step, ninfer::loop::LoopTarget::kAttn, tokens);
@@ -4610,6 +4628,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                  full ? "full" : "gdn", work_.used(), work_.capacity());
                     std::fflush(stderr);
                 }
+                }
             }
             // port (sm_89): the layer's three parts, sampled the same way as its wall. 90 ms a layer
             // against 0.8 ms of kernels leaves nothing to guess from: the mixers and the FFN have to
@@ -4617,6 +4636,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             mixer_done = std::chrono::steady_clock::now();
             gap_stamp("mixer.end", layer);
             PartitionProbe::mixer_end();
+            if (prune_last) {
+                // task-29: the state-only last layer has no FFN product to combine. Close the
+                // post-mixer probe and GPU report spans without running mlp_tail.
+                PartitionProbe::ffn_end();
+                prefill_gpu_mark(4, ctx_.stream);
+            } else
             {
                 nvtx::ScopedRange range(prefill ? nvtx::Name::PrefillPostMixer
                                                 : nvtx::Name::VerifyPostMixer,
@@ -4685,7 +4710,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     std::fflush(stderr);
                 }
             }
-            if (hc) {
+            if (hc && !prune_last) {
                 // The block that consumes the normalized view supplies the norm: the next block's
                 // attention correction, or the final one after the last block.
                 const auto next = layer + 1;
@@ -4720,7 +4745,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     ((step.layer >= tap_adapter.core_start && step.layer < tap_adapter.core_end)
                          ? step.pass == tap_adapter.active_passes - 1
                          : step.pass == 0);
-                if (tap_visible) {
+                if (tap_visible && !prune_last) {
                     if (hc) { hc_tap_publish(layer, tokens); }
                     tap.capture_layer(static_cast<int>(layer), hc ? hc_.input : x, ctx_.stream);
                 }
@@ -4996,6 +5021,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         throw std::logic_error("MTP proposal extent exceeds the configured draft window");
     }
     int t0 = 0;
+    bool last_layer_pruned = false;
     // NINFER_PREFILL_FIRST_CHUNK=<n> (default off): make only the first pass of a prompt shorter.
     // The first 2048-column pass after a decode carries the coldest device-pool state: its route
     // union (~194-214 experts/bank) spills the overflow to the mapped host tier, which measured
@@ -5069,6 +5095,43 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         // including MTP alignment or the draft feature consumer submitted below.
         if (prefill_gpu_timer_) { prefill_gpu_timer_->start(); }
         const bool is_last = finalize_at_end && (t0 + len == T);
+        // task-29: decide once per chunk whether the last layer's post-append work is dead. The
+        // predicate lives in prefill_last_layer_prune.h (host-tested): opt-in only, last layer is
+        // a QSA layer, every consumer of the chunk's hidden rows is absent, and diagnostics that
+        // read those rows are off. The scoped flag is the only way run_layers enters the state-only
+        // path; batch/verify never arm it.
+        const std::size_t layer_count = parameters_.text.layers.size();
+        bool tap_reads_last_layer = false;
+        if constexpr (requires { tap.wants_layer(int{}); }) {
+            if (layer_count > 0) {
+                tap_reads_last_layer = tap.wants_layer(static_cast<int>(layer_count - 1));
+            }
+        }
+        const bool last_layer_indexed =
+            layer_count > 0 && layer_count == config_.layer_types.size() &&
+            config_.layer_types.back() == MixerKind::IndexedAttention && !qsa_dense_arm();
+        const bool loop_active_for_prune =
+            ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass();
+        const bool split_at_chunk_end = split_rel > 0 && t0 + len == split_rel;
+        const bool diagnostics_read_hidden =
+            probe_env("NINFER_NAN_PROBE") != nullptr ||
+            probe_env("NINFER_RESIDUAL_DUMP") != nullptr ||
+            probe_env("NINFER_RESIDUAL_DUMP_LAYERS") != nullptr ||
+            probe_env("NINFER_RESIDUAL_DUMP_ONLY") != nullptr;
+        last_layer_pruned = prefill_last_layer_prune_allowed(PrefillLastLayerPruneInputs{
+            .opt_in = prefill_last_layer_prune_env_enabled(probe_env("NINFER_PREFILL_PRUNE_L39")),
+            .request_mtp = prepare_mtp_prompt,
+            .final_chunk = is_last,
+            .head_sample = head_sample_output_ != nullptr,
+            .split_checkpoint = split_at_chunk_end,
+            .tap_reads_last_layer = tap_reads_last_layer,
+            .loop_active = loop_active_for_prune,
+            .merged_or_batch = active_sequence_batch_ != 0,
+            .last_layer_indexed = last_layer_indexed,
+            .hc_enabled = config_.hc.has_value(),
+            .diagnostics = diagnostics_read_hidden,
+        });
+        ScopedValue<bool> prune_last_layer_binding(prune_last_layer_, last_layer_pruned);
         nvtx::ScopedRange chunk_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill,
                                       static_cast<std::uint64_t>(len));
         ChunkProbe chunk_probe(s);
@@ -5235,6 +5298,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 mix(reinterpret_cast<std::uintptr_t>(positions.data));
                 mix(reinterpret_cast<std::uintptr_t>(rope_positions.data));
                 mix(reinterpret_cast<std::uintptr_t>(ids_device.data));
+                // task-29: the pruned body is a different node list from the full last layer, so
+                // the two must never share a captured graph for the same buffer pointers/length.
+                mix(static_cast<std::uintptr_t>(last_layer_pruned ? 1U : 0U));
                 stack_graphs.run(key, s, [&] { run_layers(x, Phase::Prefill, tap); });
                 if (probe_env("NINFER_PREFILL_GRAPH_DEBUG") != nullptr) {
                     std::fprintf(stderr, "[pfkey] len=%d x=%p pos=%p rope=%p ids=%p key=%016llx\n",
@@ -5254,6 +5320,10 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             chunk_probe.mark(ChunkProbe::kLayers);
 
             prefill_gpu_report(len);
+            // task-29: a pruned chunk published no hidden rows. Its final_chunk/MTP/checkpoint
+            // gates are all closed by the predicate, so skip the final fold, the sample/xf write
+            // and the MTP/checkpoint consumers; the chunk probe still records its phase marks.
+            if (!last_layer_pruned) {
             // The frame the Program keeps per column is the MTP conditioning feature: the
             // pre-final-mixer residual on a four-stream model, the head's sample otherwise. The
             // sample is still needed for the sampled token and for the checkpoint's hidden, so both
@@ -5394,6 +5464,12 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                                  checkpoint_hidden.bytes(),
                                  core::TransferDirection::DeviceToDevice, s);
             }
+            } else {
+                chunk_probe.mark(ChunkProbe::kFinal);
+                gap_stamp("chunk.final", 0);
+                chunk_probe.mark(ChunkProbe::kMtp);
+                gap_stamp("chunk.mtp", 0);
+            }
         }
 
         if constexpr (requires { tap.consume_prefill_chunk(len, false); }) {
@@ -5421,7 +5497,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     work_.reset();
     return PrefillChunkResult{.processed_tokens = static_cast<std::uint32_t>(t0),
                               .finalized        = finalize_at_end && t0 == T,
-                              .timing           = timing.finish()};
+                              .timing           = timing.finish(),
+                              .last_layer_pruned = last_layer_pruned};
 }
 
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,

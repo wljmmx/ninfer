@@ -4,6 +4,7 @@
 #include "ops/softmax_attention/qsa/kv_stream.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
+#include "ops/softmax_attention/qsa/qsa_tier_policy.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 
 #include <cstdlib>
@@ -92,22 +93,23 @@ std::int64_t env_positive(const char* name) {
     return static_cast<std::int64_t>(parsed);
 }
 
-std::uint64_t tier_window_blocks(std::uint64_t n_blocks, std::int32_t table_rows) {
-    (void)table_rows;
-    const auto requested = env_positive("NINFER_QSA_HOST_TIER_WINDOW");
-    if (requested > 0) return static_cast<std::uint64_t>(requested);
-    // The controller owns the deployment policy: stable uses a smaller bounded window, auto
-    // keeps the proven c4/262k cap while bounding large 1m geometries, performance spends the
-    // safe ~2.85GiB pinned budget (131072 blocks/layer) for every geometry. A full 262144-block
-    // window touches ~5.7GiB and exhausts the measured ~4GiB physical pinned budget.
-    const std::uint64_t cap =
-        ninfer::qsa_host_tier_window_cap(ninfer::controller_mode(), n_blocks);
-    return std::min<std::uint64_t>(n_blocks, cap);
+// task-28: budget envs are in MiB; unset/empty -> `default_mib`; an explicit 0 means "no budget"
+// (not an error); negative or malformed values are rejected.
+std::uint64_t env_mib_bytes(const char* name, std::uint64_t default_mib) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') return default_mib << 20;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < 0)
+        throw std::invalid_argument(std::string(name) + ": expected a non-negative MiB integer");
+    return static_cast<std::uint64_t>(parsed) << 20;
 }
 
 std::uint64_t next_tier_window(std::uint64_t current) {
     for (const std::uint64_t candidate : {std::uint64_t(262144), std::uint64_t(131072),
-                                          std::uint64_t(65536), std::uint64_t(32768)}) {
+                                          std::uint64_t(65536), std::uint64_t(32768),
+                                          std::uint64_t(16384), std::uint64_t(8192),
+                                          std::uint64_t(4096)}) {
         if (candidate < current) return candidate;
     }
     return 0;
@@ -290,17 +292,77 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     if (n_blocks_ > std::numeric_limits<std::int32_t>::max())
         throw std::overflow_error("QSA stream runtime: block-id capacity overflows I32");
 
-    std::int64_t requested = env_positive("NINFER_QSA_STREAM_SLOTS");
-    if (requested == 0) requested = std::min<std::int64_t>(n_blocks_, 32768);
-    requested = std::min(requested, n_blocks_);
-    n_slots_ = static_cast<std::int32_t>(requested);
+    // task-28 (three-tier design §3.1/§4): budget-aware residency selection. Explicit operator
+    // envs win; per-mode policy caps the pinned window (performance may raise it within an
+    // explicit pinned-RAM budget); n_slots may rise from the historical 32768 default toward the
+    // visible demand as far as the VRAM slot budget allows, so a 262K single-row prefill can be
+    // direct instead of falling back to the demand path, while C8-scale contexts keep the
+    // demand + window path. The actual unified solver (task-33 TierBudgetPlan) can hand budgets
+    // in through NINFER_QSA_SLOT_BUDGET_MIB / NINFER_QSA_PINNED_BUDGET_MIB; without them the VRAM
+    // slot budget is derived from current device free minus reserve minus the 1024 MiB headroom.
+    const auto controller = ninfer::controller_mode();
+    const ops::detail::qsa::QsaTierMode tier_mode =
+        controller == ControllerMode::Stable         ? ops::detail::qsa::QsaTierMode::Stable
+        : controller == ControllerMode::Performance  ? ops::detail::qsa::QsaTierMode::Performance
+                                                     : ops::detail::qsa::QsaTierMode::Auto;
+    const std::uint64_t tier_reserve_bytes = env_mib_bytes("NINFER_QSA_TIER_RESERVE_MIB", 1300);
+    std::uint64_t vram_slot_budget_bytes = env_mib_bytes("NINFER_QSA_SLOT_BUDGET_MIB", 0);
+    if (vram_slot_budget_bytes == 0) {
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            const std::uint64_t auto_reserve = tier_reserve_bytes + (1024ULL << 20);
+            if (free_bytes > auto_reserve) vram_slot_budget_bytes = free_bytes - auto_reserve;
+        } else {
+            (void)cudaGetLastError(); // WDDM may report no free figure; then no raise happens.
+        }
+    }
+    ops::detail::qsa::QsaResidencyPlanInputs residency_inputs;
+    residency_inputs.n_blocks = n_blocks_;
+    residency_inputs.blocks_per_row = blocks_per_row_;
+    residency_inputs.block_bytes = block_bytes_;
+    residency_inputs.layers = indexed_layers;
+    residency_inputs.mode = tier_mode;
+    residency_inputs.explicit_slots = env_positive("NINFER_QSA_STREAM_SLOTS");
+    residency_inputs.explicit_window =
+        static_cast<std::uint64_t>(env_positive("NINFER_QSA_HOST_TIER_WINDOW"));
+    residency_inputs.mode_window_cap = static_cast<std::uint64_t>(
+        ninfer::qsa_host_tier_window_cap(controller, static_cast<std::uint64_t>(n_blocks_)));
+    residency_inputs.vram_budget_bytes = vram_slot_budget_bytes;
+    residency_inputs.pinned_budget_bytes = env_mib_bytes("NINFER_QSA_PINNED_BUDGET_MIB", 0);
+    const auto residency = ops::detail::qsa::qsa_plan_stream_residency(residency_inputs);
+    n_slots_ = static_cast<std::int32_t>(residency.slots);
+    {
+        const char* mode_name = tier_mode == ops::detail::qsa::QsaTierMode::Stable
+                                    ? "stable"
+                                : tier_mode == ops::detail::qsa::QsaTierMode::Performance
+                                    ? "performance"
+                                    : "auto";
+        std::fprintf(stderr,
+                     "[qsa-tier-plan] mode=%s slots=%lld slots_source=%s slots_mib=%.1f "
+                     "visible_need_blocks=%lld slots_cover_visible=%d window=%llu "
+                     "window_source=%s window_mib=%.1f vram_budget_mib=%.1f "
+                     "pinned_budget_mib=%.1f reserve_mib=%.1f demand_expected=%d\n",
+                     mode_name, static_cast<long long>(residency.slots),
+                     residency.slots_source,
+                     static_cast<double>(residency.slots_bytes) / 1048576.0,
+                     static_cast<long long>(residency.visible_need),
+                     residency.slots_cover_visible ? 1 : 0,
+                     static_cast<unsigned long long>(residency.window_blocks),
+                     residency.window_source,
+                     static_cast<double>(residency.window_bytes) / 1048576.0,
+                     static_cast<double>(vram_slot_budget_bytes) / 1048576.0,
+                     static_cast<double>(residency_inputs.pinned_budget_bytes) / 1048576.0,
+                     static_cast<double>(tier_reserve_bytes) / 1048576.0,
+                     residency.slots_cover_visible ? 0 : 1);
+        std::fflush(stderr);
+    }
     storage_ = storage;
     kv_heads_ = kv_heads;
     const int index_bits = index_key_bits_enabled();
 
     layers_.reserve(indexed_layers);
     const bool host_tiered = env_positive("NINFER_QSA_HOST_TIER") > 0;
-    std::uint64_t attempt_window = tier_window_blocks(static_cast<std::uint64_t>(n_blocks_), table_rows);
+    std::uint64_t attempt_window = residency.window_blocks;
     // task-22 (port of Strata 71d0c1038 A7 part 3, #10942): when the OS/driver refuses to pin the
     // host copy of the streamed KV (cudaHostAllocMapped / mapped slot table / mapped resolver
     // control block), the runtime used to abort startup. Retry once with the KV fully resident in
@@ -331,7 +393,9 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                     const bool pin_refused =
                         dynamic_cast<const ops::detail::qsa::KvStreamHostPinRefused*>(&error) !=
                         nullptr;
-                    const bool window_floor = !host_tiered || attempt_window <= 32768;
+                    const bool window_floor =
+                        !host_tiered ||
+                        attempt_window <= ops::detail::qsa::kQsaTierWindowFloorBlocks;
                     if (pin_refused && window_floor && residency_policy.allow_pin_fallback()) {
                         // The window-halving retries are exhausted (or there was no host tier):
                         // switch to the device-resident fallback instead of aborting startup.
@@ -339,7 +403,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                         pin_failure = what;
                         break;
                     }
-                    if (!host_tiered || attempt_window <= 32768 ||
+                    if (!host_tiered ||
+                        attempt_window <= ops::detail::qsa::kQsaTierWindowFloorBlocks ||
                         what.find("backing") != std::string::npos ||
                         what.find("temp directory") != std::string::npos)
                         throw;
@@ -360,6 +425,41 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
         layers_.clear();
         const std::uint64_t resident_bytes = ops::detail::qsa::kv_stream_device_resident_bytes(
             static_cast<std::uint64_t>(n_blocks_), block_bytes_, indexed_layers);
+        // A7 layered fallback (three-tier design §3.1): the all-VRAM device-resident KV retry is
+        // only allowed when the VRAM budget can hold every block resident while keeping the
+        // reserve band (default 1300 MiB). Forced NINFER_QSA_DEVICE_RESIDENT=1 is the explicit
+        // operator override and attempts the allocation directly. With C8 262K (~21.8 GiB) or a
+        // tight 4090 scene the check fails and the caller sees the pin error plus the reason;
+        // the Program-level replan to non-streamed paged KV (host KV + SSD spill) is the next
+        // layer and lives in model_instance.cpp (outside this module; see the design doc patch).
+        if (!residency_policy.use_device_resident_from_start()) {
+            const char* deny_reason = nullptr;
+            std::uint64_t free_bytes_now = 0;
+            if (residency_policy.device_resident_disabled) {
+                deny_reason = "disabled by NINFER_QSA_DEVICE_RESIDENT=0";
+            } else {
+                std::size_t free_bytes = 0, total_bytes = 0;
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                    free_bytes_now = static_cast<std::uint64_t>(free_bytes);
+                    if (!ops::detail::qsa::qsa_device_resident_fits(
+                            resident_bytes, free_bytes_now, tier_reserve_bytes))
+                        deny_reason = "VRAM budget";
+                } else {
+                    (void)cudaGetLastError();
+                    deny_reason = "device free memory unavailable";
+                }
+            }
+            if (deny_reason != nullptr) {
+                throw std::runtime_error(
+                    "QSA stream runtime: host pin refused (" + pin_failure +
+                    "); device-resident KV needs " +
+                    std::to_string(resident_bytes / 1048576ULL) + " MiB + " +
+                    std::to_string(tier_reserve_bytes / 1048576ULL) + " MiB reserve, free " +
+                    std::to_string(free_bytes_now / 1048576ULL) + " MiB; all-VRAM fallback denied (" +
+                    deny_reason + "). Use the demand+window host tier, or replan to non-streamed "
+                    "paged KV (host KV + SSD spill) at the Program planning layer");
+            }
+        }
         std::fprintf(stderr,
                      "[qsa-stream] %s; retrying with KV fully resident in device slots: "
                      "n_slots=n_blocks=%lld layers=%u slot_bytes_mib=%.1f\n",

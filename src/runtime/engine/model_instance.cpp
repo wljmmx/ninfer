@@ -19,6 +19,7 @@
 #include "core/transfer_rate.h"
 #include "runtime/engine/context_capacity.h"
 #include "runtime/engine/host_arena_budget.h"
+#include "runtime/engine/tier_budget.h"
 #include "models/common/text_arch/execution/cpu_path_policy.h"
 #include "models/common/text_arch/execution/expert_prefetch.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
@@ -3543,10 +3544,12 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             constexpr double      kMib     = 1024.0 * 1024.0;
             // e24c03943 host KV pin ceiling: the derived default is capped by the host RAM left
             // after the OS reserve, the Windows commit limit and the WDDM shared-memory budget
-            // with 3 GiB headroom. Strata's rule also subtracts the full expert arena; that size
-            // does not exist yet here (attach_expert_cache sizes it later in construct_model_once)
-            // and is deliberately not invented. An explicit --host-context-mib never reaches
-            // this branch.
+            // with 3 GiB headroom. task-33: this is only the pre-arena figure. The unified
+            // tier_budget.h plan in construct_model_once() re-solves it after subtracting the
+            // pinned QSA window/slot table/host index, the prefill staging arena and the host
+            // state replicas, and applies Strata's later_host_bytes rule for the host expert
+            // arena by default (fit/spill ceiling). An explicit --host-context-mib never reaches
+            // this branch or the later automatic cap.
             HostKvBudgetFacts kv_facts;
             kv_facts.avail_host_ram_bytes = free_host;
             kv_facts.total_phys_ram_bytes = current_total_physical_bytes();
@@ -3575,7 +3578,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             host_context_budget_was_derived = true;
             std::fprintf(stderr,
                          "[host-context] budget: %.0f MiB (derived: 1/%zu of %.0f MiB free physical "
-                         "RAM, floor %.0f MiB; --host-context-mib overrides it)\n",
+                         "RAM, floor %.0f MiB; pre-arena figure - the tier-plan re-solves it with "
+                         "the host arena/QSA claims at construct; --host-context-mib overrides it)\n",
                          static_cast<double>(budget) / kMib, kDivisor,
                          static_cast<double>(free_host) / kMib,
                          static_cast<double>(kFloor) / kMib);
@@ -7230,6 +7234,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
 
     const auto ple_table = plan.ple_table();
     const auto ple_eos   = plan.ple_eos();
+    // plan is moved into materialize_model below; keep the text config the later tier-plan needs.
+    const auto tier_text_config = plan.config().text;
     binding.complete();
     auto model =
         models::text_arch::materialize_model(std::move(plan), device, &options.startup_observer);
@@ -7527,61 +7533,156 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     const bool tiering_allowed = kv_host_residency_requested(options) && base_host_kv_budget != 0;
     const bool tiered_mode =
         tiering_allowed && strides.payload_bytes_per_resident_page_group != 0;
-    // Q4-74 host expert-arena pre-reservation (opt-in, see host_arena_budget.h): reserve the named
-    // host expert arena before handing RAM to the default host KV budget, using Strata's unified
-    // later_host_bytes rule (fit branch / bounded 4-tier spill branch) on top of the commit and
-    // WDDM ceilings normalize_engine_options() already applied. Only an explicitly named arena
-    // (NINFER_EXPERT_HOST_ARENA_MB, which the q4native recipe defaults to 19000 MiB) gives a
-    // later_host_bytes here; an arena sized only at attach time has no input yet. The cap is
-    // tentative: if the capped plan cannot serve max_context, the resolution below retries with
-    // the original derived budget, so the default behaviour is never broken. An explicit
-    // --host-context-mib never enters this path (host_context_budget_was_derived is false).
-    bool          unified_host_kv_cap_applied = false;
-    std::uint64_t unified_later_host_bytes    = 0;
-    if (host_context_budget_was_derived && base_host_kv_budget != 0) {
-        const char* reserve_env = std::getenv("NINFER_HOST_KV_EXPERT_RESERVE");
-        const bool  reserve_opt_in =
-            reserve_env != nullptr && reserve_env[0] != '\0' && reserve_env[0] != '0';
-        std::uint64_t later_host_bytes = 0;
-        if (reserve_opt_in) {
-            if (const char* arena_mb = std::getenv("NINFER_EXPERT_HOST_ARENA_MB");
-                arena_mb != nullptr && *arena_mb != '\0') {
-                const unsigned long long mib = std::strtoull(arena_mb, nullptr, 10);
-                if (mib != 0 && mib <= (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                    later_host_bytes = static_cast<std::uint64_t>(mib) << 20;
+    // task-33: unified three-tier plan (VRAM + RAM first; SSD request accounting). The Host tier
+    // is solved BEFORE host_kv_budget is applied:
+    //   1. fixed pinned host claims: QSA pinned window/slot table/host index, prefill staging,
+    //      host state replicas;
+    //   2. host expert arena (NINFER_EXPERT_HOST_ARENA_MB: the q4native recipe defaults it to
+    //      19000 MiB) as later_host_bytes;
+    //   3. host KV through Strata's fit/spill ceiling (host_kv_budget_ceiling) on the remaining
+    //      RAM, plus the Windows commit and WDDM shared-memory ceilings.
+    // later_host_bytes is now ALWAYS effective for the derived default (was opt-in under
+    // NINFER_HOST_KV_EXPERT_RESERVE); NINFER_HOST_KV_EXPERT_RESERVE=0 remains an explicit A/B
+    // opt-out. An explicit --host-context-mib / --host-arena value is never rewritten:
+    // host_context_budget_was_derived is false for it, so the solver reports the explicit request
+    // (and any ceiling gap) without capping it. The automatic cap is tentative: if the capped
+    // plan cannot serve max_context, the resolution below restores the derived base budget, so
+    // the 19000 MiB / full-pin=1 / 1300 MiB standards are unchanged.
+    TierBudgetInput tier_input;
+    switch (controller_mode()) {
+    case ControllerMode::Stable: tier_input.mode = TierPolicyMode::stable; break;
+    case ControllerMode::Performance: tier_input.mode = TierPolicyMode::performance; break;
+    case ControllerMode::Auto: break;
+    }
+#if defined(_WIN32)
+    constexpr bool tier_windows_host = true;
+#else
+    constexpr bool tier_windows_host = false;
+#endif
+    tier_input.vram.windows_host = tier_windows_host;
+    tier_input.ram.is_windows = tier_windows_host;
+    tier_input.ram.total_phys_ram_bytes = current_total_physical_bytes();
+    tier_input.ram.avail_host_ram_bytes = current_free_host_bytes();
+    {
+        const std::uint64_t commit_available = current_commit_available_bytes();
+        tier_input.ram.commit_avail_bytes = commit_available;
+        tier_input.ram.commit_known = commit_available != 0;
+    }
+#if defined(_WIN32)
+    {
+        const WddmSharedSegmentFacts shared = current_wddm_shared_segment_for_cuda_device();
+        if (shared.measured) {
+            tier_input.ram.wddm_shared_budget_bytes = shared.budget_bytes;
+            tier_input.ram.wddm_shared_usage_bytes = shared.usage_bytes;
+        }
+    }
+#endif
+    const auto tier_env_truthy = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value != nullptr && *value != '\0' && value[0] != '0';
+    };
+    const auto tier_env_u64 = [](const char* name) -> std::uint64_t {
+        const char* value = std::getenv(name);
+        if (value == nullptr || *value == '\0') { return 0; }
+        return std::strtoull(value, nullptr, 10);
+    };
+    std::uint64_t tier_arena_bytes = 0;
+    {
+        const std::uint64_t arena_mib = tier_env_u64("NINFER_EXPERT_HOST_ARENA_MB");
+        if (arena_mib != 0 && arena_mib <= (std::numeric_limits<std::uint64_t>::max() >> 20)) {
+            tier_arena_bytes = arena_mib << 20;
+        }
+    }
+    tier_input.ram.host_arena_bytes = tier_arena_bytes;
+    tier_input.ram.host_arena_explicit = tier_arena_bytes != 0;
+    tier_input.ram.host_arena_pinned_bytes =
+        tier_env_truthy("NINFER_HOST_FULL_PIN") ? tier_arena_bytes : 0;
+    tier_input.ram.state_host_bytes = host_state_reserve;
+    tier_input.ram.staging_bytes =
+        options.purpose == EnginePurpose::Generation ? kTierPrefillStagingBytes : 0;
+    std::uint64_t tier_qsa_backing_bytes = 0;
+    {
+        const bool qsa_host_tier_on = tier_env_truthy("NINFER_QSA_HOST_TIER");
+        if (qsa_streamed_enabled(controller_mode(), options.max_context) && qsa_host_tier_on) {
+            // plan was moved into materialize_model, so use the copy saved before the move.
+            const auto& tier_text = tier_text_config;
+            const std::uint32_t qsa_layers = tier_text.indexed_attention_layers != 0
+                                                 ? tier_text.indexed_attention_layers
+                                                 : tier_text.full_attention_layers;
+            const std::uint64_t blocks_per_row =
+                (static_cast<std::uint64_t>(options.max_context) + 3U) / 4U;
+            const std::uint64_t table_rows =
+                std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(options.max_concurrency));
+            const std::uint64_t qsa_n_blocks = table_rows * blocks_per_row;
+            const std::uint64_t block_bytes = kTierQsaBlockBytesDefault;
+            const std::uint64_t requested_window = tier_env_u64("NINFER_QSA_HOST_TIER_WINDOW");
+            std::uint64_t window_blocks = requested_window;
+            if (window_blocks == 0) {
+                window_blocks = std::min<std::uint64_t>(
+                    qsa_n_blocks, qsa_host_tier_window_cap(controller_mode(), qsa_n_blocks));
+            }
+            if (window_blocks > qsa_n_blocks) { window_blocks = qsa_n_blocks; }
+            const std::uint64_t window_floor_blocks =
+                requested_window != 0 ? window_blocks
+                                      : std::min<std::uint64_t>(window_blocks, 32768ULL);
+            tier_input.ram.qsa_window_explicit = requested_window != 0;
+            tier_input.ram.qsa_pinned_window_bytes =
+                static_cast<std::uint64_t>(qsa_layers) * window_blocks * block_bytes;
+            tier_input.ram.qsa_window_floor_bytes =
+                static_cast<std::uint64_t>(qsa_layers) * window_floor_blocks * block_bytes;
+            tier_input.ram.qsa_slot_table_bytes = static_cast<std::uint64_t>(qsa_layers) *
+                                                  qsa_n_blocks * sizeof(std::int32_t);
+            const bool q4 = tier_env_truthy("NINFER_QSA_INDEX_Q4");
+            const bool fp8 = tier_env_truthy("NINFER_QSA_INDEX_FP8");
+            const bool q8 = tier_env_truthy("NINFER_QSA_INDEX_Q8");
+            const int index_bits = q4 ? 4 : (fp8 ? 1 : (q8 ? 8 : 0));
+            const bool coarse_index =
+                index_bits == 8 && tier_env_truthy("NINFER_QSA_INDEX_COARSE");
+            if (coarse_index) {
+                if (tier_env_truthy("NINFER_QSA_INDEX_LEAF_HOST")) {
+                    tier_input.ram.qsa_host_index_bytes +=
+                        static_cast<std::uint64_t>(qsa_layers) * qsa_n_blocks * 132ULL;
+                }
+                if (tier_env_truthy("NINFER_QSA_INDEX_COARSE_HOST")) {
+                    tier_input.ram.qsa_host_index_bytes +=
+                        static_cast<std::uint64_t>(qsa_layers) * (qsa_n_blocks / 4ULL) * 132ULL;
                 }
             }
+            const std::uint64_t backing_bytes = static_cast<std::uint64_t>(qsa_layers) *
+                                               qsa_n_blocks * block_bytes;
+            const char* file_env = std::getenv("NINFER_QSA_HOST_TIER_FILE");
+            const bool file_mapping = backing_bytes >= (512ULL << 20) &&
+                                      (file_env == nullptr || *file_env == '\0' ||
+                                       std::strcmp(file_env, "0") != 0);
+            if (file_mapping) { tier_qsa_backing_bytes = backing_bytes; }
         }
-        if (later_host_bytes != 0) {
-            HostKvBudgetFacts kv_facts;
-            kv_facts.avail_host_ram_bytes = current_free_host_bytes();
-            kv_facts.total_phys_ram_bytes = current_total_physical_bytes();
-            kv_facts.commit_avail_bytes   = current_commit_available_bytes();
-            kv_facts.later_host_bytes     = later_host_bytes;
-#if defined(_WIN32)
-            kv_facts.is_windows = true;
-            const WddmSharedSegmentFacts shared = current_wddm_shared_segment_for_cuda_device();
-            if (shared.measured) {
-                kv_facts.wddm_shared_budget_bytes = shared.budget_bytes;
-                kv_facts.wddm_shared_usage_bytes  = shared.usage_bytes;
-            }
-#endif
-            const std::uint64_t ceiling = host_kv_budget_ceiling(kv_facts);
-            if (ceiling < base_host_kv_budget) {
-                unified_host_kv_cap_applied = true;
-                unified_later_host_bytes    = later_host_bytes;
-                host_kv_budget              = static_cast<std::size_t>(ceiling);
-                std::fprintf(stderr,
-                             "[host-context] Q4-74 expert-arena pre-reservation "
-                             "(NINFER_HOST_KV_EXPERT_RESERVE): reserving %llu MiB for the host "
-                             "expert arena first; derived host KV budget %llu -> %llu MiB "
-                             "(tentative; falls back if max_context cannot be backed)\n",
-                             static_cast<unsigned long long>(later_host_bytes >> 20),
-                             static_cast<unsigned long long>(base_host_kv_budget >> 20),
-                             static_cast<unsigned long long>(host_kv_budget >> 20));
-                std::fflush(stderr);
-            }
-        }
+    }
+    const char* reserve_env = std::getenv("NINFER_HOST_KV_EXPERT_RESERVE");
+    const bool reserve_disabled =
+        reserve_env != nullptr && reserve_env[0] == '0' && reserve_env[1] == '\0';
+    const bool host_kv_auto_cap =
+        host_context_budget_was_derived && base_host_kv_budget != 0 && !reserve_disabled;
+    tier_input.ram.host_kv_explicit = !host_kv_auto_cap;
+    tier_input.ram.host_kv_request_bytes = host_kv_auto_cap ? 0 : base_host_kv_budget;
+    tier_input.ram.host_kv_auto_budget_bytes = host_kv_auto_cap ? base_host_kv_budget : 0;
+    tier_input.ram.host_kv_min_bytes = 0;
+    TierBudgetPlan tier_plan = solve_tier_budget(tier_input);
+    bool          unified_host_kv_cap_applied = false;
+    std::uint64_t unified_later_host_bytes    = tier_arena_bytes;
+    if (host_kv_auto_cap && base_host_kv_budget != 0 &&
+        tier_plan.ram.host_kv_grant_bytes < base_host_kv_budget) {
+        unified_host_kv_cap_applied = true;
+        host_kv_budget = static_cast<std::size_t>(tier_plan.ram.host_kv_grant_bytes);
+        std::fprintf(stderr,
+                     "[host-context] tier-plan host pre-reservation: host expert arena %llu MiB "
+                     "first (later_host_bytes always effective; NINFER_HOST_KV_EXPERT_RESERVE=0 "
+                     "opts out); derived host KV budget %llu -> %llu MiB (tentative; falls back "
+                     "if max_context cannot be backed; ram.reason=%s fallback=%s)\n",
+                     static_cast<unsigned long long>(tier_arena_bytes >> 20),
+                     static_cast<unsigned long long>(base_host_kv_budget >> 20),
+                     static_cast<unsigned long long>(host_kv_budget >> 20),
+                     tier_plan.ram.reason, tier_plan.ram.fallback);
+        std::fflush(stderr);
     }
     // Streamed QSA keeps its real KV in the QSA host tier (pinned window + RAM/page-cache/SSD
     // backing). The legacy paged plane is only the small auxiliary plane. Automatic capacity now
@@ -7820,9 +7921,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             }
         } catch (const std::invalid_argument& error) {
             std::fprintf(stderr,
-                         "[host-context] Q4-74 expert-arena pre-reservation cannot back this plan "
-                         "(host KV %llu MiB after %llu MiB reserved for the host expert arena: %s); "
-                         "restoring the derived default host KV budget %llu MiB\n",
+                         "[host-context] tier-plan host pre-reservation cannot back this plan "
+                         "(host KV %llu MiB after host arena %llu MiB / QSA pinned / staging / "
+                         "state claims: %s); restoring the derived default host KV budget %llu MiB\n",
                          static_cast<unsigned long long>(host_kv_budget >> 20),
                          static_cast<unsigned long long>(unified_later_host_bytes >> 20),
                          error.what(),
@@ -7837,7 +7938,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     }
     if (unified_host_kv_cap_applied) {
         std::fprintf(stderr,
-                     "[host-context] Q4-74 expert-arena pre-reservation kept: host expert arena "
+                     "[host-context] tier-plan host pre-reservation kept: host expert arena "
                      "%llu MiB holds host RAM first; host KV budget %llu -> %llu MiB; resolved "
                      "%llu tokens (%u logical / %u resident page groups, host KV payload %llu MiB)\n",
                      static_cast<unsigned long long>(unified_later_host_bytes >> 20),
@@ -7899,6 +8000,159 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                      extra_kv_bytes >> 20,
                      (options.expert_cache_bytes + applied) >> 20,
                      options.expert_cache_bytes >> 20, applied >> 20);
+        std::fflush(stderr);
+    }
+    // task-33: finalize and print the unified [tier-plan] line (key=value, all MiB) once the KV
+    // resolution and the LOOP graph EC trim are settled. The VRAM side is an accounting read of
+    // the settled plan (the existing planner/attach_expert_cache still own the actual VRAM
+    // allocations); the RAM side reports the solver's grants beside the host KV budget actually
+    // applied; SSD is the pre-Program request estimate (QSA backing file + explicit legacy spill).
+    {
+        const std::uint64_t anchor_payload =
+            static_cast<std::uint64_t>(capacity_curve.minimum_main_page_groups) *
+            strides.payload_bytes_per_resident_page_group;
+        const std::uint64_t anchor_fixed =
+            capacity_curve.minimum_device_reservation_bytes > anchor_payload
+                ? capacity_curve.minimum_device_reservation_bytes - anchor_payload
+                : 0;
+        const std::uint64_t state_bytes_for_plan =
+            static_cast<std::uint64_t>(state_image_bytes) * anchor_state_slots;
+        // minimum_device_reservation_bytes already includes persistent.state_image_vmm_bytes
+        // (startup.cpp device_reservation_bytes). Split the state term out of anchor_fixed for
+        // reporting, never add it on top: fixed = weights + (anchor_fixed - state) + state.
+        const std::uint64_t state_in_anchor = std::min(state_bytes_for_plan, anchor_fixed);
+        const std::uint64_t non_state_anchor_fixed = anchor_fixed - state_in_anchor;
+        const std::uint64_t kv_ledger =
+            resolution.runtime_reservation_bytes >
+                    anchor_fixed + resolution.device_kv_payload_bytes
+                ? resolution.runtime_reservation_bytes - anchor_fixed -
+                      resolution.device_kv_payload_bytes
+                : 0;
+        tier_input.vram.total_bytes = 0;
+        tier_input.vram.free_bytes = conservative;
+        tier_input.vram.weights_bytes = weights_bytes;
+        tier_input.vram.workspace_bytes = non_state_anchor_fixed;
+        tier_input.vram.state_bytes = state_in_anchor;
+        tier_input.vram.graphs_bytes = 0;
+        tier_input.vram.other_fixed_bytes = kv_ledger;
+        tier_input.vram.kv_request_bytes = resolution.device_kv_payload_bytes;
+        tier_input.vram.kv_min_bytes = anchor_payload;
+        tier_input.vram.kv_explicit = options.kv_capacity.mode != KvCapacityMode::Automatic;
+        if (options.expert_cache_bytes == 0) {
+            tier_input.vram.ec_request_bytes = 0;
+            tier_input.vram.ec_min_bytes = 0;
+            tier_input.vram.ec_explicit = true;
+        } else if (options.expert_cache_bytes == kExpertCacheAuto) {
+            tier_input.vram.ec_request_bytes = 0;
+            tier_input.vram.ec_min_bytes = 0;
+            tier_input.vram.ec_explicit = false;
+        } else {
+            tier_input.vram.ec_request_bytes = options.expert_cache_bytes;
+            tier_input.vram.ec_min_bytes = 0;
+            tier_input.vram.ec_explicit = true;
+        }
+        tier_input.vram.target_free_low_bytes = 0;
+        tier_input.vram.target_free_high_bytes = 0;
+        tier_input.vram.wddm_low_bytes = 0;
+        tier_input.vram.wddm_high_bytes = 0;
+        tier_input.vram.auto_kv_headroom_bytes = 0;
+        tier_input.ssd.qsa_backing_request_bytes = tier_qsa_backing_bytes;
+        tier_input.ssd.qsa_backing_explicit = false;
+        tier_input.ssd.legacy_spill_request_bytes = 0;
+        tier_input.ssd.legacy_spill_explicit = false;
+        if (const char* spill_mb = std::getenv("NINFER_KV_SPILL_MB");
+            spill_mb != nullptr && *spill_mb != '\0') {
+            const long long spill_mib = std::strtoll(spill_mb, nullptr, 10);
+            if (spill_mib > 0) {
+                tier_input.ssd.legacy_spill_request_bytes =
+                    static_cast<std::uint64_t>(spill_mib) << 20;
+                tier_input.ssd.legacy_spill_explicit = true;
+            }
+        }
+        tier_input.ssd.volume_known = false;
+        try {
+            std::filesystem::path dir;
+            if (const char* qdir = std::getenv("NINFER_QSA_HOST_TIER_DIR");
+                qdir != nullptr && *qdir != '\0') {
+                dir = qdir;
+            } else if (const char* sdir = std::getenv("NINFER_KV_SPILL_DIR");
+                       sdir != nullptr && *sdir != '\0') {
+                dir = sdir;
+            } else {
+                dir = std::filesystem::temp_directory_path();
+            }
+            const auto space = std::filesystem::space(dir);
+            tier_input.ssd.volume_free_bytes = static_cast<std::uint64_t>(space.available);
+            tier_input.ssd.volume_known = true;
+        } catch (...) {
+            tier_input.ssd.volume_known = false;
+        }
+        tier_plan = solve_tier_budget(tier_input);
+        const TierVramAdmission admission = tier_vram_admission(conservative, tier_windows_host);
+        const auto mib = [](std::uint64_t bytes) {
+            return static_cast<unsigned long long>(bytes >> 20);
+        };
+        std::fprintf(
+            stderr,
+            "[tier-plan] mode=%s | vram: cap=%llu fixed=%llu (weights=%llu "
+            "workspace_graphs=%llu state=%llu other=%llu) avail=%llu band=[%llu,%llu] "
+            "wddm=[%llu,%llu] reserve=%llu kv_req=%llu kv_min=%llu kv_grant=%llu "
+            "ec_req=%llu ec_min=%llu ec_grant=%llu used=%llu free_after=%llu "
+            "ec_explicit=%d kv_explicit=%d ec_reduced=%d kv_reduced=%d reserve_lowered=%d "
+            "below_band=%d wddm_low_ok=%d wddm_high_ok=%d auto_kv_headroom_ok=%d rejected=%d "
+            "deficit=%llu reason=%s fallback=%s | ram: avail=%llu fixed_host=%llu "
+            "(qsa_window=%llu/%llu slot_table=%llu index=%llu state=%llu staging=%llu) "
+            "arena_req=%llu arena_backed=%llu arena_pinned=%llu pageable_tail=%llu "
+            "host_kv_req=%llu host_kv_grant=%llu host_kv_ceiling=%llu host_kv_applied=%llu "
+            "later_host=%d capped=%d over_ceiling=%d pin_allow=%llu pin_req=%llu "
+            "pin_grant=%llu pin_refused=%d qsa_window_reduced=%d arena_spills=%d rejected=%d "
+            "deficit=%llu reason=%s fallback=%s | ssd: free=%llu known=%d qsa_req=%llu "
+            "qsa_grant=%llu spill_req=%llu spill_grant=%llu headroom=%llu free_after=%llu "
+            "rejected=%d deficit=%llu reason=%s fallback=%s | admission: free_now=%llu "
+            "evict_graphs=%d restore_ok=%d reason=%s | plan: rejected=%d reason=%s\n",
+            tier_policy_mode_name(tier_plan.mode),
+            mib(tier_plan.vram.capacity_bytes), mib(tier_plan.vram.fixed_bytes),
+            mib(tier_plan.vram.weights_bytes), mib(tier_plan.vram.workspace_bytes),
+            mib(tier_plan.vram.state_bytes), mib(tier_plan.vram.other_fixed_bytes),
+            mib(tier_plan.vram.available_bytes), mib(tier_plan.vram.target_band_low_bytes),
+            mib(tier_plan.vram.target_band_high_bytes), mib(tier_plan.vram.wddm_low_bytes),
+            mib(tier_plan.vram.wddm_high_bytes), mib(tier_plan.vram.reserve_bytes),
+            mib(tier_plan.vram.kv_request_bytes), mib(tier_plan.vram.kv_min_bytes),
+            mib(tier_plan.vram.kv_device_bytes), mib(tier_plan.vram.ec_request_bytes),
+            mib(tier_plan.vram.ec_min_bytes), mib(tier_plan.vram.ec_bytes),
+            mib(tier_plan.vram.used_bytes), mib(tier_plan.vram.free_after_bytes),
+            tier_plan.vram.ec_explicit ? 1 : 0, tier_plan.vram.kv_explicit ? 1 : 0,
+            tier_plan.vram.ec_reduced ? 1 : 0, tier_plan.vram.kv_reduced ? 1 : 0,
+            tier_plan.vram.reserve_lowered ? 1 : 0, tier_plan.vram.below_band ? 1 : 0,
+            tier_plan.vram.wddm_low_ok ? 1 : 0, tier_plan.vram.wddm_high_ok ? 1 : 0,
+            tier_plan.vram.auto_kv_headroom_ok ? 1 : 0, tier_plan.vram.rejected ? 1 : 0,
+            mib(tier_plan.vram.deficit_bytes), tier_plan.vram.reason,
+            tier_plan.vram.fallback, mib(tier_plan.ram.avail_bytes),
+            mib(tier_plan.ram.fixed_host_bytes), mib(tier_plan.ram.qsa_window_grant_bytes),
+            mib(tier_plan.ram.qsa_window_request_bytes),
+            mib(tier_plan.ram.qsa_slot_table_bytes), mib(tier_plan.ram.qsa_host_index_bytes),
+            mib(tier_plan.ram.state_host_bytes), mib(tier_plan.ram.staging_bytes),
+            mib(tier_plan.ram.host_arena_request_bytes),
+            mib(tier_plan.ram.host_arena_backed_bytes),
+            mib(tier_plan.ram.host_arena_pinned_bytes), mib(tier_plan.ram.pageable_tail_bytes),
+            mib(tier_plan.ram.host_kv_request_bytes), mib(tier_plan.ram.host_kv_grant_bytes),
+            mib(tier_plan.ram.host_kv_ceiling_bytes),
+            static_cast<unsigned long long>(host_kv_budget >> 20),
+            tier_plan.ram.later_host_applied ? 1 : 0, tier_plan.ram.host_kv_capped ? 1 : 0,
+            tier_plan.ram.host_kv_over_ceiling ? 1 : 0,
+            mib(tier_plan.ram.pinned_allowance_bytes), mib(tier_plan.ram.pinned_request_bytes),
+            mib(tier_plan.ram.pinned_grant_bytes), tier_plan.ram.pin_refused ? 1 : 0,
+            tier_plan.ram.qsa_window_reduced ? 1 : 0, tier_plan.ram.arena_spills ? 1 : 0,
+            tier_plan.ram.rejected ? 1 : 0, mib(tier_plan.ram.deficit_bytes),
+            tier_plan.ram.reason, tier_plan.ram.fallback,
+            mib(tier_plan.ssd.volume_free_bytes), tier_plan.ssd.volume_known ? 1 : 0,
+            mib(tier_plan.ssd.qsa_request_bytes), mib(tier_plan.ssd.qsa_grant_bytes),
+            mib(tier_plan.ssd.spill_request_bytes), mib(tier_plan.ssd.spill_grant_bytes),
+            mib(tier_plan.ssd.headroom_bytes), mib(tier_plan.ssd.free_after_bytes),
+            tier_plan.ssd.rejected ? 1 : 0, mib(tier_plan.ssd.deficit_bytes),
+            tier_plan.ssd.reason, tier_plan.ssd.fallback, mib(conservative),
+            admission.evict_graphs_before_instantiate ? 1 : 0, admission.allow_restore ? 1 : 0,
+            admission.reason, tier_plan.rejected ? 1 : 0, tier_plan.reason);
         std::fflush(stderr);
     }
     // The KV plan is settled before the expert pool is sized, so the pool can take everything the

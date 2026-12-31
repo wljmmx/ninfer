@@ -1,5 +1,6 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
+#include "models/common/text_arch/program/storage/kv_restore_estimate.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "core/device.h"
 
@@ -254,34 +255,48 @@ ProgramImpl::inspect_source(const RequestBasePlan& base, std::optional<Checkpoin
         candidate.transfers.push_back(state_transfer_requirement(
             state_images->host_layout(), runtime::ContextTransferDirection::DeviceToDevice, true));
     }
+    // task-35: a page without a Device replica is restored either from an arena-resident Host
+    // extent (contiguous extent/offset pages form one H2D run) or, when its Host replica is only
+    // the spill marker, through ensure_host_resident() first: a file read into a fresh
+    // single-page Host extent, then its own one-page H2D copy. plan_kv_restore_runs() segments
+    // exactly like the copy path; the spilled restore leg is folded into the same HostToDevice
+    // requirement as one extra page payload + one extra copy operation (TransferWork has no SSD
+    // account). The restore path itself is unchanged.
+    struct MissingPageFact {
+        bool spilled = false;
+        HostKVExtentCapability extent;
+        std::uint32_t page_offset = 0;
+    };
     const auto scan = [&](const KVAddressSpaceStore& addresses, const LogicalKVPageStore& pages,
                           KVAddressSpaceHandle address, std::uint32_t frontier,
                           runtime::ContextResourceClass resource) {
         const auto count      = kv_pages_for_frontier(frontier);
         const auto& physical  = pages.physical_pool();
-        std::uint32_t missing = 0, run_pages = 0;
+        std::uint32_t missing = 0;
+        std::vector<MissingPageFact> missing_pages;
+        missing_pages.reserve(count);
         TransferWork restore_work;
-        const auto finish_run = [&] {
-            const auto work = physical.host_transfer_run_work(run_pages);
-            restore_work.payload_bytes += work.payload_bytes;
-            restore_work.copy_operations += work.copy_operations;
-            run_pages = 0;
-        };
-        std::optional<HostKVPageReplica> previous;
         for (std::uint32_t index = 0; index < count; ++index) {
             const auto page = addresses.logical_page(address, index);
             if (pages.device_resident(page)) { continue; }
-            const auto replica = pages.host_replica(page);
-            if (previous && (previous->extent != replica.extent ||
-                             previous->page_offset + 1 != replica.page_offset)) {
-                finish_run();
-            }
-            previous = replica;
-            ++run_pages;
             ++missing;
+            if (pages.spilled(page)) {
+                missing_pages.push_back(MissingPageFact{.spilled = true});
+                continue;
+            }
+            const auto replica = pages.host_replica(page);
+            missing_pages.push_back(MissingPageFact{.spilled   = false,
+                                                    .extent   = replica.extent,
+                                                    .page_offset = replica.page_offset});
+        }
+        for (const KVRestoreRun& run :
+             plan_kv_restore_runs(std::span<const MissingPageFact>(missing_pages))) {
+            const TransferWork work =
+                kv_restore_run_work(run, physical.host_transfer_run_work(run.pages));
+            restore_work.payload_bytes += work.payload_bytes;
+            restore_work.copy_operations += work.copy_operations;
         }
         if (missing) {
-            finish_run();
             candidate.transfers.push_back(kv_transfer_requirement(
                 resource, runtime::ContextTransferDirection::HostToDevice, missing, restore_work));
         }

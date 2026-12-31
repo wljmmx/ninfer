@@ -11,6 +11,7 @@
 #include "models/common/text_arch/execution/workspace.h"
 #include "models/common/text_arch/state/state_image_slot_layout.h"
 #include "core/device.h"
+#include "ops/gated_residual/wide_pair.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "core/draft_window.h"
 #include "models/common/text_arch/program/speculative/mtp_cost_window.h"
@@ -579,11 +580,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto text_hc_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
         if (config.hc) (void)workspace::text_hc_roots(layout, config, tokens);
     };
-    // The low-rank pair's own scratch, sized by the same capacity query the Op calls.
+    // The low-rank pair's own scratch, sized by the same capacity query the Op calls. With the
+    // opt-in wide BF16-TC pair on (NINFER_HC_BF16TC, default OFF) and the compact BF16 weights it
+    // accepts, hc.cpp's hc_mix_into may run hc_fused_pair_wide instead of hc_combine_norm + hc_mix
+    // for T=9..24 (T=25..32 with NINFER_HC_BF16TC_NG4). The wide pair has its own, larger workspace
+    // layout, so price the larger of the two for every wide token count this rectangle can reach.
+    // With the switch off the byte count and the plan are unchanged.
+    const bool hc_wide_planned = ops::detail::hc::wide_policy::enabled();
     const auto hc_mix_scratch = [&](WorkspaceLayoutBuilder& layout,
                                     const execution::HcParameters& hc, int first, int last) {
-        scratch(layout, execution::hc_mix_workspace_capacity_bytes(hc.block_form(), first, last,
-                                                                  device_execution));
+        std::size_t bytes = execution::hc_mix_workspace_capacity_bytes(hc.block_form(), first, last,
+                                                                     device_execution);
+        if (hc_wide_planned && hc.compact()) {
+            const int first_wide = std::max(first, ops::detail::hc::wide_policy::kMinTokens);
+            const int last_wide  = std::min(last, ops::detail::hc::wide_policy::max_tokens());
+            if (first_wide <= last_wide) {
+                const std::size_t wide =
+                    ops::detail::hc::hc_fused_pair_wide_workspace_bytes(last_wide);
+                bytes = std::max(bytes, wide);
+            }
+        }
+        scratch(layout, bytes);
     };
     const auto linear_scratch = [&](WorkspaceLayoutBuilder& layout,
                                     const execution::LinearParameters& p, int first, int last) {

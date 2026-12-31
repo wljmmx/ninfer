@@ -1350,10 +1350,17 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // Prompt transitions are canonical immediately. If this was the first write after
                 // an immutable source, close the Fork before potentially freezing a new rewrite.
                 settle_state_fork(sequence);
-                copy_tail(sequence,
-                          prefill_hidden.slice(
-                              1, static_cast<std::int32_t>(result.processed_tokens) - 1, 1));
-                sequence.tail_hidden_valid = true;
+                if (!result.last_layer_pruned) {
+                    copy_tail(sequence,
+                              prefill_hidden.slice(
+                                  1, static_cast<std::int32_t>(result.processed_tokens) - 1, 1));
+                    sequence.tail_hidden_valid = true;
+                } else {
+                    // task-29: the pruned intermediate chunk skipped the last layer's hidden fold,
+                    // so prefill_hidden holds no frame for its final column. Leave the tail hidden
+                    // invalid; a later unpruned chunk (final or capture frontier) publishes it.
+                    sequence.tail_hidden_valid = false;
+                }
                 const bool reached_capture = capture_frontier && staged.cursor == *capture_frontier;
                 if (reached_capture) {
                     if (result.finalized) {

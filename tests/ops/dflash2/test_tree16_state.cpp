@@ -1,0 +1,615 @@
+// Host gate for the Tree-16 T16-D per-node state contract (tree16_state.h).
+//
+// Pure host code, no CUDA and no model. It pins:
+//   * the exact Qwen4-35B-A3B 16-column VRAM scratch budget (KV columns, GDN 4-copy DFS state,
+//     PLE 4-copy history) for C1/C4/C8 and the layer-local KV variant, and that the plan never
+//     requests host RAM or SSD bytes (three-tier invariant: tree intermediates are VRAM-only);
+//   * the DFS schedule decode against strata::spec::pack_tree16_dfs_ops: exhaustive over every
+//     increasing tree up to 8 nodes and random trees up to 16 nodes, replaying symbolic states to
+//     prove each node runs on its parent's post-state and that at most 3 saved slots are live;
+//   * the greedy tree accept helper against strata::spec::walk_tree16_greedy (branching trees,
+//     sibling ordering, root mismatch, chain degeneration, active_T cap, commit positions);
+//   * the policy/budget gate: non-greedy/grammar/env-off/too-wide stay on the chain verifier, and
+//     scratch beyond the headroom above the [1200, 1300] MiB band declines tree verify.
+//
+// Build and run from the repository root:
+//   g++ -std=c++17 -O2 -Wall -Wextra -I src -I src/ops/dflash2 tests/ops/dflash2/test_tree16_state.cpp -o tree16_state_test
+//   ./tree16_state_test
+#include "models/common/text_arch/execution/tree16_state.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+using ninfer::models::text_arch::execution::Tree16DfsStep;
+using ninfer::models::text_arch::execution::Tree16GreedyAccept;
+using ninfer::models::text_arch::execution::Tree16StateGate;
+using ninfer::models::text_arch::execution::Tree16StateGeometry;
+using ninfer::models::text_arch::execution::Tree16StatePlan;
+using ninfer::models::text_arch::execution::Tree16VerifyGate;
+using ninfer::models::text_arch::execution::kTree16StateCopies;
+using ninfer::models::text_arch::execution::plan_tree16_state;
+using ninfer::models::text_arch::execution::tree16_build_dfs_schedule;
+using ninfer::models::text_arch::execution::tree16_dfs_stack_bound;
+using ninfer::models::text_arch::execution::tree16_greedy_accept;
+using ninfer::models::text_arch::execution::tree16_qwen4_35b_state_geometry;
+using ninfer::models::text_arch::execution::tree16_scratch_fits;
+using ninfer::models::text_arch::execution::tree16_state_gate;
+using ninfer::models::text_arch::execution::tree16_state_gate_reason;
+using ninfer::models::text_arch::execution::tree16_tier_request;
+using ninfer::models::text_arch::execution::kTree16Qwen435BGdnConvBytes;
+using ninfer::models::text_arch::execution::kTree16Qwen435BGdnLayerStateBytes;
+using ninfer::models::text_arch::execution::kTree16Qwen435BGdnRecurrentBytes;
+using ninfer::models::text_arch::execution::kTree16Qwen435BKvBlockBytes;
+using ninfer::models::text_arch::execution::kTree16Qwen435BKvColumnBytes;
+using ninfer::models::text_arch::execution::kTree16Qwen435BPleHistoryBytes;
+using strata::spec::TreePlan16;
+using strata::spec::pack_tree16_dfs_ops;
+using strata::spec::walk_tree16_greedy;
+
+namespace {
+
+int g_fail = 0;
+int g_checks = 0;
+
+void check(bool ok, const char* what) {
+    ++g_checks;
+    if (!ok) {
+        ++g_fail;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+std::uint64_t mix64(std::uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+constexpr std::uint64_t kBaseState = 0x243f6a8885a308d3ULL;
+
+std::uint64_t child_state(std::uint64_t parent_state, int node) {
+    return mix64(parent_state ^ (0x9e3779b97f4a7c15ULL * static_cast<std::uint64_t>(node + 1)));
+}
+
+// Replay the decoded DFS schedule with symbolic states. The state after node u is a pure function
+// of the parent's post-state and u, so replay verifies exactly the ancestor relationship the GDN
+// per-node recurrence needs: every node starts from its parent's post-state and only 3 saved slots
+// (plus the working copy) are ever live.
+void check_schedule(const std::int32_t* parent, int T) {
+    Tree16DfsStep steps[16];
+    const int peak = tree16_build_dfs_schedule(parent, T, steps);
+    check(peak >= 0, "schedule: valid tree must decode");
+    if (peak < 0) { return; }
+    check(peak <= tree16_dfs_stack_bound(T), "schedule: peak <= width stack bound");
+    check(peak <= 3, "schedule: peak <= 3 saved slots");
+
+    std::int32_t ops[TreePlan16::kMaxT] = {};
+    const int packed_peak = pack_tree16_dfs_ops(parent, T, ops);
+    check(peak == packed_peak, "schedule: peak equals pack_tree16_dfs_ops return");
+
+    std::uint64_t out_state[16] = {};
+    bool computed[16] = {};
+    std::uint64_t saved[3] = {};
+    bool saved_valid[3] = {false, false, false};
+    std::uint64_t working = kBaseState;
+    int seen = 0;
+    int max_save = 0;
+    for (int k = 0; k < T; ++k) {
+        const Tree16DfsStep& s = steps[k];
+        if (s.node < 0 || s.node >= T) {
+            check(false, "schedule: step node in range");
+            return;
+        }
+        if (s.restore_slot >= 0) {
+            if (s.restore_slot >= 3 || !saved_valid[s.restore_slot]) {
+                check(false, "schedule: restore slot was saved earlier");
+                return;
+            }
+            working = saved[s.restore_slot];
+        }
+        bool expected_ok = true;
+        std::uint64_t expected = kBaseState;
+        if (s.node == 0) {
+            if (parent[0] != -1) { expected_ok = false; }
+        } else {
+            const std::int32_t p = parent[s.node];
+            if (p < 0 || p >= s.node || !computed[p]) {
+                expected_ok = false;
+            } else {
+                expected = out_state[p];
+            }
+        }
+        check(expected_ok, "schedule: parent computed before child, root has no parent");
+        check(working == expected, "schedule: node runs on its parent's post-state");
+        check(!computed[s.node], "schedule: each node visited exactly once");
+        working = child_state(working, s.node);
+        out_state[s.node] = working;
+        computed[s.node] = true;
+        ++seen;
+        if (s.save_slot >= 0) {
+            if (s.save_slot >= 3) {
+                check(false, "schedule: save slot in range");
+                return;
+            }
+            saved[s.save_slot] = working;
+            saved_valid[s.save_slot] = true;
+            max_save = std::max(max_save, s.save_slot + 1);
+        }
+    }
+    check(seen == T, "schedule: every node visited");
+    check(max_save == peak, "schedule: peak equals highest saved slot + 1");
+    for (int u = 0; u < T; ++u) { check(computed[u], "schedule: node output state exists"); }
+}
+
+void check_schedule_invalid() {
+    Tree16DfsStep steps[16];
+    std::int32_t parent[16] = {};
+    parent[0] = -1;
+    check(tree16_build_dfs_schedule(nullptr, 1, steps) == -1, "schedule invalid: null parent");
+    check(tree16_build_dfs_schedule(parent, 1, nullptr) == -1, "schedule invalid: null steps");
+    check(tree16_build_dfs_schedule(parent, 0, steps) == -1, "schedule invalid: T=0");
+    check(tree16_build_dfs_schedule(parent, 17, steps) == -1, "schedule invalid: T=17");
+    parent[0] = 0;
+    check(tree16_build_dfs_schedule(parent, 1, steps) == -1, "schedule invalid: root parent != -1");
+    parent[0] = -1;
+    parent[1] = 1;
+    check(tree16_build_dfs_schedule(parent, 2, steps) == -1, "schedule invalid: parent[u] == u");
+    parent[1] = 2;
+    check(tree16_build_dfs_schedule(parent, 3, steps) == -1, "schedule invalid: parent[u] > u");
+}
+
+void enumerate_trees(int T, int u, std::int32_t* parent) {
+    if (u == T) {
+        check_schedule(parent, T);
+        return;
+    }
+    for (int p = 0; p < u; ++p) {
+        parent[u] = p;
+        enumerate_trees(T, u + 1, parent);
+    }
+}
+
+void test_dfs_schedule() {
+    // Exhaustive: all increasing trees for T = 1..8 (1 + 1 + 2 + 6 + 24 + 120 + 720 + 5,040).
+    for (int T = 1; T <= 8; ++T) {
+        std::int32_t parent[16] = {};
+        parent[0] = -1;
+        enumerate_trees(T, 1, parent);
+    }
+
+    // Worst-case saved-slot counts: perfectly balanced trees of 3, 7 and 15 nodes (heap parent).
+    for (int T : {3, 7, 15}) {
+        std::int32_t parent[16] = {};
+        parent[0] = -1;
+        for (int u = 1; u < T; ++u) { parent[u] = (u - 1) / 2; }
+        Tree16DfsStep steps[16];
+        const int peak = tree16_build_dfs_schedule(parent, T, steps);
+        const int expected = (T == 3) ? 1 : (T == 7 ? 2 : 3);
+        check(peak == expected, "schedule: balanced tree achieves the slot bound");
+        check(tree16_dfs_stack_bound(T) == expected, "stack bound: exact at 3/7/15 nodes");
+        check_schedule(parent, T);
+    }
+    for (int c = 1; c <= 16; ++c) {
+        const int expected = (c < 3) ? 0 : (c < 7 ? 1 : (c < 15 ? 2 : 3));
+        check(tree16_dfs_stack_bound(c) == expected, "stack bound: width table");
+    }
+    check(kTree16StateCopies == 4, "state copies: working + 3 saved");
+
+    // Random trees for every T in 1..16, including wide/star and deep/chain shapes.
+    std::uint64_t rng = 0x123456789abcdef0ULL;
+    auto next = [&rng]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    for (int iter = 0; iter < 20000; ++iter) {
+        const int T = 1 + static_cast<int>(next() % 16);
+        std::int32_t parent[16] = {};
+        parent[0] = -1;
+        const int shape = static_cast<int>(next() % 4);
+        for (int u = 1; u < T; ++u) {
+            if (shape == 0) {
+                parent[u] = u - 1; // chain
+            } else if (shape == 1) {
+                parent[u] = 0; // star
+            } else if (shape == 2) {
+                parent[u] = (u - 1) / 2; // heap
+            } else {
+                parent[u] = static_cast<int>(next() % static_cast<std::uint64_t>(u));
+            }
+        }
+        check_schedule(parent, T);
+    }
+    check_schedule_invalid();
+}
+
+void test_budget() {
+    // Per-layer / per-block constants used by the 16-column budget.
+    check(kTree16Qwen435BGdnConvBytes == 49152ULL, "budget: GDN conv = 49,152 B");
+    check(kTree16Qwen435BGdnRecurrentBytes == 2097152ULL, "budget: GDN recurrent = 2,097,152 B");
+    check(kTree16Qwen435BGdnLayerStateBytes == 2146304ULL, "budget: GDN layer state = 2,146,304 B");
+    check(kTree16Qwen435BGdnLayerStateBytes * 30 == 64389120ULL,
+          "budget: 30 GDN layers = 64,389,120 B (StateImage 64,405,504 B incl. hidden)");
+    check(kTree16Qwen435BKvBlockBytes == 2176ULL, "budget: rk4v4 KV block = 2,176 B / 4 tokens");
+    check(kTree16Qwen435BKvColumnBytes == 544ULL, "budget: KV column = 544 B / token / layer");
+    check(kTree16Qwen435BPleHistoryBytes == 147456ULL, "budget: PLE history = 147,456 B");
+
+    struct Case {
+        int lanes;
+        std::uint64_t kv, gdn, ple, total;
+    };
+    const Case cases[] = {
+        {1, 87040ULL, 8585216ULL, 589824ULL, 9262080ULL},
+        {4, 348160ULL, 34340864ULL, 2359296ULL, 37048320ULL},
+        {8, 696320ULL, 68681728ULL, 4718592ULL, 74096640ULL},
+    };
+    for (const Case& c : cases) {
+        const Tree16StatePlan plan = plan_tree16_state(tree16_qwen4_35b_state_geometry(c.lanes));
+        check(plan.valid, "budget: plan valid");
+        check(plan.columns == 16 && plan.lanes == c.lanes, "budget: plan lanes/columns");
+        check(plan.stack == 3 && plan.state_copies == 4, "budget: 16 columns use 4 state copies");
+        check(plan.kv_scratch_bytes == c.kv, "budget: KV scratch exact");
+        check(plan.gdn_scratch_bytes == c.gdn, "budget: GDN scratch exact");
+        check(plan.ple_scratch_bytes == c.ple, "budget: PLE scratch exact");
+        check(plan.total_scratch_bytes == c.total, "budget: total scratch exact");
+        check(plan.kv_offset_bytes == 0, "budget: KV offset 0");
+        check(plan.gdn_offset_bytes == plan.kv_scratch_bytes, "budget: GDN offset after KV");
+        check(plan.ple_offset_bytes == plan.kv_scratch_bytes + plan.gdn_scratch_bytes,
+              "budget: PLE offset after GDN");
+        check(plan.total_scratch_bytes == plan.kv_scratch_bytes + plan.gdn_scratch_bytes +
+                                              plan.ple_scratch_bytes,
+              "budget: total is sum of regions");
+        check(plan.total_scratch_bytes % 256 == 0, "budget: total 256-byte aligned");
+        check(plan.host_authority_bytes == 0, "three-tier: no host authority for tree state");
+        check(plan.ssd_authority_bytes == 0, "three-tier: no SSD authority for tree state");
+    }
+
+    // C8 x 16 columns = 70.66 MiB, ~5.4% of the 1300 MiB band. It must be granted from headroom
+    // above the band, never by lowering the band.
+    constexpr std::uint64_t kBandLow = 1200ULL << 20;
+    constexpr std::uint64_t kBandHigh = 1300ULL << 20;
+    const Tree16StatePlan c8 = plan_tree16_state(tree16_qwen4_35b_state_geometry(8));
+    check(c8.total_scratch_bytes == 74096640ULL, "budget: C8 = 74,096,640 B (70.66 MiB)");
+    check(c8.total_scratch_bytes < kBandHigh, "budget: C8 scratch below the 1300 MiB band");
+    check(c8.total_scratch_bytes < kBandLow, "budget: C8 scratch below the 1200 MiB band floor");
+    check(c8.total_scratch_bytes * 100 < kBandHigh * 6, "budget: C8 scratch < 6% of band");
+    check(c8.total_scratch_bytes > kBandHigh / 20, "budget: C8 scratch > 5% of band (70.66 MiB)");
+
+    // Layer-local KV reuse variant (requires a path-fold commit that re-derives accepted KV).
+    const Tree16StatePlan c8_local =
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(8, 16, true));
+    check(c8_local.valid, "budget local: plan valid");
+    check(c8_local.kv_scratch_bytes == 69632ULL, "budget local: C8 KV = 69,632 B (1 layer)");
+    check(c8_local.total_scratch_bytes == 73469952ULL, "budget local: C8 total = 73,469,952 B");
+    check(c8_local.kv_scratch_bytes < c8.kv_scratch_bytes, "budget local: KV smaller");
+
+    // Narrow widths use fewer state copies and whole streamed KV blocks.
+    const Tree16StatePlan c1n =
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(1, 2));
+    check(c1n.valid && c1n.stack == 0 && c1n.state_copies == 1, "budget narrow: 2 columns need 1 copy");
+    check(c1n.kv_scratch_bytes == 21760ULL, "budget narrow: whole 4-token block x 10 layers");
+    check(c1n.gdn_scratch_bytes == 2146304ULL && c1n.ple_scratch_bytes == 147456ULL,
+          "budget narrow: single GDN/PLE copy");
+    check(c1n.total_scratch_bytes == 2315520ULL, "budget narrow: total exact");
+    const Tree16StatePlan c1w6 =
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(1, 6));
+    check(c1w6.stack == 1 && c1w6.state_copies == 2, "budget narrow: 6 columns need 2 copies");
+    check(c1w6.gdn_scratch_bytes == 2ULL * 2146304ULL, "budget narrow: 6 columns GDN = 2 copies");
+    const Tree16StatePlan c1w14 =
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(1, 14));
+    check(c1w14.stack == 2 && c1w14.state_copies == 3, "budget narrow: 14 columns need 3 copies");
+
+    // Dense BF16 KV alternative: 2 KV heads x 256 dim x K+V x 2 B = 2048 B per token per layer.
+    Tree16StateGeometry dense = tree16_qwen4_35b_state_geometry(8);
+    dense.kv_block_bytes = 2048;
+    dense.kv_block_tokens = 1;
+    const Tree16StatePlan dense_plan = plan_tree16_state(dense);
+    check(dense_plan.valid && dense_plan.kv_scratch_bytes == 2621440ULL,
+          "budget dense: C8 KV = 2,621,440 B");
+    check(dense_plan.total_scratch_bytes == 76021760ULL, "budget dense: C8 total = 76,021,760 B");
+
+    // Tier request: VRAM-only, explicit, preserves the band.
+    const auto request = tree16_tier_request(c8);
+    check(request.valid, "tier: request valid");
+    check(request.lanes == 8 && request.columns == 16, "tier: request lanes/columns");
+    check(request.vram_workspace_bytes == c8.total_scratch_bytes, "tier: VRAM request = scratch");
+    check(request.host_ram_bytes == 0 && request.ssd_bytes == 0, "tier: zero RAM/SSD request");
+    check(request.requires_explicit_grant && request.preserves_existing_band, "tier: flags");
+    const auto bad_request = tree16_tier_request(Tree16StatePlan{});
+    check(!bad_request.valid && bad_request.vram_workspace_bytes == 0, "tier: invalid plan -> empty");
+}
+
+void test_invalid_geometry() {
+    auto geo = tree16_qwen4_35b_state_geometry(1);
+    check(!plan_tree16_state(Tree16StateGeometry{}).valid, "geometry invalid: zeroed");
+    geo = tree16_qwen4_35b_state_geometry(0);
+    check(!plan_tree16_state(geo).valid, "geometry invalid: lanes 0");
+    geo = tree16_qwen4_35b_state_geometry(1, 0);
+    check(!plan_tree16_state(geo).valid, "geometry invalid: columns 0");
+    geo = tree16_qwen4_35b_state_geometry(1, 17);
+    check(!plan_tree16_state(geo).valid, "geometry invalid: columns 17");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.kv_block_bytes = 0;
+    check(!plan_tree16_state(geo).valid, "geometry invalid: kv bytes 0 with budgeted layers");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.kv_block_tokens = 0;
+    check(!plan_tree16_state(geo).valid, "geometry invalid: kv block tokens 0");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.kv_layers_budgeted = 0;
+    geo.kv_block_bytes = 0;
+    check(plan_tree16_state(geo).valid && plan_tree16_state(geo).kv_scratch_bytes == 0,
+          "geometry valid: no attention layers needs no KV scratch");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.gdn_layer_state_bytes = 0;
+    check(!plan_tree16_state(geo).valid, "geometry invalid: GDN bytes 0 with budgeted layers");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.gdn_layers_budgeted = 0;
+    geo.gdn_layer_state_bytes = 0;
+    check(plan_tree16_state(geo).valid && plan_tree16_state(geo).gdn_scratch_bytes == 0,
+          "geometry valid: no GDN layers needs no GDN scratch");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.ple_history_bytes = 0;
+    check(!plan_tree16_state(geo).valid, "geometry invalid: PLE bytes 0 with budgeted layers");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.ple_layers_budgeted = 0;
+    geo.ple_history_bytes = 0;
+    check(plan_tree16_state(geo).valid && plan_tree16_state(geo).ple_scratch_bytes == 0,
+          "geometry valid: no PLE layers needs no PLE scratch");
+    geo = tree16_qwen4_35b_state_geometry(1);
+    geo.lanes = 1025;
+    check(!plan_tree16_state(geo).valid, "geometry invalid: lanes > 1024");
+    Tree16StateGeometry huge = tree16_qwen4_35b_state_geometry(1024);
+    huge.gdn_layer_state_bytes = (1ULL << 63);
+    check(!plan_tree16_state(huge).valid, "geometry invalid: overflow rejected");
+}
+
+void test_greedy_accept() {
+    // Branching tree: root 0 -> {1:21, 2:22}; 1 -> {3:31, 4:32}; 2 -> {5:33, 6:34}.
+    TreePlan16 plan;
+    plan.T = 7;
+    const std::int32_t tok[7] = {10, 21, 22, 31, 32, 33, 34};
+    const std::int32_t parent[7] = {-1, 0, 0, 1, 1, 2, 2};
+    const std::int32_t depth[7] = {0, 1, 1, 2, 2, 2, 2};
+    for (int u = 0; u < 7; ++u) {
+        plan.tok[u] = tok[u];
+        plan.parent[u] = parent[u];
+        plan.depth[u] = depth[u];
+        plan.anc_mask[u] = (u == 0) ? 0u : (u == 1 ? 1u : u == 2 ? 1u
+                                          : u == 3 || u == 4 ? 3u : 5u);
+    }
+    const std::int32_t base = 400;
+
+    {
+        // Accepted path 0 -> 2 -> 5; rejected siblings 1, 3, 4 and the unused node 6 carry
+        // garbage targets that must not influence the walk.
+        const std::int32_t targets[7] = {22, -777, 33, -888, -999, 99, -555};
+        Tree16GreedyAccept out;
+        check(tree16_greedy_accept(plan, 7, targets, base, out), "accept: valid branching tree");
+        check(out.accepted == 2 && out.licensed_count == 3, "accept: a=2, licensed=3");
+        check(out.path[0] == 0 && out.path[1] == 2 && out.path[2] == 5, "accept: path 0,2,5");
+        check(out.emitted[0] == 22 && out.emitted[1] == 33 && out.emitted[2] == 99,
+              "accept: emitted = accepted drafts + bonus token");
+        check(out.commit_positions[0] == 400 && out.commit_positions[1] == 401 &&
+                  out.commit_positions[2] == 402,
+              "accept: commit positions contiguous from base");
+        for (int k = 0; k < out.licensed_count; ++k) {
+            check(out.commit_positions[k] == base + plan.depth[out.path[k]],
+                  "accept: position = base + depth[path[k]]");
+            if (k > 0) { check(out.path[k] > out.path[k - 1], "accept: path strictly increasing"); }
+            if (k + 1 < out.licensed_count) {
+                check(out.emitted[k] == plan.tok[out.path[k + 1]],
+                      "accept: emitted draft equals tree token at next path node");
+            }
+        }
+        check(std::find(out.path, out.path + out.licensed_count, 1) == out.path + out.licensed_count,
+              "accept: rejected sibling 1 absent from commit path");
+        check(std::find(out.path, out.path + out.licensed_count, 3) == out.path + out.licensed_count,
+              "accept: rejected sibling 3 absent from commit path");
+        check(std::find(out.path, out.path + out.licensed_count, 4) == out.path + out.licensed_count,
+              "accept: rejected sibling 4 absent from commit path");
+        check(std::find(out.path, out.path + out.licensed_count, 6) == out.path + out.licensed_count,
+              "accept: unused sibling 6 absent from commit path");
+    }
+    {
+        // Root mismatch: accepted = 0, emitted[0] = target token at root (the correction token).
+        Tree16GreedyAccept out;
+        const std::int32_t targets[7] = {77, 21, 22, 31, 32, 33, 34};
+        check(tree16_greedy_accept(plan, 7, targets, base, out), "accept: root mismatch valid");
+        check(out.accepted == 0 && out.licensed_count == 1, "accept: root mismatch a=0");
+        check(out.path[0] == 0 && out.emitted[0] == 77, "accept: root mismatch emits target[0]");
+        check(out.commit_positions[0] == base, "accept: root mismatch commits column 0");
+    }
+    {
+        // active_T cap: child 2 is outside active_T = 2 (only nodes 0,1 active), so the walk stops
+        // at the root even though target[0] == 22 names node 2.
+        Tree16GreedyAccept out;
+        const std::int32_t targets[7] = {22, 21, 33, 31, 32, 33, 34};
+        check(tree16_greedy_accept(plan, 2, targets, base, out), "accept: active_T cap valid");
+        check(out.accepted == 0 && out.licensed_count == 1, "accept: child beyond active_T ignored");
+        // active_T = 16 (device passes the verify width; tail parent = -1) clamps to plan.T.
+        check(tree16_greedy_accept(plan, 16, targets, base, out), "accept: active_T=16 valid");
+        check(out.accepted == 2 && out.path[2] == 5, "accept: active_T=16 behaves as full tree");
+    }
+    {
+        // Sibling token tie: first child in column order wins (matches device ascending scan).
+        TreePlan16 tie = plan;
+        tie.T = 3;
+        tie.tok[0] = 10; tie.tok[1] = 7; tie.tok[2] = 7;
+        tie.parent[0] = -1; tie.parent[1] = 0; tie.parent[2] = 0;
+        tie.depth[0] = 0; tie.depth[1] = 1; tie.depth[2] = 1;
+        const std::int32_t targets[3] = {7, 50, 60};
+        Tree16GreedyAccept out;
+        check(tree16_greedy_accept(tie, 3, targets, base, out), "accept tie: valid");
+        check(out.accepted == 1 && out.path[1] == 1, "accept tie: first child in column order");
+        check(out.emitted[0] == 7 && out.emitted[1] == 50, "accept tie: emits matched child's target");
+    }
+    {
+        // Chain degeneration: accepted prefix stops at first mismatch.
+        TreePlan16 chain;
+        chain.T = 6;
+        for (int u = 0; u < 6; ++u) {
+            chain.tok[u] = 100 + u;
+            chain.parent[u] = u - 1;
+            chain.depth[u] = u;
+        }
+        const std::int32_t targets[6] = {101, 102, 103, 999, 105, 106};
+        Tree16GreedyAccept out;
+        check(tree16_greedy_accept(chain, 6, targets, 10, out), "accept chain: valid");
+        check(out.accepted == 3 && out.licensed_count == 4, "accept chain: a=3");
+        check(out.path[0] == 0 && out.path[1] == 1 && out.path[2] == 2 && out.path[3] == 3,
+              "accept chain: contiguous path");
+        check(out.emitted[0] == 101 && out.emitted[1] == 102 && out.emitted[2] == 103 &&
+                  out.emitted[3] == 999,
+              "accept chain: emitted drafts + correction");
+        check(out.commit_positions[3] == 13, "accept chain: last commit position = base + a");
+    }
+    {
+        // Invalid inputs.
+        Tree16GreedyAccept out;
+        const std::int32_t targets[7] = {22, 0, 0, 0, 0, 0, 0};
+        check(!tree16_greedy_accept(plan, 7, nullptr, base, out), "accept invalid: null targets");
+        check(!out.valid && out.accepted == -1, "accept invalid: out reset");
+        check(!tree16_greedy_accept(plan, 0, targets, base, out), "accept invalid: active_T 0");
+        check(!tree16_greedy_accept(plan, 17, targets, base, out), "accept invalid: active_T 17");
+        TreePlan16 bad = plan;
+        bad.T = 17;
+        check(!tree16_greedy_accept(bad, 7, targets, base, out), "accept invalid: plan.T 17");
+        bad = plan;
+        bad.parent[3] = 3;
+        check(!tree16_greedy_accept(bad, 7, targets, base, out), "accept invalid: parent[u] == u");
+        bad = plan;
+        bad.depth[3] = 5;
+        check(!tree16_greedy_accept(bad, 7, targets, base, out),
+              "accept invalid: inconsistent depth");
+        bad = plan;
+        bad.depth[0] = 1;
+        check(!tree16_greedy_accept(bad, 7, targets, base, out), "accept invalid: root depth != 0");
+    }
+    {
+        // Random trees/targets: host helper equals walk_tree16_greedy, positions are base + k.
+        std::uint64_t rng = 0xfeedfacecafebeefULL;
+        auto next = [&rng]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return rng;
+        };
+        for (int iter = 0; iter < 10000; ++iter) {
+            TreePlan16 rp;
+            const int T = 1 + static_cast<int>(next() % 16);
+            rp.T = T;
+            rp.parent[0] = -1;
+            rp.depth[0] = 0;
+            rp.tok[0] = static_cast<std::int32_t>(next() % 8);
+            for (int u = 1; u < T; ++u) {
+                const int p = static_cast<int>(next() % static_cast<std::uint64_t>(u));
+                rp.parent[u] = p;
+                rp.depth[u] = rp.depth[p] + 1;
+                rp.tok[u] = static_cast<std::int32_t>(next() % 8);
+                rp.anc_mask[u] = rp.anc_mask[p] | (1u << p);
+            }
+            std::int32_t targets[16] = {};
+            for (int u = 0; u < T; ++u) {
+                targets[u] = static_cast<std::int32_t>(next() % 9) - 1; // includes -1
+            }
+            const std::int32_t rbase = static_cast<std::int32_t>(next() % 1000);
+            const int active_T = 1 + static_cast<int>(next() % 16);
+            Tree16GreedyAccept out;
+            const bool ok = tree16_greedy_accept(rp, active_T, targets, rbase, out);
+            std::int32_t ref_path[16] = {};
+            std::int32_t ref_emitted[16] = {};
+            const int ref_a =
+                walk_tree16_greedy(rp, std::min(active_T, T), targets, ref_path, ref_emitted);
+            check(ok, "accept random: valid");
+            check(out.accepted == ref_a && out.licensed_count == ref_a + 1,
+                  "accept random: accepted matches walk_tree16_greedy");
+            for (int k = 0; k <= ref_a; ++k) {
+                check(out.path[k] == ref_path[k] && out.emitted[k] == ref_emitted[k],
+                      "accept random: path/emitted match reference");
+                check(out.commit_positions[k] == rbase + k,
+                      "accept random: commit position = base + k");
+                check(out.commit_positions[k] == rbase + rp.depth[out.path[k]],
+                      "accept random: commit position = base + depth");
+            }
+        }
+    }
+}
+
+void test_gate() {
+    const Tree16StatePlan c8 = plan_tree16_state(tree16_qwen4_35b_state_geometry(8));
+    const Tree16StatePlan invalid;
+    constexpr std::uint64_t kEnough = 128ULL << 20;
+
+    check(tree16_state_gate(Tree16VerifyGate::EnvOff, c8, kEnough) == Tree16StateGate::PolicyBlocked,
+          "gate: env off -> policy blocked");
+    check(tree16_state_gate(Tree16VerifyGate::NonGreedy, c8, kEnough) ==
+              Tree16StateGate::PolicyBlocked,
+          "gate: non-greedy -> policy blocked (chain)");
+    check(tree16_state_gate(Tree16VerifyGate::GrammarMasked, c8, kEnough) ==
+              Tree16StateGate::PolicyBlocked,
+          "gate: grammar masked -> policy blocked (chain)");
+    check(tree16_state_gate(Tree16VerifyGate::TooWide, c8, kEnough) ==
+              Tree16StateGate::PolicyBlocked,
+          "gate: too wide -> policy blocked (chain)");
+    check(tree16_state_gate(Tree16VerifyGate::Ready, invalid, kEnough) ==
+              Tree16StateGate::InvalidPlan,
+          "gate: invalid plan");
+    check(tree16_state_gate(Tree16VerifyGate::Ready, c8, c8.total_scratch_bytes) ==
+              Tree16StateGate::Ready,
+          "gate: exact headroom -> Ready");
+    check(tree16_state_gate(Tree16VerifyGate::Ready, c8, c8.total_scratch_bytes + 1) ==
+              Tree16StateGate::Ready,
+          "gate: headroom above scratch -> Ready");
+    check(tree16_state_gate(Tree16VerifyGate::Ready, c8, c8.total_scratch_bytes - 1) ==
+              Tree16StateGate::BudgetBlocked,
+          "gate: one byte short -> budget blocked (stay chain)");
+    check(tree16_state_gate(Tree16VerifyGate::Ready, c8, 0) == Tree16StateGate::BudgetBlocked,
+          "gate: no headroom -> budget blocked");
+    check(tree16_scratch_fits(c8, kEnough) && !tree16_scratch_fits(c8, 0),
+          "gate: fits helper");
+    check(!tree16_scratch_fits(invalid, kEnough), "gate: invalid never fits");
+
+    // C1 scratch is 8.83 MiB: even a tight 16 MiB headroom keeps 1-lane tree verify ready while
+    // C8 (70.66 MiB) declines; the batch can fall back to C1 or the chain without lowering the band.
+    const Tree16StatePlan c1 = plan_tree16_state(tree16_qwen4_35b_state_geometry(1));
+    constexpr std::uint64_t kTight = 16ULL << 20;
+    check(tree16_state_gate(Tree16VerifyGate::Ready, c1, kTight) == Tree16StateGate::Ready,
+          "gate: C1 fits 16 MiB headroom");
+    check(tree16_state_gate(Tree16VerifyGate::Ready, c8, kTight) == Tree16StateGate::BudgetBlocked,
+          "gate: C8 declines 16 MiB headroom");
+
+    // The gate only grants from headroom above the band; the 1300 MiB band itself is never spent.
+    constexpr std::uint64_t kBandHigh = 1300ULL << 20;
+    check(c8.total_scratch_bytes < kBandHigh, "gate: C8 scratch smaller than the band");
+    check(tree16_state_gate(Tree16VerifyGate::Ready, c8, kBandHigh - c8.total_scratch_bytes) ==
+              Tree16StateGate::Ready,
+          "gate: headroom above band covers C8 exactly when band is preserved");
+    for (int v = 0; v < 4; ++v) {
+        const auto g = static_cast<Tree16StateGate>(v);
+        check(tree16_state_gate_reason(g) != nullptr, "gate: reason string present");
+    }
+}
+
+} // namespace
+
+int main() {
+    test_budget();
+    test_invalid_geometry();
+    test_dfs_schedule();
+    test_greedy_accept();
+    test_gate();
+    if (g_fail == 0) {
+        std::printf("tree16_state_test: OK (%d checks: budget + geometry + exhaustive/random DFS "
+                    "schedule + greedy accept vs walk + tier gate)\n",
+                    g_checks);
+    } else {
+        std::printf("tree16_state_test: %d failure(s) of %d checks\n", g_fail, g_checks);
+    }
+    return g_fail == 0 ? 0 : 1;
+}

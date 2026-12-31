@@ -337,6 +337,9 @@ Json speculative_json(const GenerationMetrics& metrics) {
     return Json{{"backend", product::speculative_backend_name(metrics.speculative_backend)},
                 {"draft_window", metrics.speculative_draft_window},
                 {"rounds", metrics.speculative_rounds},
+                {"draft_ms", metrics.speculative_draft_ms
+                                 ? Json(*metrics.speculative_draft_ms)
+                                 : Json(nullptr)},
                 {"drafted_tokens", metrics.speculative_draft_tokens},
                 {"accepted_tokens", metrics.speculative_accepted_tokens},
                 {"fallback_steps", metrics.speculative_fallback_steps},
@@ -719,6 +722,16 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
             ? first_output_timing_json(*outcome.metrics.first_output_timing)
             : Json(nullptr);
     record["speculative"] = speculative_json(outcome.metrics);
+    // Three-tier request telemetry (typed JSONL only; the pretty operational line is unchanged).
+    record["memory"] =
+        Json{{"kv_in_vram_bytes", outcome.metrics.kv_in_vram_bytes},
+             {"copies_declined", outcome.metrics.copies_declined
+                                     ? Json(*outcome.metrics.copies_declined)
+                                     : Json(nullptr)}};
+    record["cpu_experts"] = outcome.metrics.cpu_experts
+                                ? Json(*outcome.metrics.cpu_experts)
+                                : Json(nullptr);
+    record["tier_fallback"] = outcome.metrics.tier_fallback;
     record["generation"]  = Json{{"engine_request_id", outcome.metrics.engine_request_id},
                                  {"scheduling", scheduling_json(outcome.metrics.scheduling)},
                                  {"admission", admission_json(outcome.metrics.admission)}};

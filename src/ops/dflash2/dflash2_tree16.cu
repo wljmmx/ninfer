@@ -503,7 +503,7 @@ __global__ void df2_tree16_build_verify_frame_kernel(
     const int32_t* __restrict__ base_position, const int32_t* __restrict__ base_rope_position,
     int32_t* __restrict__ out_ids, int32_t* __restrict__ out_cache_positions,
     int32_t* __restrict__ out_rope_positions, uint32_t* __restrict__ out_visible,
-    int32_t* __restrict__ out_valid_nodes) {
+    int32_t* __restrict__ out_parent, int32_t* __restrict__ out_valid_nodes) {
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
     const int base = *base_position;
     const int rope_base = base_rope_position != nullptr ? *base_rope_position : base;
@@ -525,14 +525,58 @@ __global__ void df2_tree16_build_verify_frame_kernel(
             out_rope_positions[u] = rope_base + depth[u];
             const uint32_t ancestors = (u == 0) ? 0u : anc_mask[u];
             out_visible[u] = (ancestors | (1u << u)) & live_mask;
+            out_parent[u] = (u == 0) ? -1 : parent[u];
         } else {
             out_ids[u] = tok[0];
             out_cache_positions[u] = tail_pos;
             out_rope_positions[u] = tail_rope;
             out_visible[u] = 0u;
+            out_parent[u] = -1;
         }
     }
     *out_valid_nodes = T;
+}
+
+// Greedy tree accept: one thread walks the tree from the anchor (column 0) following the target's
+// per-node token and emits the accepted path/metadata. Tail columns (parent = -1 from the frame
+// builder) can never be entered, so `active_T` may be the verify width without a device readback of
+// the live node count. Host reference: strata::spec::walk_tree16_greedy.
+__global__ void df2_tree16_accept_greedy_kernel(
+    const int32_t* __restrict__ tree_tok, const int32_t* __restrict__ tree_parent,
+    const int32_t* __restrict__ target_tokens, int active_T, int columns,
+    int32_t* __restrict__ out_path, int32_t* __restrict__ out_emitted,
+    int32_t* __restrict__ out_accepted, int32_t* __restrict__ out_licensed_count,
+    int32_t* __restrict__ out_licensed_tokens) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+    if (active_T < 1 || active_T > 16 || columns < active_T || columns > 16) {
+        *out_accepted = -1;
+        *out_licensed_count = 0;
+        return;
+    }
+    int u = 0;
+    int a = 0;
+    out_path[0] = 0;
+    out_emitted[0] = target_tokens[0];
+    while (true) {
+        const int32_t target = target_tokens[u];
+        int match = -1;
+        for (int v = u + 1; v < active_T; ++v) {
+            if (tree_parent[v] == u && tree_tok[v] == target) {
+                match = v;
+                break;
+            }
+        }
+        if (match < 0) { break; }
+        ++a;
+        out_path[a] = match;
+        out_emitted[a] = target_tokens[match];
+        u = match;
+    }
+    *out_accepted = a;
+    *out_licensed_count = a + 1;
+    for (int c = 0; c < columns; ++c) {
+        out_licensed_tokens[c] = (c <= a) ? out_emitted[c] : 0;
+    }
 }
 
 } // namespace
@@ -574,7 +618,8 @@ void df2_tree16_build_verify_frame(const int32_t* tok, const int32_t* parent, co
                                    int columns, const int32_t* base_position,
                                    const int32_t* base_rope_position, int32_t* out_ids,
                                    int32_t* out_cache_positions, int32_t* out_rope_positions,
-                                   uint32_t* out_visible, int32_t* out_valid_nodes, void* stream) {
+                                   uint32_t* out_visible, int32_t* out_parent,
+                                   int32_t* out_valid_nodes, void* stream) {
     if (rows < 1 || rows > 14) {
         throw std::invalid_argument("df2_tree16_build_verify_frame: rows must be in [1, 14]");
     }
@@ -584,14 +629,34 @@ void df2_tree16_build_verify_frame(const int32_t* tok, const int32_t* parent, co
     if (tok == nullptr || parent == nullptr || depth == nullptr || anc_mask == nullptr ||
         reach == nullptr || base_position == nullptr || out_ids == nullptr ||
         out_cache_positions == nullptr || out_rope_positions == nullptr || out_visible == nullptr ||
-        out_valid_nodes == nullptr) {
+        out_parent == nullptr || out_valid_nodes == nullptr) {
         throw std::invalid_argument("df2_tree16_build_verify_frame: null argument");
     }
     const cudaStream_t st = (cudaStream_t) stream;
     df2_tree16_build_verify_frame_kernel<<<1, 32, 0, st>>>(
         tok, parent, depth, anc_mask, reach, rows, slots, columns, base_position, base_rope_position,
-        out_ids, out_cache_positions, out_rope_positions, out_visible, out_valid_nodes);
+        out_ids, out_cache_positions, out_rope_positions, out_visible, out_parent, out_valid_nodes);
     check("df2_tree16_build_verify_frame");
+}
+
+void df2_tree16_accept_greedy(const int32_t* tree_tok, const int32_t* tree_parent,
+                              const int32_t* target_tokens, int active_T, int columns,
+                              int32_t* out_path, int32_t* out_emitted, int32_t* out_accepted,
+                              int32_t* out_licensed_count, int32_t* out_licensed_tokens,
+                              void* stream) {
+    if (active_T < 1 || active_T > 16 || columns < active_T || columns > 16) {
+        throw std::invalid_argument("df2_tree16_accept_greedy: active_T/columns out of range");
+    }
+    if (tree_tok == nullptr || tree_parent == nullptr || target_tokens == nullptr ||
+        out_path == nullptr || out_emitted == nullptr || out_accepted == nullptr ||
+        out_licensed_count == nullptr || out_licensed_tokens == nullptr) {
+        throw std::invalid_argument("df2_tree16_accept_greedy: null argument");
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    df2_tree16_accept_greedy_kernel<<<1, 32, 0, st>>>(
+        tree_tok, tree_parent, target_tokens, active_T, columns, out_path, out_emitted,
+        out_accepted, out_licensed_count, out_licensed_tokens);
+    check("df2_tree16_accept_greedy");
 }
 
 } // namespace strata::kernels

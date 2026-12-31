@@ -87,11 +87,11 @@ RUN_ARTIFACT_TYPE = "ninfer_serve_corpus_result"
 RUN_SCHEMA_VERSION = 9
 SERVER_LOG_ARTIFACT_TYPE = "ninfer_serve_request_log"
 # Canonical current version, mirrored from src/serve/request_log.h (kRequestLogSchemaVersion).
-SERVER_LOG_SCHEMA_VERSION = 26
+SERVER_LOG_SCHEMA_VERSION = 27
 # Archived campaigns stay readable: 23 predates request_scheduling, 24 predates
 # request_done.generation.admission, and 25 predates the startup_config event. Those additions are
 # additive, so one identity gate serves both fresh and recorded runs.
-SERVER_LOG_SCHEMA_VERSIONS = frozenset({23, 24, 25, SERVER_LOG_SCHEMA_VERSION})
+SERVER_LOG_SCHEMA_VERSIONS = frozenset({23, 24, 25, 26, SERVER_LOG_SCHEMA_VERSION})
 STARTUP_TIMEOUT_SECONDS = 1800.0
 REQUEST_TIMEOUT_SECONDS = 24.0 * 60.0 * 60.0
 LOG_EVENT_TIMEOUT_SECONDS = 10.0

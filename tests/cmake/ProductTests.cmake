@@ -74,6 +74,13 @@ ninfer_add_test(ninfer_http_transport_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_transport.cpp"
   LIBRARIES ninfer_serve)
 
+# task-31: /control/state.tiers JSON shape (nulls + unobserved, no fake zeros) and the schema-27
+# request_done telemetry fields (speculative.draft_ms, memory.kv_in_vram_bytes, copies_declined,
+# cpu_experts, tier_fallback). Pure host, links the serve library.
+ninfer_add_test(ninfer_three_tier_telemetry_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_three_tier_telemetry.cpp"
+  LIBRARIES ninfer_serve)
+
 # Needs a real artifact and a Device; the script returns 77 (CTest SKIP) when
 # NINFER_TEST_ARTIFACT is not set, like the other _real tests.
 add_test(NAME ninfer_serve_shutdown_real_test

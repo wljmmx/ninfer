@@ -287,6 +287,7 @@ struct PackDrafter::Impl {
     std::int32_t* vf_pos_     = nullptr;   // kMaxSequences * 16
     std::int32_t* vf_rope_    = nullptr;   // kMaxSequences * 16
     std::uint32_t* vf_vis_    = nullptr;   // kMaxSequences * 16
+    std::int32_t* vf_parent_  = nullptr;   // kMaxSequences * 16
     std::int32_t* vf_valid_   = nullptr;   // kMaxSequences
     int vf_rows_[PackDrafter::kMaxSequences] = {};
     int vf_columns_[PackDrafter::kMaxSequences] = {};
@@ -568,6 +569,7 @@ PackDrafter::~PackDrafter() {
     fr(i.vf_pos_);
     fr(i.vf_rope_);
     fr(i.vf_vis_);
+    fr(i.vf_parent_);
     fr(i.vf_valid_);
     fr(i.tag_base_);
     fr(i.tmp_);
@@ -849,6 +851,7 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
         i.dev(&i.vf_pos_, vf_node_elems);
         i.dev(&i.vf_rope_, vf_node_elems);
         i.dev(&i.vf_vis_, vf_node_elems);
+        i.dev(&i.vf_parent_, vf_node_elems);
         i.dev(&i.vf_valid_, PackDrafter::kMaxSequences);
         i.dev(&i.tag_base_, static_cast<std::size_t>(kRing) * PackDrafter::kMaxSequences);
         i.tag_ = i.tag_base_;
@@ -1389,7 +1392,7 @@ bool PackDrafter::build_tree16_verify_frame(const std::int32_t* base_position,
         kernels::df2_tree16_build_verify_frame(
             i.tree_tok_, i.tree_parent_, i.tree_depth_, i.tree_anc_, i.tree_reach_, i.tree_rows_,
             slots, columns, base_position, base_rope_position, i.vf_ids_ + off, i.vf_pos_ + off,
-            i.vf_rope_ + off, i.vf_vis_ + off, i.vf_valid_ + seq, stream);
+            i.vf_rope_ + off, i.vf_vis_ + off, i.vf_parent_ + off, i.vf_valid_ + seq, stream);
         i.vf_rows_[seq] = i.tree_rows_;
         i.vf_columns_[seq] = columns;
         return true;
@@ -1411,6 +1414,7 @@ Tree16VerifyFrameView PackDrafter::tree16_verify_frame(int sequence) const {
     view.cache_positions = i.vf_pos_ + off;
     view.rope_positions = i.vf_rope_ + off;
     view.visible = i.vf_vis_ + off;
+    view.parent = i.vf_parent_ + off;
     view.valid_nodes = i.vf_valid_ + sequence;
     return view;
 }

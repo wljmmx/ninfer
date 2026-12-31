@@ -374,6 +374,8 @@ public:
     // base slot count changes the pass mapping baked into a loop decode graph.
     [[nodiscard]] std::uint32_t state_image_device_occupied_base_slots() const noexcept;
     [[nodiscard]] bool state_image_active_resize_preserves_decode_graphs() const noexcept;
+    // task-35: StateImage replica lifecycle snapshot (StateImageStore::replica_counts()).
+    [[nodiscard]] StateReplicaCounts state_replica_counts() const noexcept;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPromptData&&,
                                                const runtime::ResolvedExecutionOptions&,
                                                bool request_boundary = true);

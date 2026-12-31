@@ -94,3 +94,10 @@ ninfer_add_op_test(ninfer_qsa_kv_stream_chunk_plan_test
 ninfer_add_op_test(ninfer_qsa_kv_stream_pin_fallback_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_pin_fallback.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: QSA three-tier policy (task-28) - direct-branch eligibility + demand routing, A3
+# overflow-chunk opt-in, budget-aware n_slots/window selection (explicit env wins; performance
+# window raise within pinned budget) and the A7 device-resident VRAM fit check.
+ninfer_add_op_test(ninfer_qsa_tier_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_tier_policy.cpp"
+  LIBRARIES ninfer_ops)

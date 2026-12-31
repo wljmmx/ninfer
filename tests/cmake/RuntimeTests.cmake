@@ -103,3 +103,22 @@ ninfer_add_test(ninfer_checkpoint_backend_requirement_test
 # Header only, so the env override list, draft clamp and conflict report are pinned on host.
 ninfer_add_test(ninfer_repeatable_mode_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_repeatable_mode.cpp")
+
+# task-29: pure prefill last-layer prune predicate (opt-in default OFF) and the DFlash2 tap-layer
+# membership shared with the hc_tap_publish guard. Header only, no Device.
+ninfer_add_test(ninfer_prefill_last_layer_prune_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefill_last_layer_prune.cpp")
+
+# task-33: pure three-tier VRAM/RAM/SSD budget solver (no CUDA/OS; defaults 1300 MiB band,
+# WDDM 850/1100, host arena 19000, SSD 2 GiB headroom unchanged).
+ninfer_add_test(ninfer_tier_budget_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_tier_budget.cpp")
+
+# task-34: pure SSD third-tier policy (directory priority, volume quota/headroom, GC, sparse).
+ninfer_add_test(ninfer_ssd_tier_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_ssd_tier_policy.cpp")
+
+# task-35: checkpoint/state accounting: spilled pages do not occupy the host arena, restore-run
+# estimation for spilled pages, and state replica classification.
+ninfer_add_test(ninfer_checkpoint_accounting_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_checkpoint_accounting.cpp")

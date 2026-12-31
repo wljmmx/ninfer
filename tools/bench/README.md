@@ -216,6 +216,7 @@ runners and analysis still accept, so archived campaigns stay readable:
 | 24 | `request_scheduling` events (pause/restore/recovery transitions and progress counters) | readable |
 | 25 | `request_done.generation.admission` | readable |
 | 26 | `startup_config` event; existing events keep their fields | readable |
+| 27 | `request_done.speculative.draft_ms`, `memory.{kv_in_vram_bytes,copies_declined}`, `cpu_experts`, `tier_fallback` (unpublished engine counters stay `null`), `/control/state.tiers` | readable |
 
 Any other version fails loudly instead of parsing partially: a stale pin in the tooling and a log
 from a newer, unmodelled Server are both errors, not silent `null`s. Fields an older-but-readable log

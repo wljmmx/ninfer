@@ -30,3 +30,9 @@ ninfer_add_op_test(ninfer_hc_fused_wide_host_test
 ninfer_add_op_test(ninfer_hc_fused_wide_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fused_wide.cpp"
   LIBRARIES ninfer_hc_test_support)
+# Opt-in wide BF16-TC fused pair: the startup planner's scratch reservation (wide scratch over
+# the mix scratch for the wide token counts a rectangle reaches; T=9..32; 512x64/2048x256/2560x320).
+# Host-only, no CUDA device.
+ninfer_add_op_test(ninfer_hc_fused_wide_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fused_wide_plan.cpp"
+  LIBRARIES ninfer_ops)

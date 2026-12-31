@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/text_arch/state/state_image.h"
+#include "models/common/text_arch/program/storage/state_replica_counts.h"
 
 #include <cstdint>
 #include <limits>
@@ -31,13 +32,6 @@ private:
     std::uint32_t generation_     = 0;
 
     friend class StateImageStore;
-};
-
-enum class StateImageRole : std::uint8_t {
-    Free,
-    ActiveMutable,
-    CheckpointImmutable,
-    ReservedDestination,
 };
 
 enum class StateReplicaResidency : std::uint8_t {
@@ -337,6 +331,13 @@ public:
     [[nodiscard]] bool release_checkpoint_owner(StateImageHandle handle) noexcept {
         if (!can_release_checkpoint_owner(handle)) { return false; }
         Object& object = objects_[handle.index_];
+        // task-35: a DeviceOnly checkpoint record being given up (no Host replica to fall back
+        // to) is the "unreferenced DeviceOnly checkpoint dropped" lifecycle event the cleanup
+        // logs report per call. Count per record owner released; a shared state counts each.
+        if (object.role == StateImageRole::CheckpointImmutable && object.device_slot &&
+            !object.host_slot) {
+            ++device_only_checkpoint_records_dropped_;
+        }
         if (--object.checkpoint_references == 0) {
             object.release_pending = true;
             retire_released_owner(handle);
@@ -432,6 +433,10 @@ public:
         }
         return_device_slot(*object.device_slot);
         object.device_slot.reset();
+        // task-35: the Host replica stays authoritative; this is the "host-backed checkpoint
+        // device replica dropped" lifecycle event (active low-slot cleanup, state grow, shrink,
+        // graph recapture all funnel through here).
+        ++host_backed_device_replicas_dropped_;
         return true;
     }
 
@@ -557,6 +562,34 @@ public:
             }
         }
         return occupancy;
+    }
+
+    // task-35: whole-pool lifecycle snapshot (current occupancy by replica set + cumulative
+    // drop counters). Same predicates as drop_device_replica()/unreferenced_device_only_checkpoint(),
+    // so `droppable_host_backed_checkpoints` is exactly what a cleanup call would consider.
+    [[nodiscard]] StateReplicaCounts replica_counts() const noexcept {
+        StateReplicaCounts out;
+        out.logical_capacity = capacity();
+        out.device_capacity  = device_capacity();
+        out.device_occupied  = device_occupied();
+        for (const auto& object : objects_) {
+            const bool device = object.device_slot.has_value();
+            const bool host   = object.host_slot.has_value();
+            bool droppable_host_backed      = false;
+            bool unreferenced_device_only   = false;
+            if (object.role == StateImageRole::CheckpointImmutable) {
+                const bool clean = object.source_pins == 0 && !object.destination_pinned &&
+                                   !has_pending_replica(object);
+                droppable_host_backed    = device && host && clean;
+                unreferenced_device_only = device && !host && clean &&
+                                           object.checkpoint_references == 1U;
+            }
+            tally_state_replica(out, object.role, device, host, droppable_host_backed,
+                                unreferenced_device_only);
+        }
+        out.host_backed_device_replicas_dropped    = host_backed_device_replicas_dropped_;
+        out.device_only_checkpoint_records_dropped = device_only_checkpoint_records_dropped_;
+        return out;
     }
 
     [[nodiscard]] bool drop_host_replica(StateImageHandle handle) noexcept {
@@ -1035,6 +1068,10 @@ private:
     std::uint32_t max_device_capacity_ = 0;
     std::uint64_t next_content_epoch_ = 0;
     std::uint64_t next_transfer_id_   = 0;
+    // task-35: cumulative lifecycle counters (see StateReplicaCounts). Monotone; never reset by
+    // allocation/release.
+    std::uint64_t host_backed_device_replicas_dropped_    = 0;
+    std::uint64_t device_only_checkpoint_records_dropped_ = 0;
 };
 
 inline StateImageTransfer::~StateImageTransfer() {

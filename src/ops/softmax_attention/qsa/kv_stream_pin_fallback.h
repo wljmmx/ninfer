@@ -19,6 +19,8 @@
 // Operator env precedence ("explicit env wins, default unchanged"):
 //   * NINFER_QSA_DEVICE_RESIDENT=1   forces the device-resident mode from the start (explicit
 //                                    operator override; also the way to exercise the mode).
+//   * NINFER_QSA_DEVICE_RESIDENT=0   forbids the automatic device-resident retry (pageable /
+//                                    error path only; forced=1 is the explicit opposite).
 //   * NINFER_QSA_HOST_PIN_FALLBACK=0 disables the automatic retry after a refused host pin.
 //                                    Unset keeps it enabled; the retry only ever runs on a
 //                                    failure, so the normal host-tiered path is unchanged.
@@ -78,6 +80,7 @@ public:
 
 struct KvStreamResidencyPolicy {
     bool device_resident_forced = false;  // NINFER_QSA_DEVICE_RESIDENT
+    bool device_resident_disabled = false; // NINFER_QSA_DEVICE_RESIDENT=0/false/off/no
     bool pin_fallback_allowed   = true;   // NINFER_QSA_HOST_PIN_FALLBACK (default on)
     bool explicit_geometry      = false;  // NINFER_QSA_STREAM_SLOTS / _HOST_TIER_WINDOW present
 
@@ -93,7 +96,12 @@ struct KvStreamResidencyPolicy {
 
 [[nodiscard]] inline KvStreamResidencyPolicy kv_stream_residency_policy_from_env() noexcept {
     KvStreamResidencyPolicy policy;
-    policy.device_resident_forced = kv_stream_env_flag_on("NINFER_QSA_DEVICE_RESIDENT");
+    {
+        const char* dr = std::getenv("NINFER_QSA_DEVICE_RESIDENT");
+        const bool present = dr != nullptr && *dr != '\0';
+        policy.device_resident_forced = present && !kv_stream_env_off_value(dr);
+        policy.device_resident_disabled = present && kv_stream_env_off_value(dr);
+    }
     const char* fallback = std::getenv("NINFER_QSA_HOST_PIN_FALLBACK");
     // Unset / empty keeps the automatic retry enabled; an explicit off value disables it.
     policy.pin_fallback_allowed =

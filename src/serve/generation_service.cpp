@@ -2806,6 +2806,24 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.metrics.speculative_accepted_per_position =
         std::move(result.speculative.accepted_per_position);
 
+    // Three-tier telemetry: kv_in_vram_bytes is the engine's device-side KV payload gauge at
+    // request completion. tier_fallback is the serve-derived fallback classification of the
+    // already-typed outcome; engine-exact tokens (qsa_demand / host_uva / spill_restore) are
+    // reserved for the engine patch in docs/maintainer/three-tier-telemetry-2026-12-31.md and
+    // will take precedence once the engine publishes them.
+    outcome.metrics.kv_in_vram_bytes = engine_->memory_summary().kv_payload_bytes;
+    outcome.metrics.tier_fallback    = "none";
+    if (result.scheduling.replay_restores != 0) {
+        outcome.metrics.tier_fallback = "replay_restore";
+    } else if (result.scheduling.snapshot_restores != 0) {
+        outcome.metrics.tier_fallback = "snapshot_restore";
+    } else if (result.scheduling.direct_restores != 0) {
+        outcome.metrics.tier_fallback = "direct_restore";
+    } else if (result.admission.fallback_reason ==
+               ninfer::AdmissionFallbackReason::CapacityLimit) {
+        outcome.metrics.tier_fallback = "admission_capacity";
+    }
+
     outcome.tool_calls      = std::move(result.tool_calls);
     outcome.tool_call_parse = result.tool_call_parse;
     return outcome;

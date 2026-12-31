@@ -90,9 +90,12 @@ struct Tree16HostPlan {
 // One column per tree node in best-first order (column 0 = anchor). `columns` is the verify width
 // the row asks for; `valid_nodes` is a device I32 [1] holding T (the live node count, which is the
 // row's valid_columns). `ids`, `cache_positions` (= base + depth, not monotone in column order),
-// `rope_positions` (= rope base + depth) and `visible` are device arrays of `columns` entries;
-// `visible[u]` is the in-tree attention band (bit c set iff column c is an ancestor of u or u
-// itself; tail columns 0). Committed context before the base position is outside the band.
+// `rope_positions` (= rope base + depth), `visible` and `parent` are device arrays of `columns`
+// entries; `visible[u]` is the in-tree attention band (bit c set iff column c is an ancestor of u
+// or u itself; tail columns 0). `parent[u]` is the best-first plan parent (-1 for the anchor and
+// the inert tail; parent < u for every live node); the greedy tree accept
+// (kernels::df2_tree16_accept_greedy, T16-D/E) consumes it. Committed context before the base
+// position is outside the band.
 struct Tree16VerifyFrameView {
     int rows = 0;
     int columns = 0;
@@ -100,6 +103,7 @@ struct Tree16VerifyFrameView {
     const std::int32_t* cache_positions = nullptr;
     const std::int32_t* rope_positions = nullptr;
     const std::uint32_t* visible = nullptr;
+    const std::int32_t* parent = nullptr;
     const std::int32_t* valid_nodes = nullptr;
 };
 

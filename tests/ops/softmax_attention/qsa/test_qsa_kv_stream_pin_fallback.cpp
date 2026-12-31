@@ -104,15 +104,23 @@ void device_resident_switch() {
     clear_env();
     for (const char* off : {"0", "false", "off", "no"}) {
         set_env("NINFER_QSA_DEVICE_RESIDENT", off);
-        check(!kv_stream_residency_policy_from_env().device_resident_forced,
+        const auto p = kv_stream_residency_policy_from_env();
+        check(!p.device_resident_forced,
               std::string("device-resident off value ") + off);
+        check(p.device_resident_disabled,
+              std::string("device-resident explicitly disabled by ") + off);
     }
     for (const char* on : {"1", "true", "on", "force"}) {
         set_env("NINFER_QSA_DEVICE_RESIDENT", on);
         const auto p = kv_stream_residency_policy_from_env();
         check(p.device_resident_forced && p.use_device_resident_from_start(),
               std::string("device-resident on value ") + on);
+        check(!p.device_resident_disabled,
+              std::string("device-resident not disabled by ") + on);
     }
+    set_env("NINFER_QSA_DEVICE_RESIDENT", nullptr);
+    check(!kv_stream_residency_policy_from_env().device_resident_disabled,
+          "device-resident unset is not explicitly disabled");
     clear_env();
 }
 

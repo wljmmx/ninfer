@@ -22,7 +22,9 @@ namespace ninfer::serve {
 
 using product::ServeOptions;
 
-inline constexpr int kRequestLogSchemaVersion        = 26;
+// 27: request_done adds speculative.draft_ms, memory.{kv_in_vram_bytes,copies_declined},
+//     cpu_experts and tier_fallback (three-tier telemetry; additive, pretty log unchanged).
+inline constexpr int kRequestLogSchemaVersion        = 27;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 struct ServerLogEnvironment {

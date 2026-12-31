@@ -5,6 +5,7 @@
 #include "runtime/engine/kv_capacity.h"
 #include "models/common/text_arch/frontend/prepared_prompt.h"
 #include "models/common/text_arch/program/prefill_row.h"
+#include "models/common/text_arch/program/storage/state_replica_counts.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -207,6 +208,12 @@ struct CheckpointSummary {
     bool leased                  = false;
     // Resources relevant to eviction; shared optional aliases are counted per record.
     runtime::ContextResourceUsage evictable_resources;
+    // task-35: prefix pages whose Host replica lives only in the SSD spill file. They are
+    // excluded from evictable_resources.host_bytes (no Host arena bytes) and reported here so
+    // tier accounting can show RAM vs SSD separately.
+    std::uint32_t spilled_main_kv_pages    = 0;
+    std::uint32_t spilled_backend_kv_pages = 0;
+    std::size_t spilled_kv_bytes           = 0;
 };
 
 // A checkpoint's KV prefix as raw Host bytes, page by page. State images are not part of it yet:
@@ -940,6 +947,10 @@ public:
     // task-74: active-safe state resize support.
     [[nodiscard]] std::uint32_t state_image_device_occupied_base_slots() const noexcept;
     [[nodiscard]] bool state_image_active_resize_preserves_decode_graphs() const noexcept;
+    // task-35: observable StateImage replica lifecycle (active/lane states and checkpoint states
+    // by replica set, plus cumulative host-backed-device-replica / DeviceOnly-record drops).
+    // Counts only; the dropping policies are unchanged. See StateReplicaCounts.
+    [[nodiscard]] StateReplicaCounts state_replica_counts() const noexcept;
     [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
 private:
     [[nodiscard]] bool recapture_decode_graphs_impl(const char* owner_tag) noexcept;

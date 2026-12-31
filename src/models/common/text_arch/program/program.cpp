@@ -990,6 +990,10 @@ bool Program::state_image_active_resize_preserves_decode_graphs() const noexcept
     return impl_ ? impl_->state_image_active_resize_preserves_decode_graphs() : true;
 }
 
+StateReplicaCounts Program::state_replica_counts() const noexcept {
+    return impl_ ? impl_->state_replica_counts() : StateReplicaCounts{};
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {
     return SequencePlanner(detail::make_sequence_planner_impl(parameters, device, options));

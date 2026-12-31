@@ -53,6 +53,21 @@ struct GenerationMetrics {
     std::vector<std::uint64_t> speculative_accepted_per_position;
     std::uint32_t prefix_cache_hit_tokens     = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::Root;
+
+    // Three-tier request telemetry (typed JSONL only; the pretty log contract is unchanged).
+    // nullopt = the engine does not publish this measurement yet (see
+    // docs/maintainer/three-tier-telemetry-2026-12-31.md for the engine-side patch):
+    //   speculative_draft_ms  -> speculative.draft_ms
+    //   copies_declined       -> memory.copies_declined
+    //   cpu_experts           -> cpu_experts
+    // kv_in_vram_bytes is the engine's device-side KV payload gauge (MemorySummary.kv_payload_bytes)
+    // observed at request completion: the legacy/paged device plane; under streamed QSA the main KV
+    // authority is the host tier and this stays the small auxiliary plane.
+    std::optional<double> speculative_draft_ms;
+    std::uint64_t kv_in_vram_bytes = 0;
+    std::optional<std::uint64_t> copies_declined;
+    std::optional<std::int64_t> cpu_experts;
+    std::string tier_fallback = "none";
 };
 
 struct GenerationOutcome {

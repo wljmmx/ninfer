@@ -288,3 +288,43 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 
 共同约束：不改默认预算/预留标准；显式 env 优先；不提交 commit；GPU 运行由 lead 统一执行；
 新增默认/门禁由 lead 在 A/B 通过后决定。
+
+## 9. 本轮集成结果（2026-12-31 晚）
+
+- 构建：四程序 + 本轮新测试（tier_budget/ssd_tier_policy/checkpoint_accounting/
+  three_tier_telemetry/tree16_state/qsa_tier_policy/prefill_last_layer_prune/hc_fused_wide_plan 等）
+  全部 exit 0。
+- host 单测：19 个全部 exit 0（含上述新增与原有 tree16/qsa/mtp/host_arena/gdn 等）。
+- **集成时发现并修复 task-33 的启动崩溃**：新的 tier 估算块在 `materialize_model(std::move(plan))`
+  之后仍调用 `plan.config()`，空指针 access violation（0xC0000005）。修复为在 move 之前保存
+  `tier_text_config = plan.config().text`，tier 块使用保存值；移除调试打点。
+- 默认运行验证（build-win 11439，RTX 4090，262K/C8/MTP k7，无特殊 opt-in env）：
+  - `graph=True active=1 default=1 free≈1344.6 MiB pool=12109.5 MiB wddm=False`，
+    `/control/state.tiers` 已发布（`tiers_present=True`）。
+  - `[host-context] tier-plan host pre-reservation kept`：arena 19000 MiB 先占；
+    host KV 23081→**19560 MiB**；resolved 2,396,800 tokens（37450 logical/resident，host payload 0 MiB）。
+  - `[tier-plan] mode=auto | vram: cap=24051 fixed=6040 ... avail=18010 band=[1200,1300] ...
+    kv_grant=2669 ec_grant=12224 used=20934 free_after=3116 rejected=0 ...`；
+    `[qsa-tier-plan] mode=auto slots=16384 slots_source=explicit slots_mib=340
+    visible_need_blocks=65536 slots_cover_visible=0 window=32768 window_source=mode_cap
+    window_mib=680 demand_expected=1`（recipe 的 16384 slots + window 32768，大上下文走 demand）。
+  - 同一 658/64 prompt 连发 3 次：全部 HTTP 200（1.68s/0.78s/1.03s），cache 652（99.1%），
+    decode 105.5/110.7/108.6 tok/s；cleanup：`dropped 0 host-backed checkpoint device replica(s),
+    1 unreferenced DeviceOnly checkpoint(s)`——冗余 64MB 拷贝/日志已消除（`host_backed_device=0`），
+    但 finish Continuation 保持 DeviceOnly 后会被 low-slot cleanup 归类为 unreferenced 并丢弃
+    （同 prompt 缓存仍命中 LongAnchor(652)；更长后续请求的 continuation 命中率风险见 task-35 文档）。
+- 本轮**未执行**的验证/未完成项（留待下一轮）：
+  1) QSA demand 路径（`slots_cover_visible=0`）的 262K 吞吐/正确性实测与 `slot_misses` 探针；
+     A7 的 pageable-window（Layer 2）与 Program 非 streamed 重规划（Layer 3）仍只设计。
+  2) `solve_vram_tier` 当前是账本/`[tier-plan]` 日志：`vram.rejected` 尚不阻断启动、EC floor
+     仍由 attach_expert_cache 决定；QSA window 实际 resize 未与 tier 估算联动。
+  3) task-33 的 `later_host_bytes` 默认生效已在实际默认启动验证（host KV 23081→19560 MiB）；
+     但 #8817/F14 的运行路径接线（graph 实例化/restore/OOM 循环）仍是精确 patch，未写代码。
+  4) HC wide 模型级门禁（task-30 脚本已备）、L39 prune 的 GPU 24-id/PPL/KV-index-tail hash 与
+     32K/262K 性能、Q8 Phase0/batch-MTP C2/C4 实测均未跑（脚本/文档已交付）。
+  5) Tree-16 T16-D..F 的 attention/GDN/PLE per-node 算子与 program accept 接线未完成；
+     tree16_state 契约/预算/greedy accept 设备 op/host 测试已落地；默认仍 OFF。
+  6) SSD 统一策略（task-34）为纯策略+测试，尚未接入 `kv_stream_host_tier.cpp`/
+     `program_impl.cpp`/启动 GC；sparse 在接线前不得默认启用（需先做总逻辑容量准入）。
+  7) checkpoint spilled 记账/restore 估算已改并有测试；legacy spill 的 `reclaim.cpp` 配额
+     口径仍可能低估 imported 记录（仅报价，非正确性）。

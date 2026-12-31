@@ -933,6 +933,31 @@ public:
             return;
         }
 
+        // task-35: decide publishability BEFORE exporting anything. A byte record cannot serve a
+        // zero-suffix restore: it has no final hidden activation. Publishing a record whose
+        // committed length is the whole prompt overwrites a shorter, usable capture at the same
+        // key and makes the next identical request decline it. The default slot-major path can
+        // reach this after restoring a suffix and capturing the full prompt; skip it so a real
+        // suffix record survives.
+        //
+        // The check used to run after export_checkpoint()/export_state(). export_state()
+        // materialises a Host replica for a Device-only checkpoint (keep_source_replica=true) even
+        // though the payload was then discarded, so every skipped finish record left its
+        // Continuation state as Device+Host; the next admission's low-slot cleanup then dropped
+        // that redundant Device replica (the "dropped 1 host-backed checkpoint device replica(s)"
+        // line after task-20's 658/64 repeat). export_state() reports valid_tokens ==
+        // record.frontier == summary.frontier, so the same test can be made here and avoids both
+        // exports (and the 64 MB state copy) with no behavior change for accepted records.
+        const std::uint32_t effective_valid = summary.frontier;
+        if (!ninfer::core::lmcache::lmcache_publishable_prefix(effective_valid, tokens.size())) {
+            std::fprintf(stderr,
+                         "[lmcache] publish skipped: record covers %u of %zu token(s); a byte "
+                         "record needs a suffix\n",
+                         effective_valid, tokens.size());
+            std::fflush(stderr);
+            return;
+        }
+
         // Where the capture's wall time goes. The boundary phase of a 163k request measured 1m24.5s
         // on this box (throughput line: `phases boundary 1m24.5s`), and that phase runs on the lane,
         // so every queued request behind it waits. Split it before optimising anything.
@@ -962,21 +987,6 @@ public:
         }
         if (!state || state->bytes.empty()) {
             if (probe) { std::fprintf(stderr, "[publish] sink: export_state produced nothing\n"); }
-            return;
-        }
-        // A byte record cannot serve a zero-suffix restore: it has no final hidden activation.
-        // Publishing a record whose committed length is the whole prompt overwrites a shorter,
-        // usable capture at the same key and makes the next identical request decline it. The
-        // default slot-major path can reach this after restoring a suffix and capturing the full
-        // prompt; skip it so a real suffix record survives.
-        const std::uint32_t effective_valid =
-            state->valid_tokens != 0 ? state->valid_tokens : summary.frontier;
-        if (!ninfer::core::lmcache::lmcache_publishable_prefix(effective_valid, tokens.size())) {
-            std::fprintf(stderr,
-                         "[lmcache] publish skipped: record covers %u of %zu token(s); a byte "
-                         "record needs a suffix\n",
-                         effective_valid, tokens.size());
-            std::fflush(stderr);
             return;
         }
         // Diagnostics only: write the exact image that would go on the wire, so a compression ratio

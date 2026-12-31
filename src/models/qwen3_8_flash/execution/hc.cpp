@@ -7,6 +7,7 @@
 #include "models/common/text_arch/execution/text.h"
 
 #include "models/common/text_arch/execution/diagnostics.h"
+#include "models/common/text_arch/execution/prefill_last_layer_prune.h"
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "models/common/text_arch/execution/workspace.h"
 #include "ninfer/ops/gated_residual.h"
@@ -252,6 +253,15 @@ void TextContext::hc_tap_publish(std::size_t layer, std::int32_t tokens) {
     // updated residual with the next block's input norm. Folding it through the next block's own
     // rank pair reproduces the mix the next layer would compute, without waiting for it.
     const auto& draft = parameters_.model.config().draft;
+    // task-29 P2: the DFlash2 sink only reads its target layers (Qwen4: 19/23/27/31/35). The old
+    // path folded the other 35 of 40 layers through a rank pair into hc_.input although
+    // capture_layer returns immediately for them, so the result had no reader. Keep the pending
+    // combine flush above (the next hc_mix_into / final_hidden owns it) and skip the dead fold.
+    if (!draft ||
+        !prefill_tap_reads_layer(std::span<const std::uint32_t>(draft->target_layer_ids),
+                                 static_cast<std::int32_t>(layer))) {
+        return;
+    }
     // A/B knob for the pack-native drafter's tap source. The Qwen4-generation DFlash2 pack is
     // documented to read the NEXT block's input (after its HC mix and per-stream norm), which is the
     // default below. NINFER_DFLASH2_TAP_STYLE=output forces the legacy output-style fold (the block's

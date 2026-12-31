@@ -159,6 +159,36 @@ void configure_kv_l2_residency(DeviceContext& device, const DecoderState& decode
     if (const auto* backend = decoder.mtp_cache()) { apply_pool(*backend); }
 }
 
+// task-35: observability for the StateImage replica lifecycle. Off by default (the existing
+// cleanup lines already report their per-call drops; this probe adds the current replica counts
+// and cumulative drop totals on the same worker-thread points). NINFER_STATE_REPLICA_PROBE=0
+// disables; any other non-empty value enables.
+bool state_replica_probe_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_STATE_REPLICA_PROBE");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+void log_state_replicas(const char* tag, std::uint32_t dropped,
+                        const StateReplicaCounts& counts) noexcept {
+    std::fprintf(stderr,
+                 "[state-replica] %s dropped=%u device=%u/%u logical=%u active_device=%u "
+                 "active_host=%u host_backed=%u droppable_host_backed=%u device_only=%u "
+                 "unreferenced_device_only=%u host_only=%u other=%u | dropped_total "
+                 "host_backed_device=%llu device_only_records=%llu\n",
+                 tag, dropped, counts.device_occupied, counts.device_capacity,
+                 counts.logical_capacity, counts.active_device_states,
+                 counts.active_host_replicas, counts.host_backed_checkpoints,
+                 counts.droppable_host_backed_checkpoints, counts.device_only_checkpoints,
+                 counts.unreferenced_device_only_checkpoints, counts.host_only_checkpoints,
+                 counts.reserved_or_other,
+                 static_cast<unsigned long long>(counts.host_backed_device_replicas_dropped),
+                 static_cast<unsigned long long>(counts.device_only_checkpoint_records_dropped));
+    std::fflush(stderr);
+}
+
 } // namespace
 
 ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const SequencePlanImpl& plan,
@@ -1851,11 +1881,21 @@ bool ProgramImpl::state_image_slots_shrinkable(std::uint32_t target_base_slots) 
 
 std::uint32_t ProgramImpl::drop_checkpoint_state_image_device_replicas(
     std::uint32_t wanted) noexcept {
-    return state_store ? state_store->drop_checkpoint_device_replicas(wanted) : 0U;
+    if (!state_store) { return 0U; }
+    const std::uint32_t dropped = state_store->drop_checkpoint_device_replicas(wanted);
+    if (state_replica_probe_enabled()) {
+        log_state_replicas("drop-host-backed-device-replica", dropped,
+                           state_store->replica_counts());
+    }
+    return dropped;
 }
 
 std::uint32_t ProgramImpl::state_image_droppable_checkpoint_device_replicas() const noexcept {
     return state_store ? state_store->droppable_checkpoint_device_replicas() : 0U;
+}
+
+StateReplicaCounts ProgramImpl::state_replica_counts() const noexcept {
+    return state_store ? state_store->replica_counts() : StateReplicaCounts{};
 }
 
 std::uint32_t ProgramImpl::drop_unreferenced_device_only_state_checkpoints_below(
@@ -1904,6 +1944,10 @@ std::uint32_t ProgramImpl::drop_unreferenced_device_only_state_checkpoints_below
             if (release_checkpoint(handle)) { ++dropped; }
         }
     }
+    if (state_replica_probe_enabled()) {
+        log_state_replicas("drop-unreferenced-device-only-checkpoints", dropped,
+                           state_store->replica_counts());
+    }
     return dropped;
 }
 
@@ -1935,13 +1979,28 @@ std::uint32_t ProgramImpl::evict_unreferenced_state_checkpoints_for_lowest_slot(
     }
     if (host_dropped != 0U || device_only_dropped != 0U) {
         const auto lowest_free = state_store->lowest_free_device_slot();
+        // task-35: the per-call drop counts now travel with the current replica occupancy and
+        // the cumulative drop totals, so "did the redundant host-backed copy go away?" is
+        // readable from the same line. Existing fields keep their meaning and order.
+        const StateReplicaCounts counts = state_store->replica_counts();
         std::fprintf(stderr,
                      "[state-slot-major] active low-slot cleanup: dropped %u host-backed "
                      "checkpoint device replica(s), %u unreferenced DeviceOnly checkpoint(s) "
-                     "(prefix cache entries may be dropped); lowest_free_base_slot=%d\n",
+                     "(prefix cache entries may be dropped); lowest_free_base_slot=%d | "
+                     "replicas active_device=%u host_backed=%u droppable_host_backed=%u "
+                     "device_only=%u unreferenced_device_only=%u host_only=%u | dropped_total "
+                     "host_backed_device=%llu device_only_records=%llu\n",
                      host_dropped, device_only_dropped,
-                     lowest_free ? static_cast<int>(*lowest_free) : -1);
+                     lowest_free ? static_cast<int>(*lowest_free) : -1,
+                     counts.active_device_states, counts.host_backed_checkpoints,
+                     counts.droppable_host_backed_checkpoints, counts.device_only_checkpoints,
+                     counts.unreferenced_device_only_checkpoints, counts.host_only_checkpoints,
+                     static_cast<unsigned long long>(counts.host_backed_device_replicas_dropped),
+                     static_cast<unsigned long long>(
+                         counts.device_only_checkpoint_records_dropped));
         std::fflush(stderr);
+    } else if (state_replica_probe_enabled()) {
+        log_state_replicas("active-low-slot-cleanup", 0U, state_store->replica_counts());
     }
     return host_dropped + device_only_dropped;
 }

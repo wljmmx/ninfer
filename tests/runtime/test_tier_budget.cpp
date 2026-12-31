@@ -1,0 +1,544 @@
+// task-33: pure three-tier budget (VRAM + RAM + SSD request accounting) host tests.
+//
+// Every number below is in MiB unless a test explicitly works in GiB, so the expected grants can
+// be read against docs/maintainer/three-tier-memory-design-2026-12-31.md without a calculator:
+//   * steady free-VRAM band [1200, 1300] MiB, WDDM LOW/HIGH 850/1100 MiB;
+//   * host expert arena 19000 MiB, full-pin, QSA pinned C8+1M 680+80+2640+660 = 4060 MiB;
+//   * SSD per-store headroom 2 GiB, C8+1M QSA backing 42.5 GiB.
+
+#include "runtime/engine/tier_budget.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <cstring>
+#include <string>
+
+namespace {
+
+using namespace ninfer::runtime;
+
+int failures = 0;
+
+void check(bool condition, const char* what) {
+    if (condition) { return; }
+    std::fprintf(stderr, "FAILED: %s\n", what);
+    ++failures;
+}
+
+bool same(const char* a, const char* b) { return std::strcmp(a, b) == 0; }
+
+constexpr std::uint64_t mib(std::uint64_t value) { return value << 20; }
+constexpr std::uint64_t gib(std::uint64_t value) { return value << 30; }
+
+VramTierFacts base_vram_facts() {
+    VramTierFacts f;
+    f.total_bytes = mib(24576);
+    f.free_bytes = mib(3072);
+    f.weights_bytes = mib(21504);
+    f.workspace_bytes = mib(1024);
+    f.state_bytes = mib(512);
+    f.graphs_bytes = mib(205);
+    return f;
+}
+
+void test_vram_auto_fills_reserve_band() {
+    const auto g = solve_vram_tier(base_vram_facts());
+    check(g.capacity_known, "free+weights capacity is known");
+    check(g.capacity_bytes == mib(24576), "capacity is free + resident weights");
+    check(g.fixed_bytes == mib(23245), "fixed includes weights+workspace+state+graphs");
+    check(g.available_bytes == mib(1331), "available is capacity - fixed");
+    check(g.reserve_target_bytes == mib(1300), "default reserve target is the 1300 MiB band top");
+    check(g.ec_bytes == mib(31), "auto EC takes what remains after KV and the 1300 band");
+    check(g.kv_device_bytes == 0, "no KV request grants no KV");
+    check(g.free_after_bytes == mib(1300), "free after auto EC is the band high");
+    check(!g.below_band, "1300 MiB is inside the [1200,1300] band");
+    check(g.wddm_high_ok && g.wddm_low_ok, "1300 MiB clears both WDDM watermarks");
+    check(g.auto_kv_headroom_ok, "1300 MiB covers the 1024 MiB auto KV headroom");
+    check(!g.rejected && same(g.reason, "ok") && same(g.fallback, "none"), "healthy plan has no fallback");
+}
+
+void test_vram_ec_reduced_before_kv() {
+    VramTierFacts f;
+    f.total_bytes = mib(24576);
+    f.weights_bytes = mib(18432);
+    f.workspace_bytes = mib(1024);
+    f.state_bytes = mib(512);
+    f.graphs_bytes = mib(512); // fixed 20480, available 4096, budget 2796
+    f.free_bytes = mib(6144);  // free+weights = 24576
+
+    f.kv_request_bytes = mib(1024);
+    f.kv_min_bytes = mib(512);
+    f.ec_explicit = true;
+    f.ec_request_bytes = mib(2048);
+    f.ec_min_bytes = mib(1024);
+    const auto g = solve_vram_tier(f);
+    check(g.ec_reduced && !g.kv_reduced, "EC is reduced first, KV keeps its request");
+    check(g.ec_bytes == mib(1772), "EC gives up exactly the 276 MiB shortfall");
+    check(g.kv_device_bytes == mib(1024), "KV request survives the EC reduction");
+    check(g.free_after_bytes == mib(1300), "the 1300 band is preserved");
+    check(same(g.reason, "ec_reduced_vram") && same(g.fallback, "ec_to_floor"), "reason names the EC step");
+}
+
+void test_vram_ec_then_kv_reduced() {
+    VramTierFacts f;
+    f.weights_bytes = mib(18432);
+    f.workspace_bytes = mib(1024);
+    f.state_bytes = mib(512);
+    f.graphs_bytes = mib(512); // fixed 20480
+    f.free_bytes = mib(6144);  // capacity 24576, available 4096, budget 2796
+    f.kv_request_bytes = mib(2048);
+    f.kv_min_bytes = mib(1024);
+    f.ec_explicit = true;
+    f.ec_request_bytes = mib(2048);
+    f.ec_min_bytes = mib(1024);
+    const auto g = solve_vram_tier(f);
+    check(g.ec_reduced && g.kv_reduced, "EC reaches its floor before KV is reduced");
+    check(g.ec_bytes == mib(1024), "EC lands on its floor");
+    check(g.kv_device_bytes == mib(1772), "KV gives up the remaining 276 MiB");
+    check(g.free_after_bytes == mib(1300), "band still preserved");
+    check(same(g.reason, "ec_then_kv_reduced") && same(g.fallback, "kv_to_host_demand"),
+          "reason records both steps");
+}
+
+void test_vram_kv_floor_and_reserve_floor() {
+    VramTierFacts f;
+    f.weights_bytes = mib(21504);
+    f.free_bytes = mib(3072); // capacity 24576, fixed 21504, available 3072
+    f.kv_request_bytes = mib(2048);
+    f.kv_min_bytes = mib(1024);
+    f.ec_min_bytes = mib(1024);
+    const auto g = solve_vram_tier(f);
+    check(g.kv_reduced, "KV is reduced to its floor");
+    check(g.kv_device_bytes == mib(1024), "KV lands on its floor");
+    check(g.ec_bytes == mib(1024), "auto EC holds its floor");
+    check(g.reserve_lowered, "reserve is lowered after EC and KV floors");
+    check(g.free_after_bytes == mib(1024), "actual free equals the reduced reserve");
+    check(g.below_band, "1024 MiB is below the 1200 MiB band low");
+    check(g.wddm_low_ok, "1024 MiB still clears WDDM LOW 850 MiB");
+    check(same(g.reason, "kv_device_reduced") && same(g.fallback, "kv_to_host_demand"),
+          "KV reduction is the primary reason");
+}
+
+void test_vram_reject_explicit_kv() {
+    VramTierFacts f;
+    f.weights_bytes = mib(21504);
+    f.free_bytes = mib(3072); // capacity 24576, fixed 21504, available 3072
+    f.kv_request_bytes = mib(2048);
+    f.kv_explicit = true;
+    f.ec_min_bytes = mib(1024);
+    const auto g = solve_vram_tier(f);
+    check(g.rejected, "explicit KV that cannot fit is rejected, never silently reduced");
+    check(g.kv_device_bytes == mib(2048), "the rejected plan still reports the explicit request");
+    check(g.deficit_bytes == mib(850), "deficit is measured against the WDDM LOW floor plan");
+    check(same(g.reason, "explicit_kv_vram_low") && same(g.fallback, "reject"), "reject reason names KV");
+}
+
+void test_vram_reject_fixed_exceeded() {
+    VramTierFacts f;
+    f.total_bytes = mib(24576);
+    f.weights_bytes = mib(24000);
+    f.workspace_bytes = mib(1024);
+    const auto g = solve_vram_tier(f);
+    check(g.rejected && same(g.reason, "vram_fixed_exceeded") && same(g.fallback, "reject"),
+          "fixed items beyond capacity reject with vram_fixed_exceeded");
+    check(g.deficit_bytes == mib(448), "fixed deficit is exact");
+}
+
+void test_vram_unknown_capacity() {
+    VramTierFacts f;
+    const auto g = solve_vram_tier(f);
+    check(!g.capacity_known && !g.rejected && same(g.reason, "vram_unknown"),
+          "an unknown capacity with no demand is reported, not rejected");
+    VramTierFacts d;
+    d.kv_request_bytes = mib(100);
+    const auto r = solve_vram_tier(d);
+    check(r.rejected && same(r.reason, "vram_unknown") && same(r.fallback, "reject"),
+          "an unknown capacity with a KV demand rejects");
+}
+
+void test_vram_wddm_and_band_boundaries() {
+    auto facts_at_free = [](std::uint64_t free_after) {
+        VramTierFacts f;
+        f.weights_bytes = mib(24576) - free_after;
+        f.free_bytes = free_after; // capacity = free + weights = 24576
+        return f;
+    };
+    const auto at_1300 = solve_vram_tier(facts_at_free(mib(1300)));
+    check(at_1300.free_after_bytes == mib(1300) && !at_1300.below_band &&
+              same(at_1300.reason, "ok"),
+          "1300 MiB is the top of the good band");
+    const auto at_1200 = solve_vram_tier(facts_at_free(mib(1200)));
+    check(at_1200.free_after_bytes == mib(1200) && !at_1200.below_band &&
+              same(at_1200.reason, "ok"),
+          "1200 MiB is the bottom of the good band");
+    const auto at_1199 = solve_vram_tier(facts_at_free(mib(1199)));
+    check(at_1199.below_band && !at_1199.rejected && same(at_1199.reason, "vram_below_band"),
+          "1199 MiB is reported below the band but not rejected above WDDM LOW");
+    const auto at_850 = solve_vram_tier(facts_at_free(mib(850)));
+    check(at_850.free_after_bytes == mib(850) && at_850.wddm_low_ok && !at_850.rejected,
+          "850 MiB is exactly WDDM LOW and still legal");
+    const auto at_849 = solve_vram_tier(facts_at_free(mib(849)));
+    check(at_849.rejected && same(at_849.reason, "vram_low") && at_849.deficit_bytes == mib(1),
+          "below WDDM LOW is rejected with a 1 MiB deficit");
+}
+
+void test_vram_kv_min_never_exceeds_request() {
+    VramTierFacts f = base_vram_facts();
+    f.kv_request_bytes = 0;
+    f.kv_min_bytes = mib(2048);
+    const auto g = solve_vram_tier(f);
+    check(g.kv_device_bytes == 0 && g.kv_min_bytes == 0,
+          "a floor larger than a zero request cannot invent a KV grant");
+    check(g.ec_bytes == mib(31), "auto EC keeps the remaining 31 MiB");
+}
+
+RamTierFacts base_ram_facts() {
+    RamTierFacts f;
+    f.total_phys_ram_bytes = mib(65536);
+    f.avail_host_ram_bytes = mib(51200);
+    f.commit_avail_bytes = mib(40960);
+    f.commit_known = true;
+    f.is_windows = true;
+    f.wddm_shared_budget_bytes = mib(32768);
+    f.wddm_shared_usage_bytes = mib(2048);
+    return f;
+}
+
+void test_ram_healthy_c8_1m_all_pinned() {
+    RamTierFacts f = base_ram_facts();
+    f.host_arena_bytes = mib(19000);
+    f.host_arena_pinned_bytes = mib(19000);
+    f.qsa_pinned_window_bytes = mib(680);
+    f.qsa_slot_table_bytes = mib(80);
+    f.qsa_host_index_bytes = mib(3300); // 2640 leaf + 660 coarse
+    f.state_host_bytes = mib(512);
+    f.staging_bytes = mib(216);
+    f.host_kv_auto_budget_bytes = mib(24576);
+
+    const auto g = solve_ram_tier(f);
+    check(g.fixed_host_bytes == mib(4788), "pinned window+table+index+state+staging are fixed");
+    check(g.host_kv_grant_bytes == mib(24576) && !g.host_kv_capped,
+          "the 24576 MiB derived KV budget survives beside the 19000 MiB arena");
+    check(g.host_kv_ceiling_bytes == mib(25364), "fit-branch ceiling is avail-fixed-arena-2GiB");
+    check(g.later_host_applied, "the arena is always counted as later_host for a derived budget");
+    check(g.pinned_request_bytes == mib(23060), "pinned request = 4060 QSA + 19000 arena");
+    check(!g.pin_refused && g.pinned_grant_bytes == mib(23060), "whole request fits WDDM/guard");
+    check(g.pageable_tail_bytes == 0, "full-pin leaves no pageable tail");
+    check(!g.arena_spills && g.host_arena_backed_bytes == mib(19000),
+          "the arena is not capped by RAM in the healthy snapshot");
+    check(!g.rejected && same(g.reason, "ok") && same(g.fallback, "none"), "healthy RAM plan has no fallback");
+}
+
+void test_ram_later_host_caps_host_kv() {
+    RamTierFacts f = base_ram_facts();
+    f.avail_host_ram_bytes = mib(36864);
+    f.host_arena_bytes = mib(19000);
+    f.host_arena_pinned_bytes = mib(19000);
+    f.qsa_pinned_window_bytes = mib(680);
+    f.qsa_slot_table_bytes = mib(80);
+    f.state_host_bytes = mib(512);
+    f.staging_bytes = mib(216);
+    f.host_kv_auto_budget_bytes = mib(24576);
+
+    const auto g = solve_ram_tier(f);
+    check(g.fixed_host_bytes == mib(1488), "fixed host = 760 QSA + 512 state + 216 staging");
+    check(g.host_kv_ceiling_bytes == mib(14328),
+          "fit-branch ceiling = 35376 avail after fixed - 19000 arena - 2048 reserve");
+    check(g.host_kv_grant_bytes == mib(14328) && g.host_kv_capped,
+          "derived host KV budget is capped to the later_host ceiling");
+    check(same(g.reason, "later_host_cap") && same(g.fallback, "host_kv_lower"),
+          "reason names the arena-first reservation");
+    check(!g.arena_spills && !g.pin_refused, "healthy-ish box still pins and backs the arena");
+}
+
+void test_ram_arena_spill_and_pin_refused() {
+    RamTierFacts f;
+    f.total_phys_ram_bytes = mib(32768); // <=34 GiB -> auto os reserve 4 GiB
+    f.avail_host_ram_bytes = mib(14336);
+    f.commit_avail_bytes = mib(20480);
+    f.commit_known = true;
+    f.is_windows = true;
+    f.host_arena_bytes = mib(19000);
+    f.host_arena_pinned_bytes = mib(19000);
+    f.host_kv_auto_budget_bytes = mib(8192);
+
+    const auto g = solve_ram_tier(f);
+    check(g.os_reserve_bytes == mib(4096), "32 GiB box uses the 4 GiB auto OS reserve");
+    check(g.host_kv_ceiling_bytes == mib(4096),
+          "spill branch ceiling = min(avail-6GiB, 40% of avail-os) = 4096 MiB");
+    check(g.host_kv_grant_bytes == mib(4096) && g.host_kv_capped,
+          "host KV takes the bounded spill share");
+    check(g.host_arena_backed_bytes == mib(10240) && g.arena_spills,
+          "only 10240 MiB of the 19000 MiB arena can be backed beside host KV");
+    check(g.pin_refused, "19000 MiB pinned exceeds the RAM/commit allowance (2048 MiB room)");
+    check(g.pinned_allowance_bytes == mib(2048), "pin room = phys avail 14336 - 12288 reserve");
+    check(g.pinned_grant_bytes == mib(2048), "only the allowed prefix is pinned");
+    check(g.host_arena_pinned_bytes == mib(2048) && g.pageable_tail_bytes == mib(16952),
+          "the rest of the arena becomes pageable tail");
+    check(same(g.reason, "ram_pin_refused") && same(g.fallback, "pageable_tail"),
+          "pin refusal is the reported reason beside the later_host cap");
+}
+
+void test_ram_explicit_host_kv_over_ceiling() {
+    RamTierFacts f = base_ram_facts();
+    f.avail_host_ram_bytes = mib(36864);
+    f.host_arena_bytes = mib(19000);
+    f.host_kv_explicit = true;
+    f.host_kv_request_bytes = mib(30000);
+    f.host_kv_auto_budget_bytes = mib(1024); // must be ignored for an explicit budget
+
+    const auto g = solve_ram_tier(f);
+    check(g.host_kv_ceiling_bytes == mib(15816), "ceiling still computed for the report");
+    check(g.host_kv_grant_bytes == mib(30000) && !g.host_kv_capped,
+          "an explicit --host-context-mib is not silently rewritten");
+    check(g.host_kv_over_ceiling, "the plan reports that the explicit value is over the ceiling");
+    check(same(g.reason, "explicit_host_kv_over_ceiling") && same(g.fallback, "explicit_override"),
+          "explicit override is named in the reason");
+    check(!g.later_host_applied, "explicit host KV does not take the later_host adjustment");
+    check(g.arena_spills, "the arena is reported as spilling when explicit KV eats the room");
+}
+
+void test_ram_auto_budget_defaults_to_ceiling() {
+    RamTierFacts f = base_ram_facts();
+    f.avail_host_ram_bytes = mib(36864);
+    f.host_arena_bytes = mib(19000);
+    const auto g = solve_ram_tier(f);
+    check(g.host_kv_ceiling_bytes == mib(15816), "no fixed host claims: ceiling = avail-arena-2GiB");
+    check(g.host_kv_request_bytes == mib(15816) && g.host_kv_grant_bytes == mib(15816),
+          "with no derived budget given, the ceiling is the automatic budget");
+    check(!g.host_kv_capped && g.later_host_applied && same(g.reason, "ok"),
+          "using the ceiling is not a cap fallback");
+}
+
+void test_ram_qsa_window_shrinks_before_host_kv() {
+    RamTierFacts f = base_ram_facts();
+    f.avail_host_ram_bytes = mib(19968);
+    f.host_arena_bytes = mib(19000);
+    f.host_arena_pinned_bytes = mib(19000);
+    f.qsa_pinned_window_bytes = mib(1024);
+    f.qsa_window_floor_bytes = mib(256);
+    f.host_kv_auto_budget_bytes = mib(8192);
+
+    const auto g = solve_ram_tier(f);
+    check(g.qsa_window_reduced && g.qsa_window_grant_bytes == mib(968),
+          "window gives up the 56 MiB that squeezed arena + KV minimum");
+    check(!g.qsa_window_below_floor, "the 256 MiB floor is respected");
+    check(g.fixed_host_bytes == mib(968), "fixed host follows the shrunk window");
+    check(g.host_kv_grant_bytes == 0, "after the window shrinks there is no RAM left for host KV");
+    check(g.host_arena_backed_bytes == mib(19000) && !g.arena_spills,
+          "the arena itself fits exactly after the window shrink");
+    check(same(g.reason, "qsa_window_reduced") && same(g.fallback, "qsa_window_shrink"),
+          "reason names the QSA window fallback first");
+    check(g.pin_refused, "pinning 19000+968 still exceeds the RAM/commit pin allowance");
+}
+
+void test_ram_unmeasured_keeps_asks() {
+    RamTierFacts f;
+    f.total_phys_ram_bytes = mib(65536);
+    f.host_arena_bytes = mib(19000);
+    f.host_arena_pinned_bytes = mib(19000);
+    f.qsa_pinned_window_bytes = mib(680);
+    f.qsa_slot_table_bytes = mib(80);
+    f.qsa_host_index_bytes = mib(3300);
+    f.state_host_bytes = mib(512);
+    f.staging_bytes = mib(216);
+    f.host_kv_auto_budget_bytes = mib(8192);
+    const auto g = solve_ram_tier(f);
+    check(!g.physical_known && same(g.reason, "ok_unmeasured") && !g.rejected,
+          "unreadable RAM is not treated as empty");
+    check(!g.host_kv_ceiling_known &&
+              g.host_kv_ceiling_bytes == std::numeric_limits<std::uint64_t>::max(),
+          "unreadable RAM does not clamp the host KV ceiling");
+    check(g.host_kv_grant_bytes == mib(8192) && !g.host_kv_capped,
+          "the derived host KV budget keeps its ask");
+    check(g.host_arena_backed_bytes == mib(19000), "the arena keeps its ask");
+    check(!g.pin_refused && g.pageable_tail_bytes == 0,
+          "unmeasured RAM/commit leaves the 29 GiB WDDM auto pin cap in force");
+}
+
+void test_ram_fixed_exceeded() {
+    RamTierFacts f;
+    f.total_phys_ram_bytes = mib(32768);
+    f.avail_host_ram_bytes = mib(1024);
+    f.state_host_bytes = mib(2048);
+    const auto g = solve_ram_tier(f);
+    check(g.rejected && same(g.reason, "ram_fixed_exceeded") && same(g.fallback, "reject"),
+          "fixed host claims beyond RAM reject");
+    check(g.deficit_bytes == mib(1024), "fixed host deficit is exact");
+    check(g.host_kv_grant_bytes == 0, "no host KV is granted on a rejected fixed plan");
+}
+
+void test_ssd_headroom_and_shared_quota() {
+    SsdTierFacts f;
+    f.volume_known = true;
+    f.volume_free_bytes = mib(51200); // 50 GiB
+    f.qsa_backing_request_bytes = mib(43520); // 42.5 GiB
+    f.legacy_spill_request_bytes = mib(717);  // ~0.7 GiB
+    const auto g = solve_ssd_tier(f);
+    check(g.headroom_bytes == gib(2), "default per-store headroom is 2 GiB");
+    check(g.qsa_grant_bytes == mib(43520) && g.spill_grant_bytes == mib(717),
+          "both stores fit inside free - 2 GiB");
+    check(g.committed_bytes == mib(44237) && g.free_after_bytes == mib(6963),
+          "committed and free-after are exact");
+    check(!g.rejected && same(g.reason, "ok") && same(g.fallback, "none"), "healthy SSD plan");
+}
+
+void test_ssd_auto_caps_to_free() {
+    SsdTierFacts f;
+    f.volume_known = true;
+    f.volume_free_bytes = mib(45056); // 44 GiB -> pool 42 GiB
+    f.qsa_backing_request_bytes = mib(43520); // 42.5 GiB
+    f.legacy_spill_request_bytes = mib(717);
+    const auto g = solve_ssd_tier(f);
+    check(g.qsa_reduced && g.qsa_grant_bytes == mib(43008), "QSA backing is capped to 42 GiB pool");
+    check(g.spill_reduced && g.spill_grant_bytes == 0,
+          "auto spill gets nothing once QSA backing took the pool");
+    check(!g.rejected && same(g.reason, "ssd_free_low_auto_capped") && same(g.fallback, "store_capped"),
+          "auto capping is reported without rejecting startup");
+    check(g.free_after_bytes == mib(2048), "exactly the 2 GiB headroom remains");
+}
+
+void test_ssd_explicit_not_rewritten() {
+    SsdTierFacts f;
+    f.volume_known = true;
+    f.volume_free_bytes = mib(4096); // 4 GiB -> pool 2 GiB
+    f.qsa_backing_request_bytes = mib(43520);
+    f.legacy_spill_request_bytes = mib(7168); // explicit 7 GiB > pool
+    f.legacy_spill_explicit = true;
+    const auto g = solve_ssd_tier(f);
+    check(g.spill_refused && g.spill_grant_bytes == 0,
+          "an explicit spill capacity that cannot fit is refused, not shrunk");
+    check(g.deficit_bytes == mib(5120),
+          "explicit refusal reports the missing capacity against the 2 GiB pool");
+    check(g.qsa_grant_bytes == mib(2048), "the auto store still gets what fits after the refusal");
+    check(g.rejected && same(g.reason, "ssd_free_low") && same(g.fallback, "reject_store"),
+          "explicit SSD refusal is a plan rejection");
+}
+
+void test_ssd_explicit_priority() {
+    SsdTierFacts f;
+    f.volume_known = true;
+    f.volume_free_bytes = mib(51200); // pool 48 GiB = 49152 MiB
+    f.qsa_backing_request_bytes = mib(43520);
+    f.legacy_spill_request_bytes = mib(7168); // explicit 7 GiB
+    f.legacy_spill_explicit = true;
+    const auto g = solve_ssd_tier(f);
+    check(g.spill_grant_bytes == mib(7168) && !g.spill_refused,
+          "the explicit store is served first and keeps its exact value");
+    check(g.qsa_grant_bytes == mib(41984) && g.qsa_reduced,
+          "the automatic QSA backing is the one that shrinks (49152 - 7168)");
+    check(g.committed_bytes == mib(49152) && g.free_after_bytes == mib(2048),
+          "committed equals free - headroom");
+    check(!g.rejected && same(g.reason, "ssd_free_low_auto_capped"),
+          "only the auto store was capped");
+}
+
+void test_ssd_unknown_volume() {
+    SsdTierFacts f;
+    f.qsa_backing_request_bytes = mib(43520);
+    f.legacy_spill_request_bytes = mib(717);
+    const auto g = solve_ssd_tier(f);
+    check(!g.volume_known && !g.rejected, "unknown volume is not rejected");
+    check(g.qsa_grant_bytes == mib(43520) && g.spill_grant_bytes == mib(717),
+          "an unknown volume keeps both requests");
+    check(same(g.reason, "ssd_free_unknown") && !g.rejected, "unknown SSD free is visible, not a refusal");
+}
+
+void test_master_plan_and_reasons() {
+    TierBudgetInput in;
+    in.mode = TierPolicyMode::performance;
+    in.vram = base_vram_facts();
+    in.ram = base_ram_facts();
+    in.ram.host_arena_bytes = mib(19000);
+    in.ram.host_kv_auto_budget_bytes = mib(8192);
+    in.ssd.volume_known = true;
+    in.ssd.volume_free_bytes = mib(51200);
+    in.ssd.qsa_backing_request_bytes = mib(43520);
+    const auto plan = solve_tier_budget(in);
+    check(!plan.rejected && same(plan.reason, "ok"), "healthy three-tier plan is ok");
+    check(std::string(tier_policy_mode_name(plan.mode)) == "performance",
+          "mode name maps performance");
+    check(plan.vram.ec_bytes == mib(31) && plan.ram.host_kv_grant_bytes == mib(8192),
+          "master returns each tier's grant");
+
+    TierBudgetInput bad = in;
+    bad.vram.kv_explicit = true;
+    bad.vram.kv_request_bytes = mib(2048);
+    bad.vram.weights_bytes = mib(21504);
+    bad.vram.free_bytes = mib(3072);
+    bad.vram.workspace_bytes = 0;
+    bad.vram.state_bytes = 0;
+    bad.vram.graphs_bytes = 0;
+    bad.vram.ec_explicit = false;
+    bad.vram.ec_min_bytes = mib(1024);
+    const auto rejected = solve_tier_budget(bad);
+    check(rejected.rejected && same(rejected.reason, "explicit_kv_vram_low"),
+          "VRAM rejection propagates to the master plan");
+
+    TierBudgetInput ssd_bad = in;
+    ssd_bad.ssd.volume_free_bytes = mib(4096);
+    ssd_bad.ssd.legacy_spill_request_bytes = mib(7168);
+    ssd_bad.ssd.legacy_spill_explicit = true;
+    const auto ssd_rejected = solve_tier_budget(ssd_bad);
+    check(ssd_rejected.rejected && same(ssd_rejected.reason, "ssd_free_low"),
+          "explicit SSD refusal propagates to the master plan");
+
+    check(tier_sat_add(std::numeric_limits<std::uint64_t>::max(), 1) ==
+              std::numeric_limits<std::uint64_t>::max(),
+          "saturating add never wraps");
+}
+
+void test_vram_admission_thresholds() {
+    const auto at_192 = tier_vram_admission(mib(192), true);
+    check(!at_192.evict_graphs_before_instantiate && !at_192.allow_restore &&
+              std::string(at_192.reason) == "wddm_restore_below_256mib",
+          "192 MiB is the exact graph-eviction boundary but still below the restore floor");
+    const auto at_191 = tier_vram_admission(mib(191), true);
+    check(at_191.evict_graphs_before_instantiate && !at_191.allow_restore &&
+              std::string(at_191.reason) == "wddm_restore_below_256mib",
+          "191 MiB asks for eviction before instantiation and skips restore");
+    const auto at_256 = tier_vram_admission(mib(256), true);
+    check(!at_256.evict_graphs_before_instantiate && at_256.allow_restore &&
+              std::string(at_256.reason) == "ok",
+          "256 MiB allows conversation restore");
+    const auto at_255 = tier_vram_admission(mib(255), true);
+    check(!at_255.evict_graphs_before_instantiate && !at_255.allow_restore &&
+              std::string(at_255.reason) == "wddm_restore_below_256mib",
+          "255 MiB skips restore before graph capture needs the headroom");
+    const auto other = tier_vram_admission(0, false);
+    check(!other.evict_graphs_before_instantiate && other.allow_restore &&
+              std::string(other.reason) == "ok",
+          "non-Windows hosts are never gated by the WDDM thresholds");
+}
+
+} // namespace
+
+int main() {
+    test_vram_auto_fills_reserve_band();
+    test_vram_ec_reduced_before_kv();
+    test_vram_ec_then_kv_reduced();
+    test_vram_kv_floor_and_reserve_floor();
+    test_vram_reject_explicit_kv();
+    test_vram_reject_fixed_exceeded();
+    test_vram_unknown_capacity();
+    test_vram_wddm_and_band_boundaries();
+    test_vram_kv_min_never_exceeds_request();
+    test_ram_healthy_c8_1m_all_pinned();
+    test_ram_later_host_caps_host_kv();
+    test_ram_arena_spill_and_pin_refused();
+    test_ram_explicit_host_kv_over_ceiling();
+    test_ram_auto_budget_defaults_to_ceiling();
+    test_ram_qsa_window_shrinks_before_host_kv();
+    test_ram_unmeasured_keeps_asks();
+    test_ram_fixed_exceeded();
+    test_ssd_headroom_and_shared_quota();
+    test_ssd_auto_caps_to_free();
+    test_ssd_explicit_not_rewritten();
+    test_ssd_explicit_priority();
+    test_ssd_unknown_volume();
+    test_master_plan_and_reasons();
+    test_vram_admission_thresholds();
+    if (failures == 0) { std::printf("ok\n"); }
+    return failures == 0 ? 0 : 1;
+}

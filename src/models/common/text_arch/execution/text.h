@@ -56,6 +56,9 @@ struct PrefillChunkResult {
     std::uint32_t processed_tokens = 0;
     bool finalized                 = false;
     runtime::ExecutionTiming timing;
+    // task-29: this chunk ran the opt-in last-layer state-only path, so `prefill_hidden` was not
+    // published and the Program must not copy it into `sequence.tail_hidden`.
+    bool last_layer_pruned = false;
 };
 
 struct DFlashFeatureSink {
@@ -75,6 +78,9 @@ struct DFlashFeatureSink {
     std::int32_t active_tokens  = 0;
 
     void begin(const Tensor& value);
+    // Whether the DFlash2 sink actually reads this layer. Only target layers need hc_tap_publish's
+    // low-rank HC fold; capture_layer already ignores the rest.
+    [[nodiscard]] bool wants_layer(int layer) const noexcept;
     void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
     void capture_positions(const Tensor& source, cudaStream_t stream);
     void consume_prefill_chunk(std::int32_t tokens, bool rewrite_checkpoint);
@@ -284,9 +290,11 @@ private:
                  const Tensor* normalized = nullptr);
     // Qwen4Exp's indexed mixer: the same Q/K/V/gate projection the dense mixer runs plus the two
     // indexer matrices, then prepare (the only writer of both caches), the indexer's block
-    // selection, and the sparse GQA read.
+    // selection, and the sparse GQA read. `state_only` is task-29's opt-in last-layer path: the
+    // projection, prepare and tail_extract state writes run unchanged and the indexer/selection/
+    // sparse-GQA/output-projection work after them is skipped (the chunk's hidden has no consumer).
     void qsa_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase,
-                 const Tensor* normalized = nullptr);
+                 const Tensor* normalized = nullptr, bool state_only = false);
     [[nodiscard]] ops::QsaTailStateView qsa_tail_view(int index, const Tensor& slots) const;
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
                   const ops::SparseMoeHints& hints, int layer,
@@ -512,6 +520,9 @@ private:
     Tensor* rewrite_checkpoint_hidden_output_ = nullptr;
     // The head's `hidden`-wide sample outlet of a prefill chunk (see set_head_sample_output).
     Tensor* head_sample_output_               = nullptr;
+    // task-29: set for one ordinary single-lane prefill chunk whose last layer runs the state-only
+    // path; run_layers reads it only for the last block and resets it with the chunk's scope.
+    bool prune_last_layer_                    = false;
     std::uint32_t mtp_proposal_extent_        = 0;
 
     const Weight* embed_                        = nullptr;

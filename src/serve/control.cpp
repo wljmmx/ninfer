@@ -8,6 +8,7 @@
 #include "core/runtime_policy_observation.h"
 #include "core/lmcache_policy_state.h"
 #include "models/common/text_arch/ple/row_reader.h"
+#include "runtime/engine/repeatable_mode.h"
 
 #include <algorithm>
 #include <chrono>
@@ -454,6 +455,124 @@ Json runtime_control_json(const RuntimeControlObservation& observation) {
         {"wddm_active", observation.wddm_active}};
 }
 
+Json tier_state_json(const TierStateObservation& observation) {
+    const auto number = [](const std::optional<double>& value) -> Json {
+        return value ? Json(*value) : Json(nullptr);
+    };
+    const auto integer = [](const std::optional<std::int64_t>& value) -> Json {
+        return value ? Json(*value) : Json(nullptr);
+    };
+    const auto text = [](const std::optional<std::string>& value) -> Json {
+        return value ? Json(*value) : Json(nullptr);
+    };
+    const auto strings = [](const std::vector<std::string>& values) -> Json {
+        Json out = Json::array();
+        for (const auto& value : values) { out.push_back(value); }
+        return out;
+    };
+    std::vector<std::string> unobserved;
+    const auto note = [&unobserved](const auto& value, const char* path) {
+        if (!value) { unobserved.emplace_back(path); }
+    };
+    note(observation.vram_used_mib, "vram.used_mib");
+    note(observation.vram_free_mib, "vram.free_mib");
+    note(observation.vram_target_free_mib, "vram.target_free_mib");
+    note(observation.vram_reserve_mib, "vram.reserve_mib");
+    note(observation.expert_pool_mib, "vram.expert_pool_mib");
+    note(observation.kv_device_mib, "vram.kv_device_mib");
+    note(observation.qsa_slots, "vram.qsa_slots");
+    note(observation.qsa_slot_mib, "vram.qsa_slot_mib");
+    note(observation.state_images_mib, "vram.state_images_mib");
+    note(observation.workspace_mib, "vram.workspace_mib");
+    note(observation.graphs_mib, "vram.graphs_mib");
+    note(observation.expert_arena_mib, "ram.expert_arena_mib");
+    note(observation.expert_pinned_mib, "ram.expert_pinned_mib");
+    note(observation.expert_pageable_mib, "ram.expert_pageable_mib");
+    note(observation.host_kv_mib, "ram.host_kv_mib");
+    note(observation.host_kv_used_mib, "ram.host_kv_used_mib");
+    note(observation.qsa_window_mib, "ram.qsa_window_mib");
+    note(observation.qsa_slot_table_mib, "ram.qsa_slot_table_mib");
+    note(observation.qsa_index_host_mib, "ram.qsa_index_host_mib");
+    note(observation.state_host_mib, "ram.state_host_mib");
+    note(observation.staging_mib, "ram.staging_mib");
+    note(observation.ssd_dir, "ssd.dir");
+    note(observation.ssd_free_mib, "ssd.free_mib");
+    note(observation.ssd_headroom_mib, "ssd.headroom_mib");
+    note(observation.qsa_capacity_mib, "ssd.qsa_capacity_mib");
+    note(observation.qsa_allocated_mib, "ssd.qsa_allocated_mib");
+    note(observation.qsa_written_mib, "ssd.qsa_written_mib");
+    note(observation.spill_capacity_mib, "ssd.spill_capacity_mib");
+    note(observation.spill_allocated_mib, "ssd.spill_allocated_mib");
+    note(observation.spill_written_mib, "ssd.spill_written_mib");
+    note(observation.stale_files, "ssd.stale_files");
+    note(observation.qsa_slot_misses, "counters.qsa_slot_misses");
+    note(observation.qsa_window_hits, "counters.qsa_window_hits");
+    note(observation.qsa_backing_reads, "counters.qsa_backing_reads");
+    note(observation.kv_spill_need, "counters.kv_spill_need");
+    note(observation.kv_spill_freed, "counters.kv_spill_freed");
+    note(observation.kv_restored, "counters.kv_restored");
+    note(observation.checkpoint_replica_dropped, "counters.checkpoint_replica_dropped");
+    note(observation.kv_fetched_pages, "counters.kv_fetched_pages");
+    note(observation.kv_spilled_pages, "counters.kv_spilled_pages");
+    note(observation.kv_fetched_bytes, "counters.kv_fetched_bytes");
+    note(observation.kv_spilled_bytes, "counters.kv_spilled_bytes");
+
+    Json out = Json::object();
+    out["vram"] = Json{
+        {"used_mib", number(observation.vram_used_mib)},
+        {"free_mib", number(observation.vram_free_mib)},
+        {"target_free_mib", number(observation.vram_target_free_mib)},
+        {"reserve_mib", number(observation.vram_reserve_mib)},
+        {"expert_pool_mib", number(observation.expert_pool_mib)},
+        {"kv_device_mib", number(observation.kv_device_mib)},
+        {"qsa_slots", integer(observation.qsa_slots)},
+        {"qsa_slot_mib", number(observation.qsa_slot_mib)},
+        {"state_images_mib", number(observation.state_images_mib)},
+        {"workspace_mib", number(observation.workspace_mib)},
+        {"graphs_mib", number(observation.graphs_mib)}};
+    out["ram"] = Json{
+        {"expert_arena_mib", number(observation.expert_arena_mib)},
+        {"expert_pinned_mib", number(observation.expert_pinned_mib)},
+        {"expert_pageable_mib", number(observation.expert_pageable_mib)},
+        {"host_kv_mib", number(observation.host_kv_mib)},
+        {"host_kv_used_mib", number(observation.host_kv_used_mib)},
+        {"qsa_window_mib", number(observation.qsa_window_mib)},
+        {"qsa_slot_table_mib", number(observation.qsa_slot_table_mib)},
+        {"qsa_index_host_mib", number(observation.qsa_index_host_mib)},
+        {"state_host_mib", number(observation.state_host_mib)},
+        {"staging_mib", number(observation.staging_mib)}};
+    out["ssd"] = Json{
+        {"dir", text(observation.ssd_dir)},
+        {"free_mib", number(observation.ssd_free_mib)},
+        {"headroom_mib", number(observation.ssd_headroom_mib)},
+        {"qsa_capacity_mib", number(observation.qsa_capacity_mib)},
+        {"qsa_allocated_mib", number(observation.qsa_allocated_mib)},
+        {"qsa_written_mib", number(observation.qsa_written_mib)},
+        {"spill_capacity_mib", number(observation.spill_capacity_mib)},
+        {"spill_allocated_mib", number(observation.spill_allocated_mib)},
+        {"spill_written_mib", number(observation.spill_written_mib)},
+        {"stale_files", integer(observation.stale_files)}};
+    out["policy"] = Json{{"mode", observation.policy_mode},
+                         {"source", observation.policy_source},
+                         {"repeatable", observation.policy_repeatable},
+                         {"fallbacks", strings(observation.policy_fallbacks)},
+                         {"explicit", strings(observation.policy_explicit)}};
+    out["counters"] = Json{
+        {"qsa_slot_misses", integer(observation.qsa_slot_misses)},
+        {"qsa_window_hits", integer(observation.qsa_window_hits)},
+        {"qsa_backing_reads", integer(observation.qsa_backing_reads)},
+        {"kv_spill_need", integer(observation.kv_spill_need)},
+        {"kv_spill_freed", integer(observation.kv_spill_freed)},
+        {"kv_restored", integer(observation.kv_restored)},
+        {"checkpoint_replica_dropped", integer(observation.checkpoint_replica_dropped)},
+        {"kv_fetched_pages", integer(observation.kv_fetched_pages)},
+        {"kv_spilled_pages", integer(observation.kv_spilled_pages)},
+        {"kv_fetched_bytes", integer(observation.kv_fetched_bytes)},
+        {"kv_spilled_bytes", integer(observation.kv_spilled_bytes)}};
+    out["unobserved"] = strings(unobserved);
+    return out;
+}
+
 void HttpServer::register_control_routes() {
     server_.Get("/control/state", [this](const httplib::Request&, httplib::Response& res) {
         if (service_ == nullptr) {
@@ -487,6 +606,52 @@ void HttpServer::register_control_routes() {
             runtime.wddm_free_mib                 = control.wddm_free_mib;
             runtime.wddm_active                   = control.wddm_governor_active;
             out["runtime"]                        = runtime_control_json(runtime);
+            TierStateObservation tiers;
+            const auto memory    = service_->memory_summary();
+            const auto geometry  = service_->cache_geometry();
+            const auto stage     = prefill_stage_observation();
+            const auto repeatable = ninfer::runtime::resolve_repeatable_policy(false, 0U);
+            constexpr double kMib = 1048576.0;
+            if (control.wddm_free_mib >= 0.0) {
+                tiers.vram_free_mib = control.wddm_free_mib;
+            }
+            tiers.expert_pool_mib =
+                static_cast<double>(runtime.expert_pool_capacity_bytes) / kMib;
+            tiers.kv_device_mib = static_cast<double>(memory.kv_payload_bytes) / kMib;
+            tiers.qsa_slots    = static_cast<std::int64_t>(qsa.enabled ? qsa.slots_after : 0);
+            tiers.qsa_slot_mib = static_cast<double>(qsa.slot_bytes_after) / kMib;
+            tiers.state_images_mib =
+                static_cast<double>(runtime.state_image_active_base_slots) *
+                static_cast<double>(geometry.state_image_bytes) / kMib;
+            tiers.workspace_mib = static_cast<double>(memory.workspace.capacity_bytes) / kMib;
+            if (memory.cuda_graph) {
+                tiers.graphs_mib =
+                    static_cast<double>(memory.cuda_graph->rebuild_estimate_bytes) / kMib;
+            }
+            tiers.host_kv_mib = static_cast<double>(memory.host_context_capacity_bytes) / kMib;
+            tiers.host_kv_used_mib =
+                static_cast<double>(memory.host_kv_occupied_bytes) / kMib;
+            tiers.qsa_window_mib = static_cast<double>(qsa.window_blocks_after_min) *
+                                   static_cast<double>(qsa.block_bytes) *
+                                   static_cast<double>(qsa.layers) / kMib;
+            tiers.state_host_mib =
+                static_cast<double>(memory.host_state_occupied_slots) *
+                static_cast<double>(geometry.state_image_bytes) / kMib;
+            tiers.staging_mib = static_cast<double>(stage.arena_bytes) / kMib;
+            tiers.policy_mode = control.mode;
+            tiers.policy_source = repeatable.active ? "repeatable" : "controller";
+            tiers.policy_repeatable = repeatable.active;
+            if (repeatable.active) {
+                for (const auto& item : repeatable.overrides) {
+                    tiers.policy_explicit.emplace_back(item.name);
+                }
+            }
+            tiers.kv_restored       = static_cast<std::int64_t>(memory.kv_fetched_pages);
+            tiers.kv_fetched_pages  = static_cast<std::int64_t>(memory.kv_fetched_pages);
+            tiers.kv_spilled_pages  = static_cast<std::int64_t>(memory.kv_spilled_pages);
+            tiers.kv_fetched_bytes  = static_cast<std::int64_t>(memory.kv_fetched_bytes);
+            tiers.kv_spilled_bytes  = static_cast<std::int64_t>(memory.kv_spilled_bytes);
+            out["tiers"] = tier_state_json(tiers);
             res.set_header("Cache-Control", "no-store");
             res.set_content(out.dump(), "application/json");
         } catch (const std::exception& error) {

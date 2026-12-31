@@ -3,6 +3,7 @@
 #include "ops/softmax_attention/qsa/sparse_gqa_simt.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 #include "ops/softmax_attention/qsa/rk4v4_i8.h"
+#include "ops/softmax_attention/qsa/qsa_tier_stats.h"
 #include "ops/softmax_attention/qsa/storage.h"
 #include "core/paged_kv_storage.h"
 
@@ -754,6 +755,12 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
                          "[qsa-fallback] tokens=%d batch=%d queries=%d slot_misses=%llu\n",
                          query.ne[2], query.ne[3], query.ne[2] * query.ne[3], fallback_reads);
             std::fflush(stderr);
+            // task-28: cumulative three-tier telemetry (NINFER_QSA_TIER_STATS / state.tiers).
+            ops::detail::qsa::qsa_tier_stats_add(ops::detail::qsa::qsa_tier_counters().slot_misses,
+                                                 fallback_reads);
+            if (fallback_reads > 0)
+                ops::detail::qsa::qsa_tier_stats_add(
+                    ops::detail::qsa::qsa_tier_counters().fallback_passes);
         }
     }
 }
