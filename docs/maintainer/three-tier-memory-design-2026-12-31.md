@@ -802,3 +802,150 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 4. **MTP vs `spec none`**：96-token greedy 前 24 一致、约第 29 起分叉（verify 多列数值差异）；
    未做对齐。
 5. **repeatable**：8K bench decode −2.0%（139.23→136.41 tok/s），长跑性能/多场景未测。
+
+## 14. 收尾第五轮（2026-12-31 深夜）：Tree-16 全路径、SSD 剩余入口、HC 2560、MTP 根因
+
+### 14.1 Tree-16：GDN/PLE per-node 落地 + 集成，QSA 仍缺设备核
+
+- **GDN per-node（task-50）**：`gated_delta_net` 新增 `PathMode` fold op
+  `gated_delta_net_replay_fold_path`、`gated_delta_net_tree_capture_records`；
+  `execution/tree16_gdn.{h,cpp}` 实现 `tree16_gdn_verify`（DFS working + saved conv/recurrent
+  副本、单 token conv/recurrent、输出按列写 verify rectangle、持久 StateImage 只读）与
+  `tree16_gdn_commit_path`（accepted path fold 到 destination slot）；host parity 测试
+  `ninfer_tree16_gdn_host_test` 通过（toy 模型每条 root→node 路径与 chain 一致）。
+- **PLE per-node（task-51）**：`execution/ple/tree.h`（ancestor hash rows / conv taps /
+  history_after / commit_tail）、新设备 op `df2_tree16_ple_conv_add_norm`
+  （`src/ops/dflash2/tree16_ple.{h,cu}`）、`PleTextStage::commit_path` /
+  `PleProgramState::commit_verify_path`，tree accept 不再因 deferred PLE 抛错；host 测试
+  `ninfer_tree16_ple_test` 通过（单路径与 chain 逐 bit 一致、兄弟隔离、tail 规则）。
+- **集成（task-53）**：`text.cpp` 的 `gdn_mix` Verify 分支在 tree binding 下调用
+  `tree16_gdn_verify` 并跳过 chain conv/recurrent；PLE 窗口在 tree binding 下走 ancestor 路径；
+  `target_verification.cpp` accept 分支调用 GDN/PLE/KV path commit；`draft.cpp` 计算
+  `gdn_tree_supported/ple_tree_supported` 并把 host parents、live T、GDN scratch 指针填入 frame；
+  运行时逐层校验 KV storage 为 BF16（非 BF16 抛错安全失败）。`tree16_verify_gate` 新增
+  `indexed_tree_supported/gdn_tree_supported/ple_tree_supported`，GDN+PLE+dense-BF16 pack 在
+  env `NINFER_DF2_TREE16_CAL=1`、全行 greedy、无 grammar、非 capture、grant 足够时可 Ready。
+- **headroom（task-48）**：`decide_tree16_headroom()`；仅在 tree env 开启时按 **C8×16 =
+  74,096,640 B（70.66 MiB）** 做候选 solve（加入 `VramTierFacts::workspace_bytes`、KV 锁定），
+  要求 baseline 不 rejected/below-band、候选不 rejected、reserve 未降、free_after ≥ 1200 MiB；
+  否则保留 baseline 并记录 `tree16_scratch_blocked_chain`；grant 经
+  ModelInstance→Engine→thread-local→`Program::tree16_scratch_headroom_bytes()`→
+  `ExecutionCore::tree16_scratch_headroom_bytes`→draft readiness。默认 OFF 时不改变计划。
+- **QSA tree-aware（task-52）**：仅交付 host planner/reference + commit plan
+  （`src/ops/softmax_attention/qsa/qsa_tree16.h`，`qsa_tree16_device_ready=false`）与
+  `qsa_mix` 在 tree binding 下的守护抛错；缺 tree-masked QSA staging prepare、indexer selection
+  remap、explicit-cell sparse GQA 设备 op 与 accept path commit。**因此 35B 等 QSA pack 仍走
+  chain verifier**。
+- **验证**：`ninfer_tree16_state_test` 1,078,399 checks OK、`ninfer_tree16_verify_frame_test` OK、
+  `ninfer_tree16_gdn_host_test` ok、`ninfer_tree16_ple_test` Passed、`ninfer_qsa_tree16_test` OK；
+  MSVC 单 TU 编译通过；全量 ninja 构建由 lead 完成。**未跑 GPU 树验证**（所有现 pack 含
+  QSA/indexed attention，gate 仍挡住；captured 轮保持 chain）。默认 OFF，chain/T1/T2 不变。
+
+### 14.2 `policy.fallbacks` 遥测发布（task-48）
+
+- 启动 token（去重有序）记录：`vram_fixed_tight_baseline`、`vram_tight_baseline`、
+  `kv_device_lowered`、`ec_reduced`、`vram_reserve_lowered`、`vram_below_band`、
+  `tree16_scratch_blocked_chain`、`ssd_store_capped`、`ssd_store_refused`、
+  `ssd_qsa_backing_grow_refused`、`ssd_spill_grow_refused`、`f14_expert_cache_shrink`、
+  `f19_expert_cache_regrow`、`graph_capture_skipped`、`program_kv_min_capacity_recovery`、
+  `qsa_non_streamed_paged_kv`、`routed_experts_streamed/host_ram/artifact`；
+  `Engine::tier_policy_fallbacks()` 再合并动态信号（`graph_released_for_memory`、
+  `graph_eager_fallback`、SSD refusal/grow 计数、`qsa_pageable_tier_fallback`），
+  `control.cpp` 赋给 `tiers.policy.fallbacks`。无回退时为空数组。
+- 实测：默认 live `policy.fallbacks=[]`；用 `NINFER_QSA_TEST_FORCE_REPLAN=1` 启动 serve 后
+  `/control/state.tiers.policy.fallbacks = ["qsa_non_streamed_paged_kv","ec_reduced"]`
+  （`unobserved=["vram.graphs_mib"]`，因 `--no-cuda-graph` 无 graph 来源）。host 测试断言
+  空/回填通过。未接线：#8817 graph eviction 与 resource_manager restore skip（文档已列）。
+
+### 14.3 SSD grow 拒绝剩余入口 + serve 级 hook 验证（task-47）
+
+- `engine_core.h` 增加 `SsdRefusalCleanupFailed`（清理失败才回退 fail-all）；覆盖
+  `start_capture`/`prepare_capture`/`start_pause`/`try_admit_one` 候选循环/
+  `progress_context_transaction`（`resources_.adopt`、capture 完成后 `publish+publish_to_cache`）/
+  `settle_terminal_requests` 的 typed refusal；`Program::FinishResult` 新增 `error`
+  （typed refusal 不再被 noexcept finish 吞成 InvariantMismatch）；`pause.cpp detach_checkpoint`
+  改为先校验空闲 slot、构造 sidecar 之后才 reserve/freeze/retain，拒绝发生在状态变更之前。
+- **lead 额外修复**：`text.cpp::run_layers` 的 catch 会把异常包成
+  `std::runtime_error("text/layers/N ...: "+what)` 丢失类型；新增 typed catch 原样 rethrow
+  `ops::detail::qsa::KvStreamHostSsdRefused`，Engine 的请求级映射才真正生效。
+- **serve 级实测**（C4 262K recipe，`NINFER_QSA_HOST_TIER_SPARSE=1`、
+  `NINFER_QSA_SSD_GROW_REFUSE_AFTER=64`、`NINFER_QSA_HOST_TIER_WINDOW=4096`，`--spec none`）：
+  - 长 prompt（约 26K token）：**HTTP 503** `{"error":{"code":"service_unavailable","message":
+    "SSD backing growth refused: kv stream host tier: sparse backing grow refused (evict):
+    reason=free_low need=0 MiB shortfall=0 MiB path=...","type":"server_error"}}`；
+    stderr 有 `[qsa-tier] backing grow refused ... what=evict`，无 `NInfer worker failed:`。
+  - 随后短请求（"Say hi."，4 tokens）：**HTTP 200**（300 ms，decode 123.9 tok/s）；
+    `GET /control/state` 200。修复前同场景为长请求 500 + worker failed + 后续 503。
+
+### 14.4 HC wide：2560-wide 与门禁补齐（task-49）
+
+- `gated_residual` `fused_gr` 通用化并实例化 `<2560>`（shared buffer 扩到 `kMaxRank=320`，
+  rank guard 256→320，dispatch 2048/2560）；nvcc sm_89 编译 `fused_gr.cu`/`fused.cu` 通过；
+  default OFF 不变。
+- 门禁脚本：cli/PPL/alloc 对 KV geometry 不支持 fp8 的错误自动 fallback 到 rk4v4 重试一次
+  （记录 `kv_fallback`，重试失败仍硬失败）；`--artifact-kv flashnext=rk4v4` 可预先设置；
+  host pinned allowance 不足的启动/HTTP 失败转为 SKIP 并记录 host telemetry，不掩盖真实回归。
+- 262K/C4 `wide_fuse_red` 偶发启动 `0xC0000005`：日志停在 `[rope] scaling=...`（load.cpp 配置
+  读取阶段，尚未启动任何 kernel），且 262K/C4 chunk≥128 时 prefill HC scratch 远大于 wide
+  scratch，env 开/关启动布局一致 → 不能归因于 HC wide/FUSE_RED 内核；需 WER LocalDumps/cdb
+  抓转储（文档给出压力循环、注册表/procdump/cdb 命令与 `.map` RVA 解析）。两次重试均正常。
+
+### 14.5 MTP vs `spec none` 分叉根因（task-54）
+
+- 用 `.temp/round4-gpu/ids2_*.log` 复核：96 ids 共同前缀 25（indices 0..24），首次不同在
+  index 25（none=`1` vs mtp=`7786`）。
+- 根因：verify 矩形（T=8/4 或多 lane）与单行 decode（T=1）数值路径不同，而非 draft/accept
+  逻辑错误（target verify 只接受等于 target token 的 draft）。具体：Q6 输出头
+  `tokens<=1` 走 GEMV、`<=16` 走 sliced-MMA；Q8_G32 dense 投影 T≤4/T≤80 不同 kernel；
+  GDN 输入投影 decode 走 `DecodeFused`（FP32 累加器）而 verify/record 走 `compose_record`
+  （BF16 materialize）；MoE routed plan 随 T 改变；QSA indexer tile kernel 随 width 分派。
+  该模型 top1-top2 gap 常低于 1.0，argmax 因此翻转。24-id 门禁只比较 indices 0..23，且是
+  no-spec 对 golden 的数值门禁，不是 MTP==none 逐位门禁；q4native spec 不逐位为既有登记行为。
+- 低风险对齐不可行（每 token T=1 会重复读权重显著变慢；把 decode 改成 T=8 会改变 no-spec
+  数值契约）；新增仅诊断用 `NINFER_VERIFY_DECODE_ARITH=1`（默认 OFF，仅 ops::linear dense
+  T=2..8 逐列 T=1 分派，成本高）与离线对比工具 `tests/tools/mtp_spec_parity_diff.py`；
+  后续专项建议统一 GDN record/compose 的 FP32 累加契约。默认行为不变。
+
+### 14.6 repeatable 多场景性能（lead）
+
+- 8K bench（p8192/n64）：decode 139.23（off）→ 136.41（on），−2.0%；prefill 9157.55→9170.36。
+- 32K bench（p32768/n64）：decode 139.03→135.83（−2.3%）；prefill 8714.69→8678.70（−0.4%）。
+- 262K bench（p262144/n8，无 events/stats）：decode 135.88→134.53（−1.0%）；
+  prefill 2612.69→2638.56（+1.0%）。
+- serve（1003/64 ×3，`NINFER_REPEATABLE=1`，C8 MTP k7）：decode 76.0/92.3/57.6 tok/s
+  （默认 live 93.4/95.2）；mode=repeatable `draft_tokens=7 verify_rows=8 overrides=20`。
+  结论：repeatable 稳态 decode 约 −1%～−2.3%，serve 短样本波动更大。
+
+### 14.7 构建、提交、发布与 live
+
+- 构建：四程序 + 20 个 host 测试全量重编 exit 0；20 个 host 测试全部 exit 0；GPU
+  `ninfer_qsa_stream_host_tier_test` PASS。
+- 提交：`8387555ad260d3be5df73f5087821034106f9a9f`
+  （`feat(tier): closeout 5 - Tree-16 GDN/PLE per-node + headroom, policy fallbacks,
+  SSD refusal coverage, HC 2560-wide, MTP parity analysis`）。
+- 发布 `R:\infer-a3b-release-20261224-final7`（manifest **task214**，SHA256SUMS 四项核对一致）：
+  - `ninfer-serve.exe c23599efb74f98b988e1f944b16d8f96bf188d2cd1fffaa341518888d9502f5a`
+  - `ninfer.exe 91c79257ce70c142e340a573589074c7c68ed5594240754972e71497a175f5df`
+  - `ninfer-perplexity.exe 6207687275c986ad2b273c45b2fd77c8e74f4349333644f129dfeaccc3b38a96`
+  - `ninfer_bench.exe 13a48f2f7cfec959f5012e5cf7d1d6028ebb9a6e9de61e3c538299a8f1091e0d`
+- live：console pid 63828；live 经 `/api/launch` 重启 pid **82732**，port 11438，`/health ok`，
+  默认 T1 `graph=True loaded=True bypass=True default=1 wddm=False`，`unobserved=[]`、
+  `policy.fallbacks=[]`；两次 1003/64 请求 200（2.18/0.80s），`cache 997 (99.4%, checkpoint)`，
+  decode 93.4/95.2 tok/s；T=2 `active=2 max=2 bypass=False`，切回 off `active=1 bypass=True`。
+
+### 14.8 本轮之后仍剩余的项
+
+1. **QSA tree-aware 设备路径**：tree-masked QSA staging prepare、indexer selection 重映射、
+   explicit-cell sparse GQA 设备 op、accept path commit 均未实现（只有 host planner/reference
+   与 commit plan）；35B 等 QSA/indexed pack 继续链验证，Tree-16 对现网模型仍不可用；GDN+PLE
+   树路径尚无 GPU 实测（没有不含 QSA 的可用 pack）。
+2. **Tree-16 其余**：captured 树轮不支持（chain）；GDN/PLE pack 的 dense KV BF16 缺 host
+   预检（依赖运行时校验）；tree scratch headroom 几何固定 Qwen4-35B C8×16（其它 pack 需各自
+   几何）；#8817 graph eviction / restore skip 未进入 `policy.fallbacks` 动态信号。
+3. **SSD 拒绝残余**：idle QSA resize（`apply_pending_qsa_resize`/`resize_qsa_stream_capacity_checked`
+   → `resize_window`/`drop_window_mappings`）未包 typed catch，稀疏拒绝仍回退 fail-all；
+   诊断路径 `store_checkpoint_in_tier`/`dump_exported_checkpoint` 调用方未处理。
+4. **HC wide**：`wide_fuse_red` 262K/C4 偶发启动 0xC0000005 未抓到 dump（两次重试正常）；
+   2560-wide `NINFER_HC_FUSED` 与门禁自动 fallback 尚未跑 GPU 复核；32K/128K 完整矩阵未重跑。
+5. **MTP 逐位差异**：未对齐（已定位为 verify/decode 数值契约差异，文档+诊断工具交付）。
+6. **repeatable**：仅 8K/32K/262K bench 与短 serve 样本，无长跑/多场景统计。
