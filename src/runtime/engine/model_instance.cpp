@@ -8197,10 +8197,39 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     bool vram_gate_valid = false;
     const bool tier_gate_oversized_allowed =
         std::getenv("NINFER_ALLOW_OVERSIZED_POOL") != nullptr;
+    const bool tier_gate_strict = std::getenv("NINFER_TIER_GATE_STRICT") != nullptr;
+    // A fixed baseline (weights + workspace + state, no KV/EC claim left) that leaves slightly
+    // less than the WDDM LOW watermark is not an oversized plan: there is nothing to trim and the
+    // default 8K bench has always run at ~798 MiB free. Keep the plan as a warning; an explicit
+    // NINFER_TIER_GATE_STRICT=1 restores the hard refusal.
+    auto soften_fixed_floor = [&](VramTierGrant& g) -> bool {
+        if (!g.rejected || !g.below_floor_fixed_only || tier_gate_oversized_allowed ||
+            tier_gate_strict) {
+            return false;
+        }
+        std::fprintf(stderr,
+                     "[tier-gate] VRAM tight baseline: fixed items leave free_after=%llu MiB, "
+                     "%llu MiB below the WDDM LOW floor %llu MiB, with no KV/EC claim left; "
+                     "keeping the plan (set NINFER_TIER_GATE_STRICT=1 to refuse)\n",
+                     static_cast<unsigned long long>(g.free_after_bytes >> 20),
+                     static_cast<unsigned long long>(g.deficit_bytes >> 20),
+                     static_cast<unsigned long long>(g.wddm_low_bytes >> 20));
+        std::fflush(stderr);
+        g.rejected = false;
+        g.reason = "vram_tight_baseline";
+        g.fallback = "accept_tight_baseline";
+        return true;
+    };
     const std::uint64_t saved_available_after_startup = resolution.available_after_startup_bytes;
     for (int gate_iter = 0; gate_iter < 6; ++gate_iter) {
         VramTierFacts vf = build_vram_facts();
-        const VramTierGrant g = solve_vram_tier(vf);
+        VramTierGrant g = solve_vram_tier(vf);
+        if (soften_fixed_floor(g)) {
+            vram_facts_final = vf;
+            vram_gate = g;
+            vram_gate_valid = true;
+            break;
+        }
         if (g.rejected) {
             if (tier_gate_oversized_allowed) {
                 std::fprintf(stderr,
@@ -8289,6 +8318,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         kv_device_locked = true;
         vram_facts_final = build_vram_facts();
         vram_gate = solve_vram_tier(vram_facts_final);
+        (void)soften_fixed_floor(vram_gate);
         vram_gate_valid = true;
         if (vram_gate.rejected) {
             if (tier_gate_oversized_allowed) {

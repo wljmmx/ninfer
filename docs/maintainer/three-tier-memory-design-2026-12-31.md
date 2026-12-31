@@ -391,11 +391,66 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
     100.5/109.0/110.7 tok/s；cleanup `dropped 0 host-backed, 1 unreferenced DeviceOnly`。
 - **仍需后续（本轮未闭合）**：
   1) Tree-16 端到端 attention/GDN/PLE/program forward 与默认门控（task-19 保持 in_progress，默认 OFF）。
-  2) QSA demand 262K bench（后台运行中；结果见后续记录）/ A7 Layer 2 pageable-window 与 Layer 3
-     Program 非 streamed 重规划。
+  2) QSA demand 262K bench 已补测通过（见 §11）；A7 Layer 2 pageable-window 与 Layer 3
+     Program 非 streamed 重规划仍未实现。
   3) HC wide、L39 prune、Q8 Phase0、batch-MTP C2/C4 的 GPU 门禁脚本/测试尚未由 lead 全量执行。
   4) SSD sparse 默认仍关闭（开启需实测 sparse 行为）；`qsa_layer.cpp` 等 flush 路径遇
      SSD grow 拒绝会抛异常，上层是否转成请求失败需确认；`program.h` 尚未转发 `ssd_tier_stats()`
      到 `/control/state.tiers.ssd`（当前该字段仍多为 null/unobserved）。
   5) 硬门禁在极端场景可能下调显式 EC 或拒绝启动（`NINFER_ALLOW_OVERSIZED_POOL=1` 可逃生）；
      多场景（C1/小上下文）需 A/B 确认。
+
+## 11. 最终收尾（2026-12-31 晚，第二轮）
+
+### 11.1 task-36 硬门禁误伤默认 8K bench：修复
+
+- 现象：默认 8K bench（`--max-ctx 16384 --prefill-chunk 4096 -p 8192 -n 1 --warmup 0 --no-cuda-graph`）
+  在 task-36 后以 `[tier-gate] VRAM rejected: reason=explicit_kv_vram_low deficit=51 MiB
+  (free=2010, fixed=21225, kv_req=0, kv_min=0, ec_req=0, ec_min=0, reserve=798)` 退出 1。
+- 根因：bench 的 all-resident 权重约 20013 MiB，`fixed=weights(20013)+workspace/state/other(1212)`
+  后只剩 798 MiB 空闲，低于 WDDM LOW 850 MiB；但此时 KV/EC claim 均为 0，没有任何可削减项，
+  这是既有固定基线而非超限 pool。求解器把该情况归为 `rejected/vram_low`。
+- 修复：`VramTierGrant` 新增 `below_floor_fixed_only`（仅在 `kv_grant==0 && ec_grant==0` 的
+  fixed-only floor 不足时为真，求解器语义与既有 849 MiB 拒绝单测不变）。`model_instance` 对该情况
+  默认降级为 `[tier-gate] VRAM tight baseline: ... keeping the plan` 软告警并继续
+  （reason=`vram_tight_baseline`、fallback=`accept_tight_baseline`）；`NINFER_TIER_GATE_STRICT=1`
+  可恢复硬拒绝；KV/EC claim 无法满足的拒绝（`explicit_kv_vram_low` / `vram_low`）、
+  `vram_fixed_exceeded`、显式 KV 不足等仍为硬拒绝。`NINFER_ALLOW_OVERSIZED_POOL=1` 逃生口保留。
+- 复测：8K bench exit 0，`pp8192 8033.47 tok/s`、`tg1 126.52 tok/s`，`[tier-plan]` 实测
+  `avail=856 free_after=856 rejected=0`（不同次运行 free 在 856–880 MiB 波动）；262K/C8 serve 默认
+  `[tier-plan]` 仍 `kv_grant=2669 ec_grant=12224 used=20934 free_after=3116 rejected=0`，未触发软分支。
+
+### 11.2 QSA demand 262K bench：通过
+
+命令：`ninfer_bench --corpus .temp/bench_corpus_262k.ids --max-ctx 266240 --kv-dtype rk4v4
+--prefill-chunk 4096 -p 262144 -n 8 -r 1 --warmup 1 --no-cuda-graph`，默认 env +
+`NINFER_QSA_TIER_EVENTS=1 NINFER_QSA_TIER_STATS=1`。结果（exit 0，wall 291.2s）：
+
+- `pp262144` prefill **2155.58 tok/s**；`tg8` decode out **125.33 tok/s**（engine 121.80）。
+- `[qsa-tier-stats]`：`layer_passes=1408 direct=768 chunked=0 demand=640 demand_window_hits=66
+  demand_overflows=574 demand_groups=9184 device_resident=0 host_pool=0 slot_misses=0
+  fallback_passes=0`；路由日志显示 visible_blocks≤31744 时走 direct，union 超过 32768 slots 后
+  `[qsa-tier] route=demand ... reason=union_over_slots` 走 `demand-split`，无 slot_miss/fallback。
+- 说明：更早一次同参数运行在 656s 被 kill 且日志停在首个 chunk 的 layer 4，本轮两种参数
+  （8K、262K）均正常完成，未能复现该停滞（可能为上一轮 live/GPU 进程退出后的瞬时状态）。
+- 263K 规模下 WDDM governor 在 prefill 峰值出现 `[wddm-governor] expert_pool cannot shrink
+  further: capacity=0MiB floor=1024MiB free≈71–120MiB`（bench all-resident EC pool=0 无可回收，
+  非门禁误报），prefill 完成后恢复。
+
+### 11.3 SSD 遥测转发（`/control/state.tiers.ssd`）
+
+- `Program::ssd_tier_stats()`（`program.h/.cpp`）转发 `ProgramImpl::ssd_tier_stats()`；
+  `Engine::ssd_tier_observation()`（`include/ninfer/engine.h`、`engine.cpp`）把
+  `SsdTierStats` 投影为 `SsdTierObservation`（MiB 字段 + observed）；`GenerationService`
+  转发；`control.cpp` 填充 `tiers.ssd.dir/free_mib/headroom_mib/qsa_*/spill_*/stale_files`，
+  未观察到时保持 null/unobserved。`counters.qsa_slot_misses` 等计数器仍为 null（后续可由
+  `qsa_tier_counters()` 与推流计数接入）。
+
+### 11.4 最终构建/部署/运行
+
+- 四程序 + 14 个 host 测试全部重编 exit 0；14 个测试全部 exit 0。
+- live 将在全部修复完成后由 console `/api/launch` 重新启动并验证（结果见下方追加记录）。
+- **仍未完成（不在本轮修复范围）**：Tree-16 T16-D..F 端到端（attention/GDN/PLE/program forward、
+  QSA tree-aware，默认 OFF）；A7 Layer 2/3；HC wide / L39 prune / Q8 Phase0 / batch-MTP C2/C4 的
+  GPU 门禁矩阵；`NINFER_REPEATABLE=1` 的 GPU 实测；QSA stats 计数器转发；SSD grow 拒绝向上层
+  请求错误的映射；`reclaim.cpp` imported 回收报价低估。

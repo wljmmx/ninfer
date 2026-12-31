@@ -129,6 +129,7 @@ void test_vram_reject_explicit_kv() {
     f.ec_min_bytes = mib(1024);
     const auto g = solve_vram_tier(f);
     check(g.rejected, "explicit KV that cannot fit is rejected, never silently reduced");
+    check(!g.below_floor_fixed_only, "an explicit KV rejection is not the fixed baseline");
     check(g.kv_device_bytes == mib(2048), "the rejected plan still reports the explicit request");
     check(g.deficit_bytes == mib(850), "deficit is measured against the WDDM LOW floor plan");
     check(same(g.reason, "explicit_kv_vram_low") && same(g.fallback, "reject"), "reject reason names KV");
@@ -181,6 +182,8 @@ void test_vram_wddm_and_band_boundaries() {
     const auto at_849 = solve_vram_tier(facts_at_free(mib(849)));
     check(at_849.rejected && same(at_849.reason, "vram_low") && at_849.deficit_bytes == mib(1),
           "below WDDM LOW is rejected with a 1 MiB deficit");
+    check(at_849.below_floor_fixed_only,
+          "a fixed baseline with no KV/EC claim is flagged as soft (nothing left to trim)");
 }
 
 void test_vram_kv_min_never_exceeds_request() {

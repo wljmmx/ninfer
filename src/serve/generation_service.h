@@ -177,6 +177,9 @@ public:
     [[nodiscard]] ninfer::Engine::QsaStreamResizeState qsa_stream_capacity() const {
         return engine_->qsa_stream_capacity();
     }
+    [[nodiscard]] ninfer::SsdTierObservation ssd_tier_observation() const {
+        return engine_->ssd_tier_observation();
+    }
 
     // The engine's per-request projection, for the monitor. See RequestSnapshot: state, identity,
     // restoration route/frontiers and last progress, copied under the engine lock.

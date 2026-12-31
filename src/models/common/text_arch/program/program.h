@@ -3,6 +3,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/ssd_tier_policy.h"
 #include "models/common/text_arch/frontend/prepared_prompt.h"
 #include "models/common/text_arch/program/prefill_row.h"
 #include "models/common/text_arch/program/storage/state_replica_counts.h"
@@ -647,6 +648,9 @@ public:
     // Third KV tier status for the plan/ledger (model_instance's TierPlan). Read-only snapshot;
     // safe before any spill has happened (lazy automatic files report file_created=false).
     [[nodiscard]] KvSpillStatus kv_spill_status() const;
+    // task-37: unified SSD third-tier stats (QSA backing + legacy spill + startup GC summary)
+    // for /control/state.tiers.ssd. Read-only, safe before any spill/seeding has happened.
+    [[nodiscard]] ninfer::runtime::SsdTierStats ssd_tier_stats() const;
     // Live room in the Device page pool. A caller that is about to import a checkpoint asks this
     // first: taking the last free page turns the next request's allocation into a failure.
     [[nodiscard]] CheckpointPoolHeadroom checkpoint_pool_headroom() const;

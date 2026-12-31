@@ -1058,6 +1058,41 @@ Engine::QsaStreamResizeState Engine::resize_qsa_stream_capacity(
         impl_->core);
 }
 
+SsdTierObservation Engine::ssd_tier_observation() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> SsdTierObservation {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else {
+                SsdTierObservation out;
+                const auto& instance = core->instance();
+                if (!instance.program) return out;
+                const auto stats = instance.program->ssd_tier_stats();
+                constexpr double kMib = 1048576.0;
+                out.observed = !stats.dir.empty() || stats.free_known || stats.qsa.enabled ||
+                               stats.qsa.file_created || stats.qsa.logical_capacity_bytes != 0 ||
+                               stats.spill.enabled || stats.spill.file_created ||
+                               stats.spill.logical_capacity_bytes != 0;
+                out.dir = stats.dir;
+                out.free_mib = static_cast<double>(stats.free_bytes) / kMib;
+                out.headroom_mib = static_cast<double>(stats.headroom_bytes) / kMib;
+                out.qsa_capacity_mib =
+                    static_cast<double>(stats.qsa.logical_capacity_bytes) / kMib;
+                out.qsa_allocated_mib = static_cast<double>(stats.qsa.allocated_bytes) / kMib;
+                out.qsa_written_mib = static_cast<double>(stats.qsa.written_bytes) / kMib;
+                out.spill_capacity_mib =
+                    static_cast<double>(stats.spill.logical_capacity_bytes) / kMib;
+                out.spill_allocated_mib = static_cast<double>(stats.spill.allocated_bytes) / kMib;
+                out.spill_written_mib = static_cast<double>(stats.spill.written_bytes) / kMib;
+                out.stale_files = static_cast<std::int64_t>(stats.stale_files);
+                return out;
+            }
+        },
+        impl_->core);
+}
+
 bool Engine::park_qsa_stream_resize(std::int32_t target_slots,
                                     std::uint64_t target_window_blocks) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }

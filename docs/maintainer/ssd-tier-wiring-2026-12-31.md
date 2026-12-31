@@ -231,6 +231,12 @@ MSVC/CMake 构建）。
 未运行：`build-win` ninja/CMake 构建、`ninfer_qsa_stream_host_tier_test` 等 GPU 测试（需 lead 在
 GPU 环境复测；现有测试的"缺失显式目录报错"和 malloc 小 tier 行为保持，预期兼容）。
 
+> 收尾更新：§7 的 model_instance 启动 GC/`[tier-plan] ssd` 与 §7.1 的 `Program::ssd_tier_stats()`
+> 转发已应用；`Engine::ssd_tier_observation()` + `GenerationService` + `control.cpp` 也已接线，
+> `/control/state.tiers.ssd` 的 dir/free/headroom/qsa_*/spill_*/stale_files 现在来自实时
+> `SsdTierStats`（未观察到时仍为 null/unobserved）。见
+> `three-tier-memory-design-2026-12-31.md` §11.3。
+
 ## 7. 给 lead 的 model_instance / Program / serve 接线 patch
 
 > 行号基于当前工作树（其他 agent 并发改动会移动；以下按上下文定位）。`model_instance.cpp`、

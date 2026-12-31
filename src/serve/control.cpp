@@ -651,6 +651,21 @@ void HttpServer::register_control_routes() {
             tiers.kv_spilled_pages  = static_cast<std::int64_t>(memory.kv_spilled_pages);
             tiers.kv_fetched_bytes  = static_cast<std::int64_t>(memory.kv_fetched_bytes);
             tiers.kv_spilled_bytes  = static_cast<std::int64_t>(memory.kv_spilled_bytes);
+            {
+                const auto ssd = service_->ssd_tier_observation();
+                if (ssd.observed) {
+                    if (!ssd.dir.empty()) { tiers.ssd_dir = ssd.dir; }
+                    tiers.ssd_free_mib        = ssd.free_mib;
+                    tiers.ssd_headroom_mib    = ssd.headroom_mib;
+                    tiers.qsa_capacity_mib    = ssd.qsa_capacity_mib;
+                    tiers.qsa_allocated_mib   = ssd.qsa_allocated_mib;
+                    tiers.qsa_written_mib     = ssd.qsa_written_mib;
+                    tiers.spill_capacity_mib  = ssd.spill_capacity_mib;
+                    tiers.spill_allocated_mib = ssd.spill_allocated_mib;
+                    tiers.spill_written_mib   = ssd.spill_written_mib;
+                    tiers.stale_files         = ssd.stale_files;
+                }
+            }
             out["tiers"] = tier_state_json(tiers);
             res.set_header("Cache-Control", "no-store");
             res.set_content(out.dump(), "application/json");

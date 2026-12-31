@@ -150,6 +150,11 @@ struct VramTierGrant {
     bool          wddm_high_ok           = false;
     bool          auto_kv_headroom_ok    = false;
     bool          rejected               = false;
+    // True when the rejection is only the fixed baseline (weights/workspace/state) leaving less
+    // than the WDDM LOW watermark and NO KV or EC claim survived (kv/ec grant both zero). There is
+    // nothing left to trim; the caller may treat this as a tight-baseline warning instead of a
+    // hard refusal (a default 8K bench has always run at ~798 MiB free).
+    bool          below_floor_fixed_only = false;
     std::uint64_t deficit_bytes          = 0;
     const char*   reason                 = "ok";
     const char*   fallback               = "none";
@@ -291,6 +296,7 @@ inline VramTierGrant solve_vram_tier(const VramTierFacts& facts) {
         g.deficit_bytes = g.reserve_floor_bytes - g.free_after_bytes;
         g.reason        = facts.kv_explicit ? "explicit_kv_vram_low" : "vram_low";
         g.fallback      = "reject";
+        g.below_floor_fixed_only = kv_grant == 0 && ec_grant == 0;
         return g;
     }
     if (g.ec_reduced && g.kv_reduced) {

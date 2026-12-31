@@ -336,6 +336,8 @@ CheckpointTierGeometry Program::checkpoint_geometry() const { return impl_->chec
 
 KvSpillStatus Program::kv_spill_status() const { return impl_->kv_spill_status(); }
 
+ninfer::runtime::SsdTierStats Program::ssd_tier_stats() const { return impl_->ssd_tier_stats(); }
+
 CheckpointPoolHeadroom Program::checkpoint_pool_headroom() const {
     return impl_->checkpoint_pool_headroom();
 }

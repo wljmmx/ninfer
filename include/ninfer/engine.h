@@ -83,6 +83,24 @@ struct CacheGeometry {
     std::uint32_t max_concurrency = 1;
 };
 
+// task-37: third-tier (SSD) observation for GET /control/state.tiers. `observed` is false when the
+// running Program has no QSA streamed backing and no legacy spill store configured; byte fields
+// are MiB. Sizes are logical capacities (the worst-case grant), allocated is the physical
+// allocation on the volume and written is the logical payload actually flushed/spilled.
+struct SsdTierObservation {
+    bool observed = false;
+    std::string dir;
+    double free_mib = 0.0;
+    double headroom_mib = 0.0;
+    double qsa_capacity_mib = 0.0;
+    double qsa_allocated_mib = 0.0;
+    double qsa_written_mib = 0.0;
+    double spill_capacity_mib = 0.0;
+    double spill_allocated_mib = 0.0;
+    double spill_written_mib = 0.0;
+    std::int64_t stale_files = 0;
+};
+
 class Engine {
 public:
     explicit Engine(EngineOptions options);
@@ -230,6 +248,8 @@ public:
         std::uint64_t slot_bytes_after = 0;
     };
     [[nodiscard]] QsaStreamResizeState qsa_stream_capacity() const;
+    // task-37: SSD third-tier stats (QSA backing + legacy spill + startup GC summary).
+    [[nodiscard]] SsdTierObservation ssd_tier_observation() const;
     // Synchronous idle-contract resize (throws when the engine is not idle). Returns observed
     // before/after; a no-op with enabled=false when the model has no enabled streamed QSA runtime.
     QsaStreamResizeState resize_qsa_stream_capacity(std::int32_t target_slots,
