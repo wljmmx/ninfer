@@ -1561,16 +1561,25 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     plan.set(core::Budget::DiskKvSpill, 0);
     {
         core::KvSpillView spill;
-        // The only thing that creates this tier: program_impl.cpp attaches a spill file when
-        // NINFER_KV_SPILL_MB is set, and nothing else does. `enabled` is that switch, read here from
-        // the same variable rather than inferred from a counter that would be zero before the run.
-        const char* mb  = std::getenv("NINFER_KV_SPILL_MB");
-        const auto  mib = (mb != nullptr && *mb != '\0') ? std::strtoull(mb, nullptr, 10) : 0ull;
-        spill.enabled   = mib != 0;
-        // cap: the only capacity that exists is the file's extent count, which the file's own attach
-        // line reports. It is not a planning knob (a cap would only decide which pages get read cold
-        // twice), so nothing is divided here; with no file there is nothing to cap.
-        spill.cap = mib != 0 ? std::to_string(mib) + " MiB (file extents, not a plan claim)" : "none";
+        // ProgramImpl owns the actual spill policy: an explicit NINFER_KV_SPILL_MB > 0 sets the
+        // file capacity, 0 disables the tier, and an unset variable auto-enables a lazy spill
+        // sized from the logical KV capacity whenever the legacy Host KV tier exists. The Program
+        // is created later than this plan report, so mirror that policy here for the plan line.
+        const char* mb       = std::getenv("NINFER_KV_SPILL_MB");
+        const bool  env_set  = mb != nullptr && *mb != '\0';
+        const long long mib  = env_set ? std::strtoll(mb, nullptr, 10) : 0LL;
+        const bool  has_host = options.context_cache.host_capacity_bytes.value_or(0) != 0;
+        if (env_set) {
+            spill.enabled = mib > 0;
+            spill.cap     = mib > 0 ? std::to_string(mib) + " MiB (file extents, not a plan claim)"
+                                    : "none (NINFER_KV_SPILL_MB=0)";
+        } else if (has_host) {
+            spill.enabled = true;
+            spill.cap     = "auto (lazy; sized from logical KV capacity)";
+        } else {
+            spill.enabled = false;
+            spill.cap     = "none";
+        }
         // reread: there is no per-page re-read counter in the tree. kv_tier_stats() counts
         // spilled/fetched pages over the Host leg, which is a different question - so "none" here
         // rather than an invented 0 that would read as "measured, and it is fine".
@@ -5970,6 +5979,24 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
             set_env_default("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4");
         }
     }
+    // Streamed QSA stores the real QSA KV in its own host tier; the legacy paged-KV plane is only
+    // a tiny 64-token page plane (2560 B/page at rk4v4: 8 x 262k is ~80 MiB, 8 x 1M is ~366 MiB).
+    // The automatic lane heuristic (32k tokens for every lane beyond the first) was measured for
+    // the dense KV scene and would cap a C8/1M streamed deployment at ~1.28M aggregate tokens even
+    // though its QSA host tier allocates the full 8 x 1M geometry. When the controller-selected
+    // streamed QSA profile is active, let automatic capacity cover max_context for every lane, so
+    // C8+1M no longer needs the operator-only NINFER_KV_AUTO_LANE_TOKENS=1048576 env. Explicit
+    // capacity, explicit env, and non-streamed dense scenes keep their previous sizing.
+    const char* const auto_lane_env = std::getenv("NINFER_KV_AUTO_LANE_TOKENS");
+    if (options.kv_capacity.mode == KvCapacityMode::Automatic && options.max_concurrency > 1 &&
+        (auto_lane_env == nullptr || *auto_lane_env == '\0')) {
+        set_env_default("NINFER_KV_AUTO_LANE_TOKENS", "max");
+        std::fprintf(stderr,
+                     "[defaults] streamed QSA auto KV: per-extra-lane budget -> full max_context "
+                     "(%u tokens; explicit NINFER_KV_AUTO_LANE_TOKENS wins)\n",
+                     options.max_context);
+        std::fflush(stderr);
+    }
 }
 
 void apply_family_decode_defaults(EngineOptions& options,
@@ -7022,6 +7049,23 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     const bool tiering_allowed = kv_host_residency_requested(options) && host_kv_budget != 0;
     const bool tiered_mode =
         tiering_allowed && strides.payload_bytes_per_resident_page_group != 0;
+    // Streamed QSA keeps its real KV in the QSA host tier (pinned window + RAM/page-cache/SSD
+    // backing). The legacy paged plane is only the small auxiliary plane. Automatic capacity now
+    // declares max_concurrency x max_context logical pages so C8+1M is admitted; keeping every
+    // one of those pages device-resident costs ~300 MiB extra at C8+1M and pushed the
+    // post-request free Device memory below the framework's [1200, 1300] MiB steady band. Cap
+    // the Device-resident set at the curve minimum (one lane's max_context) and let the existing
+    // residency/host-KV/SSD-spill machinery back the extra lanes from the Host arena. Explicit
+    // capacity, non-tiered plans and non-streamed scenes keep their existing residency.
+    if (options.kv_capacity.mode == KvCapacityMode::Automatic && tiered_mode &&
+        qsa_streamed_enabled(controller_mode(), options.max_context)) {
+        const char* const qsa_host_tier = std::getenv("NINFER_QSA_HOST_TIER");
+        const bool qsa_host_tier_on =
+            qsa_host_tier != nullptr && qsa_host_tier[0] != '\0' && qsa_host_tier[0] != '0';
+        if (qsa_host_tier_on) {
+            strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
+        }
+    }
     const KvResidencySlackChoice slack_choice = kv_residency_slack_bytes();
     const std::size_t residency_slack = tiered_mode ? slack_choice.bytes : 0;
     // V10-01 (T156): the StateImage geometry already exists before the Program does - it is the
@@ -7134,6 +7178,16 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // before that fallback: retry the same budget with zero automatic headroom, which keeps the
     // resident-expert plan and the graph capturable. Explicit capacity/headroom and the
     // NINFER_NO_WDDM_EVICTABLE diagnostic opt-out keep their old behaviour.
+    //
+    // The framework's steady-state free-VRAM standard stays untouched: the Auto expert-pool band
+    // is [1200, 1300] MiB (expert_path_control.h pool_headroom_policy_for, WDDM LOW=850 MiB).
+    // The tiered plan already holds back `residency_slack` (auto = device/12 = 2 GiB on 24 GB for
+    // C1; the C>1 family default is 512 MiB). The retry may only lower the additional automatic
+    // headroom to what is needed to keep `residency_slack + headroom >= 1300 MiB`: C1 (2046 MiB
+    // slack) keeps the historical 0 MiB retry, C>1 (512 MiB slack) would retry with 788 MiB.
+    // A non-tiered plan (no residency holdback) cannot keep the 1300 MiB band with its 1024 MiB
+    // default, so it never relaxes; the default headroom itself (1 GiB) is not changed.
+    constexpr std::size_t kSteadyFreeBandHighBytes = 1300ULL << 20;
     const auto relax_auto_headroom = [&](const std::invalid_argument& error,
                                          std::size_t budget) -> KvCapacityResolution {
         if (options.kv_capacity.mode != KvCapacityMode::Automatic ||
@@ -7141,13 +7195,18 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             !kv_capacity_shortage(error)) {
             throw error;
         }
+        const std::size_t retry_headroom = kSteadyFreeBandHighBytes > residency_slack
+                                               ? kSteadyFreeBandHighBytes - residency_slack
+                                               : 0;
+        if (retry_headroom >= configured_auto_headroom) { throw error; }
         std::fprintf(stderr,
                      "[kv-tier] auto KV sizing: the plan does not fit with the default %zu MiB "
-                     "automatic headroom; retrying the same budget with 0 MiB headroom to keep "
-                     "the graph-capturable resident-expert plan\n",
-                     configured_auto_headroom >> 20);
+                     "automatic headroom; retrying the same budget with %zu MiB headroom "
+                     "(residency slack %zu MiB -> planned holdback %zu MiB >= 1300 MiB band)\n",
+                     configured_auto_headroom >> 20, retry_headroom >> 20,
+                     residency_slack >> 20, (residency_slack + retry_headroom) >> 20);
         std::fflush(stderr);
-        return plan_kv_at(budget, 0);
+        return plan_kv_at(budget, retry_headroom);
     };
     auto resolution = [&]() -> KvCapacityResolution {
         // A tiered plan is priced against what the driver can give back WITHOUT taking pages away

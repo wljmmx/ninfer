@@ -221,6 +221,70 @@ int main() {
     } catch (const std::invalid_argument&) { empty_rejected = true; }
     failures += check(empty_rejected, "anchor tiering accepted a plan with no resident page group");
 
+    // --- resident cap: Device residency capped, Host budget must back the extra pages ---------
+    // Synthetic curve: 2..6 pages, 256 B payload/page, zero ledger, anchor fixed 1000 B.
+    const ninfer::runtime::SequenceCapacityCurve capped_curve{
+        .main_page_tokens                     = 64,
+        .minimum_main_page_groups             = 2,
+        .maximum_main_page_groups             = 6,
+        .minimum_device_reservation_bytes     = 1000 + 256 * 2,
+        .bytes_per_additional_main_page_group = 256,
+    };
+    const ninfer::runtime::KvResidencyStrides capped_strides{
+        .payload_bytes_per_resident_page_group = 256,
+        .ledger_bytes_per_logical_page_group   = 0,
+        .tier_minimum_residency                = true,
+        .resident_cap_page_groups              = 2,
+    };
+    // Device is huge; a 2-page Host budget can back only 2 of the 4 pages beyond the cap, so the
+    // automatic plan degrades from 6 to 4 logical pages with 2 resident.
+    const auto cap_host_limited = ninfer::runtime::resolve_kv_capacity_with_residency(
+        ninfer::KvCapacityPolicy::automatic(0), capped_curve, capped_strides, 10000, 2 * 256);
+    failures += check(cap_host_limited.logical_page_groups == 4 &&
+                          cap_host_limited.resident_page_groups == 2 &&
+                          cap_host_limited.host_payload_bytes == 2 * 256 &&
+                          cap_host_limited.device_reservation_bytes == 1000 + 2 * 256 &&
+                          cap_host_limited.degraded,
+                      "resident cap did not degrade logical capacity to the Host budget");
+    // An explicit capacity is refused instead of being silently rewritten.
+    bool cap_explicit_rejected = false;
+    try {
+        (void)ninfer::runtime::resolve_kv_capacity_with_residency(
+            ninfer::KvCapacityPolicy::explicit_capacity(6 * 64), capped_curve, capped_strides,
+            10000, 2 * 256);
+    } catch (const std::invalid_argument&) { cap_explicit_rejected = true; }
+    failures += check(cap_explicit_rejected,
+                      "resident cap accepted an explicit capacity the Host budget cannot back");
+    // Zero Host budget keeps only the resident cap itself; the automatic plan degrades to 2 pages.
+    const auto cap_no_host = ninfer::runtime::resolve_kv_capacity_with_residency(
+        ninfer::KvCapacityPolicy::automatic(0), capped_curve, capped_strides, 10000, 0);
+    failures += check(cap_no_host.logical_page_groups == 2 &&
+                          cap_no_host.resident_page_groups == 2 &&
+                          cap_no_host.host_payload_bytes == 0,
+                      "resident cap with an empty Host budget did not degrade to the cap");
+    // A cap below the curve minimum cannot be backed by the Host (0) -> refused.
+    bool cap_below_min_rejected = false;
+    try {
+        const ninfer::runtime::KvResidencyStrides too_small_cap{
+            .payload_bytes_per_resident_page_group = 256,
+            .ledger_bytes_per_logical_page_group   = 0,
+            .tier_minimum_residency                = true,
+            .resident_cap_page_groups              = 1,
+        };
+        (void)ninfer::runtime::resolve_kv_capacity_with_residency(
+            ninfer::KvCapacityPolicy::automatic(0), capped_curve, too_small_cap, 10000, 0);
+    } catch (const std::invalid_argument&) { cap_below_min_rejected = true; }
+    failures += check(cap_below_min_rejected,
+                      "resident cap below the curve minimum was accepted without Host pages");
+    // Unbounded Host budget keeps the declared automatic capacity (6) with only 2 resident.
+    const auto cap_unbounded_host = ninfer::runtime::resolve_kv_capacity_with_residency(
+        ninfer::KvCapacityPolicy::automatic(0), capped_curve, capped_strides, 10000);
+    failures += check(cap_unbounded_host.logical_page_groups == 6 &&
+                          cap_unbounded_host.resident_page_groups == 2 &&
+                          cap_unbounded_host.host_payload_bytes == 4 * 256 &&
+                          !cap_unbounded_host.degraded,
+                      "resident cap with an unbounded Host budget lost logical capacity");
+
     // --- port (sm_89): the aggregate (cross-lane) residency bound -------------------------------
     // The Device pool is one physical page pool shared by every live lane. Both numbers arrive
     // page-rounded per lane from the Program (each lane's address owns whole pages), so this is a

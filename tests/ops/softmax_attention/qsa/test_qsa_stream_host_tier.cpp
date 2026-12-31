@@ -2,9 +2,19 @@
 
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <stdexcept>
 #include <vector>
 
@@ -29,6 +39,8 @@ int main() {
         constexpr std::uint64_t n = 10, bytes = 16, window = 3;
         KvStreamHostTier tier(n, bytes, window);
         if (tier.window_blocks() != window || tier.backing_bytes() != n * bytes) return fail("geometry");
+        if (tier.backing_is_file() || !tier.backing_file_path().empty())
+            return fail("small backing must be malloc with no file path");
         for (std::uint64_t b = 0; b < n; ++b) {
             const auto p = pattern(b, bytes);
             tier.write_backing_block(b, p.data());
@@ -257,6 +269,83 @@ int main() {
             if (t3.free_slots() != n3 || t3.slot_of(0) != -1 || t3.slot_of(7) != -1)
                 return fail("drop_window_mappings clears every mapping");
         }
+
+        // Dirty contract for window eviction (qsa_layer direct prepare writes through the mapped
+        // window without a host-visible write): a kernel-written victim must be flushed when it was
+        // marked dirty, a clean read-only victim must stay unflushed, and the conservative
+        // mark_all_mapped_dirty fallback must flush every mapped block it evicts.
+        {
+            constexpr std::uint64_t dn = 8, dbytes = 16, dwindow = 4;
+            KvStreamHostTier dt(dn, dbytes, dwindow);
+            for (std::uint64_t b = 0; b < dn; ++b) {
+                const auto p = pattern(b + 700, dbytes);
+                dt.write_backing_block(b, p.data());
+            }
+            for (std::uint64_t b = 0; b < dwindow; ++b) (void)dt.pin_block(b);
+            auto edited0 = pattern(800, dbytes);
+            auto edited1 = pattern(801, dbytes);
+            auto edited2 = pattern(802, dbytes);
+            auto edited3 = pattern(803, dbytes);
+            if (cudaMemcpy(const_cast<std::uint8_t*>(dt.window_device_base()), edited0.data(),
+                           dbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(const_cast<std::uint8_t*>(dt.window_device_base()) + dbytes,
+                           edited1.data(), dbytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("dirty eviction write slot 0/1");
+            dt.mark_dirty_global(1); // slot 0 (block 0) stays a clean read-only victim
+            const std::uint64_t batch1[2] = {4, 5};
+            dt.pin_blocks(batch1, 2);
+            if (dt.slot_of(0) != -1 || dt.slot_of(1) != -1 || dt.slot_of(4) < 0 ||
+                dt.slot_of(5) < 0)
+                return fail("dirty eviction mapping");
+            const auto clean0 = pattern(700, dbytes);
+            if (std::memcmp(dt.backing_block(0), clean0.data(), dbytes) != 0)
+                return fail("clean victim must not be flushed on eviction");
+            if (std::memcmp(dt.backing_block(1), edited1.data(), dbytes) != 0)
+                return fail("dirty victim must be flushed on eviction");
+
+            if (cudaMemcpy(const_cast<std::uint8_t*>(dt.window_device_base()) + 2 * dbytes,
+                           edited2.data(), dbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(const_cast<std::uint8_t*>(dt.window_device_base()) + 3 * dbytes,
+                           edited3.data(), dbytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("dirty eviction write slot 2/3");
+            dt.mark_all_mapped_dirty();
+            const std::uint64_t batch2[2] = {6, 7};
+            dt.pin_blocks(batch2, 2);
+            if (dt.slot_of(2) != -1 || dt.slot_of(3) != -1 || dt.slot_of(6) < 0 ||
+                dt.slot_of(7) < 0)
+                return fail("mark-all eviction mapping");
+            if (std::memcmp(dt.backing_block(2), edited2.data(), dbytes) != 0 ||
+                std::memcmp(dt.backing_block(3), edited3.data(), dbytes) != 0)
+                return fail("mark_all_mapped_dirty must flush evicted kernel-written blocks");
+        }
+
+#ifdef _WIN32
+        // Explicit backing directory (NINFER_QSA_HOST_TIER_DIR): an existing directory is
+        // required. A missing one must be rejected before any file/host allocation, with the
+        // directory named in the error (the large geometry selects the >=512 MiB file backing).
+        {
+            const char* previous_env = std::getenv("NINFER_QSA_HOST_TIER_DIR");
+            const bool had_env = previous_env != nullptr;
+            const std::string saved = had_env ? std::string(previous_env) : std::string();
+            char missing[160];
+            std::snprintf(missing, sizeof(missing),
+                          "C:\\__ninfer_host_tier_missing_%lu__",
+                          static_cast<unsigned long>(GetCurrentProcessId()));
+            (void)_putenv_s("NINFER_QSA_HOST_TIER_DIR", missing);
+            bool threw = false;
+            std::string message;
+            try {
+                KvStreamHostTier bad(262144, 2176, 1);
+            } catch (const std::exception& e) {
+                threw = true;
+                message = e.what();
+            }
+            (void)_putenv_s("NINFER_QSA_HOST_TIER_DIR", had_env ? saved.c_str() : "");
+            if (!threw || message.find("backing directory") == std::string::npos ||
+                message.find(missing) == std::string::npos)
+                return fail("missing explicit backing dir must be rejected with its path");
+        }
+#endif
 
         std::cout << "QSA stream host tier: PASS\n";
         return 0;

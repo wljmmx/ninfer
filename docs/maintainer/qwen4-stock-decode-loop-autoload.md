@@ -144,11 +144,19 @@ host fetch`).  The same happened for stock at this auto memory plan.
 `model_instance.cpp` now treats the default automatic headroom as the last sizing lever before
 that fallback: if `mode == Automatic`, the configured headroom is the default
 `kDefaultKvSizingHeadroomBytes` (1024 MiB), and the WDDM-budget plan still fails the KV anchor,
-the same budget is retried with **0 MiB automatic headroom**.  The retry keeps the
-resident-expert plan, the KV payload is fully device-resident, and the graph captures
-automatically.  The effective headroom is recorded in `KvCapacityResolution` (0 B) and reused by
-the rebind/reprice/recovery paths.  Explicit `--kv-capacity N`, non-default
-`--kv-sizing-headroom-mib`, and `NINFER_NO_WDDM_EVICTABLE` keep their previous behavior.
+the same budget is retried with only the headroom needed to keep `residency_slack + headroom >=
+1300 MiB` (the Auto expert-pool band `[1200, 1300]` MiB high edge, `expert_path_control.h`
+`pool_headroom_policy_for`, WDDM LOW 850 / HIGH 1100 MiB).  C1 auto (`device/12` = 2 GiB
+residency slack) keeps the historical 0 MiB retry; C>1 (family default
+`NINFER_KV_RESIDENCY_SLACK_MB=512`, i.e. 512 MiB) would retry with 788 MiB; non-tiered plans
+(no residency holdback) never relax because 1024 MiB is already below the 1300 MiB band.  The
+default headroom itself (1 GiB), the startup planning headroom
+(1024 MiB; 768 MiB for the non-ggml C>1 family default), the residency slack and the WDDM
+governor thresholds are unchanged.  The retry keeps the resident-expert plan, the KV payload is
+fully device-resident, and the graph captures automatically.  The effective headroom is recorded
+in `KvCapacityResolution` (0 B) and reused by the rebind/reprice/recovery paths.  Explicit
+`--kv-capacity N`, non-default `--kv-sizing-headroom-mib`, and `NINFER_NO_WDDM_EVICTABLE` keep
+their previous behavior.
 
 Note: for `ninfer-serve` at C1 without `--kv-capacity`, the existing default is explicit
 `max_context` capacity (8192 tokens, 128 pages), which also captures the graph; the automatic
@@ -258,7 +266,13 @@ The LOOP arm logs one WDDM enter (free 669.1 < 850 MiB) and capture +108.2 MiB o
 allowance (arena kept; capture succeeds).  `[kv-plan]` shows `mode=auto tiering=1`,
 `maximum=147`, and the retry line:
 `[kv-tier] auto KV sizing: the plan does not fit with the default 1024 MiB automatic headroom;
-retrying the same budget with 0 MiB headroom to keep the graph-capturable resident-expert plan`.
+retrying the same budget with 0 MiB headroom (residency slack 2046 MiB -> planned holdback
+2046 MiB >= 1300 MiB band)` (the v1.3.0 build printed `... keeps the >=1300 MiB steady-state
+free band`).  Startup free after the plan is 2.18 GiB (stock) / 1.87 GiB (LOOP) in that run;
+the build4 re-run measured 2.21 GiB (stock) / 2.06 GiB (LOOP),
+above the Auto band; the faster free drop to 669.1 MiB is the LOOP T=2 first-request/graph
+recapture transient handled by the existing WDDM governor (it releases/recaptures graphs and
+invalidates retained caches), not a headroom reduction.
 Regression: 8K bench no-loop 160.61 / pp9855.84, LOOP autoload 160.81 / pp9921.76 (same clock
 window as the 157-184 range); 262K D1 44.53 / pp1788.13 with expected `[graph] skipped`
 (dynamic host-expert path unchanged); 262K serve D3 46.3 tok/s with `[graph] skipped`; ctest

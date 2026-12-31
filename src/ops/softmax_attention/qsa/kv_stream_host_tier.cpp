@@ -26,6 +26,128 @@ namespace ninfer::ops::detail::qsa {
 
 namespace {
 std::atomic<std::uint64_t> g_window_epoch{0};
+
+#ifdef _WIN32
+// Keep a real reserve on the backing volume: the 10 layer files at C8+1M already occupy 42.5 GiB
+// and the SSD must still have room for Windows, the pagefile and the rest of the workload. Every
+// layer's create check therefore requires its bytes PLUS this headroom to be free, so the volume
+// is never filled to the last byte.
+constexpr std::uint64_t kBackingDiskHeadroomBytes = 2ULL << 30;
+
+struct BackingDir {
+    std::wstring wide; // trailing backslash included
+    std::string utf8;  // for diagnostics only
+};
+
+std::wstring widen_utf8(const char* text) {
+    if (text == nullptr || *text == '\0') return {};
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0);
+    if (size <= 0)
+        throw std::runtime_error("kv stream host tier: backing dir is not valid UTF-8");
+    std::wstring out(static_cast<std::size_t>(size), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, out.data(), size) <= 0)
+        throw std::runtime_error("kv stream host tier: backing dir is not valid UTF-8");
+    out.resize(static_cast<std::size_t>(size - 1));
+    return out;
+}
+
+std::string narrow_utf8(const std::wstring& text) {
+    if (text.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr,
+                                         nullptr);
+    if (size <= 0) return {};
+    std::string out(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, out.data(), size, nullptr, nullptr);
+    out.resize(static_cast<std::size_t>(size - 1));
+    return out;
+}
+
+BackingDir choose_backing_dir() {
+    BackingDir out;
+    const char* dir_env = std::getenv("NINFER_QSA_HOST_TIER_DIR");
+    if (dir_env != nullptr && *dir_env != '\0') {
+        out.wide = widen_utf8(dir_env);
+    } else {
+        wchar_t temp[MAX_PATH];
+        const DWORD length = GetTempPathW(MAX_PATH, temp);
+        if (length == 0 || length >= MAX_PATH)
+            throw std::runtime_error("kv stream host tier: temp directory lookup failed");
+        out.wide.assign(temp, length);
+    }
+    if (out.wide.empty())
+        throw std::runtime_error("kv stream host tier: empty backing directory");
+    const DWORD attributes = GetFileAttributesW(out.wide.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        const std::string shown =
+            dir_env != nullptr && *dir_env != '\0' ? std::string(dir_env) : narrow_utf8(out.wide);
+        throw std::runtime_error(
+            "kv stream host tier: backing directory does not exist or is not a directory: " +
+            shown + " (set NINFER_QSA_HOST_TIER_DIR to an existing data SSD directory)");
+    }
+    if (out.wide.back() != L'\\' && out.wide.back() != L'/') out.wide.push_back(L'\\');
+    out.utf8 = narrow_utf8(out.wide);
+    return out;
+}
+
+bool directory_free_bytes(const std::wstring& directory, std::uint64_t& free_bytes) {
+    ULARGE_INTEGER available{};
+    ULARGE_INTEGER total{};
+    ULARGE_INTEGER total_free{};
+    if (!GetDiskFreeSpaceExW(directory.c_str(), &available, &total, &total_free)) return false;
+    free_bytes = static_cast<std::uint64_t>(available.QuadPart);
+    return true;
+}
+
+// Startup warning for backing files left in the directory. The files are DELETE_ON_CLOSE, so
+// leftovers only matter after a crash or while the previous process is still tearing down; this
+// never deletes another process's file (a live PID is reported as live, a dead one as stale for
+// the operator to remove after checking no ninfer process is still running).
+void sweep_stale_backing_files(const BackingDir& dir) {
+    const std::wstring pattern = dir.wide + L"ninfer_qsa_tier_*.bin";
+    WIN32_FIND_DATAW entry{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) return;
+    unsigned long stale = 0, live = 0;
+    std::uint64_t stale_bytes = 0, live_bytes = 0;
+    do {
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        unsigned long pid = 0, serial = 0;
+        if (swscanf_s(entry.cFileName, L"ninfer_qsa_tier_%lu_%lu.bin", &pid, &serial) != 2 ||
+            pid == 0)
+            continue;
+        const std::uint64_t bytes =
+            (static_cast<std::uint64_t>(entry.nFileSizeHigh) << 32) | entry.nFileSizeLow;
+        bool alive = pid == GetCurrentProcessId();
+        if (!alive) {
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (process != nullptr) {
+                (void)CloseHandle(process);
+                alive = true;
+            } else if (GetLastError() != ERROR_INVALID_PARAMETER) {
+                alive = true; // access denied or transient: assume the owner is still alive
+            }
+        }
+        if (alive) {
+            ++live;
+            live_bytes += bytes;
+        } else {
+            ++stale;
+            stale_bytes += bytes;
+        }
+    } while (FindNextFileW(find, &entry));
+    (void)FindClose(find);
+    if (stale != 0 || live != 0) {
+        std::fprintf(stderr,
+                     "[qsa-tier] backing dir %s: existing backing files stale=%lu (%.1f MiB), "
+                     "live=%lu (%.1f MiB); stale files are left untouched (remove "
+                     "ninfer_qsa_tier_*.bin only after confirming no ninfer process is running)\n",
+                     dir.utf8.c_str(), stale, static_cast<double>(stale_bytes) / 1048576.0,
+                     live, static_cast<double>(live_bytes) / 1048576.0);
+        std::fflush(stderr);
+    }
+}
+#endif
 } // namespace
 
 std::uint64_t qsa_host_tier_window_epoch() noexcept {
@@ -63,41 +185,77 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             // CPU linear pointer while only resident pages consume physical RAM and no commit
             // charge is taken for the cold tail.
             const std::uint64_t bytes = backing_bytes();
-            wchar_t dir[MAX_PATH]; wchar_t path[MAX_PATH + 96];
-            const DWORD dir_len = GetTempPathW(MAX_PATH, dir);
+            const BackingDir dir = choose_backing_dir();
+            static std::atomic<bool> stale_scanned{false};
+            if (!stale_scanned.exchange(true, std::memory_order_relaxed))
+                sweep_stale_backing_files(dir);
+            std::uint64_t free_bytes = 0;
+            const bool have_free = directory_free_bytes(dir.wide, free_bytes);
+            if (have_free &&
+                (free_bytes < bytes ||
+                 free_bytes - bytes < kBackingDiskHeadroomBytes)) {
+                throw std::runtime_error(
+                    "kv stream host tier: backing needs " +
+                    std::to_string(bytes / 1048576ULL) + " MiB + " +
+                    std::to_string(kBackingDiskHeadroomBytes / 1048576ULL) +
+                    " MiB disk headroom but only " +
+                    std::to_string(free_bytes / 1048576ULL) + " MiB is free in " + dir.utf8 +
+                    " (set NINFER_QSA_HOST_TIER_DIR to a data SSD with free space)");
+            }
             static std::atomic<unsigned long> serial{0};
             const unsigned long n = serial.fetch_add(1, std::memory_order_relaxed);
-            if (dir_len == 0 || dir_len >= MAX_PATH ||
-                swprintf(path, MAX_PATH + 96, L"%sninfer_qsa_tier_%lu_%lu.bin", dir,
-                         static_cast<unsigned long>(GetCurrentProcessId()), n) <= 0)
-                throw std::runtime_error("kv stream host tier: temp path failed");
-            HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+            const std::wstring name = L"ninfer_qsa_tier_" +
+                                      std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                      std::to_wstring(n) + L".bin";
+            const std::wstring path = dir.wide + name;
+            const std::string path_utf8 = dir.utf8 + narrow_utf8(name);
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
                                       nullptr, CREATE_ALWAYS,
                                       FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
             if (file == INVALID_HANDLE_VALUE)
-                throw std::runtime_error("kv stream host tier: backing file create failed");
+                throw std::runtime_error("kv stream host tier: backing file create failed at " +
+                                         path_utf8 + " (Win32 error " +
+                                         std::to_string(GetLastError()) + ")");
             LARGE_INTEGER size{}; size.QuadPart = static_cast<LONGLONG>(bytes);
             if (!SetFilePointerEx(file, size, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
+                const DWORD error = GetLastError();
                 (void)CloseHandle(file);
-                throw std::runtime_error("kv stream host tier: backing file resize failed");
+                throw std::runtime_error("kv stream host tier: backing file resize failed at " +
+                                         path_utf8 + " (" +
+                                         std::to_string(bytes / 1048576ULL) +
+                                         " MiB, Win32 error " + std::to_string(error) + ")");
             }
             void* mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE,
                 static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes & 0xffffffffULL), nullptr);
             if (mapping == nullptr) {
+                const DWORD error = GetLastError();
                 (void)CloseHandle(file);
-                throw std::runtime_error("kv stream host tier: CreateFileMapping failed");
+                throw std::runtime_error("kv stream host tier: CreateFileMapping failed at " +
+                                         path_utf8 + " (Win32 error " +
+                                         std::to_string(error) + ")");
             }
             void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
                                        static_cast<SIZE_T>(bytes));
             if (view == nullptr) {
+                const DWORD error = GetLastError();
                 (void)CloseHandle(mapping);
                 (void)CloseHandle(file);
-                throw std::runtime_error("kv stream host tier: MapViewOfFile failed");
+                throw std::runtime_error("kv stream host tier: MapViewOfFile failed at " +
+                                         path_utf8 + " (Win32 error " +
+                                         std::to_string(error) + ")");
             }
             backing_ = static_cast<std::uint8_t*>(view);
             backing_mapping_ = mapping;
             backing_file_ = file;
             backing_mapped_ = true;
+            backing_path_ = path_utf8;
+            if (n == 0) {
+                std::fprintf(stderr,
+                             "[qsa-tier] backing=file path=%s bytes=%.1f MiB free_before=%.1f MiB\n",
+                             path_utf8.c_str(), static_cast<double>(bytes) / 1048576.0,
+                             have_free ? static_cast<double>(free_bytes) / 1048576.0 : -1.0);
+                std::fflush(stderr);
+            }
         } else
 #endif
         {
@@ -198,6 +356,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       window_blocks_(other.window_blocks_), backing_(other.backing_),
       backing_mapping_(other.backing_mapping_), backing_file_(other.backing_file_),
       backing_mapped_(other.backing_mapped_),
+      backing_path_(std::move(other.backing_path_)),
       window_host_(other.window_host_), window_device_(other.window_device_),
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
       slot_block_(other.slot_block_), slot_dirty_(other.slot_dirty_),
@@ -211,6 +370,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.backing_mapping_ = nullptr;
     other.backing_file_ = nullptr;
     other.backing_mapped_ = false;
+    other.backing_path_.clear();
     other.window_host_ = other.window_device_ = nullptr;
     other.slot_table_host_ = other.slot_table_device_ = nullptr;
     other.slot_block_ = nullptr;
@@ -377,6 +537,13 @@ void KvStreamHostTier::mark_dirty_global(std::uint64_t global) noexcept {
     const std::int32_t slot = slot_table_host_[global];
     if (slot >= 0 && static_cast<std::uint64_t>(slot) < window_blocks_)
         slot_dirty_[static_cast<std::uint64_t>(slot)] = 1;
+}
+
+void KvStreamHostTier::mark_all_mapped_dirty() noexcept {
+    if (slot_block_ == nullptr || slot_dirty_ == nullptr) return;
+    for (std::uint64_t s = 0; s < window_blocks_; ++s) {
+        if (slot_block_[s] >= 0) slot_dirty_[s] = 1;
+    }
 }
 
 void KvStreamHostTier::flush_block(std::uint64_t global) {

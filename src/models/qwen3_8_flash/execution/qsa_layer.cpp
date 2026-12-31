@@ -524,6 +524,56 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                         tier->pin_blocks(pins.data(), pins.size(), s);
                     }
                 }
+                // Dirty contract: qsa_prepare_streamed writes each live token's (row, p/4) block
+                // through the mapped pinned window, and the tier flushes a victim on eviction only
+                // when that slot is marked dirty (read-only upload victims stay clean). The direct
+                // branch pins the whole visible prefix but does not evict while
+                // visible_blocks <= window/total_rows; at the first demand-path prepare past that
+                // bound (window < n_blocks scenes such as C8/1M auto: 32768 blocks, 8 rows) the
+                // target pin evicts these very blocks. Without this mark their latest token bytes
+                // are dropped instead of written back. Mark exactly what this prepare writes from
+                // the host mirrors the direct branch requires; if a caller ever reaches here
+                // without them, mark every mapped block so eviction flushes conservatively.
+                {
+                    const bool host_mirrors =
+                        active_qsa_positions_host_.size() >=
+                            static_cast<std::size_t>(width) * batch &&
+                        active_qsa_table_rows_host_.size() >= static_cast<std::size_t>(batch) &&
+                        (width == 1 ||
+                         active_valid_columns_host_.size() >= static_cast<std::size_t>(batch));
+                    if (host_mirrors) {
+                        for (int b = 0; b < batch; ++b) {
+                            const int tr =
+                                active_qsa_table_rows_host_[static_cast<std::size_t>(b)];
+                            if (tr < 0) continue;
+                            const int live =
+                                width == 1
+                                    ? 1
+                                    : std::min<int>(
+                                          width,
+                                          active_valid_columns_host_[static_cast<std::size_t>(b)]);
+                            for (int t = 0; t < live; ++t) {
+                                const int p = active_qsa_positions_host_[
+                                    static_cast<std::size_t>(b) * width + t];
+                                if (p < 0) continue;
+                                tier->mark_dirty_global(
+                                    static_cast<std::uint64_t>(tr) * blocks_per_row +
+                                    static_cast<std::uint64_t>(p / 4));
+                            }
+                        }
+                    } else {
+                        static bool told_direct_without_mirrors = false;
+                        if (!told_direct_without_mirrors) {
+                            told_direct_without_mirrors = true;
+                            std::fprintf(stderr,
+                                         "[qsa-tier] direct prepare reached without host position "
+                                         "mirrors; marking every mapped window block dirty so "
+                                         "eviction flushes conservatively\n");
+                            std::fflush(stderr);
+                        }
+                        tier->mark_all_mapped_dirty();
+                    }
+                }
                 stream_prepare.host_window =
                     const_cast<std::uint8_t*>(tier->window_device_base());
                 stream_prepare.host_slot_table = tier->device_slot_table();

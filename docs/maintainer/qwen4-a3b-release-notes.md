@@ -1,5 +1,125 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-31 — v1.3.1: C8+1M/262K auto KV, three-tier KV closure, QSA dirty write-back
+
+- **Automatic KV capacity covers C8+1M.** In the controller-selected streamed-QSA profile,
+  `--kv-capacity auto` now defaults `NINFER_KV_AUTO_LANE_TOKENS=max` (explicit env wins), so
+  each extra lane gets its full `max_context`. C8+1M: `maximum=149797` pages =
+  **9,587,008 tokens** (covers 8×1,048,576; old default gave 22,821 pages / 1,460,544 tokens,
+  17.4%). 262K/8K and non-streamed sizing remain capacity-driven.
+- **Reserve standards are unchanged.** Default auto headroom stays 1024 MiB, residency slack
+  stays `device/12` (C1 ~2046 MiB) / 512 MiB (C>1 family default), startup planning headroom
+  1024/768 MiB, WDDM LOW/HIGH 850/1100 MiB, Auto expert-pool free band [1200,1300] MiB.
+  The automatic-headroom retry is only allowed down to the headroom that keeps
+  `residency_slack + headroom >= 1300 MiB`: C1 keeps the historical 0 MiB retry (8K stock
+  free 2.21 GiB, LOOP autoload free 2.11 GiB, graph captured, sha `9e3d0ce622e11e19`); C>1
+  would retry with 788 MiB; non-tiered plans never relax. The earlier 512 MiB half-headroom
+  experiment was removed.
+- **Streamed QSA keeps the legacy plane mostly off Device.** `KvResidencyStrides::
+  resident_cap_page_groups` caps the legacy paged plane at the curve minimum (one lane's
+  max_context) for automatic streamed-QSA plans; extra logical pages are backed by the Host
+  KV arena / auto SSD spill. Host-budget feasibility is re-checked after the cap (auto degrades
+  `logical`, explicit refuses). C8+1M: resident 16,384 of 149,797 pages, `device=592.5 MB`,
+  `host_payload=341.5 MB` (uncapped auto capacity spent 934.1 MB and left 942.6 MiB free after
+  8 requests). 8 concurrent ~300-token requests: 8/8 HTTP 200, wall 14.2–14.3 s, WDDM free
+  1898.3→1567.5 MiB (build4) / 1849.0→1540.2 MiB (build6), expert pool 16,986.75 or 16,935.75
+  MiB; no cudaError/fallback. GPU startup `free 20.1 GiB` before the expert pool is attached.
+- **C8+1M three-tier KV accounting.** Real QSA KV: Device slots+index ~331 MiB; pinned host
+  window 680 MiB + slot table 80 MiB + leaf/coarse host index 2640+660 MiB = **4060 MiB pinned**;
+  backing 42.5 GiB temp-file mmap (10 files, `DELETE_ON_CLOSE`; OS page cache is the RAM tier,
+  the file the SSD tier). `[qsa-stream] host_tier ... pinned_host_total_mib=4060.0 backing=file
+  path=...` and `[qsa-stream] host_mem avail_phys_mib=...` now report the actual split.
+  Per-layer backing creation requires `free >= layer_bytes + 2 GiB`; `NINFER_QSA_HOST_TIER_DIR`
+  selects an existing data-SSD directory, errors name path/requirement/Win32 code, stale
+  `ninfer_qsa_tier_*.bin` files are only warned about, and normal exit removes the files.
+  Legacy paged KV (auxiliary 2560 B/page plane): 16,384 device pages + ~341 MB host-backed
+  pages; auto lazy `KVSpillFile` (646 MiB capacity at C8+1M) is created only on the first spill.
+- **QSA dirty write-back fixed.** `qsa_layer` direct prepare now marks each written
+  `(table_row, position/4)` block dirty; `decode.cpp` captured ordinary replay marks active rows
+  + loop pass rows after pinning; `pre_pin_qsa_verify` (MTP/DFlash captured verify) gained
+  `first_positions` and marks `[first,last]` including loop pass rows. Before this, crossing the
+  direct limit (C8+1M/262K auto: 32768 blocks / 8 rows = 16384 tokens/lane) let demand-path
+  eviction drop direct-written KV blocks. Tests: `test_qsa_stream_host_tier` dirty/clean/
+  mark-all/missing-dir; unit `ninfer_kv_capacity_test` resident-cap cases (host-limited
+  degradation, explicit refusal, zero-host, cap-below-minimum, unbounded host).
+- **Legacy KV third tier closed and hardened.** `KVSpillFile`: free-slot-only `try_write`
+  (full file refuses instead of overwriting a live slot; `write` throws), fixed-length file with
+  a **2 GiB disk headroom check before creation** (NTFS SetEndOfFile charges full length), read
+  length check, constructor RAII cleanup. `HostKVExtentStore`: auto lazy spill sized from the
+  logical KV capacity (main×loop passes + backend) + host payload; cross-store
+  (main/backend) eviction candidates; spill/restore exception-safe rollbacks; zero-reference
+  spilled-marker reclaim; `allocate_with_spill` retry; writable-tail `drop_spilled_replica`.
+  `checkpoint_export` reads spilled pages before the host-resident branch; descriptor budget
+  includes host+spill. `Program::kv_spill_status()` exposes enabled/automatic/file_created/
+  capacity/extents/spilled/restored/path. Explicit `NINFER_KV_SPILL_MB>0` keeps its fixed
+  capacity/name, `=0` disables, unset = automatic lazy. See
+  `docs/maintainer/kv-spill-legacy-three-tier-2026-12-31.md`.
+- **QSA indexer chunking and no dense mask (verified).** `indexer_plan` chunks by query window
+  (default 64, optional up to 256; q4native 262K recipe sets 256 and refine-split 16) and
+  allocates only `scores[columns, window*batch]` FP32 + `candidates[selected, partitions, rows]`
+  I64: 64K default 4+1 MiB (max window 16+4 MiB), 262K recipe 64+16 MiB, 1M default 64+16 MiB
+  (max window 256+64 MiB) — far below the dense 36.5 GiB reference. Top-k `block_ids`
+  `[selected, tokens, rows]` go straight to `qsa_sparse_gqa`/streamed; no `[B,S,S]` mask is
+  built. Dense read is only the explicit `NINFER_QSA_DENSE_READ` diagnostic / short no-indexer
+  arm.
+- **262K behaviour unchanged where it was measured**: C1 clean auto no auto retry, no KV
+  shortage; `[graph] skipped: layer needs host fetch` remains (expert residency, not KV);
+  C1+LOOP T2 (`resident=4096 host_payload=3000320 device=1104887040`, host_tier window
+  2720.0..2720.0 total 2725.0, graph skipped, T1/T2/T1 sha `cfa9cfbc83308002` /
+  `6399868d788ebfd0` / `cfa9cfbc83308002`) and C8 262K (`resident=4096
+  host_payload=85386240`, host_tier 700 MiB, 8/8 HTTP 200 wall 3.70 s, free 2194→2142 MiB,
+  pool 15136.5 MiB unchanged) pass. C1 262K startup free ~2.0–2.1 GiB;
+  `[qsa-stream] host_tier window 1360.0 ... total 1362.5` (was 136.0/138.5).
+- **Verification**: build WIN Release/Ninja sm_89; ctest 7/7 PASS (`controller_recipe`,
+  `kv_spill_file`, `kv_capacity`, `qsa_stream_runtime_resize`, `qsa_stream_host_tier`,
+  `qsa_kv_stream_host_upload`, `qsa_eager_pin`); C8+1M clean 8/8 HTTP 200 (wall 14.2–14.3 s);
+  8K stock/LOOP T1/T2/T1 all 200, sha `9e3d0ce622e11e19`, graph captured.
+  **QSA dirty numerical gate PASS** (deterministic single-lane C1 262K, `--no-cuda-graph`,
+  85k-char / 20,939-token prompt, max 16): Arm A forced `NINFER_QSA_HOST_TIER_WINDOW=4096`
+  (`window_blocks=4096..4096 pinned_window_mib=85.0 slot_table_mib=2.5 total=87.5`,
+  crosses the direct→demand boundary at 16,384 tokens) cold and warm (cache 20,932) both
+  `f0222320d8eb0568`; Arm B window=65536 (no eviction, 1360.0/1362.5) cold/warm also
+  `f0222320d8eb0568`. C8 multi-lane greedy shows the known multi-outcome spread across runs
+  (A/A2/B differ per lane but all 8/8 HTTP 200), so the deterministic single-lane arm is the
+  gate. `NINFER_QSA_HOST_TIER_DIR`: R: directory appears in the path log and files are removed
+  on exit; a missing directory aborts startup with the path named.
+  24-id precision with `--max-context 8192` (streamed-expert fallback) generated
+  `760 1156 682 3106 ... 4434 279` identical to the pre-fix build; q4native PPL(512/256)
+  overall 1441 tokens 0.161607 / 1.175399; the canonical `regress.py --tier fast` gate ran
+  after build7: **exit 0, 72.7 s**, `default PPL 7.405974 expect 7.405974 PASS`,
+  `selector-off dump 86c4842591aa9cd3 PASS`, accuracy working/T/R/BLEND all PASS,
+  `regressions: 0` (`verify-c8-1m-regress-fast.log`, pre-push copy
+  `H:\TeleAgentWorks\.temp\kv\pre-push-gate.log`). MTP/DFlash smoke (`--spec mtp --draft-tokens 2`,
+  `--spec dflash2`) exits 0 with expected ids (`verify-c8-1m-mtp-smoke.log` /
+  `-dflash2-smoke.log`).
+- **Legacy KV spill end-to-end is currently blocked by a pre-existing hang.** The
+  `b2_spillfile.ps1` precision/65K harness with the 51,035-char prompt_mid (14,735 tokens)
+  stalls in `materializing 1` / `[hang] no scheduling pass for 20 s | phase=prefill step`
+  on this host (no `[spill] opened`/`need=`/re-read, no cudaError). The same harness and
+  prompt reproduce identically with the v1.3.0 release binary (HEAD b0907668c), while the
+  2026-12-14 log completed in 4.5 s and logged `[spill] need=82575360 freed=82575360
+  candidates=2` on req#2 — the regression lies between 2026-12-14 and HEAD, not in this
+  change. Evidence: `verify-c8-1m-legacy-spill-b2s256.err.log`, `...-b2ctrl1024.err.log`,
+  `...-HEAD-head_s256.err.log`; the startup page-in probe still logs
+  `[kv-page-in] probe text: demoted=1 refetched=1 ...`. Unit tests
+  (`ninfer_kv_spill_file_test`, including full-file refusal, slot reuse, 2 GiB disk guard
+  and no-leftover) and independent review pass; the C8+1M default lazy spill never opened a
+  file.
+- **Known/residual**: 8K LOOP autoload T=2 first request still logs one WDDM transient free
+  602–614 MiB (< LOW 850), handled by the existing governor (graph release/recapture/cache
+  invalidation); captured pin/dirty coverage is the 24 GB paths (O1/host-leg ordinary graph +
+  MTP/DFlash verify) — an every_layer large-VRAM ordinary/prefill graph has no pin/dirty hook
+  yet; C8 multi-lane greedy outputs are not bit-deterministic across runs (pre-existing
+  multi-outcome behaviour; single-lane arm is deterministic); C8+1M post-8-request free VRAM
+  varies by run: build4/5/6 1551–1567 MiB, build7 1007.9 MiB (all 8 requests cold, state
+  1/8→8/8; still above WDDM LOW 850, no WDDM enter, pool 16986.75 unchanged; old build 1477);
+  this is the runtime StateImage/checkpoint mapping + cold-request transient, not the legacy
+  KV (device KV 592.5 MB vs 609.0 MB before); a real 1M-token prompt was not
+  generated this round; a persistent checkpoint state restored under both HEAD and the new
+  build gives the same `cef46a860541efa1`, while new-build cold/self-restore both give
+  `cfa9cfbc83308002` (same as old-build cold) — the restore-vs-cold difference is pre-existing;
+  legacy spill E2E is blocked by the pre-existing precision/65K long-prompt materializing hang.
+
 ## 2026-12-31 — v1.3.0 decode fixes: LOOP autoload opt-in, T=1 bypass graph, eager QSA pin, auto KV graph capture
 
 Team work on the stock no-spec decode regression (RTX 4090 24 GB, master):

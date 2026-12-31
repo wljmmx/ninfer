@@ -1314,7 +1314,7 @@ void test_kv_spill_round_trip(ninfer::DeviceContext& device) {
     std::filesystem::remove(path);
     {
         ninfer::KVSpillFile file(path, host_layout.page_stride * logical_pages.size(),
-                                 host_layout.page_stride);
+                                 host_layout.page_stride, 0);
         const auto slot = extents.spill(extent, file, 1);
         expect(slot.has_value(), "spill: a published extent is spillable");
         expect(!extents.valid(extent), "spill: the Host extent capability is retired");
@@ -1378,7 +1378,7 @@ void test_kv_spill_reclaim(ninfer::DeviceContext& device) {
     std::filesystem::remove(path);
     extents.attach_spill_file(
         std::make_unique<ninfer::KVSpillFile>(path, host_layout.page_stride * 8,
-                                              host_layout.page_stride));
+                                              host_layout.page_stride, 0));
     expect(extents.spill_file() != nullptr, "reclaim fixture: a spill file is attached");
 
     const auto publish_pair = [&](std::uint32_t row) {
@@ -1452,7 +1452,7 @@ void test_kv_spill_last_copy(ninfer::DeviceContext& device) {
     std::filesystem::remove(path);
     extents.attach_spill_file(
         std::make_unique<ninfer::KVSpillFile>(path, host_layout.page_stride * 8,
-                                              host_layout.page_stride));
+                                              host_layout.page_stride, 0));
 
     const auto publish_pair = [&](std::uint32_t row) {
         const auto address = addresses.create_active(3, row, device.stream);

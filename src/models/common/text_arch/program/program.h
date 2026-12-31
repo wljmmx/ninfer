@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -304,6 +305,25 @@ struct CheckpointTierGeometry {
 struct CheckpointPoolHeadroom {
     std::uint32_t capacity_pages  = 0;
     std::uint32_t available_pages = 0;
+};
+
+// Third KV tier (the SSD spill file behind the legacy Host KV store). The tier is created either
+// explicitly (NINFER_KV_SPILL_MB > 0, = 0 disables) or automatically from the logical KV capacity;
+// an automatic file is opened lazily, so `file_created == false` until the first spill actually
+// needs it. `capacity_bytes` is the configured file capacity (rounded to whole extents), not the
+// bytes currently on disk; `file_size_bytes` is the opened file's current length.
+struct KvSpillStatus {
+    bool enabled                  = false;
+    bool automatic                = false;
+    bool file_created             = false;
+    bool failed                   = false;
+    std::size_t capacity_bytes    = 0;
+    std::size_t extent_bytes      = 0;
+    std::size_t resident_extents  = 0;
+    std::size_t spilled_bytes     = 0;
+    std::size_t restored_bytes    = 0;
+    std::uint64_t file_size_bytes = 0;
+    std::string path;
 };
 
 struct SourceCandidate {
@@ -617,6 +637,9 @@ public:
     [[nodiscard]] std::optional<CheckpointExport> export_checkpoint(CheckpointHandle checkpoint);
     [[nodiscard]] std::optional<CheckpointStateExport> export_state(CheckpointHandle checkpoint);
     [[nodiscard]] CheckpointTierGeometry checkpoint_geometry() const;
+    // Third KV tier status for the plan/ledger (model_instance's TierPlan). Read-only snapshot;
+    // safe before any spill has happened (lazy automatic files report file_created=false).
+    [[nodiscard]] KvSpillStatus kv_spill_status() const;
     // Live room in the Device page pool. A caller that is about to import a checkpoint asks this
     // first: taking the last free page turns the next request's allocation into a failure.
     [[nodiscard]] CheckpointPoolHeadroom checkpoint_pool_headroom() const;

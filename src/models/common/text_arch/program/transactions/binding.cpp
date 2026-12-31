@@ -1242,9 +1242,17 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
         if (frontier && frontier % kPagedKVPageSize) {
             const auto tail = addresses.logical_page(address, kv_pages_for_frontier(frontier) - 1U);
             if (pages.host_resident(tail)) {
-                const std::array<LogicalKVPageHandle, 1> tails{tail};
-                if (!host_kv_extents->release_page_replicas(pages, tails)) {
-                    throw std::logic_error("private tail Host replica is still in use");
+                if (pages.spilled(tail)) {
+                    // A spilled replica has no Host extent to release; drop the marker (the
+                    // Device tail is about to be rewritten) and give its file slot back.
+                    if (!host_kv_extents->drop_spilled_replica(pages, tail)) {
+                        throw std::logic_error("private tail spilled Host replica is still in use");
+                    }
+                } else {
+                    const std::array<LogicalKVPageHandle, 1> tails{tail};
+                    if (!host_kv_extents->release_page_replicas(pages, tails)) {
+                        throw std::logic_error("private tail Host replica is still in use");
+                    }
                 }
             }
         }

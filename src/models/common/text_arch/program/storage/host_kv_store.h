@@ -8,11 +8,17 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -103,15 +109,11 @@ public:
             }
         }
         const HostKVPageLayout& layout = page_layout(pages);
-        std::optional<HostKVAllocation> allocation =
-            arena_->allocate(layout, static_cast<std::uint32_t>(membership.size()));
-        if (!allocation && spill_file_) {
-            (void)spill_redundant(
-                pages, layout.page_stride * static_cast<std::size_t>(membership.size()));
-            allocation = arena_->allocate(layout, static_cast<std::uint32_t>(membership.size()));
-        }
+        const std::uint32_t wanted = static_cast<std::uint32_t>(membership.size());
+        const std::size_t needed   = layout.page_stride * static_cast<std::size_t>(membership.size());
+        auto allocation            = allocate_with_spill(pages, layout, wanted, needed);
         if (!allocation) {
-            note_host_tier_refusal(layout.page_stride * static_cast<std::size_t>(membership.size()));
+            note_host_tier_refusal(needed);
             return std::nullopt;
         }
         const std::uint32_t descriptor = free_[--free_count_];
@@ -163,17 +165,14 @@ public:
         }
 
         const HostKVPageLayout& layout = page_layout(pages);
-        std::optional<HostKVAllocation> allocation =
-            arena_->allocate(layout, static_cast<std::uint32_t>(membership.size()));
-        if (!allocation && spill_file_) {
-            // The arena is full and a file tier is configured: give back redundant Host copies and
-            // try once more. A spill that frees nothing leaves the answer as it was.
-            (void)spill_redundant(
-                pages, layout.page_stride * static_cast<std::size_t>(membership.size()));
-            allocation = arena_->allocate(layout, static_cast<std::uint32_t>(membership.size()));
-        }
+        const std::uint32_t wanted = static_cast<std::uint32_t>(membership.size());
+        const std::size_t needed   = layout.page_stride * static_cast<std::size_t>(membership.size());
+        // The arena is full and a file tier is configured: give back redundant Host copies first,
+        // then the coldest sole copies, and retry until the request fits or nothing more can be
+        // spilled. A spill that frees nothing leaves the answer as it was.
+        auto allocation = allocate_with_spill(pages, layout, wanted, needed);
         if (!allocation) {
-            note_host_tier_refusal(layout.page_stride * static_cast<std::size_t>(membership.size()));
+            note_host_tier_refusal(needed);
             return std::nullopt;
         }
 
@@ -251,9 +250,43 @@ public:
     // bytes) and writes them to the file, then tries again.
     void attach_spill_file(std::unique_ptr<KVSpillFile> file) noexcept {
         spill_file_ = std::move(file);
+        if (spill_file_) { auto_spill_requested_ = false; }
     }
 
     [[nodiscard]] KVSpillFile* spill_file() const noexcept { return spill_file_.get(); }
+
+    // Automatic third tier. Nothing is created here: the file is opened on the first spill, so a
+    // run whose KV fits in GPU + Host RAM never creates or touches a spill file, and a bad path
+    // or a full disk only disables the fallback tier instead of failing construction.
+    void enable_auto_spill(std::filesystem::path path, std::size_t capacity_bytes,
+                           std::size_t extent_bytes) noexcept {
+        if (spill_file_) { return; }
+        auto_spill_path_           = std::move(path);
+        auto_spill_capacity_bytes_ = capacity_bytes;
+        auto_spill_extent_bytes_   = extent_bytes;
+        auto_spill_requested_      = capacity_bytes != 0 && extent_bytes != 0;
+        auto_spill_failed_         = false;
+    }
+
+    [[nodiscard]] bool auto_spill_requested() const noexcept { return auto_spill_requested_; }
+
+    [[nodiscard]] bool auto_spill_failed() const noexcept { return auto_spill_failed_; }
+
+    [[nodiscard]] const std::filesystem::path& auto_spill_path() const noexcept {
+        return auto_spill_path_;
+    }
+
+    [[nodiscard]] std::size_t auto_spill_capacity_bytes() const noexcept {
+        return auto_spill_capacity_bytes_;
+    }
+
+    [[nodiscard]] std::size_t auto_spill_extent_bytes() const noexcept {
+        return auto_spill_extent_bytes_;
+    }
+
+    [[nodiscard]] bool spill_configured() const noexcept {
+        return spill_file_ != nullptr || (auto_spill_requested_ && !auto_spill_failed_);
+    }
 
     // Spills Host extents until at least `needed_bytes` have been given back, coldest first.
     // Extents whose pages all still hold a Device replica go first: moving that Host copy out
@@ -261,7 +294,13 @@ public:
     // whose Host copy is the only copy left; those bytes stay in the file and come back through
     // ensure_host_resident() when a reader needs them.
     std::size_t spill_redundant(LogicalKVPageStore& pages, std::size_t needed_bytes) {
-        if (!spill_file_ || needed_bytes == 0) { return 0; }
+        (void)pages; // kept for the caller's vocabulary; candidates carry their own page store
+        if (needed_bytes == 0) { return 0; }
+        KVSpillFile* file = ensure_spill_file();
+        if (file == nullptr) { return 0; }
+        // Slots owned by pages that still have a Device replica are pure duplicates: drop them
+        // first so the file's capacity is spent on pages for which it is the only copy left.
+        reclaim_redundant_spilled();
         struct Candidate {
             std::uint32_t index;
             std::uint64_t coldest;
@@ -271,10 +310,14 @@ public:
         std::vector<Candidate> candidates;
         for (std::uint32_t index = 0; index < extents_.size(); ++index) {
             const Extent& extent = extents_[index];
-            if (extent.state != ExtentState::Published || extent.page_store != &pages ||
+            if (extent.state != ExtentState::Published || extent.page_store == nullptr ||
                 !extent.allocation || extent.page_count == 0) {
                 continue;
             }
+            // A Host extent may belong to the other logical page store (main vs speculative
+            // backend); the arena is shared, so an extent of either store can make the room this
+            // request needs. Validate and measure each candidate against its own store.
+            LogicalKVPageStore& candidate_pages = *extent.page_store;
             bool spillable    = true;
             bool redundant    = true;
             std::uint64_t cold = std::numeric_limits<std::uint64_t>::max();
@@ -285,19 +328,19 @@ public:
                     break;
                 }
                 const LogicalKVPageHandle page = memberships_[node].page;
-                if (!pages.valid(page) || pages.source_pins(page) != 0 || pages.spilled(page) ||
-                    !pages.host_resident(page)) {
+                if (!candidate_pages.valid(page) || candidate_pages.source_pins(page) != 0 ||
+                    candidate_pages.spilled(page) || !candidate_pages.host_resident(page)) {
                     spillable = false;
                     break;
                 }
-                if (!pages.device_resident(page)) { redundant = false; }
-                cold = std::min(cold, pages.content_epoch(page));
+                if (!candidate_pages.device_resident(page)) { redundant = false; }
+                cold = std::min(cold, candidate_pages.content_epoch(page));
                 node = memberships_[node].next;
             }
             if (!spillable) { continue; }
             candidates.push_back({index, cold,
                                   static_cast<std::size_t>(extent.page_count) *
-                                      page_layout(pages).page_stride,
+                                      page_layout(candidate_pages).page_stride,
                                   redundant});
         }
         std::sort(candidates.begin(), candidates.end(),
@@ -308,9 +351,14 @@ public:
         std::size_t freed = 0;
         for (const Candidate& candidate : candidates) {
             if (freed >= needed_bytes) { break; }
+            const Extent& extent = extents_[candidate.index];
+            if (extent.page_store == nullptr ||
+                page_layout(*extent.page_store).page_stride > file->extent_bytes()) {
+                continue;
+            }
             const HostKVExtentCapability capability(this, candidate.index,
                                                     extents_[candidate.index].generation);
-            if (spill(capability, *spill_file_, ++spill_epoch_).has_value()) {
+            if (spill(capability, *file, ++spill_epoch_).has_value()) {
                 freed += candidate.bytes;
             }
         }
@@ -368,12 +416,16 @@ public:
         for (std::uint32_t index = 0; index < extent.page_count; ++index) {
             if (node == kInvalidIndex) { std::terminate(); }
             const LogicalKVPageHandle page = memberships_[node].page;
-            if (!extent.page_store->valid(page) || extent.page_store->source_pins(page) == 0) {
+            if (!extent.page_store->valid(page)) {
                 std::terminate();
             }
-            try {
-                extent.page_store->unpin_source(page);
-            } catch (...) { std::terminate(); }
+            // prepare() pins every source; prepare_for_restore() deliberately pins none. abort()
+            // serves both, so only a pin that exists is given back.
+            if (extent.page_store->source_pins(page) != 0) {
+                try {
+                    extent.page_store->unpin_source(page);
+                } catch (...) { std::terminate(); }
+            }
             node = memberships_[node].next;
         }
         release_descriptor(reservation.descriptor_, extent);
@@ -448,18 +500,21 @@ public:
         if (!valid(capability)) { return std::nullopt; }
         Extent& extent = extents_[capability.index_];
         if (extent.page_store == nullptr || !extent.allocation) { return std::nullopt; }
+        LogicalKVPageStore& pages = *extent.page_store;
         std::uint32_t node = extent.head;
         for (std::uint32_t index = 0; index < extent.page_count; ++index) {
             if (node == kInvalidIndex) { return std::nullopt; }
             const Membership& entry = memberships_[node];
-            if (!extent.page_store->valid(entry.page) ||
-                extent.page_store->source_pins(entry.page) != 0) {
+            if (!pages.valid(entry.page) || pages.source_pins(entry.page) != 0) {
                 return std::nullopt;
             }
             node = entry.next;
         }
         const HostKVAllocationConstView view = arena_->view(*extent.allocation);
         const auto stride                    = view.layout().page_stride;
+        // A page must fit one slot. The file is sized for the widest supported layout; a smaller
+        // page leaves the rest of its slot unused, a larger one can never be stored.
+        if (stride == 0 || stride > file.extent_bytes()) { return std::nullopt; }
 
         // One file slot per page: a Host extent can hold any number of pages, while a slot is a
         // fixed extent of the file. Per-page slots also match the replica, which is per page.
@@ -472,14 +527,45 @@ public:
         std::vector<Spilled> spilled;
         spilled.reserve(extent.page_count);
         node = extent.head;
-        for (std::uint32_t index = 0; index < extent.page_count; ++index) {
-            if (node == kInvalidIndex) { std::terminate(); }
-            const Membership& entry = memberships_[node];
-            const auto page_bytes   = std::span<const std::byte>(
-                view.data() + static_cast<std::size_t>(index) * stride, stride);
-            const std::uint32_t slot = file.write(page_bytes, use_epoch);
-            spilled.push_back({entry.page, slot, entry.epoch, entry.coverage});
-            node = entry.next;
+        const auto rollback_slots = [&file, &spilled]() noexcept {
+            for (const Spilled& entry : spilled) { file.release(entry.slot); }
+            spilled.clear();
+        };
+        try {
+            for (std::uint32_t index = 0; index < extent.page_count; ++index) {
+                if (node == kInvalidIndex) { std::terminate(); }
+                const Membership& entry = memberships_[node];
+                const auto page_bytes   = std::span<const std::byte>(
+                    view.data() + static_cast<std::size_t>(index) * stride, stride);
+                const auto slot = file.try_write(page_bytes, use_epoch);
+                if (!slot) {
+                    // The file is full. Nothing was detached, so the extent simply stays in the
+                    // arena and the caller can try another candidate or refuse honestly.
+                    rollback_slots();
+                    return std::nullopt;
+                }
+                spilled.push_back({entry.page, *slot, entry.epoch, entry.coverage});
+                node = entry.next;
+            }
+        } catch (const std::exception& error) {
+            rollback_slots();
+            note_spill_failure(error.what());
+            return std::nullopt;
+        } catch (...) {
+            rollback_slots();
+            note_spill_failure("unknown error");
+            return std::nullopt;
+        }
+        try {
+            spilled_owners_.reserve(spilled_owners_.size() + spilled.size());
+            for (const Spilled& entry : spilled) {
+                spilled_owners_[entry.slot] = SpilledOwner{&pages, entry.page};
+            }
+        } catch (...) {
+            for (const Spilled& entry : spilled) { spilled_owners_.erase(entry.slot); }
+            rollback_slots();
+            note_spill_failure("spill owner table allocation failed");
+            return std::nullopt;
         }
 
         // A page cannot hold two Host replicas, so the extent's membership is replaced by the
@@ -489,15 +575,14 @@ public:
         for (std::uint32_t index = 0; index < extent.page_count; ++index) {
             if (node == kInvalidIndex) { std::terminate(); }
             const std::uint32_t next = memberships_[node].next;
-            if (!extent.page_store->detach_host_replica_for_spill(memberships_[node].page,
-                                                                  capability)) {
+            if (!pages.detach_host_replica_for_spill(memberships_[node].page, capability)) {
                 std::terminate();
             }
             node = next;
         }
         for (const Spilled& entry : spilled) {
-            if (!extent.page_store->attach_spilled_replica(entry.page, entry.slot, entry.epoch,
-                                                           entry.coverage)) {
+            if (!pages.attach_spilled_replica(entry.page, entry.slot, entry.epoch,
+                                              entry.coverage)) {
                 std::terminate();
             }
         }
@@ -518,9 +603,31 @@ public:
     [[nodiscard]] bool ensure_host_resident(LogicalKVPageStore& pages, LogicalKVPageHandle page) {
         if (!pages.valid(page) || !pages.host_resident(page)) { return false; }
         if (!pages.spilled(page)) { return true; }
-        if (!spill_file_) { return false; }
+        KVSpillFile* file = ensure_spill_file();
+        if (file == nullptr) { return false; }
         const std::array<LogicalKVPageHandle, 1> one{page};
-        return restore(pages, one, *spill_file_);
+        return restore(pages, one, *file);
+    }
+
+    // Drops a spilled Host replica outright when another tier still owns the bytes (the Device
+    // copy is about to be rewritten in place, or nothing references the page). Used by the
+    // writable-tail path, which can drop an in-arena Host replica but has no extent to release
+    // for a spilled one.
+    [[nodiscard]] bool drop_spilled_replica(LogicalKVPageStore& pages,
+                                            LogicalKVPageHandle page) noexcept {
+        if (!pages.valid(page) || !pages.spilled(page) || pages.source_pins(page) != 0) {
+            return false;
+        }
+        if (!pages.device_resident(page) && pages.address_references(page) != 0) {
+            return false;
+        }
+        const auto replica = pages.host_replica(page);
+        if (!replica.spill_slot.has_value()) { return false; }
+        const std::uint32_t slot = *replica.spill_slot;
+        if (!pages.detach_spilled_replica(page, slot)) { return false; }
+        if (spill_file_) { spill_file_->release(slot); }
+        spilled_owners_.erase(slot);
+        return true;
     }
 
     [[nodiscard]] bool restore(LogicalKVPageStore& pages,
@@ -538,31 +645,95 @@ public:
             if (!pages.valid(page) || !pages.spilled(page) || pages.source_pins(page) != 0) {
                 return false;
             }
+            // Detaching a zero-reference marker would free its descriptor, and restoring into it
+            // would then have nowhere to attach. Such a page has no reader; release_unreferenced()
+            // reclaims its slot and descriptor.
+            if (pages.address_references(page) == 0 && !pages.device_resident(page)) { return false; }
             const HostKVPageReplica replica = pages.host_replica(page);
             markers.push_back({page, *replica.spill_slot, pages.content_epoch(page),
                                pages.committed_columns(page)});
         }
-        for (const Marker& marker : markers) {
-            if (!pages.detach_spilled_replica(marker.page, marker.slot)) { return false; }
-        }
-        std::optional<HostKVExtentReservation> reservation = prepare_for_restore(pages, membership);
-        if (!reservation) {
-            // Put the markers back: without them the Host replica would be gone from both tiers.
-            for (const Marker& marker : markers) {
-                (void)pages.attach_spilled_replica(marker.page, marker.slot, marker.epoch,
-                                                   marker.coverage);
+        const auto attach_markers = [&pages, &markers](std::size_t count) noexcept {
+            for (std::size_t index = 0; index < count; ++index) {
+                (void)pages.attach_spilled_replica(markers[index].page, markers[index].slot,
+                                                   markers[index].epoch, markers[index].coverage);
             }
+        };
+        std::size_t detached = 0;
+        for (; detached < markers.size(); ++detached) {
+            if (!pages.detach_spilled_replica(markers[detached].page, markers[detached].slot)) {
+                break;
+            }
+        }
+        if (detached != markers.size()) {
+            attach_markers(detached);
             return false;
         }
-        const HostKVAllocationView view = writable_view(*reservation);
-        const auto stride               = view.layout().page_stride;
-        for (std::size_t index = 0; index < markers.size(); ++index) {
-            file.read(markers[index].slot,
-                      std::span<std::byte>(view.data() + index * stride, stride));
+        // The restoring pages are temporarily not spilled, so the owner map must not treat their
+        // slots as stale while prepare_for_restore() may run spill_redundant() for other pages.
+        // Put the owners back if the restore fails; a successful restore releases the slots below.
+        const auto restore_owners = [&]() noexcept {
+            try {
+                for (const Marker& marker : markers) {
+                    spilled_owners_[marker.slot] = SpilledOwner{&pages, marker.page};
+                }
+            } catch (...) {}
+        };
+        for (const Marker& marker : markers) { spilled_owners_.erase(marker.slot); }
+        std::optional<HostKVExtentReservation> reservation;
+        try {
+            // HostKVExtentReservation deliberately deletes assignment (a reservation owns a
+            // pinned extent and must not silently drop one), so its optional cannot be assigned
+            // either; move-construct the result into the engaged slot instead.
+            auto prepared = prepare_for_restore(pages, membership);
+            if (prepared) { reservation.emplace(std::move(*prepared)); }
+        } catch (const std::exception& error) {
+            note_spill_failure(error.what());
+            restore_owners();
+            attach_markers(markers.size());
+            return false;
+        } catch (...) {
+            note_spill_failure("unknown error");
+            restore_owners();
+            attach_markers(markers.size());
+            return false;
+        }
+        if (!reservation) {
+            // Put the markers back: without them the Host replica would be gone from both tiers.
+            restore_owners();
+            attach_markers(markers.size());
+            return false;
+        }
+        bool read_ok = true;
+        try {
+            const HostKVAllocationView view = writable_view(*reservation);
+            const auto stride               = view.layout().page_stride;
+            for (std::size_t index = 0; index < markers.size(); ++index) {
+                file.read(markers[index].slot,
+                          std::span<std::byte>(view.data() + index * stride, stride));
+            }
+        } catch (const std::exception& error) {
+            note_spill_failure(error.what());
+            read_ok = false;
+        } catch (...) {
+            note_spill_failure("unknown error");
+            read_ok = false;
+        }
+        if (!read_ok) {
+            // The reservation never pinned a source, so abort() releases the extent without
+            // touching page pins; then the markers go back and the slots stay owned by them.
+            abort(*reservation);
+            reservation.reset();
+            restore_owners();
+            attach_markers(markers.size());
+            return false;
         }
         // The restore never pinned a source, so publication must not unpin one.
         (void)publish(std::move(*reservation), false);
-        for (const Marker& marker : markers) { file.release(marker.slot); }
+        for (const Marker& marker : markers) {
+            spilled_owners_.erase(marker.slot);
+            file.release(marker.slot);
+        }
         return true;
     }
 
@@ -644,12 +815,122 @@ public:
                 }
                 released_bytes += bytes;
             }
+            // Spilled replicas are not part of any Host extent, so the extent walk above never
+            // sees them. A page whose last reference has gone still holds its logical descriptor
+            // (release_reference keeps it because host_replica is set) and its file slot. Reclaim
+            // both here, or a long run leaks descriptors and file extents on every dropped
+            // checkpoint. The owner map is keyed by the file slot that was assigned at spill
+            // time; an entry whose page is no longer spilled through that slot is stale (restored
+            // or reinterpreted) and is simply forgotten.
+            for (auto it = spilled_owners_.begin(); it != spilled_owners_.end();) {
+                const SpilledOwner& owner = it->second;
+                const bool live =
+                    owner.pages != nullptr && owner.pages->valid(owner.page) &&
+                    owner.pages->spilled(owner.page) &&
+                    owner.pages->host_replica(owner.page).spill_slot.has_value() &&
+                    *owner.pages->host_replica(owner.page).spill_slot == it->first;
+                if (!live) {
+                    it = spilled_owners_.erase(it);
+                    continue;
+                }
+                if (owner.pages->address_references(owner.page) != 0 ||
+                    owner.pages->active_address_references(owner.page) != 0 ||
+                    owner.pages->source_pins(owner.page) != 0 ||
+                    owner.pages->device_resident(owner.page)) {
+                    ++it;
+                    continue;
+                }
+                const std::uint32_t slot = it->first;
+                if (owner.pages->detach_spilled_replica(owner.page, slot)) {
+                    if (spill_file_) { spill_file_->release(slot); }
+                    it = spilled_owners_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         } catch (...) { std::terminate(); }
         return released_bytes;
     }
 
 private:
     static constexpr std::uint32_t kInvalidIndex = std::numeric_limits<std::uint32_t>::max();
+
+    [[nodiscard]] std::optional<HostKVAllocation>
+    allocate_with_spill(LogicalKVPageStore& pages, const HostKVPageLayout& layout,
+                        std::uint32_t wanted_pages, std::size_t needed_bytes) {
+        auto allocation = arena_->allocate(layout, wanted_pages);
+        while (!allocation && spill_configured()) {
+            const std::size_t freed = spill_redundant(pages, needed_bytes);
+            allocation = arena_->allocate(layout, wanted_pages);
+            if (!allocation && freed == 0) { break; }
+        }
+        return allocation;
+    }
+
+    [[nodiscard]] KVSpillFile* ensure_spill_file() noexcept {
+        if (spill_file_) { return spill_file_.get(); }
+        if (!auto_spill_requested_ || auto_spill_failed_) { return nullptr; }
+        try {
+            spill_file_ = std::make_unique<KVSpillFile>(auto_spill_path_,
+                                                        auto_spill_capacity_bytes_,
+                                                        auto_spill_extent_bytes_);
+            constexpr double kMib = 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[spill] opened file=%s capacity=%.0f MiB slots=%u extent=%zu\n",
+                         auto_spill_path_.string().c_str(),
+                         static_cast<double>(auto_spill_capacity_bytes_) / kMib,
+                         spill_file_->capacity_extents(), spill_file_->extent_bytes());
+            std::fflush(stderr);
+        } catch (const std::exception& error) {
+            auto_spill_failed_ = true;
+            spill_file_.reset();
+            std::fprintf(stderr, "[spill] auto spill disabled: %s\n", error.what());
+            std::fflush(stderr);
+            return nullptr;
+        } catch (...) {
+            auto_spill_failed_ = true;
+            spill_file_.reset();
+            std::fprintf(stderr, "[spill] auto spill disabled: unknown error\n");
+            std::fflush(stderr);
+            return nullptr;
+        }
+        return spill_file_.get();
+    }
+
+    void note_spill_failure(const char* what) noexcept {
+        if (spill_failure_reports_ >= 3) { return; }
+        ++spill_failure_reports_;
+        std::fprintf(stderr, "[spill] refused: %s (bytes stay in their current tier)\n",
+                     what != nullptr ? what : "unknown error");
+        std::fflush(stderr);
+    }
+
+    void reclaim_redundant_spilled() noexcept {
+        if (spilled_owners_.empty()) { return; }
+        for (auto it = spilled_owners_.begin(); it != spilled_owners_.end();) {
+            const SpilledOwner& owner = it->second;
+            const bool live = owner.pages != nullptr && owner.pages->valid(owner.page) &&
+                              owner.pages->spilled(owner.page) &&
+                              owner.pages->host_replica(owner.page).spill_slot.has_value() &&
+                              *owner.pages->host_replica(owner.page).spill_slot == it->first;
+            if (!live) {
+                it = spilled_owners_.erase(it);
+                continue;
+            }
+            if (!owner.pages->device_resident(owner.page) ||
+                owner.pages->source_pins(owner.page) != 0) {
+                ++it;
+                continue;
+            }
+            const std::uint32_t slot = it->first;
+            if (owner.pages->detach_spilled_replica(owner.page, slot)) {
+                if (spill_file_) { spill_file_->release(slot); }
+                it = spilled_owners_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     // The Host budget is a cap, so it can be spent while the plan still has logical pages to place.
     // With a file tier the cold group goes there; without one there is nowhere for the bytes, so the
@@ -663,8 +944,8 @@ private:
         if (!spill_file_) {
             std::fprintf(stderr,
                          "[host-kv] budget exhausted (%.0f MiB page group) and no spill file is "
-                         "configured (NINFER_KV_SPILL_MB); refusing this group, startup is "
-                         "unaffected\n",
+                         "configured (automatic spill or NINFER_KV_SPILL_MB); refusing this group, "
+                         "startup is unaffected\n",
                          needed);
         } else {
             std::fprintf(stderr,
@@ -706,6 +987,11 @@ private:
         std::uint32_t tail  = kInvalidIndex;
         std::uint32_t count = 0;
         bool release        = false;
+    };
+
+    struct SpilledOwner {
+        LogicalKVPageStore* pages = nullptr;
+        LogicalKVPageHandle page;
     };
 
     [[nodiscard]] bool valid(const HostKVExtentReservation& reservation) const noexcept {
@@ -972,8 +1258,15 @@ private:
     std::vector<std::uint32_t> extent_scan_scratch_;
     std::vector<PartitionRun> partition_runs_;
     std::unique_ptr<KVSpillFile> spill_file_;
+    std::filesystem::path auto_spill_path_;
+    std::size_t auto_spill_capacity_bytes_ = 0;
+    std::size_t auto_spill_extent_bytes_   = 0;
+    bool auto_spill_requested_             = false;
+    bool auto_spill_failed_                = false;
+    std::unordered_map<std::uint32_t, SpilledOwner> spilled_owners_;
     std::uint64_t spill_epoch_    = 0;
     std::uint32_t refusal_reports_ = 0;
+    std::uint32_t spill_failure_reports_ = 0;
 };
 
 inline HostKVExtentReservation::~HostKVExtentReservation() {

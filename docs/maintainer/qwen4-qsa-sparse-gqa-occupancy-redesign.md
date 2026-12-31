@@ -4200,6 +4200,33 @@ window/total_rows 时强制 demand 或把 overflow 检测加回该分支——45
 8/8）；3) 真 262k/lane prefill 的单波时长预计 12–17 min，未跑；4) 逐 token 数值 gate（同 batch
 graph↔eager）仍未做。
 
+### 153.1 2026-12-31 addendum — direct prepare 的 dirty 回写缺口（deep context 8/8 只代表成功）
+
+- §153 (3) 的 60k chars（≈17.9k tokens/lane，window=32768、8 active rows）跨过了 direct→demand
+  边界（direct 上限 = window/active_rows = 4096 blocks = 16384 tokens/lane），但当时只记录
+  8/8 成功与墙钟，没有做同 batch/逐 token 数值对照。
+- 复核 `qsa_layer.cpp` direct 分支发现：它 pin 全 visible 前缀后调用 `qsa_prepare_streamed`，
+  prepare 通过映射窗口写入当前 token 的 `(row, p/4)` 块，但**从未
+  `mark_dirty_global`**；而 `KvStreamHostTier::release_slot` 只在 `slot_dirty_` 置位时才把
+  victim 回写 backing。`window >= n_blocks` 时永不驱逐（incremental pin 的前提）所以不暴露；
+  `window < n_blocks` 时，越过 direct 边界后的第一次 demand prepare pin 新 target 块会驱逐
+  direct 阶段写过的旧前缀块，其最新字节被丢弃，后续 demand upload 从旧/零 backing 取数。
+  C8+262k 长 prompt（window=32768、active rows=8）同样受影响；window/active_rows 越大越晚触发。
+- 修复（2026-12-31，scope 内）：direct 分支在 prepare 前按 host positions/valid/table_rows
+  对每个写入的 `(row, p/4)` 调 `mark_dirty_global`；host mirrors 意外缺失时调
+  `mark_all_mapped_dirty()` 保守全标（一次 stderr 提示）。demand host-pin 分支原来已 mark
+  target；metadata fallback 分支原来已 stream sync 后 `flush_block`。resize/drop 仍无条件 flush。
+  **captured replay**：qsa_layer host 代码在 graph replay 不执行；decode.cpp 的 host pre-pin
+  （`qsa_pin_host_leg` / `o1_graph` 分支，pin 循环之后）现在也按本步 active rows（含 loop pass
+  rows）的 `(table_row, position/4)` 在每层 mark_dirty（伴随 hunk 已在同一 worktree 落地；
+  decode.cpp 不在本 task scope）。eager/capture dry-run 由 qsa_layer 覆盖，replay 由 decode
+  hunk 覆盖。
+- 验证：`test_qsa_stream_host_tier.cpp` 增加 dirty victim 驱逐回写、clean victim 不回写、
+  `mark_all_mapped_dirty` 全标回写；§153 的数字仍只作为成功/性能证据。**凡跨过
+  window/active_rows 的 deep-context 结论（8/8、per-lane decode、prefill）都需要在修复后的
+  build 上重跑并加逐 token/输出 SHA 对照**（verifier 执行）。三级账、backing 文件路径/清理见
+  `qsa-1m-host-tier-architecture.md` 的 2026-12-31 audit 段。
+
 ## 154. 真 262k（C=1 + C=8）+ `tier_window_direct` overflow 修补（DIRECT_GUARD / SAFE_HOST_FALLBACK，env-gated）
 
 结论：**C=8 × 262k（prompt 261,440–261,946 tokens/lane，max_context=262,144，max_new=16）8/8 完成
@@ -5705,6 +5732,32 @@ coarse host：max_context>262144 即 1。
   (b) T=2 262k decode 的 host pre-pin 无 incremental（window<n_blocks）→ decodehost 1.4 s/16；
   (c) 1M C8 实 prompt / steady decode 未测；(d) release 需重建才能含 1M C8 容量特性，
   loop T=2 仍 experiment 不建议 release。
+
+### 164.1 2026-12-31 addendum — 1M C8 auto 容量不再要 operator env；三级账与真实 prompt 仍未测
+
+- (3) 的 1M C8 最小配置当时依赖 `NINFER_KV_AUTO_LANE_TOKENS=1048576`（旧 release 只有 22821
+  pages）。2026-12-31 model_instance 的 streamed QSA auto 路径在 `kv_capacity=Automatic`、C>1
+  且该 env 未设时 `set_env_default("NINFER_KV_AUTO_LANE_TOKENS", "max")`，自动容量覆盖每 lane
+  max_context；QSA 表几何（table_rows=8、blocks_per_row=262144、n_blocks=2,097,152）和
+  host-tier window 策略（auto large cap 32768 blocks/layer）均未改。
+- 1M C8 的 QSA KV 三级：device slots ~331 MiB（8192×2176×10=170 MiB payload + page_table/
+  seen_stamp 等 160 MiB；`streamed_device_mib`~991 把 host 上的 coarse 660 MiB 也计入了，口径
+  偏高）；pinned window 680 MiB（32768×2176×10）+ mapped slot table 80 MiB（2,097,152×4×10），
+  另有 leaf-host 2.64 GiB + coarse-host 0.66 GiB pinned；backing 42.5 GiB = 每层 4.25 GiB 的
+  10 个 temp-file mmap（>=512 MiB 触发；默认 %TEMP%，`NINFER_QSA_HOST_TIER_DIR` 可指到数据
+  SSD）。OS page cache 就是“大部分内存”层：历史 300 波 2400 请求 auto 全过（Round 116），
+  full pinned 43.5 GiB 在 Round 23/24 已失败；不引入显式大 RAM cache。四项 pinned host
+  （window 680 + slot table 80 + leaf-host 2640 + coarse-host 660 = 4060 MiB）有界，device
+  ~331 MiB，backing 是可回收 page cache 的磁盘映射而非锁定 RAM；专家 host arena（~19 GiB）/
+  device 计划/系统余量不动。磁盘校验要求 `free >= 本层 bytes + 2 GiB` headroom，不写满 SSD。
+- (3) 的“1M C8 的 1M tokens/lane 仍只能 eager demand、未跑真实 prompt”仍成立：本轮仍未跑
+  1M 真实 prompt。跨过 direct→demand 边界（window/active_rows=4096 blocks=16384 tokens/lane
+  @8 active rows）的 direct prepare 写入此前从未 mark dirty，首次 demand 驱逐会丢旧前缀块，
+  已在 qsa_layer.cpp direct 分支修复（§153.1）；verifier 需在边界附近做逐 token/输出对照。
+  细节、日志与清理见 `qsa-1m-host-tier-architecture.md` 的 2026-12-31 audit 段。
+- auto profile 默认 HOST_TIER/Q8/COARSE/LEAF_HOST（C>=4）/COARSE_HOST（>262k）/slots8192
+  （非 vision）不变；q4native 统一 recipe 的 eligible 要求 max_context==262144，1M 不套用，
+  所以不会带入 recipe 的 `LEAF_HOST=0` / `KV_AUTO_LANE_TOKENS=262144`。
 
 ## 165. 2026-12-20 11:40 C8 decode MoE：FAST 拆分 → **Paths=8（一个 token 的 8 route 全在一个 256-thread block）是主杠杆**，prefetch/unroll 单用不够；batch8×top8 distinct=39/64（39% 重复）；env-gated expert-dedup gate_up 调度（NINFER_MOE_TOKEN_DEDUP）4k 微增、叠 FAST 无益
 

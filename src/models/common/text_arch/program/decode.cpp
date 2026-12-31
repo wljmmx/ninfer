@@ -250,7 +250,8 @@ void wait_decode_stream(cudaStream_t stream) {
 // all passes, so their rows' visible prefixes are part of the pin plan and the window guard.
 template <class StreamRuntime>
 bool pre_pin_qsa_verify(StreamRuntime* runtime, const std::int32_t* table_rows,
-                        const std::int32_t* last_positions, std::size_t rows,
+                        const std::int32_t* first_positions, const std::int32_t* last_positions,
+                        std::size_t rows,
                         cudaStream_t stream) {
     if (runtime == nullptr || !runtime->enabled()) { return true; }
     std::vector<std::pair<std::int32_t, std::uint64_t>> plan;
@@ -319,6 +320,48 @@ bool pre_pin_qsa_verify(StreamRuntime* runtime, const std::int32_t* table_rows,
             }
         }
         if (!pins.empty()) { layer.host_tier->pin_blocks(pins.data(), pins.size(), stream); }
+    }
+    // Captured verify replay writes each row's rectangle (first_position..last_position) through
+    // the mapped window; the captured body does not run qsa_layer's host mark_dirty_global.
+    // Mark the written block range dirty so the next demand-path eviction flushes it instead of
+    // dropping the verify KV. Positions are clamped to the row's block capacity; ids outside the
+    // tier are ignored by mark_dirty_global. A loop T>=2 verify graph also runs the pass rows
+    // (table_row + pass * max_concurrency), mirroring the pin plan built above.
+    const std::uint64_t table_rows_total = runtime->table_rows();
+    const std::int64_t blocks_per_row = runtime->blocks_per_row();
+    if (blocks_per_row > 0) {
+        const std::int64_t max_position = blocks_per_row * 4;
+        const std::uint32_t loop_extra_rows = execution::loop_extra_pass_rows();
+        const std::uint64_t loop_passes_now =
+            loop_extra_rows > 0
+                ? static_cast<std::uint64_t>(
+                      std::max(1, ninfer::loop::loop_adapter().num_passes))
+                : 1ULL;
+        const std::uint64_t pass_stride =
+            loop_passes_now > 0 ? table_rows_total / loop_passes_now : table_rows_total;
+        for (std::size_t row = 0; row < rows; ++row) {
+            if (table_rows[row] < 0 || last_positions[row] < 0) { continue; }
+            const std::uint64_t base_tr = static_cast<std::uint64_t>(table_rows[row]);
+            if (base_tr >= table_rows_total) { continue; }
+            const std::int64_t first = std::max<std::int64_t>(0, first_positions[row]);
+            const std::int64_t last =
+                std::min<std::int64_t>(std::max<std::int64_t>(first, last_positions[row]),
+                                       max_position - 1);
+            for (std::uint32_t pass = 0; pass <= loop_extra_rows; ++pass) {
+                const std::uint64_t tr =
+                    base_tr + static_cast<std::uint64_t>(pass) * pass_stride;
+                if (tr >= table_rows_total) { continue; }
+                for (std::int64_t p = first; p <= last; ++p) {
+                    const std::uint64_t block =
+                        tr * static_cast<std::uint64_t>(blocks_per_row) +
+                        static_cast<std::uint64_t>(p) / 4ULL;
+                    for (std::uint32_t index = 0; index < runtime->layers(); ++index) {
+                        auto& layer = runtime->layer(index);
+                        if (layer.tiered()) { layer.host_tier->mark_dirty_global(block); }
+                    }
+                }
+            }
+        }
     }
     return true;
 }
@@ -1318,6 +1361,43 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         }
                     }
                 }
+                // Replay-time prepare writes through the mapped window, but the captured
+                // qsa_layer host code (which marks target blocks dirty in eager) does not run.
+                // Mark each active row's current token block (plus its loop pass rows) dirty so
+                // the next demand-path eviction flushes the replay's latest bytes instead of
+                // dropping them. The visible prefix was pinned above, so position / 4 is mapped.
+                {
+                    const std::uint32_t loop_extra_rows =
+                        qsa_pin_host_leg ? execution::loop_extra_pass_rows() : 0U;
+                    const std::uint64_t total_table_rows = stream_runtime->table_rows();
+                    const std::uint64_t loop_passes_now =
+                        loop_extra_rows > 0
+                            ? static_cast<std::uint64_t>(
+                                  ninfer::loop::loop_adapter().num_passes)
+                            : 1ULL;
+                    const std::uint64_t per_pass_rows =
+                        loop_passes_now > 0 ? total_table_rows / loop_passes_now
+                                            : total_table_rows;
+                    for (std::size_t row = 0; row < rows; ++row) {
+                        const int position = ordinary_host_ingress->cache_positions[row];
+                        const int table_row = ordinary_host_ingress->text_kv_table_rows[row];
+                        if (position < 0 || table_row < 0 || per_row <= 0) { continue; }
+                        for (std::uint32_t pass = 0; pass <= loop_extra_rows; ++pass) {
+                            const std::uint64_t tr =
+                                static_cast<std::uint64_t>(table_row) +
+                                static_cast<std::uint64_t>(pass) * per_pass_rows;
+                            if (tr >= total_table_rows) { continue; }
+                            const std::uint64_t block =
+                                tr * static_cast<std::uint64_t>(per_row) +
+                                static_cast<std::uint64_t>(position / 4);
+                            for (std::uint32_t index = 0; index < stream_runtime->layers();
+                                 ++index) {
+                                auto& layer = stream_runtime->layer(index);
+                                if (layer.tiered()) { layer.host_tier->mark_dirty_global(block); }
+                            }
+                        }
+                    }
+                }
             }
         }
         // Graph-doorbell: the captured body reads the per-step addressable mask/placement tables
@@ -2157,15 +2237,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             auto* qsa_runtime = decoder->text_kv.qsa_stream_runtime();
             if (qsa_runtime != nullptr && qsa_runtime->enabled()) {
                 std::vector<std::int32_t> qsa_rows(lanes.size());
+                std::vector<std::int32_t> qsa_first(lanes.size());
                 std::vector<std::int32_t> qsa_last(lanes.size());
                 for (std::size_t row = 0; row < lanes.size(); ++row) {
                     const std::int32_t extent = std::max(
                         0, std::min(static_cast<std::int32_t>(mtp_host_ingress->current_extents[row]),
                                     static_cast<std::int32_t>(chosen_window)));
                     qsa_rows[row] = mtp_host_ingress->text_kv_table_rows[row];
+                    qsa_first[row] = mtp_host_ingress->base_frontiers[row];
                     qsa_last[row] = mtp_host_ingress->base_frontiers[row] + extent;
                 }
-                if (!pre_pin_qsa_verify(qsa_runtime, qsa_rows.data(), qsa_last.data(),
+                if (!pre_pin_qsa_verify(qsa_runtime, qsa_rows.data(), qsa_first.data(),
+                                        qsa_last.data(),
                                         lanes.size(), device.stream)) {
                     round = nullptr;
                     static bool told = false;
@@ -2811,15 +2894,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             auto* qsa_runtime = decoder->text_kv.qsa_stream_runtime();
             if (qsa_runtime != nullptr && qsa_runtime->enabled()) {
                 std::vector<std::int32_t> qsa_rows(lanes.size());
+                std::vector<std::int32_t> qsa_first(lanes.size());
                 std::vector<std::int32_t> qsa_last(lanes.size());
                 for (std::size_t row = 0; row < lanes.size(); ++row) {
                     const std::int32_t extent = std::max(
                         0, std::min(static_cast<std::int32_t>(dflash_host_ingress->proposal_extents[row]),
                                     static_cast<std::int32_t>(draft_window)));
                     qsa_rows[row] = dflash_host_ingress->text_kv_table_rows[row];
+                    qsa_first[row] = dflash_host_ingress->execution_frontiers[row];
                     qsa_last[row] = dflash_host_ingress->execution_frontiers[row] + extent;
                 }
-                if (!pre_pin_qsa_verify(qsa_runtime, qsa_rows.data(), qsa_last.data(), lanes.size(),
+                if (!pre_pin_qsa_verify(qsa_runtime, qsa_rows.data(), qsa_first.data(),
+                                        qsa_last.data(), lanes.size(),
                                         device.stream)) {
                     finish = nullptr;
                     static bool told = false;

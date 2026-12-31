@@ -451,3 +451,160 @@ Round 121 addendum — vision/DFlash are required, so auto-drop is reverted:
   c8 concurrent with DFlash2 acceleration requires multi-sequence drafter work (unresolved).
 - Vision-only c8 text wave with NINFER_QSA_STREAM_SLOTS=4096 + SI2 runs 9.7 s ok=8/8; with
   default 8192/SI4 it was 271.4 s (slow regime) because vision costs ~430 MiB.
+
+## Round 2026-12-31 audit — C8+1M auto three tiers, dirty flush contract, backing path
+
+Scope: `kv_stream_host_tier.{h,cpp}`, `qsa_layer.cpp`, `qsa_stream_runtime.{h,cpp}` plus this
+document and the §153/164 addenda. No window-policy, slot-count or auto-capacity policy change
+here (the automatic KV per-lane budget is owned by model_instance.cpp).
+
+### Auto profile actually enables the host tier
+
+`apply_qsa_streamed_profile_defaults` (model_instance.cpp) runs for `qsa_streamed_enabled(auto, 1M)`
+and `set_env_default`s: `NINFER_QSA_VISIBLE_TOKENS=1048576`, `NINFER_QSA_HOST_TIER=1`,
+`NINFER_QSA_INDEX_Q8=1`, `NINFER_QSA_INDEX_COARSE=1`, `NINFER_QSA_INDEX_LEAF_HOST=1` (C>=4),
+`NINFER_QSA_INDEX_COARSE_HOST=1` (max_context>262144) and `NINFER_QSA_STREAM_SLOTS=8192`
+(non-vision; vision C>=8 keeps 4096). The unified q4native recipe is NOT applied at 1M
+(`apply_controller_recipe_defaults` requires max_context==262144), so its `LEAF_HOST=0` /
+`KV_AUTO_LANE_TOKENS=262144` env defaults do not leak into this scene. `QsaStreamRuntime` reads
+`NINFER_QSA_HOST_TIER` positively; `host_tiered=1` is therefore the default at C8+1M auto.
+`qsa_host_tier_policy(auto)` gives `large_geometry_window_cap=32768` for n_blocks=2,097,152.
+An explicit `NINFER_QSA_HOST_TIER=0` still selects the legacy full-pinned `KvStreamHostPool`
+(43.5 GiB pinned at C8+1M), which fails `cudaHostAllocMapped` on this host; do not disable the
+host tier at long context.
+
+### The three tiers (10 indexed layers, block_bytes=2176, n_blocks=8*262144=2,097,152)
+
+- **Device slots** — `KvStreamDeviceState` per layer: 8192 slots * 2176 B = 17.0 MiB payload,
+  page_table + seen_stamp = 2 * 8 MiB, plus small slot/miss arrays. Total ~331 MiB for 10 layers.
+  `[qsa-stream] streamed_device_mib` prints ~991 MiB because it also prices the coarse index plane
+  (660 MiB) even when `NINFER_QSA_INDEX_COARSE_HOST=1` has moved it to pinned host memory; that
+  log figure is an upper-bound accounting convention, not the device footprint.
+- **Pinned host working window** — 32768 blocks * 2176 B * 10 = **680 MiB**, plus the mapped
+  slot table n_blocks*4 * 10 = **80 MiB** (760 MiB pinned). Leaf-host index planes add 2.64 GiB
+  and coarse-host 0.66 GiB of pinned host memory; those are index storage, not KV window.
+- **Backing store** — 2,097,152 * 2176 * 10 = **42.5 GiB**. Every layer's backing is >=512 MiB,
+  so `KvStreamHostTier` maps one temp file per layer (`%TEMP%\ninfer_qsa_tier_<pid>_<n>.bin`,
+  `DELETE_ON_CLOSE`) instead of committing 42.5 GiB of pageable RAM.
+
+### "Mostly in memory" is the OS page cache, not a fixed RAM buffer
+
+The file mapping is the RAM-backed tier: touched pages live in the Windows file cache / process
+working set as long as physical RAM is available, and the memory manager trims them to the SSD
+file under pressure. This is deliberate and follows the measured history:
+
+- Round 23/24: the old full 43.5 GiB pinned `KvStreamHostPool` failed `cudaHostAllocMapped` on
+  c8/1m; the temp-file backing let c8/1m start (ready 7.0 s) and complete.
+- Round 97/113/116: c8 1m auto profile with prefix reuse passed 300 waves x 8 = 2400/2400
+  requests (40.5 min) with only the bounded window pinned.
+- The pinned-host budget on this 64 GiB host is already ~4 GiB (window + slot table + leaf/coarse
+  host); a fixed larger pinned or anonymous RAM cache would evict the expert-page-cache that the
+  host-expert fill depends on. The 30 GiB host-pin experiments in the Strata audit made fill
+  slower (6.44 vs 12.85 GB/s); the same mechanism applies here.
+
+Conclusion: **do not add an explicit RAM-backed portion or a fixed malloc budget.** Keep OS page
+cache as the RAM tier and the SSD file as overflow; an operator can still force a pure-RAM
+pageable backing with `NINFER_QSA_HOST_TIER_FILE=0` (not recommended for 1M; it commits 42.5 GiB).
+
+### Bounded RAM/VRAM headroom (2026-12-31 user requirement)
+
+- QSA never allocates an unbounded RAM cache or a fixed large malloc. At C8+1M auto the pinned host
+  allocations are bounded: window 680 MiB + mapped slot table 80 MiB + leaf-host index 2640 MiB +
+  coarse-host index 660 MiB = **4060 MiB (~4.0 GiB) total**. Device QSA storage is ~331 MiB.
+  The 42.5 GiB backing is a **file mapping, not locked RAM**: resident pages are OS page cache
+  (standby/modified list) that the memory manager trims to the SSD under pressure; the cold tail
+  takes no commit charge. So the "most in memory" part is reclaimable, and the pinned part stays
+  small and fixed.
+- The rest of the deployment keeps its own reserve: the expert host arena (~19 GiB) and the
+  engine's host-pin guards are untouched, the weights/expert/state-image device plans leave their
+  planned `free_after` headroom, and the OS/pagefile keeps the remaining physical RAM. QSA asks
+  only for its bounded pinned set; if a pinned allocation fails the constructor retries a smaller
+  window down to 32768 blocks or fails with the allocation error instead of taking more RAM. The
+  auto policy's large-geometry window cap stays 32768 blocks (never the 262144-block full window);
+  raising `NINFER_QSA_HOST_TIER_WINDOW` is an explicit operator override that adds
+  `window_blocks*2176*layers` pinned bytes (10.6 GiB at 524288 for C8+1M).
+- Disk reserve: every backing-file creation requires `free >= this layer's bytes + 2 GiB` (see
+  below), so the backing volume is never filled to the last byte and Windows/pagefile/other
+  workload keep room.
+
+### Dirty flush contract (bug fixed in this round)
+
+`qsa_prepare_streamed` writes only through the mapped pinned window (`prepare_cache.cuh`,
+`stream_host_window + host_slot_table[block]`). `KvStreamHostTier::release_slot` flushes a victim
+to backing only when its slot is marked dirty; read-only upload victims stay clean so eviction
+does not write every demand-page miss back to disk. The **direct branch in qsa_layer.cpp pinned
+the full visible prefix and called prepare without ever marking the written blocks dirty**. While
+`window >= n_blocks` nothing is ever evicted, so the missing mark was latent. With
+`window < n_blocks` (C8+1M auto: 32768 blocks, 8 active rows -> direct is allowed only up to
+4096 blocks = 16384 tokens/lane) the first demand-path prepare pins new target blocks, evicts the
+old direct-written prefix, and dropped their latest token bytes (stale/zero backing on later
+demand uploads). §153's 60k-char (17.9k tokens/lane) run crossed exactly this boundary; it only
+reported 8/8 success, not a numeric comparison, so the loss was not attributed.
+
+Fix (qsa_layer.cpp direct branch, before launch): mark each written `(table_row, position/4)`
+block from the host position/valid/table-row mirrors with `mark_dirty_global`; if the mirrors are
+unexpectedly absent (the direct branch normally requires them for `pass_visible_host`), fall back
+to `mark_all_mapped_dirty()` (one-time stderr warning). The demand host-pin prepare already marks
+its target blocks, and the metadata-fallback branch already syncs and calls `flush_block` after
+prepare. Resize/drop flush unconditionally as before.
+
+Captured replay: qsa_layer's host code marks blocks only when it executes (eager and capture);
+during a CUDA graph replay the captured prepare kernel writes the current token block without any
+host `mark_dirty_global`. decode.cpp's host pre-pin (`qsa_pin_host_leg` / `o1_graph`, after the
+`pin_blocks` loops in the decode graph launch) marks each active row's current
+`(table_row, position/4)` block (plus loop pass rows) dirty on every tiered layer; this companion
+hunk landed in the same 2026-12-31 worktree (decode.cpp is outside this task's write scope).
+Eager decode and capture dry-run are covered by the qsa_layer fix, replay by the decode hunk.
+The same worktree also covers the MTP/DFlash captured verify replay: `pre_pin_qsa_verify()`
+now takes each row's `first_positions` (MTP `base_frontiers`, DFlash `execution_frontiers`) and
+marks the written `[first, last]` block range dirty after pinning, including the loop T>=2 pass
+rows (`table_row + pass * max_concurrency`), before the graph launch.
+
+Unit coverage (`test_qsa_stream_host_tier.cpp`): kernel-written victim marked dirty is flushed on
+`pin_blocks` eviction; an unmarked clean victim is not flushed; `mark_all_mapped_dirty` flushes
+every mapped evicted block; missing explicit backing dir is rejected with its path before any
+allocation.
+
+### Backing file: path, size, cleanup
+
+- Size is `layers * n_blocks * block_bytes` (42.5 GiB at C8+1M) and `SetEndOfFile` on NTFS
+  allocates the full length at startup (measured: a 256 MiB `SetLength` dropped C: free by
+  256 MiB even without writes). Startup therefore needs 42.5 GiB plus the 2 GiB headroom below
+  free on the chosen volume even for a 4k-token request.
+- Directory: `NINFER_QSA_HOST_TIER_DIR` (UTF-8, must already exist) overrides the OS temp
+  directory; unset keeps `GetTempPathW()` (typically `C:\Users\<user>\AppData\Local\Temp`, i.e.
+  the system SSD). The constructor checks `GetDiskFreeSpaceExW` and throws a message naming the
+  directory, required MiB, 2048 MiB disk headroom and available MiB when free space is below this
+  layer's backing bytes plus the 2 GiB headroom (constant `kBackingDiskHeadroomBytes`); file
+  create/resize/mapping errors carry the path and Win32 error.
+- Stale files: normal destruction and process termination close the `DELETE_ON_CLOSE` handles, so
+  the files disappear. Round 77 recorded 10 files / 21.2 GiB still held after a killed server and
+  before its process fully exited; startup now warns (does not delete) when
+  `ninfer_qsa_tier_*.bin` files exist in the backing directory, splitting live vs stale PIDs.
+  After confirming no ninfer process is alive, remove them explicitly (PowerShell:
+  `Remove-Item "$env:TEMP\ninfer_qsa_tier_*.bin"`), or point the next run at
+  `NINFER_QSA_HOST_TIER_DIR` on the data SSD.
+- `QsaStreamRuntime` now logs the actual tier once:
+  `[qsa-stream] host_tier window_blocks=32768..32768 pinned_window_mib=680.0..680.0
+  slot_table_mib=80.0 leaf_host_mib=2640.0 coarse_host_mib=660.0
+  pinned_host_total_mib=4060.0 backing=file path=<dir>\ninfer_qsa_tier_<pid>_0.bin`.
+  The first file tier (`n == 0`) logs `[qsa-tier] backing=file path=... bytes=... free_before=...`.
+  On Windows it is followed by `[qsa-stream] host_mem avail_phys_mib=... total_phys_mib=...
+  qsa_pinned_host_mib=...` (and a warning when less than 1 GiB physical memory remains), so the
+  system/expert/host headroom is visible in the startup log without changing the allocations.
+
+### Verified vs open (2026-12-31)
+
+- Verified by prior measurements: C8+1M auto starts (host_tiered=1, Q8+COARSE+LEAF_HOST+COARSE_HOST,
+  slots 8192, window 32768), 4k 8/8, 300-wave soak at ~8k-token prompts with prefix reuse.
+- Not measured: a real ~1M-token prompt at C8 (the c1 927k completion used chunk256/auto
+  overflow-splitting; C8 x 1M per-lane full prefill/decode remains unmeasured). The demand path
+  handles deep context via resolver overflow splitting (`ctl[3]` -> per-query groups) and the
+  direct->demand boundary is now flushed correctly, but 1M C8 throughput/stability is not claimed.
+- The dirty fix changes numerical behaviour for prompts that cross `window/active_rows` blocks
+  (>16384 tokens/lane with 8 active rows); verifier should compare outputs/tokens around the
+  boundary (e.g. C8+262k or C8+1M, ~17-18k tokens/lane) against a build without the fix and
+  confirm the previously lost prefix blocks now match.
+- `ninfer_qsa_stream_host_tier_test` covers host-tier mapping/resize/drop/dirty paths;
+  `ninfer_qsa_eager_pin_test` covers the incremental prefix helper; the verifier owns the build
+  and GPU numeric gate.

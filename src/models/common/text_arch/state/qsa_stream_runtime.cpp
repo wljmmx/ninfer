@@ -13,8 +13,44 @@
 #include <string>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace ninfer::models::text_arch {
 namespace {
+
+#ifdef _WIN32
+// Diagnostic only: the QSA host tier keeps its pinned allocations bounded; the 42.5 GiB backing
+// is a reclaimable file mapping, so the remaining available physical memory on a healthy host
+// still has room for the OS/pagefile and the other host arenas. Record it at startup.
+void log_host_physical_memory(double pinned_host_total_mib) {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) return;
+    const double avail_mib = static_cast<double>(status.ullAvailPhys) / 1048576.0;
+    const double total_mib = static_cast<double>(status.ullTotalPhys) / 1048576.0;
+    std::fprintf(stderr,
+                 "[qsa-stream] host_mem avail_phys_mib=%.1f total_phys_mib=%.1f "
+                 "qsa_pinned_host_mib=%.1f (bounded pinned set; backing pages are reclaimable "
+                 "page cache)\n",
+                 avail_mib, total_mib, pinned_host_total_mib);
+    if (avail_mib >= 0.0 && avail_mib < 1024.0) {
+        std::fprintf(stderr,
+                     "[qsa-stream] warning: only %.1f MiB host physical memory is available after "
+                     "the QSA pinned allocations; close other host memory users before long "
+                     "context runs (the 42.5 GiB backing stays on disk and is reclaimable)\n",
+                     avail_mib);
+    }
+    std::fflush(stderr);
+}
+#endif
 
 int index_key_bits_enabled() {
     const auto on = [](const char* name) {
@@ -259,7 +295,14 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                     attempt_window));
                 break;
             } catch (const std::exception& error) {
-                if (!host_tiered || attempt_window <= 32768) throw;
+                // A smaller pinned window cannot fix a backing-store (directory/free-space) or
+                // host temp-path failure; report it directly instead of retrying the same
+                // geometry twice with misleading "retrying with window=..." lines.
+                const std::string what = error.what();
+                if (!host_tiered || attempt_window <= 32768 ||
+                    what.find("backing") != std::string::npos ||
+                    what.find("temp directory") != std::string::npos)
+                    throw;
                 const std::uint64_t next = next_tier_window(attempt_window);
                 std::fprintf(stderr,
                              "[qsa-stream] host-tier window=%llu failed on layer=%u (%s); "
@@ -302,7 +345,55 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                      static_cast<unsigned long long>(policy.window_cap_blocks),
                      static_cast<unsigned long long>(policy.large_geometry_window_cap_blocks),
                      policy.demand_paging ? 1 : 0, policy.pager_batch_blocks);
+        if (!layers_.empty() && layers_.front() != nullptr && layers_.front()->host_tier != nullptr) {
+            const auto capacity = qsa_stream_capacity();
+            const auto& tier0 = *layers_.front()->host_tier;
+            // Totals across every indexed layer's pinned window (same unit as slot_table_mib /
+            // leaf_host_mib / coarse_host_mib below): each layer owns window_blocks * block_bytes.
+            const double window_min_mib =
+                double(indexed_layers) * double(capacity.window_blocks_min) *
+                double(block_bytes_) / 1048576.0;
+            const double window_max_mib =
+                double(indexed_layers) * double(capacity.window_blocks_max) *
+                double(block_bytes_) / 1048576.0;
+            const double slot_table_mib =
+                double(indexed_layers) * double(n_blocks_) * double(sizeof(std::int32_t)) /
+                1048576.0;
+            const bool coarse_host_planes =
+                coarse_index && index_coarse_host_enabled();
+            const bool leaf_host_planes =
+                coarse_index && index_leaf_host_enabled();
+            const double leaf_host_mib =
+                leaf_host_planes
+                    ? double(indexed_layers) * double(n_blocks_) * 132.0 / 1048576.0
+                    : 0.0;
+            const double coarse_host_mib =
+                coarse_host_planes
+                    ? double(indexed_layers) * double(n_blocks_ / 4) * 132.0 / 1048576.0
+                    : 0.0;
+            // Pinned host authority is bounded: working window + mapped slot table + optional
+            // host index planes (the 42.5 GiB backing is a disk mapping whose resident pages are
+            // reclaimable OS page cache, not locked RAM).
+            const double pinned_host_total_mib =
+                window_max_mib + slot_table_mib + leaf_host_mib + coarse_host_mib;
+            std::fprintf(stderr,
+                         "[qsa-stream] host_tier window_blocks=%llu..%llu pinned_window_mib=%.1f.."
+                         "%.1f slot_table_mib=%.1f leaf_host_mib=%.1f coarse_host_mib=%.1f "
+                         "pinned_host_total_mib=%.1f backing=%s",
+                         static_cast<unsigned long long>(capacity.window_blocks_min),
+                         static_cast<unsigned long long>(capacity.window_blocks_max),
+                         window_min_mib, window_max_mib, slot_table_mib, leaf_host_mib,
+                         coarse_host_mib, pinned_host_total_mib,
+                         tier0.backing_is_file() ? "file" : "ram");
+            if (tier0.backing_is_file())
+                std::fprintf(stderr, " path=%s", tier0.backing_file_path().c_str());
+            std::fprintf(stderr, "\n");
+#ifdef _WIN32
+            log_host_physical_memory(pinned_host_total_mib);
+#endif
+        }
     }
+    std::fflush(stderr);
     {
         // QSA streamed allocations live outside the persistent KV/StateImage layout the startup
         // planner prices. Report the plane size and the driver's reported free count: on this card

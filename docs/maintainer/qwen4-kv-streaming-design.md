@@ -3193,3 +3193,103 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 新的排除：fresh server + 同 config 的 95,594 prompt 用 max_tokens=32768 是快 prefill
   (3.28k→2.86k→2.05k→1.64k tok/s, 55s) → 不是 max_tokens/输出预算；slots=32768 对真实
   100,875-token tools prompt TTFT 7m26s、226 tok/s（更慢，free 425）→ 不是 slots 小。
+
+## 165. 2026-12-31 C8+1M host tier 审计：三级账、dirty 回写修复、backing 路径/清理
+
+结论：C8+1M auto 默认确实走 streamed host tier（`host_tiered=1`）；QSA KV 是
+device slots ~331 MiB / pinned window 680+80 MiB / backing 42.5 GiB temp-file mmap 三级，
+“大部分内存”由 OS page cache 提供。本轮只修了 direct prepare 的 dirty 写回契约、backing
+目录/空间校验/日志/残留警告与文档，未改 window/slot 策略，也未加显式 RAM cache。
+
+### (1) auto profile 实际默认值（C8、max_context=1048576、controller auto、q4native artifact）
+
+- `apply_controller_recipe_defaults`（model_instance.cpp）对 q4native 的 eligible 要求
+  `max_context == 262144U`，所以 1M 场景**不套用**统一 recipe，不会带入 `LEAF_HOST=0` 或
+  `KV_AUTO_LANE_TOKENS=262144`。
+- `apply_qsa_streamed_profile_defaults` 随后 set_env_default：`NINFER_QSA_VISIBLE_TOKENS=
+  1048576`、`NINFER_QSA_HOST_TIER=1`、`NINFER_QSA_INDEX_Q8=1`、`NINFER_QSA_INDEX_COARSE=1`、
+  `NINFER_QSA_INDEX_LEAF_HOST=1`（C>=4）、`NINFER_QSA_INDEX_COARSE_HOST=1`（>262k）、
+  `NINFER_QSA_STREAM_SLOTS=8192`（非 vision）；自动 KV 容量由 2026-12-31 的
+  `NINFER_KV_AUTO_LANE_TOKENS=max` 覆盖每 lane max_context（不再是 operator env）。
+- `qsa_streamed_enabled(auto, 1M)` 为真；`QsaStreamRuntime` 读 `NINFER_QSA_HOST_TIER` 为正，
+  `host_tiered=1`；`qsa_host_tier_policy(auto)` 对 n_blocks=2,097,152 给
+  `large_geometry_window_cap=32768`。
+
+### (2) 三级账（10 层、block_bytes=2176、n_blocks=8*262144=2,097,152）
+
+- **device**：每层 slots 8192*2176=17.0 MiB + page_table/seen_stamp 2*8 MiB + 小数组，10 层
+  ~331 MiB。`[qsa-stream] streamed_device_mib` 仍按算术把 coarse 660 MiB 计入（~991 MiB），
+  即使 `COARSE_HOST=1` 已把它移到 host；那是上界口径不是实际 device 占用。
+- **pinned host**：window 32768*2176*10=680 MiB + mapped slot table 2,097,152*4*10=80 MiB
+  （合计 760 MiB）；leaf-host 2.64 GiB + coarse-host 0.66 GiB 是额外 pinned index，不是 KV window。
+  四项 pinned host 合计 **4060 MiB（~4.0 GiB）有界**；auto 不分配无界 RAM cache，也不做固定大
+  malloc。专家 host arena（~19 GiB）、weights/expert/state-image 的 device 计划和系统/pagefile
+  余量由各自预算保留；QSA 只拿这份有界 pinned 集，pinned 分配失败时构造器只会把 window 回退
+  到 32768 或报分配错误，不会继续多吃 RAM。
+- **backing**：2,097,152*2176*10=42.5 GiB；每层 >=512 MiB 触发 file mapping，10 个
+  `%TEMP%\ninfer_qsa_tier_<pid>_<n>.bin`（`CREATE_ALWAYS` + `FILE_ATTRIBUTE_TEMPORARY` +
+  `FILE_FLAG_DELETE_ON_CLOSE`）。“大部分内存”= OS page cache（standby/modified，可被内存管理器
+  回收写回 SSD，**不是锁定 RAM、冷尾不占 commit**），不设显式 RAM buffer。
+  历史依据：Round 23/24 全 pinned 43.5 GiB cudaHostAllocMapped 失败而 file backing 启动成功；
+  Round 116 auto profile 300 波 2400 请求全过；30 GiB 级 pinned 挤掉 expert page cache 更慢。
+  `NINFER_QSA_HOST_TIER_FILE=0` 仍可强制 malloc pageable（1M 会 commit 42.5 GiB，不推荐）。
+
+### (3) dirty 契约缺口（已修）
+
+`qsa_prepare_streamed` 通过 `stream_host_window + slot_table[block]` 写窗口；`release_slot`
+只在 `slot_dirty_` 置位时回写 backing（clean 只读 victim 不回写是必要的带宽优化）。`qsa_layer`
+direct 分支（pin 全 visible 前缀 + prepare）此前没有 mark 写入块：`window >= n_blocks` 时
+永不驱逐所以不暴露；`window < n_blocks`（C8+1M auto：32768 blocks、8 active rows，direct 只到
+4096 blocks=16384 tokens/lane）越过边界后第一次 demand prepare pin 新 target 块会驱逐
+direct 阶段写过的前缀块，最新 token 字节丢失，后续 demand upload 读到旧/零 backing。
+§153 的 17.9k/lane 8/8 与 §164 的 deep 证据都只测成功/吞吐，未做数值对照，因此未暴露。
+
+修复：direct 分支在 prepare 前按 host `positions/valid/table_rows` 对每个写入的 `(row,p/4)`
+调 `mark_dirty_global`；host mirrors 意外缺失时调 `mark_all_mapped_dirty()` 保守全标（一次
+stderr 提示）。demand host-pin 分支原本已 mark target；metadata fallback 分支原本已 sync 后
+`flush_block`；resize/drop 仍无条件 flush。改动改变跨边界后的数值行为，verifier 需在
+16k tokens/lane 附近做逐 token/输出 SHA 对照（修复前会丢前缀块，修复后应与不驱逐参考一致）。
+**captured replay**：qsa_layer host 代码在 graph replay 不执行，捕获的 prepare 内核写当前
+token 块不会 mark；decode.cpp 每次 launch 前的 host pre-pin（`qsa_pin_host_leg` / `o1_graph`
+分支，pin 循环之后）现在也按本步 active rows（含 loop pass rows）的
+`(table_row, position/4)` 在每层 `mark_dirty_global`（伴随 hunk 已在同一 worktree 落地；
+decode.cpp 不在本 task 写 scope）。eager 与 capture dry-run 由 qsa_layer 修复覆盖，replay 由
+decode hunk 覆盖。
+MTP/DFlash 的 captured verify replay 由 `pre_pin_qsa_verify()` 覆盖：新增
+`first_positions`（MTP `base_frontiers` / DFlash `execution_frontiers`），pin 之后对
+`[first,last]` 写入区间逐位置 `mark_dirty_global`，并包含 loop T>=2 的 pass rows
+（`table_row + pass * max_concurrency`），在 graph launch 之前完成。
+
+### (4) backing 目录/大小/清理
+
+- 实测 NTFS `SetEndOfFile` 立即按全长分配（256 MiB 探针使 C: free 下降 256 MiB），所以
+  C8+1M 启动即需 42.5 GiB + 2 GiB headroom 空闲（即使只发 4k prompt）；默认
+  `GetTempPathW()` 通常在 C:。
+- 新增 `NINFER_QSA_HOST_TIER_DIR`（UTF-8、必须已存在）；设置后所有层的文件写在该目录。
+  构造时 `GetDiskFreeSpaceExW` 校验 `free >= 本层 bytes + 2 GiB`（`kBackingDiskHeadroomBytes`，
+  预留磁盘余量，不把卷写满），不足抛错含目录/需求/2048 MiB headroom/可用 MiB；
+  CreateFile/SetEndOfFile/CreateFileMapping/MapViewOfFile 失败带路径+Win32 error。
+- 启动扫描同目录 `ninfer_qsa_tier_*.bin` 并**只 warn**（区分 live/stale PID，不删除他人文件）；
+  正常退出/进程结束由 DELETE_ON_CLOSE 回收。Round 77 记录 kill 后进程完全退出前曾残留
+  10 个/21.2 GiB，确认无 ninfer 进程后可手动 `Remove-Item "$env:TEMP\ninfer_qsa_tier_*.bin"`。
+- 日志：`[qsa-tier] backing=file path=... bytes=... free_before=...`（首个 file tier）；
+  `[qsa-stream] host_tier window_blocks=32768..32768 pinned_window_mib=680.0..680.0
+  slot_table_mib=80.0 leaf_host_mib=2640.0 coarse_host_mib=660.0 pinned_host_total_mib=4060.0
+  backing=file path=...`；Windows 上紧跟 `[qsa-stream] host_mem avail_phys_mib=...
+  total_phys_mib=... qsa_pinned_host_mib=...`（可用物理内存 <1 GiB 时额外 warning），
+  pinned 分配失败时 window 只会回退到 32768 或抛错，不会扩大 RAM 占用；仍保留 `[qsa-policy]`
+  与 `layers=... host_tiered=1 ...`。
+
+### (5) 验证/未完成
+
+- 单测：`test_qsa_stream_host_tier.cpp` 新增 dirty victim 驱逐回写、clean victim 不回写、
+  `mark_all_mapped_dirty` 全标回写、缺失 `NINFER_QSA_HOST_TIER_DIR` 报路径；构建 target
+  `ninfer_qsa_stream_host_tier_test`（ctest 名 `qsa_stream_host_tier`），另跑
+  `ninfer_qsa_eager_pin_test`（`qsa_eager_pin`）与既有 `qsa_kv_stream_host_upload`。
+- 运行期验证点：启动日志 `host_tiered=1`、`[qsa-policy] ... large_cap=32768`、
+  `[qsa-stream] host_tier ... backing=file path=...`、TEMP 下 10 个文件总 42.5 GiB；C8+1M
+  4k 8/8；跨 direct→demand 边界（如 17-18k tokens/lane）的输出对照。
+- 未做/仍开放：C8 x 1M **真实 1M-token prompt** 仍未跑（c1 927k 是已有证据；C8 只有 4k/8k
+  级 soak 与 hard-min 启动）；1M C8 deep 的吞吐/长稳无结论；explicit full-window pinned
+  （>10 GiB）仍不可行；1M C8 全 token 路径的正确性门禁待 verifier 实测。
+  详细架构说明见 `qsa-1m-host-tier-architecture.md` 的 Round 2026-12-31 audit 段。

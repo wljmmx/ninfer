@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 #include <cuda_runtime.h>
 
@@ -53,6 +54,14 @@ public:
     [[nodiscard]] std::uint64_t window_bytes() const noexcept {
         return window_blocks_ * block_bytes_;
     }
+    // Backing mode: >=512 MiB backings are a temp-file mapping (SSD, OS page cache provides the
+    // RAM-resident part) unless NINFER_QSA_HOST_TIER_FILE=0; smaller ones are plain malloc.
+    // NINFER_QSA_HOST_TIER_DIR (UTF-8, must exist) overrides the directory; unset keeps the OS
+    // temp directory. backing_file_path() is empty when backing_is_file() is false.
+    [[nodiscard]] bool backing_is_file() const noexcept { return backing_mapped_; }
+    [[nodiscard]] const std::string& backing_file_path() const noexcept {
+        return backing_path_;
+    }
 
     // Pageable authority.  CPU code may read/write blocks that are currently unmapped.
     [[nodiscard]] std::uint8_t* backing_block(std::uint64_t global) noexcept;
@@ -70,8 +79,11 @@ public:
         return pager_batch_blocks_;
     }
 
-    // Ensure global is in the pinned window.  A victim is flushed to its backing block and its
-    // table entry is cleared; the requested block is copied from backing into the window.
+    // Ensure global is in the pinned window.  A victim is flushed to its backing block when it is
+    // marked dirty (mark_dirty_global / mark_all_mapped_dirty), and its table entry is cleared;
+    // the requested block is copied from backing into the window. Every writer that reaches the
+    // window through its mapped device pointer (qsa prepare does) must mark the written blocks
+    // dirty: an unmarked victim is treated as read-only and its window bytes are dropped.
     [[nodiscard]] std::int32_t pin_block(std::uint64_t global);
     // Pin an arbitrary batch of distinct blocks. If the window does not have enough free slots
     // the previous upload kernels must have released the slots: wait for the recorded
@@ -81,6 +93,9 @@ public:
                     cudaStream_t stream = nullptr);
     [[nodiscard]] std::int32_t slot_of(std::uint64_t global) const noexcept;
     void mark_dirty_global(std::uint64_t global) noexcept;
+    // Mark every currently mapped window slot dirty. Fallback for a kernel writer that cannot
+    // name its blocks on the host; the next eviction then flushes the whole mapped set.
+    void mark_all_mapped_dirty() noexcept;
     [[nodiscard]] std::uint64_t free_slots() const noexcept {
         return window_blocks_ - pinned_count_;
     }
@@ -143,6 +158,7 @@ private:
     void* backing_mapping_ = nullptr;
     void* backing_file_ = nullptr;
     bool backing_mapped_ = false;
+    std::string backing_path_;
     std::uint8_t* window_host_ = nullptr;
     std::uint8_t* window_device_ = nullptr;
     std::int32_t* slot_table_host_ = nullptr;

@@ -334,6 +334,8 @@ std::optional<CheckpointStateExport> Program::export_state(CheckpointHandle h) {
 
 CheckpointTierGeometry Program::checkpoint_geometry() const { return impl_->checkpoint_geometry(); }
 
+KvSpillStatus Program::kv_spill_status() const { return impl_->kv_spill_status(); }
+
 CheckpointPoolHeadroom Program::checkpoint_pool_headroom() const {
     return impl_->checkpoint_pool_headroom();
 }

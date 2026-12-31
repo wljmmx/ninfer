@@ -386,7 +386,7 @@ KvResidencyResolution resolve_kv_capacity_with_residency(const KvCapacityPolicy&
             }
         }
     }
-    if (logical < minimum) {
+    const auto refuse_unbacked = [&]() -> void {
         const std::size_t hosted_pages =
             payload == 0 ? 0 : available_host_bytes / payload;
         throw std::invalid_argument(
@@ -398,18 +398,60 @@ KvResidencyResolution resolve_kv_capacity_with_residency(const KvCapacityPolicy&
             " bytes) another " + std::to_string(hosted_pages) +
             ", short of the " + std::to_string(minimum) +
             " page groups one max_context request needs");
-    }
-    resolution.degraded = logical != declared;
+    };
+    if (logical < minimum) { refuse_unbacked(); }
 
-    std::uint32_t resident = logical;
-    if (payload != 0) {
-        const std::size_t spare =
-            available_runtime_bytes - fixed_bytes - ledger_for(logical);
-        const std::size_t affordable = spare / payload;
-        const std::uint64_t candidate = static_cast<std::uint64_t>(floor_pages) + affordable;
-        resident = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(candidate, static_cast<std::uint64_t>(logical)));
+    const auto resident_for = [&](std::uint32_t pages) -> std::uint32_t {
+        std::uint32_t r = pages;
+        if (payload != 0) {
+            const std::size_t spare =
+                available_runtime_bytes - fixed_bytes - ledger_for(pages);
+            const std::size_t affordable = spare / payload;
+            const std::uint64_t candidate = static_cast<std::uint64_t>(floor_pages) + affordable;
+            r = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(candidate, static_cast<std::uint64_t>(pages)));
+        }
+        if (strides.resident_cap_page_groups != 0 &&
+            r > strides.resident_cap_page_groups) {
+            r = std::max<std::uint32_t>(1U, strides.resident_cap_page_groups);
+        }
+        return r;
+    };
+    // A Device-residency cap takes pages off the Device, so the Host budget must now hold them.
+    // The closed-form solve above did not know about the cap; re-check the Host side after it and
+    // degrade an automatic capacity (or refuse an explicit one) when the extra Host pages do not
+    // fit. A smaller logical count leaves at least as much Device room for the resident set (up
+    // to the cap), so recompute the resident split after each reduction.
+    if (payload != 0 && available_host_bytes != static_cast<std::size_t>(-1) &&
+        strides.resident_cap_page_groups != 0) {
+        const std::size_t host_pages = available_host_bytes / payload;
+        std::uint32_t resident = resident_for(logical);
+        for (int pass = 0;
+             pass < 8 && resident < logical && logical - resident > host_pages; ++pass) {
+            const std::uint64_t capped_logical =
+                static_cast<std::uint64_t>(resident) + static_cast<std::uint64_t>(host_pages);
+            if (policy.mode != KvCapacityMode::Automatic) {
+                throw std::invalid_argument(
+                    "KV capacity of " + std::to_string(declared) + " logical page groups (" +
+                    std::to_string(static_cast<unsigned long long>(declared) *
+                                   curve.main_page_tokens) +
+                    " tokens) does not fit: the Device residency cap holds " +
+                    std::to_string(resident) + " page group(s) and the Host budget (" +
+                    std::to_string(available_host_bytes) + " bytes) backs " +
+                    std::to_string(host_pages) + " more, which totals " +
+                    std::to_string(capped_logical) +
+                    " page groups. Raise --host-context-mib, lower --kv-capacity, or use "
+                    "--kv-capacity auto to accept the capacity this box can actually back.");
+            }
+            if (capped_logical >= logical) { break; }
+            logical = static_cast<std::uint32_t>(capped_logical);
+            if (logical < minimum) { break; }
+            resident = resident_for(logical);
+        }
     }
+    if (logical < minimum) { refuse_unbacked(); }
+    resolution.degraded = logical != declared;
+    const std::uint32_t resident = resident_for(logical);
     if (resident == 0) {
         throw std::invalid_argument(
             "KV residency budget holds no page group: the anchor needs " +

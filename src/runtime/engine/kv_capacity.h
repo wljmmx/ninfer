@@ -31,6 +31,13 @@ struct KvResidencyStrides {
     // resident set falls to whatever the payload stride allows. Off by default, so every existing
     // caller keeps the "planner only, minimum always resident" semantics byte for byte.
     bool tier_minimum_residency = false;
+    // Optional ceiling on Device-resident page groups (0 = no ceiling). The streamed-QSA
+    // automatic plan sets this to the curve minimum: the legacy paged plane is only an auxiliary
+    // plane (the real QSA KV lives in the QSA host tier), so declaring 8 x 1M logical pages for
+    // admission must not spend ~300 MiB of Device memory keeping every extra-lane page resident.
+    // The pages above the ceiling are backed by the Host arena (and the SSD spill tier behind it)
+    // through the existing residency machinery. Explicit capacity plans leave this at 0.
+    std::uint32_t resident_cap_page_groups = 0;
 };
 
 struct KvResidencyResolution {

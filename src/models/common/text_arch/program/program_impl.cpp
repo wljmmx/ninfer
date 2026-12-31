@@ -21,16 +21,20 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -283,7 +287,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     auto host_bytes = plan.context_cache.host_capacity_bytes.value();
     // Measurement knob for the spill tier: a smaller Host arena is what makes the file tier
-    // actually take traffic, and the tier is off unless NINFER_KV_SPILL_MB is set.
+    // actually take traffic. The third tier itself is automatic (see the policy below);
+    // NINFER_KV_SPILL_MB only overrides its capacity, and 0 disables it.
     if (const char* host_mb = std::getenv("NINFER_KV_HOST_MB"); host_mb != nullptr && *host_mb) {
         const auto mib = std::strtoull(host_mb, nullptr, 10);
         if (mib != 0) { host_bytes = static_cast<std::size_t>(mib) << 20; }
@@ -325,6 +330,82 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             : 1ULL;
     if (loop_passes == 0 || loop_passes > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("StateImage loop pass count exceeds uint32");
+    }
+    // Third KV tier (SSD spill) policy. NINFER_KV_SPILL_MB keeps its explicit meaning: a positive
+    // MiB capacity, 0 disables the tier. When it is unset the legacy Host KV tier gets an
+    // automatic spill file sized from the logical KV capacity. The file is created lazily by
+    // HostKVExtentStore on the first spill, so a run whose KV fits in GPU + Host RAM never opens
+    // it and keeps the existing no-spill behaviour; a run whose RAM cannot hold the KV (or whose
+    // Host pin is refused) spills the overflow to SSD instead of refusing the page group.
+    std::size_t spill_extent_bytes = 0;
+    for (const auto& layout : layouts) {
+        spill_extent_bytes = std::max(spill_extent_bytes, layout.page_stride);
+    }
+    const char* spill_mb_env = std::getenv("NINFER_KV_SPILL_MB");
+    const bool spill_env_set = spill_mb_env != nullptr && *spill_mb_env != '\0';
+    long long spill_mib      = 0;
+    if (spill_env_set) { spill_mib = std::strtoll(spill_mb_env, nullptr, 10); }
+    std::size_t logical_kv_bytes  = 0;
+    std::size_t spill_capacity_bytes = 0;
+    bool auto_spill               = false;
+    if (host_bytes != 0) {
+        if (spill_extent_bytes != 0) {
+            const auto add_kv_bytes = [&](const DeviceKVPagePool& pool,
+                                          std::uint32_t execution_pages,
+                                          std::uint64_t passes) {
+                const std::size_t stride =
+                    plan_host_kv_page_layout(pool.geometry()).page_stride;
+                if (stride == 0 || passes == 0) { return; }
+                const std::uint64_t logical = std::max<std::uint64_t>(
+                    pool.capacity_pages(),
+                    static_cast<std::uint64_t>(execution_pages) * plan.max_concurrency);
+                if (logical > std::numeric_limits<std::uint64_t>::max() / passes) {
+                    throw std::overflow_error("logical KV page capacity overflow");
+                }
+                const std::uint64_t pages = logical * passes;
+                if (pages > std::numeric_limits<std::uint64_t>::max() / stride) {
+                    throw std::overflow_error("logical KV byte capacity overflow");
+                }
+                const std::uint64_t bytes = pages * stride;
+                if (bytes > std::numeric_limits<std::size_t>::max() - logical_kv_bytes) {
+                    throw std::overflow_error("logical KV byte total overflow");
+                }
+                logical_kv_bytes += static_cast<std::size_t>(bytes);
+            };
+            add_kv_bytes(decoder->text_kv.page_pool(),
+                         decoder->text_kv.execution_tables().logical_page_capacity(), loop_passes);
+            if (auto* backend = backend_kv_cache()) {
+                add_kv_bytes(backend->page_pool(),
+                             backend->execution_tables().logical_page_capacity(), 1);
+            }
+        }
+        if (spill_env_set) {
+            if (spill_mib > 0) {
+                if (static_cast<std::uint64_t>(spill_mib) >
+                    (std::numeric_limits<std::size_t>::max() >> 20)) {
+                    throw std::overflow_error("NINFER_KV_SPILL_MB overflows the spill capacity");
+                }
+                spill_capacity_bytes = static_cast<std::size_t>(spill_mib) << 20;
+                // A file smaller than one page extent cannot hold any page; one slot is the
+                // smallest functional tier.
+                spill_capacity_bytes =
+                    std::max(spill_capacity_bytes, spill_extent_bytes);
+            }
+        } else if (logical_kv_bytes != 0 && spill_extent_bytes != 0) {
+            // Size the file for every logical page plus the payload the planner expected the Host
+            // arena to absorb. That headroom keeps a restore from facing a full file while Host
+            // extents (and state images) still occupy the arena. The file is created lazily; its
+            // full length is reserved at the first spill (NTFS SetEndOfFile charges the whole
+            // length immediately), so KVSpillFile checks free space (capacity + 2 GiB headroom)
+            // before creating it.
+            if (static_cast<std::uint64_t>(host_kv_payload_bytes) >
+                std::numeric_limits<std::size_t>::max() - logical_kv_bytes) {
+                throw std::overflow_error("automatic KV spill capacity overflow");
+            }
+            spill_capacity_bytes = std::max(logical_kv_bytes + host_kv_payload_bytes,
+                                            spill_extent_bytes);
+            auto_spill            = true;
+        }
     }
     const auto& state_image_host = plan.persistent.state_images.host;
     const std::int32_t planned_state_image_slots = state_image_host.spec.linear.slot_count;
@@ -460,24 +541,81 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             host_kv_extents = std::make_unique<HostKVExtentStore>(*host_kv_arena, extents);
             // Optional third tier: with a spill file attached, a Host extent that does not fit
             // first gives back redundant copies (Device still holds the bytes) and retries.
-            if (const char* spill_mb = std::getenv("NINFER_KV_SPILL_MB");
-                spill_mb != nullptr && *spill_mb != '\0') {
-                const long long mib = std::strtoll(spill_mb, nullptr, 10);
-                if (mib > 0) {
+            if (spill_capacity_bytes >= spill_extent_bytes && spill_extent_bytes != 0) {
+                try {
                     const char* dir = std::getenv("NINFER_KV_SPILL_DIR");
-                    const auto root = (dir != nullptr && *dir != '\0')
-                                          ? std::filesystem::path(dir)
-                                          : std::filesystem::temp_directory_path();
-                    host_kv_extents->attach_spill_file(std::make_unique<KVSpillFile>(
-                        root / "ninfer-kv-spill.bin", static_cast<std::size_t>(mib) << 20,
-                        minimum_kv_stride));
-                    if (std::getenv("NINFER_KV_SPILL_DEBUG") != nullptr) {
-                        std::fprintf(stderr, "[spill] file=%s slots=%u extent=%zu\n",
-                                     (root / "ninfer-kv-spill.bin").string().c_str(),
-                                     host_kv_extents->spill_file()->capacity_extents(),
-                                     host_kv_extents->spill_file()->extent_bytes());
+                    const std::filesystem::path root =
+                        (dir != nullptr && *dir != '\0')
+                            ? std::filesystem::path(dir)
+                            : std::filesystem::temp_directory_path();
+                    static std::atomic<std::uint64_t> spill_path_sequence{0};
+                    const auto stamp = static_cast<unsigned long long>(
+                        std::chrono::steady_clock::now().time_since_epoch().count());
+                    // Explicit capacity keeps the historic fixed file name (existing harnesses
+                    // point NINFER_KV_SPILL_DIR at a private directory and look for it). The
+                    // automatic tier shares the system temp directory, so its name is unique per
+                    // program instance and never collides with another engine's file.
+                    const auto path =
+                        auto_spill
+                            ? root / ("ninfer-kv-spill-" + std::to_string(stamp) + "-" +
+                                      std::to_string(spill_path_sequence.fetch_add(1)) + ".bin")
+                            : root / "ninfer-kv-spill.bin";
+                    if (auto_spill) {
+                        // Best-effort free-space report for the first-spill check. Walk up to the
+                        // nearest existing ancestor because NINFER_KV_SPILL_DIR may not exist yet;
+                        // KVSpillFile itself creates the directory and performs the enforcing
+                        // check when the file is actually opened.
+                        constexpr double kMib = 1024.0 * 1024.0;
+                        double free_mib = -1.0;
+                        {
+                            std::filesystem::path probe = root;
+                            for (;;) {
+                                std::error_code exists_error;
+                                if (std::filesystem::exists(probe, exists_error)) { break; }
+                                const auto parent = probe.parent_path();
+                                if (parent.empty() || parent == probe) { break; }
+                                probe = parent;
+                            }
+                            std::error_code space_error;
+                            const auto space = std::filesystem::space(probe, space_error);
+                            if (!space_error) {
+                                free_mib = static_cast<double>(space.available) / kMib;
+                            }
+                        }
+                        host_kv_extents->enable_auto_spill(path, spill_capacity_bytes,
+                                                           spill_extent_bytes);
+                        if (free_mib >= 0.0) {
+                            std::fprintf(stderr,
+                                         "[spill] auto capacity=%.0f MiB extent=%zu file=%s "
+                                         "free=%.0f MiB (lazy: created on first spill)\n",
+                                         static_cast<double>(spill_capacity_bytes) / kMib,
+                                         spill_extent_bytes, path.string().c_str(), free_mib);
+                        } else {
+                            std::fprintf(stderr,
+                                         "[spill] auto capacity=%.0f MiB extent=%zu file=%s "
+                                         "free=unknown (lazy: created on first spill)\n",
+                                         static_cast<double>(spill_capacity_bytes) / kMib,
+                                         spill_extent_bytes, path.string().c_str());
+                        }
                         std::fflush(stderr);
+                    } else {
+                        host_kv_extents->attach_spill_file(std::make_unique<KVSpillFile>(
+                            path, spill_capacity_bytes, spill_extent_bytes));
+                        if (std::getenv("NINFER_KV_SPILL_DEBUG") != nullptr) {
+                            std::fprintf(stderr, "[spill] file=%s slots=%u extent=%zu\n",
+                                         path.string().c_str(),
+                                         host_kv_extents->spill_file()->capacity_extents(),
+                                         host_kv_extents->spill_file()->extent_bytes());
+                            std::fflush(stderr);
+                        }
                     }
+                } catch (const std::exception& error) {
+                    // An automatic tier is a fallback, not a startup requirement: a bad temp dir
+                    // must not turn a run that fits in RAM into a failed launch.
+                    if (auto_spill) {
+                        std::fprintf(stderr, "[spill] auto spill unavailable: %s\n", error.what());
+                        std::fflush(stderr);
+                    } else { throw; }
                 }
             }
         }
@@ -557,8 +695,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         const auto stride = plan_host_kv_page_layout(pool.geometry()).page_stride;
         const std::uint64_t concurrent = static_cast<std::uint64_t>(execution_pages) *
                                          static_cast<std::uint64_t>(plan.max_concurrency);
+        // A spilled page still owns a logical descriptor until it is restored or reclaimed, so
+        // the table has to cover the spill capacity as well as the Host arena. Without this the
+        // automatic tier would fill the file and then die with "descriptors exhausted".
+        const std::uint64_t host_and_spill =
+            static_cast<std::uint64_t>(host_bytes) + spill_capacity_bytes;
         return checked_count(
-            std::max<std::uint64_t>(pool.capacity_pages(), concurrent) + host_bytes / stride);
+            std::max<std::uint64_t>(pool.capacity_pages(), concurrent) + host_and_spill / stride);
     };
     text_kv_pages = std::make_unique<LogicalKVPageStore>(
         decoder->text_kv.page_pool(),

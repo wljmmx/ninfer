@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <system_error>
 #include <vector>
 
 namespace ninfer::models::text_arch::detail {
@@ -41,6 +42,21 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
     out.kv_bytes.resize(stride * static_cast<std::size_t>(pages));
 
     std::byte* destination = out.kv_bytes.data();
+    // A spilled page still reports host_resident() (the spilled marker IS its Host replica), so
+    // the spill case has to be handled before the in-arena Host case; page_view() has no Host
+    // extent to return for it. Read-only export can take the bytes straight from the file slot
+    // without pulling the page back into the arena.
+    const auto read_spilled = [&](LogicalKVPageHandle page, std::byte* slot) -> bool {
+        const auto replica = text_kv_pages->host_replica(page);
+        KVSpillFile* file  = host_kv_extents->spill_file();
+        if (!file || !replica.spill_slot.has_value() || file->extent_bytes() < stride) {
+            return false;
+        }
+        try {
+            file->read(*replica.spill_slot, std::span<std::byte>(slot, stride));
+        } catch (...) { return false; }
+        return true;
+    };
     for (std::uint32_t index = 0; index < pages; ++index) {
         const LogicalKVPageHandle page = text_kv_addresses->logical_page(address, index);
         std::byte* slot = destination + static_cast<std::size_t>(index) * stride;
@@ -63,7 +79,9 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
             }
             std::fprintf(stderr, "\n");
         }
-        if (text_kv_pages->host_resident(page)) {
+        if (text_kv_pages->spilled(page)) {
+            copied = read_spilled(page, slot);
+        } else if (text_kv_pages->host_resident(page)) {
             const auto view = host_kv_extents->page_view(*text_kv_pages, page);
             if (!view || !view->valid() || view->page_count() != 1 ||
                 view->layout().page_stride != stride) {
@@ -86,14 +104,6 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
             std::memcpy(slot, host.data(), stride);
             host_kv_extents->abort(*reservation);
             copied = true;
-        } else if (text_kv_pages->spilled(page)) {
-            const auto replica = text_kv_pages->host_replica(page);
-            KVSpillFile* file  = host_kv_extents->spill_file();
-            if (!file || !replica.spill_slot.has_value() || file->extent_bytes() != stride) {
-                return std::nullopt;
-            }
-            file->read(*replica.spill_slot, std::span<std::byte>(slot, stride));
-            copied = true;
         }
 
         if (!copied) { return std::nullopt; }  // no replica at all: refuse rather than emit a hole
@@ -112,7 +122,9 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
             for (std::uint32_t index = 0; index < pages; ++index) {
                 const LogicalKVPageHandle page = text_kv_addresses->logical_page(run, index);
                 std::byte* slot = bytes.data() + static_cast<std::size_t>(index) * stride;
-                if (text_kv_pages->host_resident(page)) {
+                if (text_kv_pages->spilled(page)) {
+                    if (!read_spilled(page, slot)) { return std::nullopt; }
+                } else if (text_kv_pages->host_resident(page)) {
                     const auto view = host_kv_extents->page_view(*text_kv_pages, page);
                     if (!view || !view->valid() || view->page_count() != 1 ||
                         view->layout().page_stride != stride) {
@@ -134,14 +146,6 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
                     }
                     std::memcpy(slot, host.data(), stride);
                     host_kv_extents->abort(*reservation);
-                } else if (text_kv_pages->spilled(page)) {
-                    const auto replica = text_kv_pages->host_replica(page);
-                    KVSpillFile* file  = host_kv_extents->spill_file();
-                    if (!file || !replica.spill_slot.has_value() ||
-                        file->extent_bytes() != stride) {
-                        return std::nullopt;
-                    }
-                    file->read(*replica.spill_slot, std::span<std::byte>(slot, stride));
                 } else {
                     return std::nullopt;
                 }
@@ -315,6 +319,32 @@ CheckpointTierGeometry ProgramImpl::checkpoint_geometry() const {
     // exists.
     out.kv_planes = 2;
     if (state_store) { out.state_image_bytes = state_store->image_bytes(); }
+    return out;
+}
+
+KvSpillStatus ProgramImpl::kv_spill_status() const {
+    KvSpillStatus out;
+    if (!host_kv_extents) { return out; }
+    out.enabled   = host_kv_extents->spill_configured();
+    out.automatic = host_kv_extents->auto_spill_requested();
+    out.failed    = host_kv_extents->auto_spill_failed();
+    if (KVSpillFile* file = host_kv_extents->spill_file()) {
+        out.file_created     = true;
+        out.extent_bytes     = file->extent_bytes();
+        out.capacity_bytes   = static_cast<std::size_t>(file->capacity_extents()) *
+                             file->extent_bytes();
+        out.resident_extents = file->resident_extents();
+        out.spilled_bytes    = file->spilled_bytes();
+        out.restored_bytes   = file->restored_bytes();
+        out.path             = file->path().string();
+        std::error_code error;
+        const auto size = std::filesystem::file_size(file->path(), error);
+        out.file_size_bytes = error ? 0 : static_cast<std::uint64_t>(size);
+    } else if (out.automatic) {
+        out.capacity_bytes = host_kv_extents->auto_spill_capacity_bytes();
+        out.extent_bytes   = host_kv_extents->auto_spill_extent_bytes();
+        out.path           = host_kv_extents->auto_spill_path().string();
+    }
     return out;
 }
 
