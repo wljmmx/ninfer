@@ -10,6 +10,7 @@
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/execution_context.h"
 #include "models/common/text_arch/program/planning/graph_profiles.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "core/nvtx.h"
 #include "core/device.h"
@@ -215,6 +216,23 @@ void ProgramImpl::prepare_graphs() {
                      loop.dual_coda ? 1 : 0, static_cast<double>(loop.cd_omega),
                      loop.cd_thinking ? 1 : 0);
         std::fflush(stderr);
+    }
+    // The captured-path host-tier pre-pin cache in decode.cpp remembers, per layer and table row,
+    // how much of the visible prefix is already mapped in the pinned window. It is keyed by the
+    // runtime/host-tier pointers plus qsa_host_tier_window_epoch(). A Program torn down and rebuilt
+    // in the same process can hand the next QsaStreamRuntime the same heap addresses (same owner
+    // pointer, same tier pointers, same layer count) while its window is empty again - then only
+    // the epoch can tell the cache apart. Bump the window epoch once per capture generation so a
+    // prefix count from a previous runtime lifetime can never survive into the new one. Every
+    // captured-path decode is preceded by a prepare_graphs() (Program construction or the runtime
+    // recapture path), so this closes the pointer-reuse case without touching the runtime header.
+    // drop_host_tier_window_mappings() only flushes mapped slots to the host backing store and
+    // clears the mappings; it is idempotent (nothing is mapped at startup, and the recapture path
+    // in program.cpp already dropped them before calling here).
+    if (decoder != nullptr) {
+        if (auto* qsa = decoder->text_kv.qsa_stream_runtime(); qsa != nullptr && qsa->enabled()) {
+            qsa->drop_host_tier_window_mappings();
+        }
     }
     // The host-leg recipe is chosen from environment flags at construction time, but whether a
     // static host-leg partition can actually exist is a runtime property: a WDDM pool shrink or

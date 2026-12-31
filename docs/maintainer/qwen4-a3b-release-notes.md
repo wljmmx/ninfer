@@ -1,5 +1,59 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-31 — v1.3.0 decode fixes: LOOP autoload opt-in, T=1 bypass graph, eager QSA pin, auto KV graph capture
+
+Team work on the stock no-spec decode regression (RTX 4090 24 GB, master):
+
+- **LOOP adapter autoload is opt-in.** `discover_loop_adapter_for_artifact()` now requires
+  `NINFER_LOOP_AUTOLOAD` (non-empty, not starting with `0`) or explicit `NINFER_LOOP_ADAPTER`.
+  Default launches no longer load a sibling adapter, reserve T=2 StateImage/KV/QSA geometry, or
+  hit the old `loaded && bypass` forced-eager gate (removed). Stock 8K no-spec memory returns to
+  151.6/85.6 MiB sequence/KV and the captured graph.
+- **T=1 bypass graph and runtime switching.** `graphs.cpp` captures the schedule currently
+  installed (T=1 bypass -> stock single pass; T>=2 -> looped schedule), and `prepare_graphs()`
+  drops QSA host-tier mappings each capture generation (epoch guard against runtime address
+  reuse in the captured pin-prefix cache). Captured pin prefixes commit only after
+  `pin_blocks()` succeeds; reset is exception-safe. `set_loop_mode` releases/refolds/recaptures
+  and replans frozen requests; controller-mode auto refresh is deferred to the worker, so
+  `/control/mode` no longer blocks the HTTP thread on a 10-minute wait. Explicit
+  `/control/loop off|tN` wins over a queued auto refresh; bypass/off startups keep T=1 until
+  `/control/loop auto|tN` opts in.
+- **Eager host-tier QSA incremental pin.** When `NINFER_HL_PIN_INCREMENTAL=1` and the pinned
+  window covers the whole block table, the eager direct path remembers the pinned prefix per
+  `(layer, table row, window epoch)` and pins only the new tail; epoch publishes after `assign()`
+  success, prefixes advance only after `pin_blocks()` success. New
+  `ninfer_qsa_eager_pin_test` plus full-window stream host-tier tests; host ctest 5/5 PASS.
+- **`--kv-capacity auto` automatically keeps the graph capturable.** The default 1024 MiB
+  automatic headroom could make the 8K serve plan miss its KV anchor once LOOP T=2 geometry is
+  loaded, falling back to host-RAM experts and skipping graph capture. `model_instance.cpp` now
+  retries the same WDDM-evictable budget with 0 MiB automatic headroom when the configured
+  headroom is the default and the anchor still fails; resident experts and graph capture are
+  preserved. Effective headroom is recorded in `KvCapacityResolution`. Explicit capacity,
+  non-default headroom, and `NINFER_NO_WDDM_EVICTABLE` are unchanged. Verified 8K serve auto:
+  stock 165.1 tok/s, LOOP autoload 142.6 / 92.3 / 146.2 tok/s at T1 bypass / T2 / T1, all
+  graph-captured, identical greedy output sha `9e3d0ce622e11e19`; no `[fallback]` or
+  `[graph] skipped`.
+- **262K q4native Generation:** the candidate default static host-leg recipe (plus id-prefix
+  seat plan) was measured slower than the dynamic host-fetch path (C1 42.8/1675 vs 48.9/2013
+  tok/s; C4/C8 14.8/8.8) and reverted; the engine capability and routing count remain for
+  explicit env/profile/console paths. Default clean C1 remains dynamic eager
+  (`[graph] skipped`; short bench 44.5-49.2 tok/s, 262K serve 46-47 tok/s). Stage timing shows
+  the default path is ~20 ms/token (host+GPU) and a captured host-leg graph ~18.85 ms vs
+  historical ~7.36 ms; QSA slots/window A/B (65536/524288) and eager runs showed no
+  improvement. Follow-up layer-GPU/nsys plan is in
+  `docs/maintainer/qwen4-262k-recipe-host-leg-graph-2026-12-31.md`.
+- **Verification (build 2026-12-31 08:39-08:40):** 8K clean no-LOOP bench 160.6 tok/s /
+  pp9855.8 and LOOP-autoload bench 160.8 / pp9921.8 (GPU clock range across runs 157-184);
+  D1 262K clean short 44.53 / pp1788.13 (expected skip); D3 262K serve 46.3 tok/s; PPL q4native
+  1.175399 (1441 tokens, mean_nll 0.161607); 24-id precision output not matching the old
+  model-card golden (artifact/doc drift suspected; no pre-change binary with that artifact);
+  `git diff --check` clean.
+- **Known limits:** preloaded LOOP still reserves T=2 startup geometry (true T=1 stock geometry
+  + dynamic grow on T>=2 is not implemented; default autoload stays opt-in); 262K host-expert
+  graph skip remains; C2/C>1 long, MTP/DFlash2, and LOOP+262K combinations were not re-verified
+  in this round. Docs: `docs/maintainer/qwen4-stock-decode-loop-autoload.md`,
+  `docs/maintainer/qwen4-262k-recipe-host-leg-graph-2026-12-31.md`.
+
 ## 2026-12-27 — task-56: C8 true-8 QSA default 16384 (was 4096)
 
 task-55 measured the q4native C8 262k vision true-8 auto-safe near scene (state8/EC12800, no

@@ -3632,13 +3632,18 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          ": the expert pool refused this layer's placement "
                                          "(gate/up/down form)");
             }
-            // Task-11 adaptive route counts for the resident host-leg decode form (the K-quant /
-            // GGML precision path): NINFER_HOST_LEG_PREFILL plus host_leg_decode makes
-            // static_partition true, so ensure() - and with it ensure_split's zero-readback counter
-            // - is skipped and the routed ids never reach the host. Count them here for the opt-in
-            // adaptive policy only: one tiny device-to-host copy and synchronise per decode layer,
-            // gated on columns <= 8 (prefill chunks are never sampled). q4native does not take this
-            // branch (static_partition is false) and keeps counting in ensure_split.
+            const bool host_leg_form = streaming && moe.stream->host_leg_decode(columns);
+            // Task-11 adaptive route counts for the resident decode forms whose ensure() path does
+            // not reach ensure_split's host-side route loop: NINFER_HOST_LEG_PREFILL plus
+            // host_leg_decode makes static_partition true (the K-quant / GGML precision path), and
+            // q4native's host-leg partition routes ensure() into ensure_split's early
+            // host_leg_decode branch, which returns before that loop. In both cases the routed ids
+            // never reach the host, so count here for the adaptive policy only: inside a capture
+            // the device table is sampled by a recorded kernel (capture-safe, merged at the idle
+            // boundary); eagerly the original tiny device-to-host copy and synchronise is used,
+            // gated on columns <= 8 (prefill chunks are never sampled). q4native WITHOUT a
+            // host-leg partition stays on the split path and keeps counting in ensure_split, so
+            // requiring host_leg_form here cannot double count.
             // Dynamic bootstrap precision (no static pivot yet, host_leg_refused_) takes this
             // resident branch without static_partition; count there too so the state machine can
             // learn its first hot set from route samples (docs 255).
@@ -3646,9 +3651,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 ninfer::expert_profile_selection().variant == "precision";
             const bool q4x_variant =
                 ninfer::expert_profile_selection().variant.rfind("qwen4exp-", 0) == 0;
+            const bool q4native_host_leg =
+                host_leg_form && ninfer::expert_profile_selection().variant == "q4native";
             if ((columns <= 8 || (::verification_pass() && columns > 1)) &&
                 ninfer::expert_route_adaptive_enabled() &&
-                (static_partition || precision_variant || q4x_variant)) {
+                (static_partition || precision_variant || q4x_variant || q4native_host_leg)) {
                 const auto route_count = static_cast<std::size_t>(top_k) * columns;
                 const std::uint32_t layer = moe.stream->adaptive_layer_index();
                 // A captured resident round consumes routes only on the Device. Counting them must
@@ -3692,7 +3699,6 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                    residual, arena, execution);
             };
             auto& graphs = LayerGraphs::instance();
-            const bool host_leg_form = streaming && moe.stream->host_leg_decode(columns);
             // Evidence for the whole-token capture: this layer is being recorded as the resident
             // host-leg form (the LayerGraphs cache is bypassed while window_capture() is set).
             if (host_leg_form && columns == 1 && window_capture() &&

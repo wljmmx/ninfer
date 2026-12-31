@@ -3472,6 +3472,19 @@ public:
         return instance_.program && instance_.program->decode_graphs_released();
     }
 
+    // Control-plane fast path: publish an explicit loop mode only while no loop switch is pending
+    // for the worker. loop_switch_mutex_ serializes this against start_loop_switch (the deferred
+    // auto refresh): either the explicit value is stored first (the auto refresh's apply then
+    // re-reads it and skips itself), or a switch is already pending and the caller must park its
+    // own transaction behind it. `store` runs under the mutex and must not block.
+    template <class StoreFn>
+    [[nodiscard]] bool try_install_explicit_loop_mode(StoreFn&& store) {
+        std::lock_guard lock(loop_switch_mutex_);
+        if (loop_switch_.pending) { return false; }
+        store();
+        return true;
+    }
+
     // Called from the control thread before a runtime loop switch parks the worker. A completed
     // request can leave every StateImage base slot occupied by retained checkpoint replicas; a
     // loop switch releases the whole-step families and then recaptures them on the worker, already
@@ -3698,6 +3711,38 @@ public:
         });
     }
 
+    // Worker-thread only: park a loop schedule switch without waiting for it. The worker's own
+    // scheduling point picks it up, freezes the active requests and runs `apply` under
+    // execution_mutex_, exactly like a control-plane request. Returns false when another switch
+    // is already pending; the caller retries at a later scheduling point. Used by the deferred
+    // auto loop refresh after a controller-mode write, so the HTTP control thread never blocks on
+    // a graph recapture.
+    [[nodiscard]] bool start_loop_switch(std::function<bool(std::string&)> apply) {
+        {
+            std::lock_guard lock(loop_switch_mutex_);
+            if (loop_switch_.pending) { return false; }
+            const std::uint64_t sequence = ++loop_switch_sequence_;
+            loop_switch_ = LoopSwitchRequest{};
+            loop_switch_.pending = true;
+            loop_switch_.sequence = sequence;
+            loop_switch_.apply = std::move(apply);
+        }
+        loop_switch_pending_.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(queue_mutex_);
+        }
+        queue_cv_.notify_all();
+        return true;
+    }
+
+    // Installed by the owning Engine: called on the worker after a parked controller-mode write
+    // has been applied and published, so an auto loop depth (loop_mode == 0) follows the new
+    // requested mode. Returns true when nothing more is needed, false when the caller must retry
+    // at its next scheduling point (another loop switch is in flight). Worker-thread owned.
+    void set_loop_auto_refresh_after_control(std::function<bool()> callback) {
+        loop_auto_refresh_after_control_ = std::move(callback);
+    }
+
     // A runtime Loop depth change freezes the admitted requests at their next token boundary,
     // parks their complete token ledgers in the normal Paused store, lets `apply` install the
     // new adapter/graph generation on the worker thread, and then rebuilds every frozen request
@@ -3707,11 +3752,17 @@ public:
     [[nodiscard]] bool request_loop_switch(std::function<bool(std::string&)> apply,
                                            std::chrono::milliseconds timeout,
                                            std::string& error) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         std::uint64_t sequence = 0;
         {
-            std::lock_guard lock(loop_switch_mutex_);
-            if (loop_switch_.pending) {
-                error = "another loop switch is still in progress";
+            std::unique_lock lock(loop_switch_mutex_);
+            // A worker-owned deferred auto refresh (controller-mode writes do not wait for the
+            // switch) may be in flight. Serialize behind it instead of rejecting the request;
+            // the caller's apply re-evaluates the installed adapter state when it runs, so no
+            // stale-target decision is carried across the wait.
+            if (!loop_switch_cv_.wait_until(lock, deadline,
+                                            [&] { return !loop_switch_.pending; })) {
+                error = "timed out waiting for the previous loop schedule switch";
                 return false;
             }
             sequence = ++loop_switch_sequence_;
@@ -3726,7 +3777,7 @@ public:
         }
         queue_cv_.notify_all();
         std::unique_lock lock(loop_switch_mutex_);
-        const bool finished = loop_switch_cv_.wait_for(lock, timeout, [&] {
+        const bool finished = loop_switch_cv_.wait_until(lock, deadline, [&] {
             return loop_switch_.sequence == sequence && loop_switch_.done;
         });
         if (!finished) {
@@ -3823,6 +3874,12 @@ public:
             }
         }
         publish_control_state(detail.c_str(), request.sequence);
+        if (request.mode >= 0 && loop_auto_refresh_after_control_) {
+            // The controller mode write is now published. Resolve an auto loop depth on the
+            // worker itself; if another switch is still in flight the refresh stays wanted and
+            // worker_loop retries at its next scheduling point (never on the HTTP control thread).
+            if (!loop_auto_refresh_after_control_()) { loop_auto_refresh_wanted_ = true; }
+        }
     }
 
     // Publishes the worker's current view. `sequence == 0` refreshes the live-state half
@@ -8118,6 +8175,12 @@ private:
             publish_control_state("startup", 0);
         }
         for (;;) {
+            // Deferred loop auto refresh: a controller-mode write applied on an earlier pass may
+            // still need an auto loop depth switch that could not start because another loop
+            // switch was in flight. Retry before any idle/wait branch so it cannot be starved.
+            if (loop_auto_refresh_wanted_ && loop_auto_refresh_after_control_) {
+                loop_auto_refresh_wanted_ = !loop_auto_refresh_after_control_();
+            }
             wddm_governor_tick();
             // task-58/66: track real active/running/waiting demand for the generic state<->EC
             // idle shrink window before the scheduling wait; this runs on every worker pass.
@@ -9086,6 +9149,10 @@ private:
     std::condition_variable loop_switch_cv_;
     LoopSwitchRequest loop_switch_{};
     std::uint64_t loop_switch_sequence_ = 0;
+    // Controller-mode writes resolve an auto loop depth on the worker itself; this callback is
+    // the owning Engine's deferred refresh. Worker-thread owned, like loop_switch_running_.
+    std::function<bool()> loop_auto_refresh_after_control_;
+    bool loop_auto_refresh_wanted_ = false;
     std::uint32_t initial_freeze_after_    = 4;
     std::uint32_t initial_freeze_reselect_ = 0;
     bool          initial_freeze_thaw_     = false;

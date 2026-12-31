@@ -33,15 +33,38 @@ The current engine requires v3 artifacts. Existing official v2 downloads can be
 [upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
 the weights again.
 
-## RTX 4090 release — 2026-12-28 (v1.2.1-rtx4090)
+## RTX 4090 release — 2026-12-31 (v1.3.0-rtx4090)
 
 The Windows RTX 4090 release folder (`R:\infer-a3b-release-20261224-final7`) is updated in place
-for the [v1.2.1-rtx4090 GitHub release](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090)
+for the [v1.3.0-rtx4090 GitHub release](https://github.com/wljmmx/ninfer/releases/tag/v1.3.0-rtx4090)
 (`manifest.json` and `SHA256SUMS.txt` are attached; the folder carries the matching binaries,
 console and docs). It builds on the v1.1.0-rtx4090 final7 line summarized below.
 
 ### What is new
 
+- **Decode / LOOP fixes (v1.3.0).** Sibling LOOP autoload is now opt-in (`NINFER_LOOP_AUTOLOAD=1`
+  or explicit `NINFER_LOOP_ADAPTER`); the default stock launch no longer reserves T=2
+  StateImage/KV/QSA geometry or pays the old forced-eager penalty. A loaded adapter's T=1
+  bypass now captures and replays the stock single-pass graph, `/control/loop off|t2|off`
+  release/refold/recaptures and replays frozen requests, and controller-mode auto refresh is
+  deferred to the worker (no blocking HTTP control wait; explicit loop modes win). The eager
+  host-tier QSA path pins only new prefix tails per `(layer, table row, window epoch)`.
+- **`--kv-capacity auto` captures the graph automatically.** When the default 1024 MiB
+  automatic KV sizing headroom prevents the KV anchor from fitting under the WDDM-evictable
+  budget (for example 8K serve with a loaded LOOP adapter), the planner retries the same budget
+  with 0 MiB headroom and keeps the resident-expert graph-capturable plan. Verified at 8K serve:
+  stock auto 165.1 tok/s and autoload LOOP 142.6 / 92.3 / 146.2 tok/s at T1 bypass / T2 / T1
+  with the same greedy output, all graph-captured; explicit capacity and non-default headroom
+  are unchanged.
+- **262K q4native Generation stays on the dynamic host-fetch path.** A candidate that defaulted
+  static host-leg seats was measured slower (C1 42.8/1675 vs dynamic 48.9/2013 tok/s; C4/C8
+  14.8/8.8) and reverted; the engine capability remains for explicit env/profile. Default clean
+  C1 remains `[graph] skipped` / dynamic eager (short bench 44.5-49.2, 262K serve 46-47 tok/s);
+  the remaining ~20 ms/token GPU-body gap to the historical ~7.3 ms is documented with next
+  experiments in `docs/maintainer/qwen4-262k-recipe-host-leg-graph-2026-12-31.md`.
+- **Also included since v1.2.1:** loop T>=2 speculative verification/runtime migration and MTP
+  tier-0 vocabulary / adaptive draft window / eager warm tuning (manifest `task198`, `task199`;
+  commits `29b0623de..54c1c42bd`).
 - **Strata R1/R2 adaptive hot set in the default controller path.** A named
   `NINFER_EXPERT_PROFILE` is now the initial seat seed (`adaptive=true`, phase `profiled`), not a
   frozen placement. At idle round boundaries the controller maintains a decaying per-layer heat

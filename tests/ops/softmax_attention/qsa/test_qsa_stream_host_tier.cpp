@@ -211,6 +211,53 @@ int main() {
                 return fail("resize same-size does not bump the window epoch");
         }
 
+        // Full-table window invariant the incremental pin cursors rely on (decode.cpp and
+        // qsa_layer.cpp): when the pinned window holds every block of the block table, a tail pin
+        // can never evict an already mapped block, and re-issuing an already pinned tail (the retry
+        // after a failed/partial batch) is a no-op. A duplicate-free batch that fills the table
+        // must leave every earlier mapping and its contents untouched.
+        {
+            constexpr std::uint64_t n3 = 8, bytes3 = 16;
+            KvStreamHostTier t3(n3, bytes3, n3);
+            for (std::uint64_t b = 0; b < n3; ++b) {
+                const auto p = pattern(b + 500, bytes3);
+                t3.write_backing_block(b, p.data());
+            }
+            for (std::uint64_t b = 0; b < 3; ++b) (void)t3.pin_block(b);
+            const std::uint64_t tail[5] = {3, 4, 5, 6, 7};
+            const auto epoch_before_tail = ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
+            t3.pin_blocks(tail, 5);
+            if (t3.free_slots() != 0) return fail("full-window tail pin fills the window");
+            if (ninfer::ops::detail::qsa::qsa_host_tier_window_epoch() != epoch_before_tail)
+                return fail("pinning does not bump the window epoch");
+            for (std::uint64_t b = 0; b < n3; ++b) {
+                const std::int32_t slot = t3.slot_of(b);
+                if (slot < 0) return fail("full-window pin evicted a mapped block");
+                const auto p = pattern(b + 500, bytes3);
+                if (std::memcmp(t3.window_block(static_cast<std::uint64_t>(slot)), p.data(),
+                                bytes3) != 0)
+                    return fail("full-window pin changed a mapped block's contents");
+            }
+            t3.pin_blocks(tail, 5); // re-issue: every block is already mapped, nothing may move
+            if (t3.free_slots() != 0) return fail("re-issued full-window batch changed occupancy");
+            for (std::uint64_t b = 0; b < n3; ++b) {
+                if (t3.slot_of(b) < 0) return fail("re-issued full-window batch dropped a mapping");
+                const auto p = pattern(b + 500, bytes3);
+                if (std::memcmp(t3.window_block(static_cast<std::uint64_t>(t3.slot_of(b))),
+                                p.data(), bytes3) != 0)
+                    return fail("re-issued full-window batch changed a mapped block's contents");
+            }
+            // The other event that invalidates a remembered pin prefix: the idle drop before graph
+            // capture must clear every mapping and bump the epoch so both pin caches reset.
+            const auto epoch_before_drop =
+                ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
+            t3.drop_window_mappings();
+            if (ninfer::ops::detail::qsa::qsa_host_tier_window_epoch() == epoch_before_drop)
+                return fail("drop_window_mappings bumps the window epoch");
+            if (t3.free_slots() != n3 || t3.slot_of(0) != -1 || t3.slot_of(7) != -1)
+                return fail("drop_window_mappings clears every mapping");
+        }
+
         std::cout << "QSA stream host tier: PASS\n";
         return 0;
     } catch (const std::exception& e) {

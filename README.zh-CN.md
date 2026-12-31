@@ -29,15 +29,33 @@ CLI 或 OpenAI / Anthropic 兼容的 HTTP API 处理文本、图像与视频提�
 当前引擎要求 v3 工件。既有的官方 v2 下载可以在本地
 [升级](docs/weight-conversion.md#upgrade-an-existing-v2-artifact)，无需重新下载权重。
 
-## RTX 4090 发布 — 2026-12-28（v1.2.1-rtx4090）
+## RTX 4090 发布 — 2026-12-31（v1.3.0-rtx4090）
 
 Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已为
-[v1.2.1-rtx4090 GitHub 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.2.1-rtx4090)
+[v1.3.0-rtx4090 GitHub 发布](https://github.com/wljmmx/ninfer/releases/tag/v1.3.0-rtx4090)
 原地更新（GitHub 附件为 `manifest.json` 与 `SHA256SUMS.txt`；目录内包含匹配的二进制、控制台与文档）。
 它建立在下方 v1.1.0-rtx4090 final7 线之上。
 
 ### 新增内容
 
+- **解码 / LOOP 修复（v1.3.0）。** 同目录 LOOP 自动加载改为显式 opt-in（`NINFER_LOOP_AUTOLOAD=1`
+  或显式 `NINFER_LOOP_ADAPTER`）；默认 stock 启动不再预留 T=2 StateImage/KV/QSA 几何，也不再
+  承担旧的强制 eager 回退。已加载 adapter 的 T=1 bypass 现在捕获并回放 stock 单 pass 图；
+  `/control/loop off|t2|off` 释放/重折叠/重捕获并重放冻结请求；控制器模式自动刷新移到 worker
+  异步执行（HTTP 不再阻塞等待；显式 loop 模式优先）。eager host-tier QSA 路径按
+  `(layer, table row, window epoch)` 只 pin 新增前缀尾部。
+- **`--kv-capacity auto` 自动捕获图。** 当默认 1024 MiB 自动 KV 容量 headroom 使 KV 锚点在
+  WDDM 可回收预算下装不下（例如 8K serve 预加载 LOOP）时，规划器以同一预算、0 MiB headroom
+  重试，保留全专家驻留、可捕获图的方案。8K serve 实测：stock auto 165.1 tok/s；autoload LOOP
+  T1 bypass / T2 / T1 分别 142.6 / 92.3 / 146.2 tok/s，三次请求贪心输出相同且均捕获图；显式容量
+  与非默认 headroom 行为不变。
+- **262K q4native Generation 保持动态 host-fetch 路径。** 默认启用静态 host-leg seats 的候选
+  实测更慢（C1 42.8/1675 对比动态 48.9/2013 tok/s；C4/C8 14.8/8.8），已回退；引擎能力保留给
+  显式 env/profile。默认 clean C1 仍为 `[graph] skipped` / 动态 eager（短测 44.5-49.2、262K serve
+  46-47 tok/s）；与历史约 7.3 ms 相比剩余的约 20 ms/token GPU 图体差距和后续实验已写入
+  `docs/maintainer/qwen4-262k-recipe-host-leg-graph-2026-12-31.md`。
+- **v1.2.1 之后还包含：** loop T>=2 投机验证/运行期迁移，以及 MTP tier-0 词表、自适应 draft 窗口
+  与 eager warm 调优（manifest `task198`、`task199`；提交 `29b0623de..54c1c42bd`）。
 - **Strata R1/R2 自适应热集进入默认控制器路径。** 命名的 `NINFER_EXPERT_PROFILE` 现在是初始座位
   种子（`adaptive=true`、phase `profiled`），不再是冻结放置。空闲轮次边界上，控制器维护逐层衰减的
   热度表，并按热度密度交换热集座位：候选/淘汰配对需通过 1.25× 迟滞余量与 `min_heat=2`，近期晋升

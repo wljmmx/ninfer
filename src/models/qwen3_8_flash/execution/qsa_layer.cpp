@@ -476,23 +476,54 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 }
             }
             if (direct_allowed) {
-                // Pin the whole visible prefix. pin_blocks() waits only when it must evict and then
-                // reserves free slots so a victim is never a block of the same incoming batch.
-                std::vector<std::uint64_t> pins;
-                pins.reserve(static_cast<std::size_t>(total_rows * visible_blocks));
+                // Pin the visible prefix. When the window covers the whole block table the per-row
+                // prefix only grows (nothing can evict it), so under the recipe's incremental-pin
+                // switch remember the pinned prefix per row and pin only the new tail. Eager decode
+                // has no captured host pre-pin to do this, and rebuilding the full prefix every
+                // token/layer was a measured multi-millisecond cost at 262K. The captured path keeps
+                // its own incremental cache in decode.cpp; both caches reset on the process-wide
+                // window epoch bumped by every resize/drop of the host-tier window.
                 const auto blocks_per_row =
                     static_cast<std::uint64_t>(stream_runtime->blocks_per_row());
-                for (std::uint32_t pass = 0; pass < active_rows.passes; ++pass) {
-                    const std::uint64_t row_base =
-                        static_cast<std::uint64_t>(pass) * active_rows.max_concurrency;
-                    for (std::uint32_t lane = 0; lane < active_rows.lane_slots; ++lane) {
-                        const std::uint64_t r = row_base + lane;
-                        if (r >= stream_runtime->table_rows()) continue; // defensive
-                        for (std::uint64_t g = 0; g < visible_blocks; ++g)
-                            pins.push_back(r * blocks_per_row + g);
+                static const bool eager_pin_incremental = [] {
+                    const char* value = std::getenv("NINFER_HL_PIN_INCREMENTAL");
+                    if (value == nullptr || value[0] == '\0') return false;
+                    char* end = nullptr;
+                    const long parsed = std::strtol(value, &end, 10);
+                    return end != value && parsed != 0;
+                }();
+                const bool incremental =
+                    eager_pin_incremental &&
+                    tier->window_blocks() >=
+                        static_cast<std::uint64_t>(stream_runtime->n_blocks());
+                if (incremental) {
+                    // The helper advances the per-row prefix only after pin_blocks() returns, so a
+                    // failed pin leaves the old prefix and the next step re-issues the same tail.
+                    text_arch::qsa_eager_pin_incremental_step(
+                        stream_layer->eager_pin_window_epoch, stream_layer->eager_pin_prefix,
+                        ops::detail::qsa::qsa_host_tier_window_epoch(),
+                        stream_runtime->table_rows(), blocks_per_row, visible_blocks,
+                        active_rows.passes, active_rows.lane_slots, active_rows.max_concurrency,
+                        [tier, s](const std::uint64_t* globals, std::size_t count) {
+                            tier->pin_blocks(globals, count, s);
+                        });
+                } else {
+                    std::vector<std::uint64_t> pins;
+                    pins.reserve(static_cast<std::size_t>(total_rows * visible_blocks));
+                    for (std::uint32_t pass = 0; pass < active_rows.passes; ++pass) {
+                        const std::uint64_t row_base =
+                            static_cast<std::uint64_t>(pass) * active_rows.max_concurrency;
+                        for (std::uint32_t lane = 0; lane < active_rows.lane_slots; ++lane) {
+                            const std::uint64_t r = row_base + lane;
+                            if (r >= stream_runtime->table_rows()) continue; // defensive
+                            for (std::uint64_t g = 0; g < visible_blocks; ++g)
+                                pins.push_back(r * blocks_per_row + g);
+                        }
+                    }
+                    if (!pins.empty()) {
+                        tier->pin_blocks(pins.data(), pins.size(), s);
                     }
                 }
-                tier->pin_blocks(pins.data(), pins.size(), s);
                 stream_prepare.host_window =
                     const_cast<std::uint8_t*>(tier->window_device_base());
                 stream_prepare.host_slot_table = tier->device_slot_table();

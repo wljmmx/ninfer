@@ -306,17 +306,23 @@ public:
         } else {
             core = std::make_unique<GenerationCore>(*active, device, options,
                                                     std::move(constructed.context_cost));
+            // Controller-mode writes applied by the worker resolve an auto loop depth on the
+            // worker itself (deferred, never waited on by the HTTP control thread).
+            std::get<std::unique_ptr<GenerationCore>>(core)
+                ->set_loop_auto_refresh_after_control(
+                    [this] { return refresh_auto_loop_mode_on_worker(); });
         }
         finalize_phase.complete();
         // port (sm_89) P3w': join before the constructor returns, i.e. before anything can enqueue
         // real work - the module bill is paid, and a worker-side failure surfaces on the load path.
         warmup_thread.join();
         if (warmup_failure != nullptr) { std::rethrow_exception(warmup_failure); }
-        // Auto-discovered loop adapters start in stock T=1 bypass (NINFER_LOOP_BYPASS=1).
-        // Keep the control-plane mode consistent with that effective depth: leaving it at
-        // "auto" would let a later controller-mode request call set_loop_mode("auto") and
-        // silently lift the startup bypass to default_passes (T=2) even though the operator
-        // never selected a looped depth. Explicit loop auto/tN still opt in via /control/loop.
+        // A loaded loop adapter starts in stock T=1 bypass only when the launch asked for it:
+        // NINFER_LOOP_BYPASS=1 (set by the explicit NINFER_LOOP_AUTOLOAD=1 discovery path, or by
+        // the operator). Keep the control-plane mode consistent with that effective depth:
+        // leaving it at "auto" would let a later controller-mode change resolve auto to
+        // default_passes and silently lift the startup bypass to T>=2 even though nobody selected
+        // a looped depth. Explicit /control/loop auto/tN still opt in.
         loop_mode.store(ninfer::loop::loop_adapter().loaded() &&
                                 ninfer::loop::loop_adapter_bypass()
                             ? 1
@@ -350,6 +356,101 @@ public:
         try {
             device.synchronize();
         } catch (...) {}
+    }
+
+    // Builds the worker-side transaction that installs one loop-mode target: release the captured
+    // decode graphs, re-fold the adapter for the target depth, flip bypass and recapture the
+    // families under the new schedule. Shared by the control-plane setter (which waits for the
+    // switch) and the deferred controller-mode auto refresh (which starts it on the worker).
+    // `deferred_auto` marks the worker-owned refresh: if an explicit off/tN was installed while it
+    // was queued, the explicit mode wins and this transaction must not touch the adapter/graphs.
+    [[nodiscard]] std::function<bool(std::string&)> make_loop_switch_apply(int target,
+                                                                          int selected_mode,
+                                                                          bool deferred_auto) {
+        return [this, target, selected_mode, deferred_auto](std::string& error) -> bool {
+            if (deferred_auto && loop_mode.load(std::memory_order_acquire) != 0) {
+                return true;
+            }
+            auto* generation = std::get_if<std::unique_ptr<GenerationCore>>(&core);
+            if (generation == nullptr || *generation == nullptr) {
+                error = "loop mode requires a generation Engine";
+                return false;
+            }
+            auto& adapter_now = ninfer::loop::loop_adapter();
+            const bool was_bypass = ninfer::loop::loop_adapter_bypass();
+            const bool changed = target >= 2
+                                     ? (was_bypass || adapter_now.active_passes != target)
+                                     : !was_bypass;
+            const bool graphs_released = (*generation)->loop_decode_graphs_released();
+            if (!changed && !graphs_released) {
+                loop_mode.store(selected_mode, std::memory_order_release);
+                return true;
+            }
+            if (changed && !(*generation)->release_decode_graphs_for_loop_schedule()) {
+                error = "loop depth change could not release decode graphs (GPU synchronisation "
+                        "failed); depth unchanged";
+                return false;
+            }
+            if (target >= 2 && adapter_now.active_passes != target) {
+                std::string summary;
+                if (!ninfer::loop::loop_adapter_set_active_passes(target, summary, error)) {
+                    error = "loop depth reload failed: " + error;
+                    // The adapter restored the previous weight set. Rebuild the old generation so a
+                    // rejected switch does not leave the engine permanently eager or graphless.
+                    if ((*generation)->recapture_decode_graphs_for_loop_schedule()) {
+                        error += "; previous generation recaptured";
+                    } else {
+                        (*generation)->note_recapture_pending_if_released(false);
+                        error += "; previous generation recapture failed, eager until restart";
+                    }
+                    return false;
+                }
+                std::fprintf(stderr, "[loop] runtime depth switched on load: %s\n", summary.c_str());
+                std::fflush(stderr);
+            }
+            if (changed) { ninfer::loop::loop_set_bypass(target < 2); }
+            loop_mode.store(selected_mode, std::memory_order_release);
+            // Capturing is part of the switch transaction. The worker still owns execution_mutex_,
+            // and every live request has already been parked in the replay ledger store. A capture
+            // failure leaves the families released, so the new schedule runs eagerly; it never
+            // restores a graph from the previous generation.
+            const bool captured = (*generation)->recapture_decode_graphs_for_loop_schedule();
+            if (!captured) { (*generation)->note_recapture_pending_if_released(false); }
+            std::fprintf(stderr,
+                         "[loop] switch target T=%d bypass=%d graphs=%s requests=frozen-and-replaying\n",
+                         target < 2 ? 1 : target, target < 2 ? 1 : 0,
+                         captured ? "recaptured" : "eager(capture-failed-or-disabled)");
+            std::fflush(stderr);
+            return true;
+        };
+    }
+
+    // Worker-thread only. A parked controller-mode write was just applied and published, so an
+    // auto loop depth (loop_mode == 0) must follow the new requested mode. The switch is started
+    // without waiting: worker_loop freezes the live requests and runs the transaction at its own
+    // scheduling point. Explicit off/tN (loop_mode != 0), an unloaded adapter or a scoring core
+    // need no refresh. Returns false when another loop switch is in flight (retry later).
+    [[nodiscard]] bool refresh_auto_loop_mode_on_worker() {
+        if (loop_mode.load(std::memory_order_acquire) != 0) { return true; }
+        const auto& adapter = ninfer::loop::loop_adapter();
+        if (!adapter.loaded()) { return true; }
+        auto* generation = std::get_if<std::unique_ptr<GenerationCore>>(&core);
+        if (generation == nullptr || *generation == nullptr) { return true; }
+        const auto control = (*generation)->control_state();
+        const auto requested = static_cast<ninfer::ControllerMode>(control.requested_mode);
+        int target = adapter.default_passes;
+        if (requested == ninfer::ControllerMode::Performance) {
+            target = adapter.num_passes;
+        } else if (requested == ninfer::ControllerMode::Stable) {
+            target = 1;
+        }
+        if (target < 1 || target > adapter.num_passes) { target = adapter.default_passes; }
+        const bool was_bypass = ninfer::loop::loop_adapter_bypass();
+        const bool changed = target >= 2 ? (was_bypass || adapter.active_passes != target)
+                                         : !was_bypass;
+        if (!changed && !(*generation)->loop_decode_graphs_released()) { return true; }
+        (*generation)->prepare_loop_switch_graph_recapture();
+        return (*generation)->start_loop_switch(make_loop_switch_apply(target, 0, true));
     }
 
     EngineOptions options;
@@ -1117,9 +1218,21 @@ Engine::LoopControlState Engine::set_loop_mode(std::string_view mode) {
     if (generation == nullptr || *generation == nullptr) {
         throw std::logic_error("loop mode requires a generation Engine");
     }
+    // A deferred auto refresh (started by the worker after a controller-mode write) may be in
+    // flight right now with the adapter not yet flipped to its target. The explicit mode is
+    // published only while no loop switch is pending (try_install_explicit_loop_mode holds
+    // loop_switch_mutex_, the same lock start_loop_switch takes): either this store lands first
+    // and the auto refresh's apply re-reads loop_mode and skips itself, or a switch is already
+    // pending and this request falls through to the serialized transaction below, which
+    // re-evaluates the installed adapter state and installs the explicit mode last.
     if (!loop_schedule_changed && !(*generation)->loop_decode_graphs_released()) {
-        impl_->loop_mode.store(selected_mode, std::memory_order_release);
-        return make_loop_control_state(selected_mode);
+        const int explicit_mode = selected_mode;
+        if ((*generation)->try_install_explicit_loop_mode(
+                [this, explicit_mode] {
+                    impl_->loop_mode.store(explicit_mode, std::memory_order_release);
+                })) {
+            return make_loop_control_state(selected_mode);
+        }
     }
     // Completed requests can fill every StateImage base slot with retained checkpoint replicas.
     // Open a capture slot on this idle caller before the worker parks the switch; otherwise the
@@ -1132,59 +1245,7 @@ Engine::LoopControlState Engine::set_loop_mode(std::string_view mode) {
     // GPU work: active requests are first frozen at a token boundary into their replay ledgers,
     // then the adapter and graphs switch, then those ledgers are replanned for the new loop_key and
     // driven back through the ordinary recovery path. No full-idle wait is involved.
-    auto apply = [this, target, selected_mode](std::string& error) -> bool {
-        auto* core = std::get_if<std::unique_ptr<Impl::GenerationCore>>(&impl_->core);
-        if (core == nullptr || *core == nullptr) {
-            error = "loop mode requires a generation Engine";
-            return false;
-        }
-        auto& adapter_now = ninfer::loop::loop_adapter();
-        const bool was_bypass = ninfer::loop::loop_adapter_bypass();
-        const bool changed = target >= 2
-                                 ? (was_bypass || adapter_now.active_passes != target)
-                                 : !was_bypass;
-        const bool graphs_released = (*core)->loop_decode_graphs_released();
-        if (!changed && !graphs_released) {
-            impl_->loop_mode.store(selected_mode, std::memory_order_release);
-            return true;
-        }
-        if (changed && !(*core)->release_decode_graphs_for_loop_schedule()) {
-            error = "loop depth change could not release decode graphs (GPU synchronisation failed); "
-                    "depth unchanged";
-            return false;
-        }
-        if (target >= 2 && adapter_now.active_passes != target) {
-            std::string summary;
-            if (!ninfer::loop::loop_adapter_set_active_passes(target, summary, error)) {
-                error = "loop depth reload failed: " + error;
-                // The adapter restored the previous weight set. Rebuild the old generation so a
-                // rejected switch does not leave the engine permanently eager or graphless.
-                if ((*core)->recapture_decode_graphs_for_loop_schedule()) {
-                    error += "; previous generation recaptured";
-                } else {
-                    (*core)->note_recapture_pending_if_released(false);
-                    error += "; previous generation recapture failed, eager until restart";
-                }
-                return false;
-            }
-            std::fprintf(stderr, "[loop] runtime depth switched on load: %s\n", summary.c_str());
-            std::fflush(stderr);
-        }
-        if (changed) { ninfer::loop::loop_set_bypass(target < 2); }
-        impl_->loop_mode.store(selected_mode, std::memory_order_release);
-        // Capturing is part of the switch transaction. The worker still owns execution_mutex_,
-        // and every live request has already been parked in the replay ledger store. A capture
-        // failure leaves the families released, so the new schedule runs eagerly; it never
-        // restores a graph from the previous generation.
-        const bool captured = (*core)->recapture_decode_graphs_for_loop_schedule();
-        if (!captured) { (*core)->note_recapture_pending_if_released(false); }
-        std::fprintf(stderr,
-                     "[loop] switch target T=%d bypass=%d graphs=%s requests=frozen-and-replaying\n",
-                     target < 2 ? 1 : target, target < 2 ? 1 : 0,
-                     captured ? "recaptured" : "eager(capture-failed-or-disabled)");
-        std::fflush(stderr);
-        return true;
-    };
+    auto apply = impl_->make_loop_switch_apply(target, selected_mode, /*deferred_auto=*/false);
     std::string switch_error;
     if (!(*generation)->request_loop_switch(std::move(apply), std::chrono::minutes(10),
                                             switch_error)) {
@@ -1232,17 +1293,12 @@ Engine::ControllerControlState Engine::apply_controller_mode(std::string_view mo
             }
         },
         impl_->core);
-    if (impl_->loop_mode.load(std::memory_order_acquire) == 0 &&
-        ninfer::loop::loop_adapter().loaded() &&
-        result.detail.rfind("queued", 0) != 0) {
-        try {
-            (void)set_loop_mode("auto");
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "[loop] auto mode refresh failed after controller mode: %s\n",
-                         error.what());
-            std::fflush(stderr);
-        }
-    }
+    // The loop auto depth refresh is never waited on here: after the worker applies and publishes
+    // this parked control write it starts the loop switch itself (EngineCore: deferred auto
+    // refresh in apply_pending_control -> Engine::Impl::refresh_auto_loop_mode_on_worker), which
+    // freezes requests and recaptures on the worker thread. This HTTP control call returns as soon
+    // as the controller write is applied or queued; GET /control/state.loop reflects the adapter
+    // switch once the worker has completed it.
     return result;
 }
 

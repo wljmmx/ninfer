@@ -40,7 +40,68 @@ struct QsaStreamLayerRuntime {
     float* index_coarse_scales = nullptr;
     bool index_coarse_host = false; // coarse plane in mapped pinned host memory (opt-in)
     [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
+    // Eager host-tier direct-path incremental pin cache (qsa_eager_pin_incremental_step below):
+    // the longest visible prefix already pinned per table row for the current window epoch. Only
+    // maintained while this layer's pinned window covers the whole block table (so pin_blocks()
+    // can never evict a mapped block) and NINFER_HL_PIN_INCREMENTAL is on. Every successful window
+    // resize and every drop_window_mappings() bumps the process-wide window epoch; a stale epoch
+    // resets the prefix before the next pin. The captured path keeps its own copy in decode.cpp;
+    // this one removes the O(rows*visible) host rebuild on the eager path (host-fetch or explicitly
+    // eager decode) as well.
+    std::uint64_t eager_pin_window_epoch = 0;
+    std::vector<std::uint64_t> eager_pin_prefix;
 };
+
+// One step of the eager host-tier direct-branch incremental pin plan (qsa_layer.cpp). The cached
+// prefix is the longest visible prefix of each table row already handed to the tier in the current
+// window epoch. It is sound only while the pinned window covers the whole block table (then
+// pin_blocks() never evicts a mapped block, so mappings only accumulate) and the cache is dropped
+// whenever a window resize or drop_window_mappings() bumps qsa_host_tier_window_epoch().
+//
+// `pin(globals, count)` is invoked at most once per step with the new table-row-major tail and the
+// per-row prefixes advance only after it returns normally. If it throws, the cache keeps the old
+// prefix and the next step retries the same tail; pin_blocks() skips blocks that are already
+// mapped, so a partially applied batch is safe to re-issue. The prefix is also never lowered when
+// the visible prefix shrinks (a new request or a position rollback in the same row): the block
+// mappings stay in the window, and the next writes go through them.
+template <class PinBlocksFn>
+inline void qsa_eager_pin_incremental_step(std::uint64_t& cached_window_epoch,
+                                           std::vector<std::uint64_t>& cached_prefix,
+                                           std::uint64_t window_epoch, std::uint64_t table_rows,
+                                           std::uint64_t blocks_per_row,
+                                           std::uint64_t visible_blocks, std::uint32_t passes,
+                                           std::uint32_t lane_slots,
+                                           std::uint32_t max_concurrency, PinBlocksFn&& pin) {
+    // Publish the epoch only after the new prefix storage exists: if assign() throws (bad_alloc),
+    // the next call must still see a stale epoch and retry the reset instead of trusting an old
+    // prefix that names mappings the resize/drop already removed.
+    if (cached_window_epoch != window_epoch ||
+        cached_prefix.size() != static_cast<std::size_t>(table_rows)) {
+        cached_prefix.assign(static_cast<std::size_t>(table_rows), std::uint64_t{0});
+        cached_window_epoch = window_epoch;
+    }
+    std::vector<std::uint64_t> pins;
+    for (std::uint32_t pass = 0; pass < passes; ++pass) {
+        const std::uint64_t row_base = static_cast<std::uint64_t>(pass) * max_concurrency;
+        for (std::uint32_t lane = 0; lane < lane_slots; ++lane) {
+            const std::uint64_t row = row_base + lane;
+            if (row >= table_rows) continue; // defensive
+            const std::uint64_t pinned = cached_prefix[static_cast<std::size_t>(row)];
+            for (std::uint64_t block = pinned; block < visible_blocks; ++block)
+                pins.push_back(row * blocks_per_row + block);
+        }
+    }
+    if (!pins.empty()) pin(pins.data(), pins.size());
+    for (std::uint32_t pass = 0; pass < passes; ++pass) {
+        const std::uint64_t row_base = static_cast<std::uint64_t>(pass) * max_concurrency;
+        for (std::uint32_t lane = 0; lane < lane_slots; ++lane) {
+            const std::uint64_t row = row_base + lane;
+            if (row >= table_rows) continue; // defensive
+            auto& pinned = cached_prefix[static_cast<std::size_t>(row)];
+            if (pinned < visible_blocks) pinned = visible_blocks;
+        }
+    }
+}
 
 // Program-owned streamed QSA runtime, attached to the text PagedKVCache. Allocation happens when
 // the cache is constructed (before graph capture). The controller mode and max_context decide

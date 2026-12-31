@@ -66,3 +66,10 @@ ninfer_add_op_test(ninfer_qsa_kv_stream_host_upload_test
 ninfer_add_op_test(ninfer_qsa_demand_group_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_demand_group_plan.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: the eager host-tier direct-branch incremental pin cursor (qsa_layer.cpp) - first pin,
+# tail growth, repeated/short prefixes, window-epoch reset, active-row growth, loop passes, and a
+# failing pin batch that must not advance the remembered prefix. Pure arithmetic, no GPU needed.
+ninfer_add_op_test(ninfer_qsa_eager_pin_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_eager_pin.cpp"
+  LIBRARIES ninfer_ops)

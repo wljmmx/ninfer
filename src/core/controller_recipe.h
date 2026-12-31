@@ -483,9 +483,9 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     return profile;
 }
 
-// Loop T>=2 runtime is requested by a loaded adapter (NINFER_LOOP_ADAPTER, including the
-// auto-discovered adapter set by normalize_engine_options). There is no experiment env gate;
-// stock T=1 is the startup default via NINFER_LOOP_BYPASS for auto-discovered adapters.
+// Loop T>=2 runtime is requested by a loaded adapter (an explicit NINFER_LOOP_ADAPTER, or the
+// opt-in NINFER_LOOP_AUTOLOAD discovery path). There is no experiment env gate; stock T=1 is the
+// startup default via NINFER_LOOP_BYPASS for auto-discovered adapters.
 [[nodiscard]] inline bool controller_recipe_loop_runtime_requested() noexcept {
     const char* adapter = std::getenv("NINFER_LOOP_ADAPTER");
     return adapter != nullptr && *adapter != '\0';
@@ -567,6 +567,11 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     // baked into graphs, not promised as live switches.
     add("NINFER_HL_PIN_INCREMENTAL", "1");
     add("NINFER_STATIC_PLACEMENT", "1");
+    // Do NOT default NINFER_HOST_STATIC_SEATS. Forcing the permanent host-leg partition on the
+    // q4native 262K scene made the default recipe slower (2026-12-31 RTX 4090 measurements:
+    // C1 short prefill 1675 vs 2013 dynamic tok/s, decode 42.8 vs 48.9; C4/C8 14.8/8.8 tok/s),
+    // because prefill/first decode fall back into the mapped-host expert path. The engine keeps
+    // the static host-leg capability for an explicit env or a profile-selected seat plan.
     add("NINFER_SEAT_PRESERVE", "1");
     add("NINFER_EXPERT_HOST_ARENA_MB", "19000");
     add("NINFER_HOST_FULL_PIN", "1");

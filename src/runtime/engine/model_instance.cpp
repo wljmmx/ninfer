@@ -1925,6 +1925,39 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                                  profile_path, profile_banks, descs.size());
                     std::fflush(stderr);
                 }
+            } else {
+                // No profile asset was selected (the hot-set state machine bootstraps from dynamic
+                // placement and learns its own profile, or the recipe is running without an
+                // operator-provided profile file). Still install the deterministic id-prefix
+                // complement as the explicit seat plan. Without a plan the tier has static seats
+                // nobody can distinguish from a prefill-full dynamic mapping: the load-time
+                // PREFILL_HOST_FULL reservoir is never filled, and the first decode pivot refuses
+                // the all-experts host snapshot ("the tier holds N experts but the pool has M
+                // seats"). The plan is the historical P4.1 partition (pool keeps [0, resident) per
+                // bank, the host keeps [resident, count)); the learned hot set replaces it at an
+                // idle boundary through plan_static_seat_lists_from_scores().
+                std::vector<std::vector<std::uint32_t>> plan(descs.size());
+                std::size_t seated = 0;
+                for (std::size_t b = 0; b < descs.size(); ++b) {
+                    const std::uint32_t count = descs[b].entry.count;
+                    const std::uint32_t held =
+                        std::min<std::uint32_t>(descs[b].resident, count);
+                    for (std::uint32_t e = held; e < count; ++e) { plan[b].push_back(e); }
+                    seated += plan[b].size();
+                }
+                if (residency->plan_static_seat_lists(plan)) {
+                    seat_plan = true;
+                    std::fprintf(stderr,
+                                 "[host] static seat plan: default id-prefix complement, %zu banks, "
+                                 "%zu experts seated (no profile file; hot-set learning re-seats "
+                                 "at idle)\n",
+                                 plan.size(), seated);
+                } else {
+                    std::fprintf(stderr,
+                                 "[host] static seat plan: default id-prefix complement rejected, "
+                                 "keeping the id-prefix seats\n");
+                }
+                std::fflush(stderr);
             }
         }
         // V13-AT: the preheat. Same complement walk as the ring's load-time fill below, minus the
@@ -2973,13 +3006,22 @@ std::filesystem::path find_loop_safetensors(const std::filesystem::path& dir,
     return {};
 }
 
-// task-33: LOOP is a base capability, not an env-gated experiment. At startup, before
-// controller-recipe defaults and model plumbing read the adapter env, discover a looped adapter
-// from the artifact layout. An explicit NINFER_LOOP_ADAPTER (even empty) suppresses discovery;
-// the explicit path still wins. Auto-loaded adapters start in stock T=1 bypass so default output
-// is unchanged; /control/loop can switch to t2..tN without restarting.
+// LOOP is opt-in. An explicit NINFER_LOOP_ADAPTER (even empty) suppresses discovery; the explicit
+// path always wins. A user who wants the old convenience discovery can set
+// NINFER_LOOP_AUTOLOAD=1.
+//
+// Auto-loading a sibling adapter changed the stock path even though it started in T=1 bypass:
+// the startup plan reserves the T=2 capacity (a second StateImage / KV table-row set and a 2x
+// QSA host-tier), which costs memory and can push a tight serve plan into host-fetch fallback.
+// The old forced-eager gate for loaded+bypass has been removed (graphs.cpp captures the schedule
+// currently installed and decode.cpp replays it), but the T=2 startup geometry remains. Autoload
+// is therefore an explicit choice, not a side effect of leaving a loop file next to the model;
+// NINFER_LOOP_AUTOLOAD=1 or an explicit NINFER_LOOP_ADAPTER preloads the adapter and enables
+// runtime /control/loop switching.
 void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_path) {
     if (std::getenv("NINFER_LOOP_ADAPTER") != nullptr || artifact_path.empty()) { return; }
+    const char* autoload = std::getenv("NINFER_LOOP_AUTOLOAD");
+    if (autoload == nullptr || autoload[0] == '\0' || autoload[0] == '0') { return; }
     const auto dir = artifact_path.parent_path();
     const auto dir_name = dir.filename().string();
     if (dir_name.empty()) { return; }
@@ -7038,23 +7080,26 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     const bool joint_sizing =
         options.kv_capacity.mode == KvCapacityMode::Automatic && state_image_bytes != 0;
 
-    const auto plan_kv_at = [&](std::size_t budget) -> KvCapacityResolution {
+    const auto plan_kv_at = [&](std::size_t budget,
+                                std::size_t automatic_headroom) -> KvCapacityResolution {
+        KvCapacityPolicy policy = options.kv_capacity;
+        policy.automatic_headroom_bytes = automatic_headroom;
         if (!tiered_mode) {
             if (joint_sizing) {
-                return resolve_context_capacity(options.kv_capacity, joint_cache,
+                return resolve_context_capacity(policy, joint_cache,
                                                 joint_capacity_curve, budget,
                                                 /*checkpoint_interval=*/0);
             }
-            return resolve_kv_capacity(options.kv_capacity, capacity_curve, budget);
+            return resolve_kv_capacity(policy, capacity_curve, budget);
         }
-        const std::size_t held_back = residency_slack + options.kv_capacity.automatic_headroom_bytes;
+        const std::size_t held_back = residency_slack + automatic_headroom;
         const std::size_t usable = budget > held_back ? budget - held_back : 0;
         // P1c: an Automatic policy is solved here too - logical = max_concurrency x max_context,
         // Device pages from what is left after weights/graph/workspace, Host pages from the Host
         // arena budget. Only the residency split adapts; the Host budget bounds how much of the
         // declared capacity can be backed at all.
         const auto tiered        = resolve_kv_capacity_with_residency(
-            options.kv_capacity, capacity_curve, strides, usable, host_kv_budget);
+            policy, capacity_curve, strides, usable, host_kv_budget);
         KvCapacityResolution out;
         out.mode                     = options.kv_capacity.mode;
         out.main_page_groups         = tiered.logical_page_groups;
@@ -7074,11 +7119,35 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             capacity_curve.bytes_per_additional_main_page_group;
         out.runtime_reservation_bytes     = tiered.device_reservation_bytes;
         out.available_after_weights_bytes = usable;
-        out.automatic_headroom_bytes      = options.kv_capacity.automatic_headroom_bytes;
+        out.automatic_headroom_bytes      = automatic_headroom;
         out.planned_slack_bytes           = usable - tiered.device_reservation_bytes;
         out.residency_slack_bytes         = residency_slack;
         out.host_budget_bytes             = host_kv_budget;
         return out;
+    };
+    const std::size_t configured_auto_headroom = options.kv_capacity.automatic_headroom_bytes;
+    // Automatic KV sizing's headroom is a "when it fits" sizing target, not a hard reservation. A
+    // loaded LOOP adapter can add a second StateImage / KV table row / QSA row to the startup plan;
+    // with the default 1 GiB headroom the WDDM budget then misses the anchor by a few hundred MiB,
+    // construct_model() falls back to host-RAM experts, the expert pool can no longer hold every
+    // layer, and ordinary graph capture is skipped. Use the headroom as the last sizing lever
+    // before that fallback: retry the same budget with zero automatic headroom, which keeps the
+    // resident-expert plan and the graph capturable. Explicit capacity/headroom and the
+    // NINFER_NO_WDDM_EVICTABLE diagnostic opt-out keep their old behaviour.
+    const auto relax_auto_headroom = [&](const std::invalid_argument& error,
+                                         std::size_t budget) -> KvCapacityResolution {
+        if (options.kv_capacity.mode != KvCapacityMode::Automatic ||
+            configured_auto_headroom != ninfer::kDefaultKvSizingHeadroomBytes ||
+            !kv_capacity_shortage(error)) {
+            throw error;
+        }
+        std::fprintf(stderr,
+                     "[kv-tier] auto KV sizing: the plan does not fit with the default %zu MiB "
+                     "automatic headroom; retrying the same budget with 0 MiB headroom to keep "
+                     "the graph-capturable resident-expert plan\n",
+                     configured_auto_headroom >> 20);
+        std::fflush(stderr);
+        return plan_kv_at(budget, 0);
     };
     auto resolution = [&]() -> KvCapacityResolution {
         // A tiered plan is priced against what the driver can give back WITHOUT taking pages away
@@ -7093,7 +7162,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // to retry: it is the budget answering honestly.
         if (tiered_mode) {
             try {
-                return plan_kv_at(conservative);
+                return plan_kv_at(conservative, configured_auto_headroom);
             } catch (const std::invalid_argument& error) {
                 if (!(kv_capacity_shortage(error) || kv_capacity_backing_refusal(error)) ||
                     std::getenv("NINFER_NO_WDDM_EVICTABLE") != nullptr) {
@@ -7107,11 +7176,15 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                              "the driver reclaims will page\n",
                              conservative, optimistic);
                 std::fflush(stderr);
-                return plan_kv_at(optimistic);
+                try {
+                    return plan_kv_at(optimistic, configured_auto_headroom);
+                } catch (const std::invalid_argument& retry_error) {
+                    return relax_auto_headroom(retry_error, optimistic);
+                }
             }
         }
         try {
-            return plan_kv_at(conservative);
+            return plan_kv_at(conservative, configured_auto_headroom);
         } catch (const std::invalid_argument& error) {
             // The instantaneous free count is not what the driver can actually give back. When
             // the plan misses it, fall back once to the WDDM evictable budget (total minus the
@@ -7129,7 +7202,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                          "WDDM evictable budget (%zu bytes) - paging may slow decode\n",
                          conservative, optimistic);
             std::fflush(stderr);
-            return plan_kv_at(optimistic);
+            try {
+                return plan_kv_at(optimistic, configured_auto_headroom);
+            } catch (const std::invalid_argument& retry_error) {
+                return relax_auto_headroom(retry_error, optimistic);
+            }
         }
     }();
     // The same instant the plan was priced against: after the weights, before the expert pool and
@@ -7177,7 +7254,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             bool       rebound  = false;
             if (budget != 0 && budget < conservative) {
                 try {
-                    const auto replanned = plan_kv_at(budget);
+                    const auto replanned =
+                        plan_kv_at(budget, resolution.automatic_headroom_bytes);
                     // A re-plan may only give bytes back, and it may not trade the configured
                     // context for them: both are the arena's contract, not the bet's.
                     if (replanned.resolved_tokens >= options.max_context &&
@@ -7242,9 +7320,15 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // P4.3'': a permanent static placement with published host seats routes every expert to a
         // device-known address, so a captured round has no Host fetch either (the split path's
         // stream sync never runs). The window-graph experiment (NINFER_WINDOW_GRAPH) opts in.
+        const auto host_leg_env = [](const char* name) {
+            const char* const value = std::getenv(name);
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        };
+        // Both allowances name a permanent static host-leg partition; an explicit "0" opt-out
+        // must read as off, not as "present".
         const bool window_graph_host_leg =
-            std::getenv("NINFER_WINDOW_GRAPH") != nullptr &&
-            std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr;
+            host_leg_env("NINFER_WINDOW_GRAPH") &&
+            host_leg_env("NINFER_HOST_STATIC_SEATS");
         // text.cpp captures the whole prefill stack and has no handle on the pool, so the answer is
         // published once, here.
         models::text_arch::execution::set_layer_stack_capturable(every_layer);
@@ -7292,19 +7376,26 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // NINFER_HOST_LEG_GRAPH: the seat-preserve host-leg recipe. The permanent partition gives
         // every expert a Device-known address (VRAM pool seat or mapped host arena seat), so a
         // captured single-lane decode needs no host fetch. This is the same structural allowance
-        // as window_graph_host_leg, named explicitly for the host-leg form and gated on the alias
-        // actually being available (NINFER_HOST_FULL_PIN publishes arena_device_base(); without
-        // it host_leg_decode() is false and the capture would record the split path's sync).
-        const auto host_leg_env = [](const char* name) {
-            const char* const value = std::getenv(name);
-            return value != nullptr && value[0] != '\0' && value[0] != '0';
-        };
+        // as window_graph_host_leg, named explicitly for the host-leg form.
+        // The gate asks the partition actually installed by attach_expert_cache(), not a profile
+        // environment variable: the unified 262K Generation recipe arms static host seats by
+        // default, and when no profile asset is selected the engine installs the deterministic
+        // id-prefix complement as the seat plan (the hot-set state machine re-seats it at an idle
+        // boundary). A host that cannot hold the complement (pageable dynamic scene, undersized
+        // arena) has already had its static seats disabled, so this stays false there and the
+        // capture is skipped instead of recording the split path's cudaStreamSynchronize. The
+        // alias publish (NINFER_HOST_FULL_PIN -> arena_device_base()) and static placement are
+        // still required: without them host_leg_decode() is false and the split path would sync.
+        const auto* const host_residency = instance->expert_host_residency.get();
+        const bool static_host_leg_partition =
+            host_residency != nullptr && host_residency->static_seats() &&
+            host_residency->static_host_leg_feasible() &&
+            host_residency->seat_plan_installed();
         const bool host_leg_graph =
             host_leg_env("NINFER_HOST_LEG_GRAPH") &&
             host_leg_env("NINFER_STATIC_PLACEMENT") &&
             host_leg_env("NINFER_HOST_STATIC_SEATS") &&
-            host_leg_env("NINFER_HOST_FULL_PIN") &&
-            std::getenv("NINFER_EXPERT_PROFILE") != nullptr;
+            host_leg_env("NINFER_HOST_FULL_PIN") && static_host_leg_partition;
         if (graph_ok && !every_layer && !window_graph_host_leg && !o1_graph && !host_leg_graph) {
             std::fprintf(stderr,
                          "[graph] skipped: layer needs host fetch (pool cannot hold every layer; "
@@ -7377,13 +7468,14 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             // `plan_kv_at` prices against the pre-slack budget; the resolution records what was
             // left of it after the slack, so the two add back up exactly.
             const std::size_t held_back =
-                residency_slack + options.kv_capacity.automatic_headroom_bytes;
+                residency_slack + resolution.automatic_headroom_bytes;
             const std::size_t budget      = resolution.available_after_weights_bytes + held_back;
             bool              respent     = false;
             bool              graphs_back = false;
             if (instance->expert_cache == nullptr) {
                 try {
-                    const auto replanned = plan_kv_at(budget);
+                    const auto replanned =
+                        plan_kv_at(budget, resolution.automatic_headroom_bytes);
                     if (replanned.resolved_tokens >= options.max_context &&
                         replanned.kv_host_residency_active) {
                         resolution = replanned;
@@ -7562,7 +7654,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const std::size_t floor_reservation   = recovery_curve.reservation_bytes(floor_pages);
         if (floor_pages >= resolution.main_page_groups) { throw; }
         const std::size_t planning_available =
-            floor_reservation + options.kv_capacity.automatic_headroom_bytes;
+            floor_reservation + resolution.automatic_headroom_bytes;
         // Same three ledgers as the first attempt: the recovery layouts the same artifact with the
         // same slot count, so only the KV half of the curve moves.
         ContextCapacityCurve recovery_joint = joint_capacity_curve;

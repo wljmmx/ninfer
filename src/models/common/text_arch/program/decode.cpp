@@ -706,14 +706,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         bool graph_executable =
             use_cuda_graph && !decode_graphs_released &&
             ordinary_graphs.covers(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
-        // Loop adapter runtime depth switch: a captured ordinary family bakes the pass schedule it
-        // was recorded with. graphs.cpp only captures it while the T>=2 mechanics path is active;
-        // the T=1 bypass (control plane passes=1) has no captured schedule and must stay eager, so
-        // a replay can never answer a bypassed request with the looped body (or the reverse).
-        if (graph_executable && ninfer::loop::loop_adapter().loaded() &&
-            ninfer::loop::loop_adapter_bypass()) {
-            graph_executable = false;
-        }
+        // A loaded LOOP adapter captures the schedule currently installed: T>=2 captures the
+        // looped schedule and T=1 bypass captures the stock single-pass schedule (graphs.cpp).
+        // The engine releases and recaptures the family on a depth/bypass change, so a captured
+        // graph may be replayed for either effective schedule; never force bypass to eager here.
         // A prefill chunk republished the split masks for its dynamic window set. The first decode
         // step after it runs the eager body once: ensure_split() rebuilds the static decode
         // partition that the captured graph's mask reads.
@@ -816,6 +812,32 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             }
             executable = &ordinary_graphs.install(profile);
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            // Replay-side twin of graphs.cpp's "[graph] capture schedule" line: record which
+            // captured schedule is actually launched whenever it changes. A T=1 bypass replay and
+            // a T>=2 replay must come from different capture generations (the engine releases and
+            // recaptures on every depth/bypass change); this is the direct evidence that a
+            // bypassed request is answered by the captured stock single-pass body.
+            static const bool replay_schedule_trace =
+                std::getenv("NINFER_GRAPH_TRACE") != nullptr;
+            if (replay_schedule_trace) {
+                const auto& replay_loop = ninfer::loop::loop_adapter();
+                const bool replay_loaded = replay_loop.loaded();
+                const bool replay_bypass =
+                    replay_loaded && ninfer::loop::loop_adapter_bypass();
+                const int replay_T =
+                    replay_loaded && !replay_bypass ? std::max(1, replay_loop.active_passes) : 1;
+                const int replay_schedule = !replay_loaded ? 0 : (replay_bypass ? 1 : 1 + replay_T);
+                static int told_schedule = -1;
+                if (replay_schedule != told_schedule) {
+                    told_schedule = replay_schedule;
+                    std::fprintf(stderr,
+                                 "[graph] ordinary replay schedule: loop_loaded=%d bypass=%d T=%d "
+                                 "lanes=%zu frontier=%u\n",
+                                 replay_loaded ? 1 : 0, replay_bypass ? 1 : 0, replay_T, lanes.size(),
+                                 maximum_frontier);
+                    std::fflush(stderr);
+                }
+            }
         }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -1194,14 +1216,25 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         // task-18: a runtime window rebuild keeps the same host_tier object but
                         // drops mappings/slot indices, so the cached prefix counts must reset.
                         std::uint64_t window_epoch = 0;
+                        // The prefix vectors are sized by the table geometry the cache was built
+                        // for. A freshly constructed runtime that happens to land on the same
+                        // addresses (same owner/tier pointers, same layer count) must still be a
+                        // cache miss when its row geometry differs. The window epoch is bumped by
+                        // every capture generation in graphs.cpp, which is the primary guard for
+                        // an address-reusing runtime replacement.
+                        std::uint64_t table_rows = 0;
+                        std::int64_t blocks_per_row = 0;
                     };
                     static PinPrefixState pin_prefix_state;
                     const std::uint32_t layers = stream_runtime->layers();
+                    const std::uint64_t window_epoch =
+                        ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
                     bool shape_ok =
                         pin_prefix_state.owner == stream_runtime &&
                         pin_prefix_state.tiers.size() == static_cast<std::size_t>(layers) &&
-                        pin_prefix_state.window_epoch ==
-                            ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
+                        pin_prefix_state.table_rows == table_rows &&
+                        pin_prefix_state.blocks_per_row == per_row &&
+                        pin_prefix_state.window_epoch == window_epoch;
                     if (shape_ok) {
                         for (std::uint32_t index = 0; index < layers; ++index) {
                             auto& layer = stream_runtime->layer(index);
@@ -1213,18 +1246,27 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         }
                     }
                     if (!shape_ok) {
-                        pin_prefix_state.owner = stream_runtime;
-                        pin_prefix_state.window_epoch =
-                            ninfer::ops::detail::qsa::qsa_host_tier_window_epoch();
-                        pin_prefix_state.tiers.assign(layers, nullptr);
-                        pin_prefix_state.prefix.assign(layers, {});
+                        // Build the replacement storage before publishing any part of the new
+                        // identity: if an allocation throws (bad_alloc), the old epoch/owner stay
+                        // in place so the next call retries the reset instead of trusting a
+                        // half-reset cache. window_epoch is committed last, mirroring the eager
+                        // helper in qsa_stream_runtime.h.
+                        std::vector<const void*> tiers(static_cast<std::size_t>(layers), nullptr);
+                        std::vector<std::vector<std::uint64_t>> prefix(
+                            static_cast<std::size_t>(layers));
                         for (std::uint32_t index = 0; index < layers; ++index) {
                             auto& layer = stream_runtime->layer(index);
                             if (layer.tiered()) {
-                                pin_prefix_state.tiers[index] = layer.host_tier.get();
-                                pin_prefix_state.prefix[index].assign(table_rows, 0);
+                                tiers[index] = layer.host_tier.get();
+                                prefix[index].assign(static_cast<std::size_t>(table_rows), 0);
                             }
                         }
+                        pin_prefix_state.owner = stream_runtime;
+                        pin_prefix_state.table_rows = table_rows;
+                        pin_prefix_state.blocks_per_row = per_row;
+                        pin_prefix_state.tiers = std::move(tiers);
+                        pin_prefix_state.prefix = std::move(prefix);
+                        pin_prefix_state.window_epoch = window_epoch;
                     }
                     std::vector<std::uint64_t> pins;
                     for (std::uint32_t index = 0; index < layers; ++index) {
@@ -1232,6 +1274,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         if (!layer.tiered()) { continue; }
                         auto& prefix = pin_prefix_state.prefix[index];
                         pins.clear();
+                        // Advance the cached prefix only after pin_blocks() returned normally.
+                        // pin_blocks() skips blocks that are already mapped, so a failed batch
+                        // can be re-issued safely; committing first would leave the cache naming
+                        // mappings that were never established (missed pin on the retry).
+                        std::vector<std::pair<std::size_t, std::uint64_t>> advances;
                         for (const auto& entry : pin_plan) {
                             const std::uint64_t visible_blocks = entry.second;
                             const auto tr = static_cast<std::size_t>(entry.first);
@@ -1242,11 +1289,15 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                                                        static_cast<std::uint64_t>(per_row) +
                                                    block);
                                 }
-                                prefix[tr] = visible_blocks;
+                                advances.emplace_back(tr, visible_blocks);
                             }
                         }
                         if (!pins.empty()) {
                             layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                        }
+                        for (const auto& advance : advances) {
+                            prefix[advance.first] =
+                                std::max(prefix[advance.first], advance.second);
                         }
                     }
                 } else {
