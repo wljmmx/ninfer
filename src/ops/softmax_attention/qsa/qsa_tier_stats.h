@@ -26,6 +26,8 @@ struct QsaTierCounters {
     std::atomic<std::uint64_t> host_pool_passes{0};    // legacy non-tiered full-pinned host pool passes
     std::atomic<std::uint64_t> slot_misses{0};         // GPU slot<0 host-fallback reads (probe window)
     std::atomic<std::uint64_t> fallback_passes{0};     // GQA launches whose slot_misses was non-zero
+    std::atomic<std::uint64_t> pageable_fallbacks{0};  // runtimes that fell back to the pageable window tier
+    std::atomic<std::uint64_t> pageable_tier_layers{0}; // tiered layers built with the pageable window
     std::atomic<std::uint64_t> layer_passes{0};        // total QSA layer passes observed
 };
 
@@ -52,7 +54,8 @@ inline void qsa_tier_stats_log() noexcept {
     std::fprintf(stderr,
                  "[qsa-tier-stats] layer_passes=%llu direct=%llu chunked=%llu demand=%llu "
                  "demand_window_hits=%llu demand_overflows=%llu demand_groups=%llu "
-                 "device_resident=%llu host_pool=%llu slot_misses=%llu fallback_passes=%llu\n",
+                 "device_resident=%llu host_pool=%llu slot_misses=%llu fallback_passes=%llu "
+                 "pageable_fallbacks=%llu pageable_tier_layers=%llu\n",
                  static_cast<unsigned long long>(c.layer_passes.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(c.direct_passes.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(c.chunked_passes.load(std::memory_order_relaxed)),
@@ -67,7 +70,11 @@ inline void qsa_tier_stats_log() noexcept {
                  static_cast<unsigned long long>(c.host_pool_passes.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(c.slot_misses.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(
-                     c.fallback_passes.load(std::memory_order_relaxed)));
+                     c.fallback_passes.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(
+                     c.pageable_fallbacks.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(
+                     c.pageable_tier_layers.load(std::memory_order_relaxed)));
     std::fflush(stderr);
 }
 

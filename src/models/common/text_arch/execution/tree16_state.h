@@ -487,4 +487,49 @@ enum class Tree16StateGate : std::uint8_t {
     return "unknown";
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Single host readiness decision for one DFlash tree-verify round (the T16-E wiring entry point).
+// draft.cpp / the engine should call this once per round and build `tree_rows`, bind the tree frame
+// and reserve the state scratch only when `active` is true. It composes the model/policy gate
+// (tree16_verify_gate: env, greedy, grammar, width, indexed attention, dense BF16 KV, GDN, PLE)
+// with the VRAM state/budget gate (tree16_state_gate: valid geometry and scratch within the
+// headroom above the [1200, 1300] MiB band). `reason` is the first non-Ready gate's explanation.
+struct Tree16VerifyModelFacts {
+    bool env_on = false;
+    bool all_rows_greedy = false;
+    bool any_grammar_masked = false;
+    bool plan_fits = false;
+    bool indexed_attention_present = false;
+    bool dense_kv_bf16_supported = true;
+    bool has_linear_attention_layers = false;
+    bool has_ple = false;
+};
+
+struct Tree16RoundReadiness {
+    bool active = false; // true only when the policy and state gates are both Ready
+    Tree16VerifyGate policy = Tree16VerifyGate::EnvOff;
+    Tree16StateGate state = Tree16StateGate::PolicyBlocked;
+    const char* reason = "unknown";
+};
+
+[[nodiscard]] inline Tree16RoundReadiness tree16_round_readiness(
+    const Tree16VerifyModelFacts& facts, const Tree16StatePlan& plan,
+    std::uint64_t headroom_above_band_bytes) noexcept {
+    Tree16RoundReadiness out;
+    out.policy = tree16_verify_gate(
+        facts.env_on, facts.all_rows_greedy, facts.any_grammar_masked, facts.plan_fits,
+        facts.indexed_attention_present, facts.dense_kv_bf16_supported,
+        facts.has_linear_attention_layers, facts.has_ple);
+    out.state = tree16_state_gate(out.policy, plan, headroom_above_band_bytes);
+    out.active = out.policy == Tree16VerifyGate::Ready && out.state == Tree16StateGate::Ready;
+    if (out.policy != Tree16VerifyGate::Ready) {
+        out.reason = tree16_verify_gate_reason(out.policy);
+    } else if (out.state != Tree16StateGate::Ready) {
+        out.reason = tree16_state_gate_reason(out.state);
+    } else {
+        out.reason = "tree verify ready (dense-only, greedy, VRAM scratch granted)";
+    }
+    return out;
+}
+
 } // namespace ninfer::models::text_arch::execution

@@ -241,6 +241,7 @@ def disk_snapshot(paths: list[pathlib.Path]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     seen: set[str] = set()
     for raw in paths:
+        raw = pathlib.Path(raw)
         try:
             path = raw.resolve()
         except OSError:
@@ -537,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
     spill_dir = pathlib.Path(env.get("NINFER_KV_SPILL_DIR") or tempfile.gettempdir())
     tier_root = pathlib.Path(env["NINFER_TIER_SSD_DIR"]) if env.get("NINFER_TIER_SSD_DIR") else None
     ssd_dirs = [qsa_dir, spill_dir] + ([tier_root] if tier_root else [])
-    disk_paths = [pathlib.Path(args.artifact.resolve()).anchor or str(pathlib.Path(args.artifact).resolve().parent),
+    disk_paths = [pathlib.Path(pathlib.Path(args.artifact.resolve()).anchor or str(pathlib.Path(args.artifact).resolve().parent)),
                   pathlib.Path(args.serve.resolve()).parent, qsa_dir, spill_dir]
     if tier_root:
         disk_paths.append(tier_root)

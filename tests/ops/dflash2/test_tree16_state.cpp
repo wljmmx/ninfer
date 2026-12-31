@@ -26,11 +26,13 @@ using ninfer::models::text_arch::execution::Tree16DfsStep;
 using ninfer::models::text_arch::execution::Tree16GreedyAccept;
 using ninfer::models::text_arch::execution::Tree16DenseKeyPlan;
 using ninfer::models::text_arch::execution::Tree16PleHistorySource;
+using ninfer::models::text_arch::execution::Tree16RoundReadiness;
 using ninfer::models::text_arch::execution::Tree16StateGate;
 using ninfer::models::text_arch::execution::Tree16StateGeometry;
 using ninfer::models::text_arch::execution::Tree16StatePlan;
 using ninfer::models::text_arch::execution::Tree16VerifyFrame;
 using ninfer::models::text_arch::execution::Tree16VerifyGate;
+using ninfer::models::text_arch::execution::Tree16VerifyModelFacts;
 using ninfer::models::text_arch::execution::build_tree16_verify_frame;
 using ninfer::models::text_arch::execution::kTree16StateCopies;
 using ninfer::models::text_arch::execution::plan_tree16_state;
@@ -40,6 +42,7 @@ using ninfer::models::text_arch::execution::tree16_dfs_stack_bound;
 using ninfer::models::text_arch::execution::tree16_greedy_accept;
 using ninfer::models::text_arch::execution::tree16_ple_history_sources;
 using ninfer::models::text_arch::execution::tree16_qwen4_35b_state_geometry;
+using ninfer::models::text_arch::execution::tree16_round_readiness;
 using ninfer::models::text_arch::execution::tree16_scratch_fits;
 using ninfer::models::text_arch::execution::tree16_selected_hidden_column;
 using ninfer::models::text_arch::execution::tree16_state_gate;
@@ -699,6 +702,64 @@ void test_dense_helpers() {
     check(!tree16_ple_history_sources(p16, 3, 16, no_out), "ple sources invalid: null out");
 }
 
+// Single round readiness contract: policy gate composed with the VRAM state/budget gate.
+void test_readiness() {
+    const Tree16StatePlan c8 = plan_tree16_state(tree16_qwen4_35b_state_geometry(8));
+    constexpr std::uint64_t kEnough = 128ULL << 20;
+    Tree16VerifyModelFacts facts;
+    facts.env_on = true;
+    facts.all_rows_greedy = true;
+    facts.any_grammar_masked = false;
+    facts.plan_fits = true;
+    facts.indexed_attention_present = false;
+    facts.dense_kv_bf16_supported = true;
+    facts.has_linear_attention_layers = false;
+    facts.has_ple = false;
+
+    const Tree16RoundReadiness ready = tree16_round_readiness(facts, c8, kEnough);
+    check(ready.active, "readiness: dense-only greedy round inside headroom is active");
+    check(ready.policy == Tree16VerifyGate::Ready && ready.state == Tree16StateGate::Ready,
+          "readiness: both gates Ready");
+    check(ready.reason != nullptr, "readiness: reason present");
+
+    const Tree16RoundReadiness off = tree16_round_readiness(Tree16VerifyModelFacts{}, c8, kEnough);
+    check(!off.active && off.policy == Tree16VerifyGate::EnvOff &&
+              off.state == Tree16StateGate::PolicyBlocked,
+          "readiness: default off is policy blocked");
+
+    Tree16VerifyModelFacts gdn = facts;
+    gdn.has_linear_attention_layers = true;
+    const Tree16RoundReadiness gdn_r = tree16_round_readiness(gdn, c8, kEnough);
+    check(!gdn_r.active && gdn_r.policy == Tree16VerifyGate::GdnStateUnsupported,
+          "readiness: GDN model stays chain");
+    Tree16VerifyModelFacts ple = facts;
+    ple.has_ple = true;
+    check(tree16_round_readiness(ple, c8, kEnough).policy == Tree16VerifyGate::PleUnsupported,
+          "readiness: PLE model stays chain");
+    Tree16VerifyModelFacts qsa = facts;
+    qsa.indexed_attention_present = true;
+    check(tree16_round_readiness(qsa, c8, kEnough).policy == Tree16VerifyGate::IndexedAttention,
+          "readiness: QSA model stays chain");
+    Tree16VerifyModelFacts non_greedy = facts;
+    non_greedy.all_rows_greedy = false;
+    check(tree16_round_readiness(non_greedy, c8, kEnough).policy == Tree16VerifyGate::NonGreedy,
+          "readiness: non-greedy stays chain");
+    Tree16VerifyModelFacts grammar = facts;
+    grammar.any_grammar_masked = true;
+    check(tree16_round_readiness(grammar, c8, kEnough).policy == Tree16VerifyGate::GrammarMasked,
+          "readiness: grammar stays chain");
+
+    const Tree16RoundReadiness tight = tree16_round_readiness(facts, c8, c8.total_scratch_bytes - 1);
+    check(!tight.active && tight.policy == Tree16VerifyGate::Ready &&
+              tight.state == Tree16StateGate::BudgetBlocked,
+          "readiness: scratch beyond headroom is budget blocked");
+    check(tree16_round_readiness(facts, c8, c8.total_scratch_bytes).active,
+          "readiness: exact headroom is enough");
+    check(tree16_round_readiness(facts, Tree16StatePlan{}, kEnough).state ==
+              Tree16StateGate::InvalidPlan,
+          "readiness: invalid plan");
+}
+
 } // namespace
 
 int main() {
@@ -708,6 +769,7 @@ int main() {
     test_greedy_accept();
     test_gate();
     test_dense_helpers();
+    test_readiness();
     if (g_fail == 0) {
         std::printf("tree16_state_test: OK (%d checks: budget + geometry + exhaustive/random DFS "
                     "schedule + greedy accept vs walk + tier gate + dense helpers)\n",

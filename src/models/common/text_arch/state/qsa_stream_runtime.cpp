@@ -5,6 +5,7 @@
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
 #include "ops/softmax_attention/qsa/qsa_tier_policy.h"
+#include "ops/softmax_attention/qsa/qsa_tier_stats.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 #include "runtime/engine/ssd_tier_runtime.h"
 
@@ -122,14 +123,15 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
                                              std::uint64_t block_bytes, bool tiered,
                                              std::uint64_t tier_window_blocks,
                                              bool device_resident_mode,
-                                             const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd)
+                                             const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd,
+                                             bool pageable_window)
     : host(device_resident_mode || tiered
                ? nullptr
                : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
       host_tier(!device_resident_mode && tiered
                     ? std::make_unique<ops::detail::qsa::KvStreamHostTier>(n_blocks, block_bytes,
                                                                            tier_window_blocks,
-                                                                           ssd)
+                                                                           ssd, pageable_window)
                     : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
           static_cast<std::int32_t>(n_blocks),
@@ -426,9 +428,58 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     //   * explicit NINFER_QSA_STREAM_SLOTS / NINFER_QSA_HOST_TIER_WINDOW win: no silent override.
     // A failed retry (e.g. the device cannot hold every block resident) rethrows the original
     // pin-refusal error with the retry failure appended.
+    // task-42 (A7 Layer 2): pageable-window host tier. When the pinned window allocation or its
+    // UVA registration is refused, the window-shrink ladder is tried first; at its floor the
+    // layer is rebuilt with a pageable host window + device mirror (same window/slot-table/backing
+    // semantics) before the all-VRAM device-resident retry. Explicit operator envs win:
+    // NINFER_QSA_HOST_TIER_PAGEABLE=1 forces the pageable mode from the start; =0/off disables the
+    // automatic fallback; NINFER_QSA_HOST_PIN_FALLBACK=0 or an explicit slot/window geometry keep
+    // the historical no-auto-fallback behavior.
+    const auto pageable_policy = ops::detail::qsa::kv_stream_pageable_policy_from_env();
+    // task-42 (A7 Layer 3 hook): an automatic Program replan (non-streamed paged KV) is only
+    // hinted when no explicit operator storage/geometry env was set.
+    const bool auto_replan_allowed = ops::detail::qsa::qsa_stream_auto_replan_allowed_from_env();
     bool pin_fallback_pending = false;
+    bool pageable_active = false;
     std::string pin_failure;
+    const auto build_pageable_layers = [&](std::uint64_t window, std::string* error) {
+        layers_.clear();
+        layers_.reserve(indexed_layers);
+        try {
+            for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
+                layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
+                    static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered,
+                    window, false, ssd_config_ptr, true));
+            }
+            return true;
+        } catch (const std::exception& e) {
+            layers_.clear();
+            if (error != nullptr) *error = e.what();
+            return false;
+        }
+    };
     if (!residency_policy.use_device_resident_from_start()) {
+        if (host_tiered && pageable_policy.forced) {
+            std::string pageable_error;
+            if (!build_pageable_layers(attempt_window, &pageable_error)) {
+                throw QsaStreamTierUnavailable(
+                    "QSA stream runtime: NINFER_QSA_HOST_TIER_PAGEABLE=1 pageable host tier "
+                    "failed: " +
+                        pageable_error,
+                    false);
+            }
+            pageable_active = true;
+            std::fprintf(stderr,
+                         "[qsa-stream] host-tier pageable=1 reason=env_override window=%llu "
+                         "window_mib=%.1f mirror_mib=%.1f layers=%u\n",
+                         static_cast<unsigned long long>(attempt_window),
+                         static_cast<double>(attempt_window) * static_cast<double>(block_bytes_) *
+                             static_cast<double>(indexed_layers) / 1048576.0,
+                         static_cast<double>(attempt_window) * static_cast<double>(block_bytes_) *
+                             static_cast<double>(indexed_layers) / 1048576.0,
+                         indexed_layers);
+            std::fflush(stderr);
+        } else
         for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
             for (;;) {
                 try {
@@ -447,12 +498,74 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                     const bool window_floor =
                         !host_tiered ||
                         attempt_window <= ops::detail::qsa::kQsaTierWindowFloorBlocks;
-                    if (pin_refused && window_floor && residency_policy.allow_pin_fallback()) {
-                        // The window-halving retries are exhausted (or there was no host tier):
-                        // switch to the device-resident fallback instead of aborting startup.
-                        pin_fallback_pending = true;
-                        pin_failure = what;
-                        break;
+                    if (pin_refused && window_floor) {
+                        // The window-halving retries are exhausted (or there was no host tier).
+                        // Layer 2 first: retry every layer with the pageable-window tier at the
+                        // same (floor) window when the policy permits it. It preserves n_slots and
+                        // the current (ladder-reduced) window, so an operator-pinned slot count /
+                        // window does not by itself block it; only explicit pageable=0 /
+                        // HOST_PIN_FALLBACK=0 (or the forced modes) do.
+                        std::string pageable_failure;
+                        if (host_tiered &&
+                            pageable_policy.auto_fallback_allowed(residency_policy)) {
+                            std::fprintf(stderr,
+                                         "[qsa-stream] host-tier pinned window refused at "
+                                         "window=%llu on layer=%u (%s); retrying with pageable/file "
+                                         "host tier (window=%llu)\n",
+                                         static_cast<unsigned long long>(attempt_window), layer,
+                                         what.c_str(),
+                                         static_cast<unsigned long long>(attempt_window));
+                            std::fflush(stderr);
+                            std::string pageable_error;
+                            if (build_pageable_layers(attempt_window, &pageable_error)) {
+                                pageable_active = true;
+                                std::fprintf(stderr,
+                                             "[qsa-stream] host-tier pageable=1 "
+                                             "reason=pin_refused window=%llu window_mib=%.1f "
+                                             "mirror_mib=%.1f layers=%u\n",
+                                             static_cast<unsigned long long>(attempt_window),
+                                             static_cast<double>(attempt_window) *
+                                                 static_cast<double>(block_bytes_) *
+                                                 static_cast<double>(indexed_layers) / 1048576.0,
+                                             static_cast<double>(attempt_window) *
+                                                 static_cast<double>(block_bytes_) *
+                                                 static_cast<double>(indexed_layers) / 1048576.0,
+                                             indexed_layers);
+                                std::fflush(stderr);
+                                break;
+                            }
+                            pageable_failure = pageable_error;
+                            std::fprintf(stderr,
+                                         "[qsa-stream] host-tier pageable fallback failed (%s); %s\n",
+                                         pageable_error.c_str(),
+                                         residency_policy.allow_pin_fallback()
+                                             ? "continuing with the A7 device-resident retry"
+                                             : "no automatic device-resident retry allowed "
+                                               "(explicit geometry or HOST_PIN_FALLBACK=0)");
+                            std::fflush(stderr);
+                        }
+                        // Layer 3 hook: the all-VRAM device-resident retry replaces n_slots with
+                        // n_blocks, so it stays gated by allow_pin_fallback() (no explicit
+                        // geometry, no HOST_PIN_FALLBACK=0).
+                        if (residency_policy.allow_pin_fallback()) {
+                            pin_fallback_pending = true;
+                            pin_failure = what +
+                                          (pageable_failure.empty()
+                                               ? std::string()
+                                               : "; pageable fallback failed: " + pageable_failure);
+                            break;
+                        }
+                        if (!pageable_failure.empty()) {
+                            // Every permitted in-runtime fallback failed: surface the typed error
+                            // so the Program planner can replan as non-streamed paged KV when the
+                            // operator env allows it.
+                            throw QsaStreamTierUnavailable(
+                                what + "; pageable fallback failed: " + pageable_failure,
+                                auto_replan_allowed);
+                        }
+                        // Pageable disabled/not attempted and device-resident not allowed: keep
+                        // the original pin-refusal error.
+                        throw;
                     }
                     if (!host_tiered ||
                         attempt_window <= ops::detail::qsa::kQsaTierWindowFloorBlocks ||
@@ -469,10 +582,11 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                     attempt_window = next;
                 }
             }
-            if (pin_fallback_pending) break;
+            if (pin_fallback_pending || pageable_active) break;
         }
     }
-    if (residency_policy.use_device_resident_from_start() || pin_fallback_pending) {
+    if (!pageable_active &&
+        (residency_policy.use_device_resident_from_start() || pin_fallback_pending)) {
         layers_.clear();
         const std::uint64_t resident_bytes = ops::detail::qsa::kv_stream_device_resident_bytes(
             static_cast<std::uint64_t>(n_blocks_), block_bytes_, indexed_layers);
@@ -501,14 +615,15 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                 }
             }
             if (deny_reason != nullptr) {
-                throw std::runtime_error(
+                throw QsaStreamTierUnavailable(
                     "QSA stream runtime: host pin refused (" + pin_failure +
                     "); device-resident KV needs " +
                     std::to_string(resident_bytes / 1048576ULL) + " MiB + " +
                     std::to_string(tier_reserve_bytes / 1048576ULL) + " MiB reserve, free " +
                     std::to_string(free_bytes_now / 1048576ULL) + " MiB; all-VRAM fallback denied (" +
                     deny_reason + "). Use the demand+window host tier, or replan to non-streamed "
-                    "paged KV (host KV + SSD spill) at the Program planning layer");
+                    "paged KV (host KV + SSD spill) at the Program planning layer",
+                    auto_replan_allowed);
             }
         }
         std::fprintf(stderr,
@@ -527,17 +642,28 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
             }
         } catch (const std::exception& error) {
             layers_.clear();
-            throw std::runtime_error(
+            throw QsaStreamTierUnavailable(
                 "QSA stream runtime: device-resident KV retry failed: " +
                 std::string(error.what()) +
-                (pin_fallback_pending ? " (host pin failure: " + pin_failure + ")" : ""));
+                    (pin_fallback_pending ? " (host pin failure: " + pin_failure + ")" : ""),
+                pin_fallback_pending && auto_replan_allowed);
         }
         n_slots_ = static_cast<std::int32_t>(n_blocks_);
         device_resident_ = true;
     }
+    if (pageable_active) {
+        pageable_host_tier_ = true;
+        ops::detail::qsa::qsa_tier_stats_add(
+            ops::detail::qsa::qsa_tier_counters().pageable_tier_layers, indexed_layers);
+        if (!pageable_policy.forced) {
+            ops::detail::qsa::qsa_tier_stats_add(
+                ops::detail::qsa::qsa_tier_counters().pageable_fallbacks);
+        }
+    }
     std::fprintf(stderr,
                  "[qsa-stream] layers=%u blocks_per_row=%lld n_blocks=%lld n_slots=%d "
-                 "block_bytes=%llu host_tiered=%d host_total_mib=%.1f slots_total_mib=%.1f index_total_mib=%.1f\n",
+                 "block_bytes=%llu host_tiered=%d host_total_mib=%.1f slots_total_mib=%.1f "
+                 "index_total_mib=%.1f window_mode=%s\n",
                  indexed_layers, static_cast<long long>(blocks_per_row_),
                  static_cast<long long>(n_blocks_), n_slots_,
                  static_cast<unsigned long long>(block_bytes_),
@@ -546,7 +672,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_blocks_) *
                      (index_bits == 0 ? 256.0 : (index_bits == 4 ? 80.0 : 132.0)) /
-                     1048576.0);
+                     1048576.0,
+                 pageable_host_tier_ ? "pageable" : (device_resident_ ? "device-resident" : "default"));
     const bool coarse_index = index_coarse_enabled() && index_bits == 8;
     if (coarse_index)
         std::fprintf(stderr,
@@ -594,18 +721,28 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                     : 0.0;
             // Pinned host authority is bounded: working window + mapped slot table + optional
             // host index planes (the 42.5 GiB backing is a disk mapping whose resident pages are
-            // reclaimable OS page cache, not locked RAM).
+            // reclaimable OS page cache, not locked RAM). task-42: in the pageable-window tier the
+            // window and slot table are ordinary RAM + device mirrors and are reported separately
+            // (pageable_window_mib / pageable_slot_table_mib); pinned_host_total_mib then counts
+            // only the still-pinned host index planes.
+            const bool tier_pageable = tier0.pageable_window();
+            const double pinned_window_max_mib = tier_pageable ? 0.0 : window_max_mib;
+            const double pinned_slot_table_mib = tier_pageable ? 0.0 : slot_table_mib;
             const double pinned_host_total_mib =
-                window_max_mib + slot_table_mib + leaf_host_mib + coarse_host_mib;
+                pinned_window_max_mib + pinned_slot_table_mib + leaf_host_mib + coarse_host_mib;
             std::fprintf(stderr,
                          "[qsa-stream] host_tier window_blocks=%llu..%llu pinned_window_mib=%.1f.."
                          "%.1f slot_table_mib=%.1f leaf_host_mib=%.1f coarse_host_mib=%.1f "
-                         "pinned_host_total_mib=%.1f backing=%s",
+                         "pinned_host_total_mib=%.1f backing=%s window_mode=%s "
+                         "pageable_window_mib=%.1f pageable_slot_table_mib=%.1f",
                          static_cast<unsigned long long>(capacity.window_blocks_min),
                          static_cast<unsigned long long>(capacity.window_blocks_max),
-                         window_min_mib, window_max_mib, slot_table_mib, leaf_host_mib,
-                         coarse_host_mib, pinned_host_total_mib,
-                         tier0.backing_is_file() ? "file" : "ram");
+                         tier_pageable ? 0.0 : window_min_mib, pinned_window_max_mib,
+                         slot_table_mib, leaf_host_mib, coarse_host_mib, pinned_host_total_mib,
+                         tier0.backing_is_file() ? "file" : "ram",
+                         tier_pageable ? "pageable" : "pinned",
+                         tier_pageable ? window_max_mib : 0.0,
+                         tier_pageable ? slot_table_mib : 0.0);
             if (tier0.backing_is_file())
                 std::fprintf(stderr, " path=%s", tier0.backing_file_path().c_str());
             if (tier0.backing_is_ssd_file()) {

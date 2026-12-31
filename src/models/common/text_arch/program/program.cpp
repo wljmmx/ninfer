@@ -902,6 +902,43 @@ QsaStreamResizeReport Program::qsa_stream_capacity() const noexcept {
     return out;
 }
 
+QsaHostTierBytes Program::qsa_host_tier_bytes() const noexcept {
+    QsaHostTierBytes out;
+    if (!impl_ || !impl_->decoder) return out;
+    const auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
+    if (runtime == nullptr || !runtime->enabled()) return out;
+    const std::uint64_t n_blocks =
+        runtime->n_blocks() > 0 ? static_cast<std::uint64_t>(runtime->n_blocks()) : 0ULL;
+    for (std::uint32_t index = 0; index < runtime->layers(); ++index) {
+        const QsaStreamLayerRuntime& layer = runtime->layer(index);
+        // The mapped window->global slot table is one int32 per logical block per tiered layer;
+        // a device-resident layer or the legacy full-pinned host pool owns no slot table.
+        if (layer.host_tier != nullptr) {
+            out.slot_table_bytes +=
+                layer.host_tier->n_blocks() * static_cast<std::uint64_t>(sizeof(std::int32_t));
+        }
+        // Index planes that live in mapped pinned host memory. Geometry mirrors
+        // QsaStreamLayerRuntime's constructor: BF16 keys 256 B/block, int8 128 B/block, int4
+        // 64 B/block; int8/int4 carry 1/4 scale floats per block; coarse superblocks are
+        // n_blocks/4 at 128 B keys + 4 B scales each.
+        if (layer.index_keys_host) {
+            const std::uint64_t per_block = layer.index_key_bits == 0
+                                                ? 256ULL
+                                                : (layer.index_key_bits == 4 ? 64ULL : 128ULL);
+            out.host_index_bytes += n_blocks * per_block;
+        }
+        if (layer.index_key_scales_host) {
+            const std::uint64_t scales_per_block = layer.index_key_bits == 4 ? 4ULL : 1ULL;
+            out.host_index_bytes += n_blocks * scales_per_block * sizeof(float);
+        }
+        if (layer.index_coarse_host) {
+            const std::uint64_t coarse_blocks = n_blocks / 4ULL;
+            out.host_index_bytes += coarse_blocks * (128ULL + sizeof(float));
+        }
+    }
+    return out;
+}
+
 QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
                                                            std::uint64_t window_blocks) {
     QsaStreamResizeReport out;

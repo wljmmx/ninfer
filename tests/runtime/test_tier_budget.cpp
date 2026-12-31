@@ -184,6 +184,17 @@ void test_vram_wddm_and_band_boundaries() {
           "below WDDM LOW is rejected with a 1 MiB deficit");
     check(at_849.below_floor_fixed_only,
           "a fixed baseline with no KV/EC claim is flagged as soft (nothing left to trim)");
+    // 32K/C8 dynamic serve: fixed baseline + a one-page KV floor leaves ~663 MiB, below the WDDM
+    // LOW floor; all movable claims are already at their floor, so it is the same tight baseline.
+    VramTierFacts floor_f;
+    floor_f.weights_bytes = mib(20000);
+    floor_f.free_bytes = mib(663); // capacity 20663, fixed 20000, available 663
+    floor_f.kv_request_bytes = mib(862);
+    floor_f.kv_min_bytes = 1; // one residency page floor (bytes, not MiB)
+    const auto floor_g = solve_vram_tier(floor_f);
+    check(floor_g.rejected && floor_g.kv_device_bytes == 1 &&
+              floor_g.below_floor_fixed_only,
+          "KV already reduced to its one-page floor is reported as the tight baseline");
 }
 
 void test_vram_kv_min_never_exceeds_request() {

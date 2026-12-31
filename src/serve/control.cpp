@@ -665,6 +665,45 @@ void HttpServer::register_control_routes() {
                     tiers.spill_written_mib   = ssd.spill_written_mib;
                     tiers.stale_files         = ssd.stale_files;
                 }
+                if (ssd.counters_observed) {
+                    tiers.qsa_backing_reads = static_cast<std::int64_t>(ssd.qsa_backing_reads);
+                }
+                if (ssd.kv_spill_freed_observed) {
+                    tiers.kv_spill_freed = static_cast<std::int64_t>(ssd.kv_spill_freed);
+                }
+                if (ssd.kv_spill_need_observed) {
+                    tiers.kv_spill_need = static_cast<std::int64_t>(ssd.kv_spill_need);
+                }
+            }
+            {
+                const auto memory_tiers = service_->tier_memory_observation();
+                if (memory_tiers.target_free_observed) {
+                    tiers.vram_target_free_mib = memory_tiers.vram_target_free_mib;
+                }
+                if (memory_tiers.reserve_observed) {
+                    tiers.vram_reserve_mib = memory_tiers.vram_reserve_mib;
+                }
+                if (memory_tiers.expert_arena_observed) {
+                    tiers.expert_arena_mib = memory_tiers.expert_arena_mib;
+                }
+                if (memory_tiers.expert_pinned_observed) {
+                    tiers.expert_pinned_mib = memory_tiers.expert_pinned_mib;
+                    tiers.expert_pageable_mib = memory_tiers.expert_pageable_mib;
+                }
+                if (memory_tiers.qsa_host_observed) {
+                    tiers.qsa_slot_table_mib = memory_tiers.qsa_slot_table_mib;
+                    tiers.qsa_index_host_mib = memory_tiers.qsa_index_host_mib;
+                }
+                if (memory_tiers.qsa_counters_observed) {
+                    tiers.qsa_slot_misses =
+                        static_cast<std::int64_t>(memory_tiers.qsa_slot_misses);
+                    tiers.qsa_window_hits =
+                        static_cast<std::int64_t>(memory_tiers.qsa_window_hits);
+                }
+                if (memory_tiers.checkpoint_replica_observed) {
+                    tiers.checkpoint_replica_dropped =
+                        static_cast<std::int64_t>(memory_tiers.checkpoint_replica_dropped);
+                }
             }
             out["tiers"] = tier_state_json(tiers);
             res.set_header("Cache-Control", "no-store");

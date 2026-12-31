@@ -33,6 +33,7 @@
 #include "models/common/text_arch/load.h"
 #include "models/common/text_arch/measurement.h"
 #include "models/common/text_arch/program/planning/startup.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "models/common/qsa.h"
 #include "models/registry.h"
@@ -3198,7 +3199,7 @@ std::size_t current_free_device_bytes(bool wddm_evictable_budget = false,
 } // namespace
 
 namespace {
-void set_env_default(const char* name, const char* value);
+bool set_env_default(const char* name, const char* value);
 } // namespace
 
 // Unified controller recipe (docs section 186; 2026-12-26 default-on q4native merge of the
@@ -6274,13 +6275,14 @@ void resolve_kv_storage(EngineOptions& options, const models::text_arch::TextCon
 // mapped host tier, static seats, the one-window graph, the 8-turn upload ring, the
 // 64-row MoE block, the low-fill workers). NINFER_FAMILY_DEFAULTS=0 restores the old
 // "everything off" behaviour so an A/B can still be run from one binary.
-void set_env_default(const char* name, const char* value) {
-    if (std::getenv(name) != nullptr) { return; }
+bool set_env_default(const char* name, const char* value) {
+    if (std::getenv(name) != nullptr) { return false; }
 #if defined(_WIN32)
     _putenv_s(name, value);
 #else
     setenv(name, value, 0);
 #endif
+    return true;
 }
 
 std::string discover_expert_profile(const std::filesystem::path& artifact) {
@@ -6371,7 +6373,9 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
     if (loop_adapter_requested && loop_streamed_kv &&
         options.max_concurrency <= 2 && options.max_context <= 8192U &&
         std::getenv("NINFER_QSA_STREAM_SLOTS") == nullptr) {
-        set_env_default("NINFER_QSA_STREAM_SLOTS", "8192");
+        if (set_env_default("NINFER_QSA_STREAM_SLOTS", "8192")) {
+            set_env_default("NINFER_QSA_STREAM_SLOTS_DEFAULTED", "1");
+        }
         std::fprintf(stderr,
                      "[defaults] loop small-context C%u/%uK: QSA stream slots -> 8192 "
                      "(startup headroom; NINFER_QSA_STREAM_SLOTS env wins)\n",
@@ -6468,7 +6472,9 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
             }
             std::fflush(stderr);
         }
-        set_env_default("NINFER_QSA_STREAM_SLOTS", std::to_string(qsa_slots).c_str());
+        if (set_env_default("NINFER_QSA_STREAM_SLOTS", std::to_string(qsa_slots).c_str())) {
+            set_env_default("NINFER_QSA_STREAM_SLOTS_DEFAULTED", "1");
+        }
     }
     // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
     // (borderline: 2 fast runs, 1 slow). Two Device StateImages raise it to ~386 MiB but
@@ -8203,20 +8209,38 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // default 8K bench has always run at ~798 MiB free. Keep the plan as a warning; an explicit
     // NINFER_TIER_GATE_STRICT=1 restores the hard refusal.
     auto soften_fixed_floor = [&](VramTierGrant& g) -> bool {
-        if (!g.rejected || !g.below_floor_fixed_only || tier_gate_oversized_allowed ||
-            tier_gate_strict) {
+        if (!g.rejected || tier_gate_oversized_allowed || tier_gate_strict) { return false; }
+        // A fixed plan that exceeds the measured free budget by only a few MiB is measurement
+        // noise/transient (other processes, page cache, the 16 MiB graph/workspace rounding at a
+        // borderline startup): the default MTP k7 8K CLI scene measured 16 MiB over on one run
+        // and fit on the next. Larger overages stay a hard refusal.
+        constexpr std::uint64_t kFixedOverToleranceBytes = 64ULL << 20;
+        const bool tiny_fixed_overage =
+            std::strcmp(g.reason, "vram_fixed_exceeded") == 0 &&
+            g.deficit_bytes <= kFixedOverToleranceBytes;
+        if (!g.below_floor_fixed_only && !tiny_fixed_overage) {
             return false;
         }
-        std::fprintf(stderr,
-                     "[tier-gate] VRAM tight baseline: fixed items leave free_after=%llu MiB, "
-                     "%llu MiB below the WDDM LOW floor %llu MiB, with no KV/EC claim left; "
-                     "keeping the plan (set NINFER_TIER_GATE_STRICT=1 to refuse)\n",
-                     static_cast<unsigned long long>(g.free_after_bytes >> 20),
-                     static_cast<unsigned long long>(g.deficit_bytes >> 20),
-                     static_cast<unsigned long long>(g.wddm_low_bytes >> 20));
+        if (tiny_fixed_overage) {
+            std::fprintf(stderr,
+                         "[tier-gate] VRAM fixed plan exceeds capacity by %llu MiB "
+                         "(<= %llu MiB tolerance, fixed=%llu MiB); keeping the plan "
+                         "(set NINFER_TIER_GATE_STRICT=1 to refuse)\n",
+                         static_cast<unsigned long long>(g.deficit_bytes >> 20),
+                         static_cast<unsigned long long>(kFixedOverToleranceBytes >> 20),
+                         static_cast<unsigned long long>(g.fixed_bytes >> 20));
+        } else {
+            std::fprintf(stderr,
+                         "[tier-gate] VRAM tight baseline: fixed items leave free_after=%llu MiB, "
+                         "%llu MiB below the WDDM LOW floor %llu MiB, with KV/EC at their policy "
+                         "floors; keeping the plan (set NINFER_TIER_GATE_STRICT=1 to refuse)\n",
+                         static_cast<unsigned long long>(g.free_after_bytes >> 20),
+                         static_cast<unsigned long long>(g.deficit_bytes >> 20),
+                         static_cast<unsigned long long>(g.wddm_low_bytes >> 20));
+        }
         std::fflush(stderr);
         g.rejected = false;
-        g.reason = "vram_tight_baseline";
+        g.reason = tiny_fixed_overage ? "vram_fixed_tight_baseline" : "vram_tight_baseline";
         g.fallback = "accept_tight_baseline";
         return true;
     };
@@ -9277,6 +9301,61 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
 ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) {
     try {
         return construct_model_once(options, device);
+    } catch (const models::text_arch::QsaStreamTierUnavailable& error) {
+        // task-42 (A7 Layer 3): streamed QSA host tier exhausted its in-runtime fallbacks
+        // (pinned shrink ladder -> pageable window -> device-resident fit gate). Replan the same
+        // scene as non-streamed paged KV (host KV + SSD spill, same max_context). Explicit
+        // operator storage/fallback envs are encoded in replan_allowed(); never override them.
+        if (!error.replan_allowed()) { throw; }
+        // Scoped NINFER_QSA_STREAMED=0: qsa_streamed_enabled() reads it at every planning site;
+        // the partially materialized model unwinds here and construct_model_once() re-solves the
+        // TierBudgetPlan for the paged-KV layout. Restore the operator env on scope exit.
+        class ScopedNonStreamedQsa {
+        public:
+            ScopedNonStreamedQsa() {
+                const char* v = std::getenv("NINFER_QSA_STREAMED");
+                had_ = v != nullptr;
+                if (had_) { saved_ = v; }
+#if defined(_WIN32)
+                _putenv_s("NINFER_QSA_STREAMED", "0");
+#else
+                setenv("NINFER_QSA_STREAMED", "0", 1);
+#endif
+            }
+            ~ScopedNonStreamedQsa() {
+#if defined(_WIN32)
+                _putenv_s("NINFER_QSA_STREAMED", had_ ? saved_.c_str() : "");
+#else
+                if (had_) { setenv("NINFER_QSA_STREAMED", saved_.c_str(), 1); }
+                else { unsetenv("NINFER_QSA_STREAMED"); }
+#endif
+            }
+            ScopedNonStreamedQsa(const ScopedNonStreamedQsa&)            = delete;
+            ScopedNonStreamedQsa& operator=(const ScopedNonStreamedQsa&) = delete;
+        private:
+            bool        had_ = false;
+            std::string saved_;
+        } non_streamed_qsa;
+        EngineOptions replanned = options;
+        std::fprintf(stderr,
+                     "[tier-plan] fallbacks=[ram_pin_refused->non_streamed_paged_kv] "
+                     "reason=\"%s\" max_context=%u concurrency=%u; retrying with non-streamed "
+                     "paged KV (host KV + SSD spill, TierBudgetPlan re-solve)\n",
+                     error.what(), options.max_context, options.max_concurrency);
+        std::fflush(stderr);
+        try {
+            auto constructed = construct_model_once(replanned, device);
+            options          = replanned;
+            return constructed;
+        } catch (const std::exception& retry_error) {
+            std::fprintf(stderr,
+                         "[tier-plan] fallback_failed=[ram_pin_refused->non_streamed_paged_kv] "
+                         "reason=\"%s\"\n", retry_error.what());
+            std::fflush(stderr);
+            throw std::runtime_error(
+                std::string("QSA streamed KV unavailable (") + error.what() +
+                "); non-streamed paged-KV replan failed: " + retry_error.what());
+        }
     } catch (const std::invalid_argument& error) {
         // A per-expert artifact cannot be loaded as resident weights. Ask for the streamed tier and
         // retry before anything else: the request was "no pool", not "this artifact is broken".

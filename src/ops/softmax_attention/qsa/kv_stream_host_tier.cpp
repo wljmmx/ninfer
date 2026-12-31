@@ -40,6 +40,15 @@ std::uint64_t qsa_host_tier_window_epoch() noexcept {
     return g_window_epoch.load(std::memory_order_acquire);
 }
 
+KvStreamHostSsdRefused::KvStreamHostSsdRefused(const std::string& what,
+                                               ninfer::runtime::SsdReason reason,
+                                               std::string operation, std::uint64_t need_bytes,
+                                               bool free_known, std::uint64_t free_bytes,
+                                               std::uint64_t shortfall_bytes, std::string path)
+    : std::runtime_error(what), reason_(reason), operation_(std::move(operation)),
+      need_bytes_(need_bytes), free_known_(free_known), free_bytes_(free_bytes),
+      shortfall_bytes_(shortfall_bytes), path_(std::move(path)) {}
+
 KvStreamHostTierBackingPlan plan_kv_stream_host_tier_backing(std::uint64_t n_blocks,
                                                               std::uint64_t block_bytes,
                                                               std::uint64_t layers) {
@@ -194,7 +203,8 @@ KvStreamHostTierBackingPlan plan_kv_stream_host_tier_backing(std::uint64_t n_blo
 }
 
 KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
-                                   std::uint64_t window_blocks, const SsdConfig* ssd_config) {
+                                   std::uint64_t window_blocks, const SsdConfig* ssd_config,
+                                   bool pageable_window) {
     if (n_blocks == 0 || block_bytes == 0 ||
         n_blocks > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
         n_blocks > std::numeric_limits<std::uint64_t>::max() / block_bytes) {
@@ -394,6 +404,19 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             if (sparse) {
                 written_bitmap_.assign(
                     static_cast<std::size_t>((n_blocks_ + 63ULL) / 64ULL), std::uint64_t(0));
+                // task-40 deterministic refusal hook for host/GPU tests: after N distinct
+                // first-write blocks every further growth reservation is refused as free_low.
+                // Only read for a sparse tier, and only when the explicit diagnostic env is set;
+                // the default path never consults it.
+                if (const char* refuse_after =
+                        std::getenv("NINFER_QSA_SSD_GROW_REFUSE_AFTER");
+                    refuse_after != nullptr && *refuse_after != '\0') {
+                    char* end = nullptr;
+                    const unsigned long long parsed = std::strtoull(refuse_after, &end, 10);
+                    if (end != refuse_after && *end == '\0') {
+                        ssd_test_refuse_after_blocks_ = static_cast<std::uint64_t>(parsed);
+                    }
+                }
             }
             if (n == 0) {
                 std::fprintf(stderr,
@@ -414,28 +437,72 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             backing_ = static_cast<std::uint8_t*>(std::malloc(backing_bytes()));
             if (backing_ == nullptr) throw std::bad_alloc();
         }
-        if (cudaHostAlloc(reinterpret_cast<void**>(&window_host_), window_bytes(),
-                          cudaHostAllocMapped) != cudaSuccess) {
-            // task-22 (A7 part 3): classified so QsaStreamRuntime can retry with the KV fully
-            // resident in device slots instead of aborting startup. Message unchanged.
-            throw KvStreamHostPinRefused("kv stream host tier: cudaHostAllocMapped failed");
+        // task-42 (A7 Layer 2): pageable-window mode. Explicit constructor request wins; a direct
+        // caller can also force it with NINFER_QSA_HOST_TIER_PAGEABLE=1 (QsaStreamRuntime selects
+        // it either by operator override or after the pinned window ladder was refused).
+        if (!pageable_window) {
+            const char* p = std::getenv("NINFER_QSA_HOST_TIER_PAGEABLE");
+            pageable_window = p != nullptr && *p != '\0' && !kv_stream_env_off_value(p);
         }
-        void* dev = nullptr;
-        if (cudaHostGetDevicePointer(&dev, window_host_, 0) != cudaSuccess) {
-            throw KvStreamHostPinRefused("kv stream host tier: cudaHostGetDevicePointer failed");
-        }
-        window_device_ = static_cast<std::uint8_t*>(dev);
-        // The slot table is read by GPU kernels (window upload) and updated by the host paging
-        // path; keep it in one mapped pinned allocation so both see the same entries without a
-        // per-update H2D copy.
-        if (cudaHostAlloc(reinterpret_cast<void**>(&slot_table_host_),
-                          static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
-                          cudaHostAllocMapped) != cudaSuccess) {
-            throw KvStreamHostPinRefused("kv stream host tier: slot table allocation failed");
-        }
-        if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&slot_table_device_), slot_table_host_,
-                                     0) != cudaSuccess) {
-            throw KvStreamHostPinRefused("kv stream host tier: slot table device view failed");
+        pageable_window_ = pageable_window;
+        if (pageable_window_) {
+            // Host window in ordinary pageable RAM, device-visible window as a cudaMalloc mirror,
+            // and the slot table in the same pageable-host + device-mirror split. No pinned
+            // allocation is attempted, so a refused cudaHostAllocMapped / UVA registration can no
+            // longer abort the tier; every host<->device window/slot-table hand-off is copied at
+            // the same points the mapped-pinned tier shares one allocation.
+            window_host_ = static_cast<std::uint8_t*>(std::malloc(window_bytes()));
+            if (window_host_ == nullptr) throw std::bad_alloc();
+            if (cudaMalloc(reinterpret_cast<void**>(&window_device_), window_bytes()) !=
+                cudaSuccess) {
+                throw std::runtime_error(
+                    "kv stream host tier: pageable window device mirror allocation failed");
+            }
+            slot_table_host_ = static_cast<std::int32_t*>(
+                std::malloc(static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t)));
+            if (slot_table_host_ == nullptr) throw std::bad_alloc();
+            slot_table_mirrored_ = true;
+            if (cudaMalloc(reinterpret_cast<void**>(&slot_table_device_),
+                           static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t)) !=
+                cudaSuccess) {
+                throw std::runtime_error(
+                    "kv stream host tier: pageable slot table device mirror allocation failed");
+            }
+            static std::atomic<unsigned> pageable_logged{0};
+            if (pageable_logged.fetch_add(1, std::memory_order_relaxed) == 0) {
+                std::fprintf(stderr,
+                             "[qsa-tier] window_mode=pageable window_blocks=%llu "
+                             "window_mib=%.1f mirror_mib=%.1f slot_table_mib=%.1f\n",
+                             static_cast<unsigned long long>(window_blocks_),
+                             static_cast<double>(window_bytes()) / 1048576.0,
+                             static_cast<double>(window_bytes()) / 1048576.0,
+                             static_cast<double>(n_blocks_) * sizeof(std::int32_t) / 1048576.0);
+                std::fflush(stderr);
+            }
+        } else {
+            if (cudaHostAlloc(reinterpret_cast<void**>(&window_host_), window_bytes(),
+                              cudaHostAllocMapped) != cudaSuccess) {
+                // task-22 (A7 part 3): classified so QsaStreamRuntime can retry with the KV fully
+                // resident in device slots instead of aborting startup. Message unchanged.
+                throw KvStreamHostPinRefused("kv stream host tier: cudaHostAllocMapped failed");
+            }
+            void* dev = nullptr;
+            if (cudaHostGetDevicePointer(&dev, window_host_, 0) != cudaSuccess) {
+                throw KvStreamHostPinRefused("kv stream host tier: cudaHostGetDevicePointer failed");
+            }
+            window_device_ = static_cast<std::uint8_t*>(dev);
+            // The slot table is read by GPU kernels (window upload) and updated by the host paging
+            // path; keep it in one mapped pinned allocation so both see the same entries without a
+            // per-update H2D copy.
+            if (cudaHostAlloc(reinterpret_cast<void**>(&slot_table_host_),
+                              static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
+                              cudaHostAllocMapped) != cudaSuccess) {
+                throw KvStreamHostPinRefused("kv stream host tier: slot table allocation failed");
+            }
+            if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&slot_table_device_),
+                                         slot_table_host_, 0) != cudaSuccess) {
+                throw KvStreamHostPinRefused("kv stream host tier: slot table device view failed");
+            }
         }
         slot_block_ = static_cast<std::int32_t*>(
             std::malloc(static_cast<std::size_t>(window_blocks_) * sizeof(std::int32_t)));
@@ -444,6 +511,7 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         if (slot_table_host_ == nullptr || slot_block_ == nullptr || slot_dirty_ == nullptr)
             throw std::bad_alloc();
         reset();
+        if (pageable_window_) publish_mapping();
         const auto controller_policy = ninfer::qsa_host_tier_policy(ninfer::controller_mode());
         demand_enabled_ = controller_policy.demand_paging;
         pager_batch_blocks_ = controller_policy.pager_batch_blocks;
@@ -461,9 +529,22 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         pager_batch_blocks_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(
             std::max<std::uint32_t>(pager_batch_blocks_, 1U), window_blocks_));
     } catch (...) {
+        if (pageable_window_) {
+            if (window_device_ != nullptr) (void)cudaFree(window_device_);
+            if (window_host_ != nullptr) std::free(window_host_);
+        } else {
+            if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
+        }
+        window_host_ = nullptr;
+        window_device_ = nullptr;
+        if (slot_table_mirrored_) {
+            if (slot_table_device_ != nullptr) (void)cudaFree(slot_table_device_);
+            if (slot_table_host_ != nullptr) std::free(slot_table_host_);
+        } else {
+            if (slot_table_host_ != nullptr) (void)cudaFreeHost(slot_table_host_);
+        }
+        slot_table_host_ = nullptr;
         slot_table_device_ = nullptr;
-        if (window_host_ != nullptr) { (void)cudaFreeHost(window_host_); window_host_ = nullptr; }
-        if (slot_table_host_ != nullptr) { (void)cudaFreeHost(slot_table_host_); slot_table_host_ = nullptr; }
         if (slot_block_ != nullptr) { std::free(slot_block_); slot_block_ = nullptr; }
         if (slot_dirty_ != nullptr) { std::free(slot_dirty_); slot_dirty_ = nullptr; }
         if (backing_ != nullptr) {
@@ -487,9 +568,22 @@ KvStreamHostTier::~KvStreamHostTier() {
         (void)cudaEventDestroy(window_release_);
         window_release_ = nullptr;
     }
+    if (pageable_window_) {
+        if (window_device_ != nullptr) (void)cudaFree(window_device_);
+        if (window_host_ != nullptr) std::free(window_host_);
+    } else {
+        if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
+    }
+    window_host_ = nullptr;
+    window_device_ = nullptr;
+    if (slot_table_mirrored_) {
+        if (slot_table_device_ != nullptr) (void)cudaFree(slot_table_device_);
+        if (slot_table_host_ != nullptr) std::free(slot_table_host_);
+    } else {
+        if (slot_table_host_ != nullptr) (void)cudaFreeHost(slot_table_host_);
+    }
+    slot_table_host_ = nullptr;
     slot_table_device_ = nullptr;
-    if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
-    if (slot_table_host_ != nullptr) (void)cudaFreeHost(slot_table_host_);
     if (slot_block_ != nullptr) std::free(slot_block_);
     if (slot_dirty_ != nullptr) std::free(slot_dirty_);
     if (backing_ != nullptr) {
@@ -513,6 +607,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       backing_path_(std::move(other.backing_path_)),
       window_host_(other.window_host_), window_device_(other.window_device_),
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
+      pageable_window_(other.pageable_window_), slot_table_mirrored_(other.slot_table_mirrored_),
       slot_block_(other.slot_block_), slot_dirty_(other.slot_dirty_),
       clock_(other.clock_), pinned_count_(other.pinned_count_),
       demand_enabled_(other.demand_enabled_),
@@ -537,6 +632,8 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.backing_path_.clear();
     other.window_host_ = other.window_device_ = nullptr;
     other.slot_table_host_ = other.slot_table_device_ = nullptr;
+    other.pageable_window_ = false;
+    other.slot_table_mirrored_ = false;
     other.slot_block_ = nullptr;
     other.slot_dirty_ = nullptr;
     other.demand_enabled_ = false;
@@ -561,6 +658,9 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.backing_writes_ = 0;
     other.backing_bytes_read_ = 0;
     other.backing_bytes_written_ = 0;
+    other.last_refusal_ = SsdRefusal{};
+    other.ssd_test_refuse_after_blocks_ = 0;
+    other.ssd_first_write_blocks_ = 0;
 }
 
 KvStreamHostTier& KvStreamHostTier::operator=(KvStreamHostTier&& other) noexcept {
@@ -595,7 +695,7 @@ void KvStreamHostTier::mark_backing_block_written(std::uint64_t global) noexcept
 void KvStreamHostTier::reserve_backing_growth(const std::uint64_t* globals, std::size_t count,
                                               const char* what) {
     if (!backing_sparse_ || count == 0 || globals == nullptr) { return; }
-    std::uint64_t additional = 0;
+    std::uint64_t additional = 0, new_blocks = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint64_t global = globals[i];
         if (global >= n_blocks_ || backing_block_written(global)) { continue; }
@@ -606,7 +706,10 @@ void KvStreamHostTier::reserve_backing_growth(const std::uint64_t* globals, std:
                 break;
             }
         }
-        if (!duplicate) { additional += block_bytes_; }
+        if (!duplicate) {
+            additional += block_bytes_;
+            ++new_blocks;
+        }
     }
     if (additional == 0) { return; }
     const ninfer::runtime::SsdSpaceSample space =
@@ -621,11 +724,26 @@ void KvStreamHostTier::reserve_backing_growth(const std::uint64_t* globals, std:
     request.store_allocated_bytes = allocated_bytes_;
     request.additional_bytes = additional;
     request.required = true; // dirty window bytes cannot be silently dropped
-    const ninfer::runtime::SsdGrowthDecision decision =
+    ninfer::runtime::SsdGrowthDecision decision =
         ninfer::runtime::check_ssd_growth(request);
+    // Diagnostic hook: a deterministic refusal after N first-write blocks (never active unless
+    // NINFER_QSA_SSD_GROW_REFUSE_AFTER was set for this sparse tier).
+    if (decision.allowed && ssd_test_refuse_after_blocks_ != 0 &&
+        ssd_first_write_blocks_ + new_blocks > ssd_test_refuse_after_blocks_) {
+        decision.allowed = false;
+        decision.reason = ninfer::runtime::SsdReason::free_low;
+        decision.shortfall_bytes = additional;
+    }
     if (!decision.allowed) {
         ++growth_refusals_;
         last_growth_reason_ = decision.reason;
+        last_refusal_.refused = true;
+        last_refusal_.reason = decision.reason;
+        last_refusal_.operation = what != nullptr ? what : "flush";
+        last_refusal_.need_bytes = additional;
+        last_refusal_.free_known = space.known;
+        last_refusal_.free_bytes = space.free_bytes;
+        last_refusal_.shortfall_bytes = decision.shortfall_bytes;
         constexpr double kMib = 1024.0 * 1024.0;
         std::fprintf(stderr,
                      "[qsa-tier] backing grow refused store=qsa reason=%s need_mib=%.2f "
@@ -639,10 +757,14 @@ void KvStreamHostTier::reserve_backing_growth(const std::uint64_t* globals, std:
                      static_cast<double>(logical_capacity_bytes_) / kMib,
                      what != nullptr ? what : "flush", backing_path_.c_str());
         std::fflush(stderr);
-        throw std::runtime_error(
+        throw KvStreamHostSsdRefused(
             std::string("kv stream host tier: sparse backing grow refused (") +
-            (what != nullptr ? what : "flush") + "): reason=" +
-            ninfer::runtime::ssd_reason_name(decision.reason) + " path=" + backing_path_);
+                (what != nullptr ? what : "flush") + "): reason=" +
+                ninfer::runtime::ssd_reason_name(decision.reason) + " need=" +
+                std::to_string(additional >> 20) + " MiB shortfall=" +
+                std::to_string(decision.shortfall_bytes >> 20) + " MiB path=" + backing_path_,
+            decision.reason, what != nullptr ? what : "flush", additional, space.known,
+            space.free_bytes, decision.shortfall_bytes, backing_path_);
     }
 }
 
@@ -655,6 +777,7 @@ void KvStreamHostTier::commit_backing_written(const std::uint64_t* globals,
         if (global >= n_blocks_ || backing_block_written(global)) { continue; }
         mark_backing_block_written(global);
         additional += block_bytes_;
+        ++ssd_first_write_blocks_;
     }
     allocated_bytes_ += additional;
 }
@@ -706,6 +829,77 @@ ninfer::runtime::SsdCounters KvStreamHostTier::ssd_counters() const {
     return counters;
 }
 
+// task-40 non-throwing wrappers. Only the SSD growth refusal is converted to false; every other
+// failure (bad block id, CUDA failure, ...) propagates as before. On false the tier state is the
+// same as after the throwing form: refused dirty bytes stay mapped+dirty in the pinned window,
+// nothing was written for the refused operation, and last_ssd_refusal() names the operation.
+bool KvStreamHostTier::try_pin_block(std::uint64_t global, std::int32_t* slot) {
+    try {
+        const std::int32_t pinned = pin_block(global);
+        if (slot != nullptr) { *slot = pinned; }
+        return true;
+    } catch (const KvStreamHostSsdRefused&) {
+        return false;
+    }
+}
+
+bool KvStreamHostTier::try_pin_blocks(const std::uint64_t* globals, std::size_t count,
+                                      cudaStream_t stream) {
+    try {
+        pin_blocks(globals, count, stream);
+        return true;
+    } catch (const KvStreamHostSsdRefused&) {
+        return false;
+    }
+}
+
+bool KvStreamHostTier::try_flush_block(std::uint64_t global) {
+    try {
+        flush_block(global);
+        return true;
+    } catch (const KvStreamHostSsdRefused&) {
+        return false;
+    }
+}
+
+bool KvStreamHostTier::try_flush_all() {
+    try {
+        flush_all();
+        return true;
+    } catch (const KvStreamHostSsdRefused&) {
+        return false;
+    }
+}
+
+bool KvStreamHostTier::try_write_backing_block(std::uint64_t global, const std::uint8_t* bytes) {
+    try {
+        write_backing_block(global, bytes);
+        return true;
+    } catch (const KvStreamHostSsdRefused&) {
+        return false;
+    }
+}
+
+bool KvStreamHostTier::try_drop_window_mappings() {
+    try {
+        drop_window_mappings();
+        return true;
+    } catch (const KvStreamHostSsdRefused&) {
+        return false;
+    }
+}
+
+bool KvStreamHostTier::try_resize_window(std::uint64_t new_window_blocks,
+                                         KvStreamHostWindowResize* result) {
+    try {
+        const KvStreamHostWindowResize resized = resize_window(new_window_blocks);
+        if (result != nullptr) { *result = resized; }
+        return true;
+    } catch (const KvStreamHostSsdRefused&) {
+        return false;
+    }
+}
+
 std::uint8_t* KvStreamHostTier::backing_block(std::uint64_t global) noexcept {
     return backing_ + global * block_bytes_;
 }
@@ -734,6 +928,22 @@ std::int32_t KvStreamHostTier::slot_of(std::uint64_t global) const noexcept {
     return global < n_blocks_ ? slot_table_host_[global] : -1;
 }
 
+bool KvStreamHostTier::stream_is_capturing(cudaStream_t stream) noexcept {
+    if (!pageable_window_ || stream == nullptr) return false;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess) return false;
+    return status != cudaStreamCaptureStatusNone;
+}
+
+void KvStreamHostTier::pull_window_slot(std::uint32_t slot) {
+    if (!pageable_window_) return;
+    const std::size_t offset = static_cast<std::size_t>(slot) * block_bytes_;
+    if (cudaMemcpy(window_host_ + offset, window_device_ + offset, block_bytes_,
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+        throw std::runtime_error("kv stream host tier: pageable window D2H copy failed");
+    }
+}
+
 std::uint32_t KvStreamHostTier::allocate_slot() {
     const std::uint64_t start = clock_++ % window_blocks_;
     for (std::uint64_t i = 0; i < window_blocks_; ++i) {
@@ -751,6 +961,10 @@ void KvStreamHostTier::release_slot(std::uint32_t slot) {
         // Sparse backing: reserve growth before writing. A refusal throws before anything is
         // modified, so the victim stays mapped and dirty (no data loss, no stale backing).
         reserve_backing_growth(&global, 1, "evict");
+        // task-42: in pageable mode the kernel-written bytes live in the device mirror; pull them
+        // into the host window before copying to backing. A growth refusal already threw above,
+        // leaving mirror, host window and the dirty flag untouched.
+        pull_window_slot(slot);
         std::memcpy(backing_block(global), window_block(slot), block_bytes_);
         commit_backing_written(&global, 1);
         if (file_backed_) {
@@ -764,7 +978,7 @@ void KvStreamHostTier::release_slot(std::uint32_t slot) {
     if (pinned_count_ > 0) --pinned_count_;
 }
 
-std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
+std::int32_t KvStreamHostTier::pin_block_host(std::uint64_t global) {
     if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
     const std::int32_t existing = slot_table_host_[global];
     if (existing >= 0) return existing;
@@ -780,6 +994,23 @@ std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
     slot_table_host_[global] = static_cast<std::int32_t>(slot);
     ++pinned_count_;
     return static_cast<std::int32_t>(slot);
+}
+
+std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
+    if (!pageable_window_) return pin_block_host(global);
+    // Single-block host entry point: a dirty victim may only be pulled after the producing
+    // kernels completed; the batch pager goes through pin_blocks() which waits on its window-
+    // release contract before evicting, so this path synchronizes the device for direct callers.
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("kv stream host tier: pageable pin device sync failed");
+    const std::int32_t slot = pin_block_host(global);
+    if (cudaMemcpy(window_device_ + static_cast<std::size_t>(slot) * block_bytes_,
+                   window_host_ + static_cast<std::size_t>(slot) * block_bytes_, block_bytes_,
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        throw std::runtime_error("kv stream host tier: pageable pin H2D copy failed");
+    }
+    publish_mapping();
+    return slot;
 }
 
 void KvStreamHostTier::pin_blocks(const std::uint64_t* globals, std::size_t count,
@@ -819,7 +1050,36 @@ void KvStreamHostTier::pin_blocks(const std::uint64_t* globals, std::size_t coun
         if (released < need)
             throw std::logic_error("kv stream host tier: unable to reserve pin batch slots");
     }
-    for (std::size_t i = 0; i < count; ++i) (void)pin_block(globals[i]);
+    std::vector<std::uint32_t> new_slots;
+    if (pageable_window_) new_slots.reserve(new_needed);
+    for (std::size_t i = 0; i < count; ++i) {
+        const bool was_missing = slot_table_host_[globals[i]] < 0;
+        const std::uint32_t slot =
+            static_cast<std::uint32_t>(pin_block_host(globals[i]));
+        if (pageable_window_ && was_missing) new_slots.push_back(slot);
+    }
+    if (pageable_window_) {
+        // Push the newly pinned block bytes into the device mirror on the caller's stream so they
+        // are ordered before the upload/prepare kernels the caller launches next. During an active
+        // stream capture the copy is skipped (capturing a copy from pageable host memory is not
+        // permitted); the host pre-pin before every graph launch runs this outside capture and
+        // republishes both the blocks and the slot table before the recorded kernels read them.
+        if (!stream_is_capturing(stream)) {
+            for (const std::uint32_t slot : new_slots) {
+                const std::size_t offset = static_cast<std::size_t>(slot) * block_bytes_;
+                const cudaError_t status =
+                    stream != nullptr
+                        ? cudaMemcpyAsync(window_device_ + offset, window_host_ + offset,
+                                          block_bytes_, cudaMemcpyHostToDevice, stream)
+                        : cudaMemcpy(window_device_ + offset, window_host_ + offset, block_bytes_,
+                                     cudaMemcpyHostToDevice);
+                if (status != cudaSuccess)
+                    throw std::runtime_error("kv stream host tier: pageable batch pin H2D failed");
+            }
+        }
+        publish_mapping(stream);
+        return;
+    }
     // The host and device views are one mapped allocation; order the host stores before the
     // caller launches the upload-range kernel on the GPU.
     publish_mapping();
@@ -870,6 +1130,13 @@ void KvStreamHostTier::flush_block(std::uint64_t global) {
     if (slot < 0) return;
     // Sparse backing: a refusal throws before the copy; the window keeps the only copy.
     reserve_backing_growth(&global, 1, "flush_block");
+    if (pageable_window_) {
+        // The caller may be a checkpoint export on any stream: synchronize before pulling the
+        // mirror so the host copy observes every kernel write. A growth refusal threw above.
+        if (cudaDeviceSynchronize() != cudaSuccess)
+            throw std::runtime_error("kv stream host tier: pageable flush device sync failed");
+        pull_window_slot(static_cast<std::uint32_t>(slot));
+    }
     std::memcpy(backing_block(global), window_block(static_cast<std::uint64_t>(slot)), block_bytes_);
     commit_backing_written(&global, 1);
     if (file_backed_) {
@@ -880,11 +1147,14 @@ void KvStreamHostTier::flush_block(std::uint64_t global) {
 }
 
 void KvStreamHostTier::flush_all() {
+    if (pageable_window_ && cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("kv stream host tier: pageable flush_all device sync failed");
     for (std::uint64_t s = 0; s < window_blocks_; ++s) {
         const std::int32_t global = slot_block_[s];
         if (global >= 0) {
             const std::uint64_t global_u = static_cast<std::uint64_t>(global);
             reserve_backing_growth(&global_u, 1, "flush_all");
+            if (pageable_window_) pull_window_slot(static_cast<std::uint32_t>(s));
             std::memcpy(backing_block(global_u), window_block(s), block_bytes_);
             commit_backing_written(&global_u, 1);
             if (file_backed_) {
@@ -927,14 +1197,32 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
     // Allocate every replacement object before mutating the live window.
     std::uint8_t* new_host = nullptr;
     void* new_device_view = nullptr;
-    if (cudaHostAlloc(reinterpret_cast<void**>(&new_host), new_window_blocks * block_bytes_,
-                      cudaHostAllocMapped) != cudaSuccess) {
-        throw KvStreamHostPinRefused("kv stream host tier: window resize allocation failed");
+    if (pageable_window_) {
+        new_host = static_cast<std::uint8_t*>(std::malloc(new_window_blocks * block_bytes_));
+        if (new_host == nullptr) throw std::bad_alloc();
+        if (cudaMalloc(&new_device_view, new_window_blocks * block_bytes_) != cudaSuccess) {
+            std::free(new_host);
+            throw std::runtime_error(
+                "kv stream host tier: pageable window resize mirror allocation failed");
+        }
+    } else {
+        if (cudaHostAlloc(reinterpret_cast<void**>(&new_host), new_window_blocks * block_bytes_,
+                          cudaHostAllocMapped) != cudaSuccess) {
+            throw KvStreamHostPinRefused("kv stream host tier: window resize allocation failed");
+        }
+        if (cudaHostGetDevicePointer(&new_device_view, new_host, 0) != cudaSuccess) {
+            (void)cudaFreeHost(new_host);
+            throw KvStreamHostPinRefused("kv stream host tier: window resize device view failed");
+        }
     }
-    if (cudaHostGetDevicePointer(&new_device_view, new_host, 0) != cudaSuccess) {
-        (void)cudaFreeHost(new_host);
-        throw KvStreamHostPinRefused("kv stream host tier: window resize device view failed");
-    }
+    const auto free_new_window = [&]() {
+        if (pageable_window_) {
+            if (new_host != nullptr) std::free(new_host);
+            if (new_device_view != nullptr) (void)cudaFree(new_device_view);
+        } else if (new_host != nullptr) {
+            (void)cudaFreeHost(new_host);
+        }
+    };
     std::int32_t* new_slot_block = static_cast<std::int32_t*>(
         std::malloc(static_cast<std::size_t>(new_window_blocks) * sizeof(std::int32_t)));
     std::uint8_t* new_slot_dirty = static_cast<std::uint8_t*>(
@@ -942,7 +1230,7 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
     if (new_slot_block == nullptr || new_slot_dirty == nullptr) {
         std::free(new_slot_block);
         std::free(new_slot_dirty);
-        (void)cudaFreeHost(new_host);
+        free_new_window();
         throw std::bad_alloc();
     }
     std::fill_n(new_slot_block, new_window_blocks, std::int32_t(-1));
@@ -961,8 +1249,24 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
         } catch (...) {
             std::free(new_slot_block);
             std::free(new_slot_dirty);
-            (void)cudaFreeHost(new_host);
+            free_new_window();
             throw;
+        }
+    }
+    if (pageable_window_) {
+        // The device is idle (synchronized above): refresh the old host window from the old
+        // device mirror for every mapped slot so retained copies and evicted flushes read the
+        // latest kernel-written bytes. The sparse growth reservation above already succeeded.
+        for (std::uint64_t s = 0; s < window_blocks_; ++s) {
+            if (slot_block_[s] < 0) continue;
+            if (cudaMemcpy(window_host_ + s * block_bytes_, window_device_ + s * block_bytes_,
+                           block_bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                std::free(new_slot_block);
+                std::free(new_slot_dirty);
+                free_new_window();
+                throw std::runtime_error(
+                    "kv stream host tier: pageable window resize D2H failed");
+            }
         }
     }
     std::uint64_t retained = 0, flushed = 0;
@@ -988,8 +1292,28 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
             ++flushed;
         }
     }
+    if (pageable_window_) {
+        // Push the retained host bytes into the replacement device mirror before committing.
+        for (std::uint64_t s = 0; s < keep; ++s) {
+            if (new_slot_block[s] < 0) continue;
+            if (cudaMemcpy(static_cast<std::uint8_t*>(new_device_view) + s * block_bytes_,
+                           new_host + s * block_bytes_, block_bytes_,
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                std::free(new_slot_block);
+                std::free(new_slot_dirty);
+                free_new_window();
+                throw std::runtime_error(
+                    "kv stream host tier: pageable window resize H2D failed");
+            }
+        }
+    }
     // Commit. Every allocation succeeded and the GPU is idle by the sync above.
-    (void)cudaFreeHost(window_host_);
+    if (pageable_window_) {
+        if (window_device_ != nullptr) (void)cudaFree(window_device_);
+        std::free(window_host_);
+    } else {
+        (void)cudaFreeHost(window_host_);
+    }
     window_host_ = new_host;
     window_device_ = static_cast<std::uint8_t*>(new_device_view);
     window_blocks_ = new_window_blocks;
@@ -1009,7 +1333,25 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
     return result;
 }
 
-void KvStreamHostTier::publish_mapping() {
+void KvStreamHostTier::publish_mapping(cudaStream_t stream) {
+    if (slot_table_mirrored_) {
+        // task-42 pageable mode: copy the CPU slot table into the cudaMalloc device mirror. During
+        // an active stream capture skip the copy (pageable source is not capturable); the host
+        // pre-pin before every graph launch calls publish_mapping() outside capture.
+        if (!stream_is_capturing(stream)) {
+            const std::size_t bytes = static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t);
+            const cudaError_t status =
+                stream != nullptr
+                    ? cudaMemcpyAsync(slot_table_device_, slot_table_host_, bytes,
+                                      cudaMemcpyHostToDevice, stream)
+                    : cudaMemcpy(slot_table_device_, slot_table_host_, bytes,
+                                 cudaMemcpyHostToDevice);
+            if (status != cudaSuccess)
+                throw std::runtime_error("kv stream host tier: pageable slot table publish failed");
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return;
+    }
     // The host and device views are the same mapped allocation; a release fence makes the host's
     // slot-table stores visible before the next kernel launch. No H2D copy is needed.
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1027,6 +1369,12 @@ void KvStreamHostTier::write_backing_block(std::uint64_t global, const std::uint
     const std::int32_t slot = slot_table_host_[global];
     if (slot >= 0) {
         std::memcpy(window_block(static_cast<std::uint64_t>(slot)), bytes, block_bytes_);
+        if (pageable_window_ &&
+            cudaMemcpy(window_device_ + static_cast<std::size_t>(slot) * block_bytes_, bytes,
+                       block_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+            throw std::runtime_error(
+                "kv stream host tier: pageable write_backing_block H2D failed");
+        }
     }
 }
 
@@ -1047,11 +1395,15 @@ void KvStreamHostTier::upload_blocks_to_device(const std::uint64_t* globals,
     std::vector<std::uint64_t> batch(globals, globals + count);
     pin_blocks(batch.data(), count, stream);
     for (std::size_t i = 0; i < count; ++i) {
-        const auto* source = window_host_ +
-                             std::uint64_t(slot_table_host_[globals[i]]) * block_bytes_;
+        const std::uint64_t slot = std::uint64_t(slot_table_host_[globals[i]]);
+        const std::uint8_t* source =
+            pageable_window_ ? window_device_ + slot * block_bytes_
+                             : window_host_ + slot * block_bytes_;
         auto* destination =
             device_slots + std::uint64_t(static_cast<std::uint32_t>(slots[i])) * block_bytes_;
-        if (cudaMemcpyAsync(destination, source, block_bytes_, cudaMemcpyHostToDevice, stream) !=
+        if (cudaMemcpyAsync(destination, source, block_bytes_,
+                            pageable_window_ ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+                            stream) !=
             cudaSuccess) {
             throw std::runtime_error("kv stream host tier: upload copy failed");
         }

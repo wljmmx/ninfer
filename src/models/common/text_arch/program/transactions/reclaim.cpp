@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "models/common/text_arch/program/context_work.h"
+#include "models/common/text_arch/program/storage/checkpoint_backend_requirement.h"
 
 #include <algorithm>
 #include <iterator>
@@ -11,6 +12,17 @@
 
 namespace ninfer::models::text_arch::detail {
 namespace {
+
+// task-40: effective backend coverage a checkpoint record implies for reclaim accounting.
+// Imported records keep backend_frontier == 0 in their payload after the shared history gains a
+// backend address; under MTP the binding reuses draft KV through frontier - 1, so the raw stored
+// 0 must never reach the backend owner map, the retained-suffix calculation or the demotion
+// holder revalidation (all three use this helper).
+[[nodiscard]] std::uint32_t reclaim_record_backend_frontier(const ProgramImpl& program,
+                                                            const CheckpointState& record) noexcept {
+    return reclaim_backend_frontier(program.speculative_backend == SpeculativeBackend::Mtp,
+                                    record.frontier, record.backend_frontier);
+}
 
 struct StateDemotion {
     StateImageHandle handle;
@@ -295,7 +307,9 @@ std::vector<PhysicalOwners> physical_owner_sets(const ProgramImpl& program, Phys
             for (const auto owner : history.checkpoints) {
                 const auto& record = *program.checkpoints[owner].value;
                 boundaries.push_back(
-                    kv_pages_for_frontier(main_pool ? record.frontier : record.backend_frontier));
+                    kv_pages_for_frontier(
+                        main_pool ? record.frontier
+                                  : reclaim_record_backend_frontier(program, record)));
             }
             std::sort(boundaries.begin(), boundaries.end());
             boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
@@ -304,8 +318,9 @@ std::vector<PhysicalOwners> physical_owner_sets(const ProgramImpl& program, Phys
                 std::vector<std::uint32_t> holders;
                 for (const auto owner : history.checkpoints) {
                     const auto& record = *program.checkpoints[owner].value;
-                    if (kv_pages_for_frontier(main_pool ? record.frontier
-                                                        : record.backend_frontier) > begin) {
+                    if (kv_pages_for_frontier(
+                            main_pool ? record.frontier
+                                      : reclaim_record_backend_frontier(program, record)) > begin) {
                         holders.push_back(owner);
                     }
                 }
@@ -504,7 +519,8 @@ released_resources(const ProgramImpl& program, PhysicalFacts& facts,
             if (std::binary_search(removed.begin(), removed.end(), owner)) { continue; }
             const auto& record = *program.checkpoints[owner].value;
             retained_main      = std::max(retained_main, record.frontier);
-            retained_backend   = std::max(retained_backend, record.backend_frontier);
+            retained_backend   = std::max(retained_backend,
+                                          reclaim_record_backend_frontier(program, record));
         }
         suffixes.push_back({index, retained_main, retained_backend});
     }
@@ -1106,7 +1122,8 @@ bool ProgramImpl::start_demote(const ContextDemotion& quote) {
             holders.push_back(
                 {{this, index, slot.generation},
                  main ? record.kv->text : *record.kv->backend,
-                 kv_pages_for_frontier(main ? record.frontier : record.backend_frontier)});
+                 kv_pages_for_frontier(
+                     main ? record.frontier : reclaim_record_backend_frontier(*this, record))});
         }
         const auto stride      = main ? text_host_kv_page_stride : backend_host_kv_page_stride;
         std::size_t host_bytes = 0;

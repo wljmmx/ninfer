@@ -127,6 +127,12 @@ inline void tree16_visible_matrix(const Tree16VerifyFrame& frame, std::uint8_t* 
 // KV profile only; any other dense KV storage stays on the chain (`KvStorageUnsupported`). Both
 // conditions are caller-supplied model facts and default to the permissive value so the original
 // four-argument call sites remain valid.
+//
+// Per-node GDN and PLE are not wired into the tree verifier yet (the chain recurrence/conv and the
+// column-ordered PLE window only implement one row-chain per rectangle). A model with linear
+// (GDN) layers or PLE therefore stays on the chain verifier (`GdnStateUnsupported`,
+// `PleUnsupported`) until those per-node kernels exist. Every current pack carries GDN, so the
+// tree verifier is dense-only and, for now, model-capability blocked in practice.
 enum class Tree16VerifyGate : std::uint8_t {
     Ready = 0,
     EnvOff,
@@ -135,6 +141,8 @@ enum class Tree16VerifyGate : std::uint8_t {
     TooWide,
     IndexedAttention,
     KvStorageUnsupported,
+    GdnStateUnsupported,
+    PleUnsupported,
 };
 
 [[nodiscard]] inline constexpr Tree16VerifyGate tree16_verify_gate(bool env_on,
@@ -142,13 +150,17 @@ enum class Tree16VerifyGate : std::uint8_t {
                                                                   bool any_grammar_masked,
                                                                   bool plan_fits,
                                                                   bool indexed_attention_present = false,
-                                                                  bool dense_kv_bf16_supported = true) noexcept {
+                                                                  bool dense_kv_bf16_supported = true,
+                                                                  bool has_linear_attention_layers = false,
+                                                                  bool has_ple = false) noexcept {
     if (!env_on) { return Tree16VerifyGate::EnvOff; }
     if (!all_rows_greedy) { return Tree16VerifyGate::NonGreedy; }
     if (any_grammar_masked) { return Tree16VerifyGate::GrammarMasked; }
     if (!plan_fits) { return Tree16VerifyGate::TooWide; }
     if (indexed_attention_present) { return Tree16VerifyGate::IndexedAttention; }
     if (!dense_kv_bf16_supported) { return Tree16VerifyGate::KvStorageUnsupported; }
+    if (has_linear_attention_layers) { return Tree16VerifyGate::GdnStateUnsupported; }
+    if (has_ple) { return Tree16VerifyGate::PleUnsupported; }
     return Tree16VerifyGate::Ready;
 }
 
@@ -167,6 +179,12 @@ enum class Tree16VerifyGate : std::uint8_t {
     case Tree16VerifyGate::KvStorageUnsupported:
         return "tree verify supports the BF16 paged KV profile only; other KV storage stays on the "
                "chain verifier";
+    case Tree16VerifyGate::GdnStateUnsupported:
+        return "tree verify has no per-node GDN state replay/commit yet; linear-attention layers "
+               "stay on the chain verifier";
+    case Tree16VerifyGate::PleUnsupported:
+        return "tree verify has no per-node PLE history/lookup yet; PLE models stay on the chain "
+               "verifier";
     }
     return "unknown";
 }

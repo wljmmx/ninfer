@@ -477,3 +477,153 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   QSA tree-aware，默认 OFF）；A7 Layer 2/3；HC wide / L39 prune / Q8 Phase0 / batch-MTP C2/C4 的
   GPU 门禁矩阵；`NINFER_REPEATABLE=1` 的 GPU 实测；QSA stats 计数器转发；SSD grow 拒绝向上层
   请求错误的映射；`reclaim.cpp` imported 回收报价低估。
+
+## 12. 收尾第三轮（2026-12-31 晚）：剩余项落地与 GPU 门禁
+
+### 12.1 硬门禁的两次边界修正
+
+1. **KV 已到 policy floor 的 tight baseline（32K/C8 dynamic serve）**：`solve_vram_tier` 的
+   `below_floor_fixed_only` 原要求 `kv_grant==0 && ec_grant==0`；32K/C8（clean env，无
+   expert profile）的 KV floor 是一页 residency payload（`kv_req=862 MiB` → floor 0.8 MiB），
+   固定项 + floor 后只剩 ~663 MiB < WDDM LOW 850，被误判 `vram_low` 启动失败。现在该标志为
+   `kv_grant == kv_floor && ec_grant == ec_floor`（所有可动 claim 已在 policy floor），
+   `model_instance` 走 `[tier-gate] VRAM tight baseline ... keeping the plan` 软告警并继续；
+   显式 KV 不足、可继续削减的 claim 仍硬拒绝。新增 `test_tier_budget` 断言；实测同样的
+   `32768/C8/rk4v4/MTP` dynamic serve 现在启动成功（`free_after=528 MiB` 告警、health ok）。
+2. **微小的 fixed 超容量（MTP k7 8K CLI 的 16 MiB 波动）**：`--spec mtp --draft-tokens 7`
+   （max-context 8192）某次启动 `fixed=22124`、`capacity=22108`（`vram_fixed_exceeded
+   deficit=16 MiB`），下一次即通过。`model_instance` 现对 `vram_fixed_exceeded` 且
+   `deficit <= 64 MiB` 的情况输出 `[tier-gate] VRAM fixed plan exceeds capacity by ...`
+   并继续（reason=`vram_fixed_tight_baseline`）；`NINFER_TIER_GATE_STRICT=1` 恢复硬拒绝，
+   更大的超量仍拒绝。复测 MTP off/on 均 exit 0 且 24-id 相同。
+
+### 12.2 task-39：`/control/state.tiers` 剩余遥测
+
+- `include/ninfer/engine.h`：`SsdTierObservation` 扩展 counters（qsa_backing_reads/writes/
+  bytes_*、spill_writes、spill_grow_refusals、kv_restored_bytes、kv_spill_freed）；
+  新增 `TierMemoryObservation` + `Engine::tier_memory_observation()`；
+  `Program::qsa_host_tier_bytes()` 计算 pinned slot-table 与 host-resident index plane 字节。
+- 新增观测：`vram.target_free_mib`（=1300 MiB 求解目标）、`ram.expert_arena_mib`
+  （`core::TierPlan` HostExpertArena+Readahead+SecondChance）、`ram.qsa_slot_table_mib`、
+  `ram.qsa_index_host_mib`、`counters.qsa_slot_misses`（qsa_tier_counters 全局原子）、
+  `counters.qsa_window_hits`（demand_window_hits）、`counters.qsa_backing_reads`、
+  `counters.kv_spill_freed`（bytes）、`counters.checkpoint_replica_dropped`。
+- 仍为 null/unobserved（有据）：`vram.used_mib`（控制面不查询 CUDA 总显存）、
+  `vram.reserve_mib`（`TierBudgetPlan` 仍是 model_instance 栈上局部量，无 getter）、
+  `ram.expert_pinned_mib/pageable_mib`（`HostExpertResidency` 私有字节无公开 getter）、
+  `counters.kv_spill_need`（`HostKVExtentStore` 只在 `NINFER_KV_SPILL_DEBUG` 下打印，
+  无计数器生产者）。
+- 测试：`test_three_tier_telemetry.cpp` 扩展断言（真实 0 vs null、unobserved 列表）通过。
+
+### 12.3 task-40：SSD grow 拒绝的请求级映射 + reclaim 报价
+
+- `kv_stream_host_tier.h` 新增 typed `KvStreamHostSsdRefused`（reason/operation/need/free/
+  shortfall/path）、`last_ssd_refusal()`、非抛出 `try_pin_block/try_pin_blocks/try_flush_block/
+  try_flush_all/try_write_backing_block/try_drop_window_mappings/try_resize_window`；拒绝时
+  dirty/映射保持；诊断 hook `NINFER_QSA_SSD_GROW_REFUSE_AFTER=N`（仅 sparse + 显式 env）。
+- **Engine 映射（lead 落地）**：`engine_core.h` include `kv_stream_host_tier.h`，新增
+  `handle_ssd_backing_refusal()`（abort sequence → `complete_error(Unavailable,
+  "SSD backing growth refused: ...")`，worker 继续服务）。在 decode round、单 lane prefill/
+  replay（`run_prefill_step` / `advance_replay`）与 merged prefill 分别 catch typed refusal；
+  若 Program 有 context transaction 无法 abort，则 rethrow 回既有 fail-all 清理路径。
+- **reclaim**：`checkpoint_backend_requirement.h` 新增纯 helper `reclaim_backend_frontier()`
+  （imported `stored=0` 在 MTP 下按 `frontier-1` 计）；`program/transactions/reclaim.cpp`
+  4 处 raw `backend_frontier` 改为 `reclaim_record_backend_frontier()`。
+- 验证：`test_qsa_stream_host_tier`（GPU，sparse refusal hook：try_*/pin/flush/resize/drop
+  + pageable 臂）PASS；`test_checkpoint_backend_requirement` 新增 imported 报价断言 PASS
+  （652/0→651 计 11 页、surviving imported 释放 721 只计 1 页）。
+- 残余：commit/pending_transaction 内的拒绝仍回退 fail-all；`checkpoints.cpp` 的
+  `checkpoint_summary/footprint/host_bytes_released` 仍用 raw `backend_frontier`；
+  serve 级 hook 端到端未跑。
+
+### 12.4 task-42：QSA A7 Layer 2 pageable-window + Layer 3 replan
+
+- **Layer 2**（`kv_stream_host_tier` + `qsa_stream_runtime`）：新增 `pageable_window` 模式
+  （不分配 pinned 内存：host window / slot table 用 malloc，device mirror 用 cudaMalloc；
+  pin/flush/release/resize 均带 D2H/H2D 同步；capture 期间跳过并依赖既有 host pre-pin）；
+  回退顺序：显式 `NINFER_QSA_HOST_TIER_PAGEABLE=1` → pinned ladder（262144→…→4096）→
+  自动 pageable（默认开，`PAGEABLE=0`/`HOST_PIN_FALLBACK=0` 可关）→ device-resident fit
+  retry → typed `QsaStreamTierUnavailable`。日志含 `window_mode=pageable`、pageable
+  window/mirror/slot-table MiB 与 `pageable_fallbacks/pageable_tier_layers` 计数。
+- **Layer 3（lead 落地）**：`model_instance.cpp` 新增
+  `catch (const models::text_arch::QsaStreamTierUnavailable&)`：`replan_allowed()` 时 scoped
+  `NINFER_QSA_STREAMED=0` 重试 `construct_model_once`（重新求解 TierBudgetPlan，走非 streamed
+  paged KV + host KV + SSD spill，保持 max_context），日志
+  `[tier-plan] fallbacks=[ram_pin_refused->non_streamed_paged_kv]` / `fallback_failed`；
+  `set_env_default` 改为返回 bool，两处 `NINFER_QSA_STREAM_SLOTS` 默认同时设置
+  `NINFER_QSA_STREAM_SLOTS_DEFAULTED=1` 以区分 operator 显式几何。
+- 测试：`test_qsa_kv_stream_pin_fallback`（pageable/replan 环境优先级）PASS；
+  `test_qsa_stream_host_tier` pageable GPU 臂 PASS。pageable 性能与 Layer 3 真实回退未在 GPU
+  场景触发实测（需 pin 失败/预算受限场景）。
+
+### 12.5 task-41：Tree-16 状态（未端到端）
+
+- 新增 `GdnStateUnsupported`/`PleUnsupported` gate（`tree16_verify.h`，GDN/PLE 仍无 per-node）；
+  `Tree16VerifyModelFacts` / `Tree16RoundReadiness` / `tree16_round_readiness()` 单入口契约
+  （gate + state budget 皆 Ready 才 active）。
+- 现所有 pack 都有 GDN（35B 还有 QSA/PLE），readiness 恒非 active；`draft.cpp` 仍不填
+  `tree_rows`，masked attention/GDN per-node/PLE per-node/program forward 未接。默认 OFF，
+  chain/T1/T2 逐位不变。测试 1,078,398 checks PASS。剩余接口见
+  `dflash2-tree16-t41-wiring-status.md`。
+
+### 12.6 GPU 门禁实测结果
+
+- **HC wide**（`tools/gates/hc_wide_three_tier_gates.py`，build-win 二进制）：
+  - `alloc`（q4native+flashnext，7 臂×2）：28 checks / 2 failed；q4native 7/7 通过；
+    flashnext `mtp_k7_wide_debug` rc=1（fp8 不支持 24q/2kv D256 head，artifact 限制，非 HC
+    分配失败），其余 6 臂 pass。
+  - `cli`（24-id + PPL short 512/256 + long 4096/2048）：q4native 全部通过（T=1 default/wide/
+    fused、MTP k7、DFlash2 d6/d8/d12/d15 unfused/wide/wide_fuse_red、PPL default==wide_env）；
+    flashnext 11 项失败均为环境/几何限制：`NINFER_HC_FUSED=1` 只实例化 2048-wide 几何
+    （flashnext 2560-wide 不支持），MTP fp8 在该 head 几何不支持，host pinned allowance
+    不足（free phys 41 GiB < ask 29.7 GiB）导致 PPL/d8_wide/d12_unfused 加载失败。
+  - `serve`：32K/C4/MTP k7（verify 32 列 = NG4 wide 区间）unfused/wide/wide_fuse_red 三臂各
+    发 12 个并发 needle 请求全部 200 并完成（serve4 日志：12/12 done ×3，`wide` 较 `unfused`
+    prefill 更快，`wide_fuse_red` 该轮较慢；report 因后续改为缩减矩阵未落盘）；
+    262K/C4 在 clean-env dynamic placement（无 profile）下处于 tight baseline，WDDM paging 使
+    单 arm 超 30 分钟，未完成门禁；32K/C8 dynamic 启动已按 §12.1 复测通过（health ok）。
+    完整 serve 矩阵（32K/128K/262K×C1/4/8）未闭合，需在带 profile 的部署配方下重跑。
+- **L39 prune**（abliterated q4native，rk4v4，max-context 8192，chunk 1024，~4K prompt）：
+  - 24-id greedy off == on（`760 1156 682 3162 290 279 1788 11316 1599 2942 13 2532 579 874
+    3296 13 353 1220 5707 1438 3518 1892 8106 5020`）。
+  - `NINFER_QSA_KV_DUMP`：off/on 各 6 个 .bin、150 行 `[qsa] dump` FNV 哈希完全一致
+    （main_key/value/scale、index_key、tail_keys）。
+  - PPL：short 1441 tokens `0.165222 / 1.179655`（off == on）；long（6k 文本，4096/2048）
+    5999 tokens `0.005052 / 1.005065`（off == on）。
+  - MTP k7 下 prune on/off 24-id 相同（均为 `760 1156 ... 5020`），prune 不改变 MTP 路径。
+  - 性能：同二进制 off 7.67s / on 5.83s（单次冷启动含加载，仅记录，不作性能结论）。
+- **Q8 Phase 0**（C8 262K，census，vision，max-tokens 32，4 arms）：全部 exit 0。
+  - `none` decode 28.28 tok/s，qtype24=0；`mtp1` 25.74 tok/s、accept 0.8615、qtype24
+    calls 690（call share 4.25%，MAC share 3.73%）；`mtp3` 25.63 tok/s、accept 0.6795、
+    calls 1068（9.24% / 3.96%）；`mtp7` 23.31 tok/s、accept 0.5636、calls 3564（13.68% /
+    3.93%）。
+  - 观测 shapes：512×2048、2048×512、2048×2048、2048×4096；T 值含 1..16、22、96、486、4096。
+  - 预注册判据（MAC share ≥5–10%）下未达阈值 → **Q8 TC 不进入 Phase 1**；SIMT microbench
+    28 行（MSVC env 下编译运行成功），如 2048×4096 T=16 median 74.72 us。
+- **batch-MTP C2/C4**（8 arms，全部 exit 0；`summarize_tier_runs.py`）：
+  - C2：none 71.26 tok/s；mtp1 86.7（+21.7%，accept 0.6913）；mtp3 97.94（+37.4%，0.6181）；
+    mtp7 98.4（+38.1%，0.3492）。
+  - C4：none 79.36；mtp1 98.68（+24.3%，0.6777）；mtp3 107.32（+35.2%，0.5913）；
+    mtp7 117.44（+48.0%，0.4031）。
+  - 各 arm WDDM=False、graph 0/0、QSA slots/window C2=32768/131072、C4=16384/32768、EC
+    C2≈14295.75 MiB、C4≈13286.25 MiB；token hash 与 `spec none` 不同（MTP 与原生的数值路径差异，
+    需按 24-id/PPL 门禁另行确认），未作默认调整。
+- **NINFER_REPEATABLE=1**：CLI 24-id 两次 off 与两次 on 完全一致
+  （`760 1156 6587 264 2250 1284 17834 15673 314 3069 264 41275 4779 7786 12482 364 26 ...`）；
+  日志 `[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=0 verify_rows=1 overrides=20
+  spill_pct_conflict=0`。仅验证启动路径与 greedy 一致性，未做长跑性能统计。
+- **工具修复**：`bench/tier_audit/run_serve_ab.py::disk_snapshot()` 对 `pathlib.Path` 的
+  `.anchor` 字符串调 `.resolve()` 的 AttributeError 已修（coerce Path），使 Q8/batch-MTP
+  脚本可运行。
+
+### 12.7 本轮构建/测试与残余
+
+- 构建：四程序 + 17 个 host 测试全量重编 exit 0；17 个 host 测试全过
+  （含 `checkpoint_backend_requirement`、`tree16_state` 1,078,398 checks、`qsa_kv_stream_pin_fallback`、
+  `three_tier_telemetry`、`tier_budget` 新断言等）；GPU 侧
+  `ninfer_qsa_stream_host_tier_test` PASS。
+- 残余未完成：Tree-16 端到端（见 §12.5）；A7 Layer 3 仅代码路径（未触发实测）；HC wide serve
+  完整矩阵（262K clean-env 慢、flashnext 环境限制）；Q8 microbench 已跑、TC 判定 no-go；
+  QSA 遥测仍有 `kv_spill_need`/`vram.used_mib`/`vram.reserve_mib`/`expert_pinned/pageable`
+  未观测；SSD grow 拒绝在 commit phase 仍回退 fail-all、`checkpoints.cpp` 仍用 raw
+  backend_frontier；`NINFER_REPEATABLE` 未做性能统计。

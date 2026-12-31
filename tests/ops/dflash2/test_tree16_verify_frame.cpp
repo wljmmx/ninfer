@@ -373,6 +373,14 @@ void test_gate() {
           "gate: non-BF16 dense KV exits to chain");
     check(tree16_verify_gate(true, true, false, true, false, true) == G::Ready,
           "gate: dense BF16 ready");
+    check(tree16_verify_gate(true, true, false, true, false, true, true) == G::GdnStateUnsupported,
+          "gate: GDN/linear-attention layers exit to chain");
+    check(tree16_verify_gate(true, true, false, true, false, true, false, true) ==
+              G::PleUnsupported,
+          "gate: PLE models exit to chain");
+    check(tree16_verify_gate(true, true, false, true, false, true, true, true) ==
+              G::GdnStateUnsupported,
+          "gate: GDN precedes PLE");
     check(tree16_verify_gate(false, true, false, true, true, false) == G::EnvOff,
           "gate: env off precedes capability gates");
     check(tree16_verify_gate(true, true, false, true, true, false) == G::IndexedAttention,

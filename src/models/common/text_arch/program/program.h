@@ -609,6 +609,16 @@ struct QsaStreamResizeReport {
     std::uint64_t slot_bytes_after           = 0;
 };
 
+// task-39: pinned host memory the streamed QSA runtime owns outside the KV window, for
+// /control/state.tiers.ram. `slot_table_bytes` is the mapped window->global slot table
+// (n_blocks * sizeof(int32) per tiered layer, allocated in KvStreamHostTier); `host_index_bytes`
+// is the leaf/coarse index plane that lives in mapped pinned host memory (index_keys_host /
+// index_key_scales_host / index_coarse_host), sized from the layer's actual geometry and flags.
+struct QsaHostTierBytes {
+    std::uint64_t slot_table_bytes = 0;
+    std::uint64_t host_index_bytes = 0;
+};
+
 class Program {
 public:
     ~Program() noexcept;
@@ -956,6 +966,7 @@ public:
     // Counts only; the dropping policies are unchanged. See StateReplicaCounts.
     [[nodiscard]] StateReplicaCounts state_replica_counts() const noexcept;
     [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
+    [[nodiscard]] QsaHostTierBytes qsa_host_tier_bytes() const noexcept;
 private:
     [[nodiscard]] bool recapture_decode_graphs_impl(const char* owner_tag) noexcept;
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;

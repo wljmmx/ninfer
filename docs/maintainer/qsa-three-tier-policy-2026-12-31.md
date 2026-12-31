@@ -1,5 +1,8 @@
 # QSA 三层策略（direct/demand、预算内 slots/window、A7 分层回退）— task-28
 
+- **task-42 更新（2026-12-31）**：本文件 §3.2 的 Layer 2 pageable-window 设计与 §3.3 的 Layer 3 Program
+  重规划设计随后续 task-42 落地：实现与 `model_instance.cpp` 精确 patch 见
+  `docs/maintainer/qsa-a7-layer2-layer3-pageable-replan-2026-12-31.md`；本文件其余结论仍适用。
 - 日期：2026-12-31。工作树 `H:\TeleAgentWorks\ninfer-4090-port\ninfer`，HEAD `27f7ba00d`（工作树含
   其他 task 的未提交改动；本任务只改本文件 §6 列出的文件）。
 - 依据：`docs/maintainer/three-tier-memory-design-2026-12-31.md` §3.1（QSA 关键策略）与 §4（统一预算

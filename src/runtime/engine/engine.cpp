@@ -9,10 +9,12 @@
 #include "models/common/text_arch/execution/control_plane.h"
 #include "ops/launcher/scalar.h"
 #include "ops/loop/loop_adapter.hpp"
+#include "ops/softmax_attention/qsa/qsa_tier_stats.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/slo_admission.h"
+#include "runtime/engine/tier_budget.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1087,6 +1089,79 @@ SsdTierObservation Engine::ssd_tier_observation() const {
                 out.spill_allocated_mib = static_cast<double>(stats.spill.allocated_bytes) / kMib;
                 out.spill_written_mib = static_cast<double>(stats.spill.written_bytes) / kMib;
                 out.stale_files = static_cast<std::int64_t>(stats.stale_files);
+                out.counters_observed = true;
+                out.qsa_backing_reads = stats.counters.qsa_backing_reads;
+                out.qsa_backing_writes = stats.counters.qsa_backing_writes;
+                out.qsa_backing_bytes_read = stats.counters.qsa_backing_bytes_read;
+                out.qsa_backing_bytes_written = stats.counters.qsa_backing_bytes_written;
+                out.spill_writes = stats.counters.spill_writes;
+                out.spill_grow_refusals = stats.counters.spill_grow_refusals;
+                out.kv_restored_bytes = stats.counters.kv_restored;
+                // kv_spill_need has no producer in the tree (SsdCounters.spill_need stays 0);
+                // publish it as unobserved rather than as a measured zero.
+                out.kv_spill_need_observed = false;
+                out.kv_spill_need = 0;
+                // KVSpillFile::spilled_bytes(): logical bytes spilled to SSD, i.e. host-arena
+                // bytes given back by spill; real zero when nothing ever spilled.
+                out.kv_spill_freed = instance.program->kv_spill_status().spilled_bytes;
+                out.kv_spill_freed_observed = true;
+                return out;
+            }
+        },
+        impl_->core);
+}
+
+TierMemoryObservation Engine::tier_memory_observation() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> TierMemoryObservation {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else {
+                TierMemoryObservation out;
+                const auto& instance = core->instance();
+                constexpr double kMib = 1048576.0;
+                // The VRAM gate always solves against the default [1200, 1300] MiB band:
+                // build_vram_facts()/gate_facts leave target_free_* zero, so the policy constant
+                // is the plan's target. reserve_bytes comes from the stack-local TierBudgetPlan
+                // and has no getter yet, so reserve stays unobserved (JSON null).
+                out.target_free_observed = true;
+                out.vram_target_free_mib =
+                    static_cast<double>(ninfer::runtime::kTierVramBandHighBytes) / kMib;
+                // Host expert arena: the three host rows of the core::TierPlan are the grants the
+                // expert tier was built with (routed + read-ahead + second-chance). 0 without an
+                // expert tier is a real zero.
+                const auto& plan = instance.tier_plan;
+                out.expert_arena_mib =
+                    static_cast<double>(
+                        plan.bytes_of(ninfer::core::Budget::HostExpertArena) +
+                        plan.bytes_of(ninfer::core::Budget::HostReadahead) +
+                        plan.bytes_of(ninfer::core::Budget::HostSecondChance)) /
+                    kMib;
+                out.expert_arena_observed = true;
+                // expert_pinned_mib / expert_pageable_mib: HostExpertResidency has no public
+                // byte getters (arena_bytes_/pinned_bytes_ are private); unobserved for now.
+                if (instance.program) {
+                    const auto qsa_bytes = instance.program->qsa_host_tier_bytes();
+                    out.qsa_host_observed = true;
+                    out.qsa_slot_table_mib =
+                        static_cast<double>(qsa_bytes.slot_table_bytes) / kMib;
+                    out.qsa_index_host_mib =
+                        static_cast<double>(qsa_bytes.host_index_bytes) / kMib;
+                    const auto replicas = instance.program->state_replica_counts();
+                    out.checkpoint_replica_observed = true;
+                    out.checkpoint_replica_dropped =
+                        replicas.host_backed_device_replicas_dropped;
+                    out.checkpoint_device_only_records_dropped =
+                        replicas.device_only_checkpoint_records_dropped;
+                }
+                // Process-wide QSA tier atomics: real zeros when no QSA pass has run.
+                const auto& counters = ninfer::ops::detail::qsa::qsa_tier_counters();
+                out.qsa_counters_observed = true;
+                out.qsa_slot_misses = counters.slot_misses.load(std::memory_order_relaxed);
+                out.qsa_window_hits =
+                    counters.demand_window_hits.load(std::memory_order_relaxed);
                 return out;
             }
         },

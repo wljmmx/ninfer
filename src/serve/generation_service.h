@@ -180,6 +180,10 @@ public:
     [[nodiscard]] ninfer::SsdTierObservation ssd_tier_observation() const {
         return engine_->ssd_tier_observation();
     }
+    // task-39: RAM/VRAM/counter observations for /control/state.tiers.
+    [[nodiscard]] ninfer::TierMemoryObservation tier_memory_observation() const {
+        return engine_->tier_memory_observation();
+    }
 
     // The engine's per-request projection, for the monitor. See RequestSnapshot: state, identity,
     // restoration route/frontiers and last progress, copied under the engine lock.

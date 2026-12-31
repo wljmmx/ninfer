@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,24 @@ class KvStreamDeviceState;
 
 namespace ninfer::models::text_arch {
 
+// task-42 (A7 Layer 3 hook): construction-time failure of the streamed QSA host tier after every
+// in-runtime fallback was refused (pinned window shrink ladder -> pageable-window tier -> all-VRAM
+// device-resident retry / VRAM fit gate). Derived from std::runtime_error with the original
+// message so existing catch sites keep their behavior. `replan_allowed()` is true only on the
+// automatic path (no explicit storage/fallback operator env, see
+// kv_stream_pin_fallback.h:qsa_stream_auto_replan_allowed_from_env). The Program planner
+// (runtime/engine/model_instance.cpp construct_model) may then rebuild the scene as non-streamed
+// paged KV (host KV + SSD spill, same max_context) while the partially materialized model unwinds.
+class QsaStreamTierUnavailable : public std::runtime_error {
+public:
+    QsaStreamTierUnavailable(const std::string& what, bool replan_allowed)
+        : std::runtime_error(what), replan_allowed_(replan_allowed) {}
+    [[nodiscard]] bool replan_allowed() const noexcept { return replan_allowed_; }
+
+private:
+    bool replan_allowed_ = false;
+};
+
 // One indexed QSA layer's streamed-KV authority. The host pool is the full 4-token-block KV store,
 // the device state owns the residency map plus resident slots, and direct_index is the GPU-resident
 // index-key plane [global block][128 BF16] consumed by the streamed indexer.
@@ -26,7 +45,8 @@ struct QsaStreamLayerRuntime {
                           std::uint64_t block_bytes, bool tiered = false,
                           std::uint64_t tier_window_blocks = 0,
                           bool device_resident_mode = false,
-                          const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd = nullptr);
+                          const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd = nullptr,
+                          bool pageable_window = false);
     ~QsaStreamLayerRuntime();
 
     QsaStreamLayerRuntime(const QsaStreamLayerRuntime&) = delete;
@@ -147,6 +167,11 @@ public:
     // "KV fully resident in VRAM" retry after a refused host pin, or the explicit
     // NINFER_QSA_DEVICE_RESIDENT=1 override). n_slots() then equals n_blocks().
     [[nodiscard]] bool device_resident() const noexcept { return device_resident_; }
+    // task-42 (A7 Layer 2): true when the host tier fell back to the pageable-window mode (host
+    // window in pageable RAM + device mirror) because the pinned window allocation/registration
+    // was refused (or NINFER_QSA_HOST_TIER_PAGEABLE=1 forced it). Window semantics, slot table,
+    // SSD backing and logs are unchanged; host<->device copies bridge the two allocations.
+    [[nodiscard]] bool pageable_host_tier() const noexcept { return pageable_host_tier_; }
 
     [[nodiscard]] QsaStreamLayerRuntime& layer(std::uint32_t index);
     [[nodiscard]] const QsaStreamLayerRuntime& layer(std::uint32_t index) const;
@@ -237,6 +262,7 @@ private:
     KvCacheStorage storage_ = KvCacheStorage::BFloat16;
     std::int32_t kv_heads_ = 0;
     bool device_resident_ = false;
+    bool pageable_host_tier_ = false;
     // task-37: SSD-tier backing plan captured at construction for stats/logging.
     ninfer::runtime::SsdDirSource ssd_dir_source_ = ninfer::runtime::SsdDirSource::temp;
     std::string ssd_dir_;

@@ -43,6 +43,9 @@ void clear_env() {
     set_env("NINFER_QSA_HOST_PIN_FALLBACK", nullptr);
     set_env("NINFER_QSA_STREAM_SLOTS", nullptr);
     set_env("NINFER_QSA_HOST_TIER_WINDOW", nullptr);
+    set_env("NINFER_QSA_HOST_TIER_PAGEABLE", nullptr);
+    set_env("NINFER_QSA_STREAMED", nullptr);
+    set_env("NINFER_QSA_STREAM_SLOTS_DEFAULTED", nullptr);
 }
 
 void policy_defaults() {
@@ -147,6 +150,112 @@ void resident_bytes() {
     check(c1 < c8, "C8 needs more device KV than C1");
 }
 
+void pageable_policy() {
+    clear_env();
+    {
+        const auto p = kv_stream_pageable_policy_from_env();
+        const auto r = kv_stream_residency_policy_from_env();
+        check(!p.forced && !p.disabled, "pageable default: not forced, not disabled");
+        check(p.auto_fallback_allowed(r),
+              "pageable default: automatic fallback allowed after the pinned ladder");
+    }
+    for (const char* on : {"1", "true", "on", "force"}) {
+        set_env("NINFER_QSA_HOST_TIER_PAGEABLE", on);
+        const auto p = kv_stream_pageable_policy_from_env();
+        check(p.forced && !p.disabled, std::string("pageable forced by ") + on);
+    }
+    set_env("NINFER_QSA_HOST_TIER_PAGEABLE", "1");
+    {
+        const auto p = kv_stream_pageable_policy_from_env();
+        const auto r = kv_stream_residency_policy_from_env();
+        check(!p.auto_fallback_allowed(r),
+              "explicit pageable request is not an automatic fallback");
+    }
+    for (const char* off : {"0", "false", "off", "no", "n"}) {
+        set_env("NINFER_QSA_HOST_TIER_PAGEABLE", off);
+        const auto p = kv_stream_pageable_policy_from_env();
+        const auto r = kv_stream_residency_policy_from_env();
+        check(!p.forced && p.disabled, std::string("pageable disabled by ") + off);
+        check(!p.auto_fallback_allowed(r),
+              std::string("pageable disabled suppresses the automatic fallback: ") + off);
+    }
+    // Operator pin-fallback opt-out and explicit geometry suppress the automatic pageable retry.
+    set_env("NINFER_QSA_HOST_TIER_PAGEABLE", nullptr);
+    set_env("NINFER_QSA_HOST_PIN_FALLBACK", "0");
+    {
+        const auto p = kv_stream_pageable_policy_from_env();
+        const auto r = kv_stream_residency_policy_from_env();
+        check(!p.auto_fallback_allowed(r),
+              "HOST_PIN_FALLBACK=0 suppresses the automatic pageable fallback");
+    }
+    set_env("NINFER_QSA_HOST_PIN_FALLBACK", nullptr);
+    set_env("NINFER_QSA_STREAM_SLOTS", "32768");
+    {
+        const auto p = kv_stream_pageable_policy_from_env();
+        const auto r = kv_stream_residency_policy_from_env();
+        // Pageable keeps n_slots and the current window: it does not replace the explicit
+        // geometry (unlike the device-resident retry), so it stays available.
+        check(p.auto_fallback_allowed(r),
+              "explicit STREAM_SLOTS keeps the automatic pageable fallback (geometry preserved)");
+    }
+    set_env("NINFER_QSA_STREAM_SLOTS", nullptr);
+    // Device-resident=0 only disables the all-VRAM retry, not the pageable Layer-2 retry.
+    set_env("NINFER_QSA_DEVICE_RESIDENT", "0");
+    {
+        const auto p = kv_stream_pageable_policy_from_env();
+        const auto r = kv_stream_residency_policy_from_env();
+        check(p.auto_fallback_allowed(r),
+              "DEVICE_RESIDENT=0 leaves the pageable fallback allowed");
+    }
+    clear_env();
+}
+
+void auto_replan_policy() {
+    clear_env();
+    check(qsa_stream_auto_replan_allowed_from_env(),
+          "replan default: automatic non-streamed probe allowed");
+    struct Case {
+        const char* name;
+        const char* value;
+        bool expected;
+        bool defaulted = false;
+    };
+    const Case cases[] = {
+        {"NINFER_QSA_STREAMED", "1", false},
+        {"NINFER_QSA_STREAMED", "0", false},
+        {"NINFER_QSA_DEVICE_RESIDENT", "1", false},
+        {"NINFER_QSA_DEVICE_RESIDENT", "on", false},
+        {"NINFER_QSA_DEVICE_RESIDENT", "0", true},
+        {"NINFER_QSA_DEVICE_RESIDENT", "off", true},
+        {"NINFER_QSA_HOST_TIER_PAGEABLE", "1", false},
+        {"NINFER_QSA_HOST_TIER_PAGEABLE", "0", false},
+        {"NINFER_QSA_HOST_PIN_FALLBACK", "0", false},
+        {"NINFER_QSA_HOST_PIN_FALLBACK", "1", true},
+        {"NINFER_QSA_STREAM_SLOTS", "32768", false},
+        {"NINFER_QSA_STREAM_SLOTS", "32768", true, true},
+        {"NINFER_QSA_HOST_TIER_WINDOW", "8192", false},
+    };
+    for (const auto& c : cases) {
+        clear_env();
+        set_env(c.name, c.value);
+        if (c.defaulted) set_env("NINFER_QSA_STREAM_SLOTS_DEFAULTED", "1");
+        check(qsa_stream_auto_replan_allowed_from_env() == c.expected,
+              std::string("auto replan policy ") + c.name + "=" + c.value);
+    }
+    // A profile-defaulted STREAM_SLOTS (set_env_default + marker) is not operator geometry.
+    clear_env();
+    set_env("NINFER_QSA_STREAM_SLOTS", "8192");
+    set_env("NINFER_QSA_STREAM_SLOTS_DEFAULTED", "1");
+    {
+        const auto r = kv_stream_residency_policy_from_env();
+        check(!r.explicit_geometry,
+              "defaulted STREAM_SLOTS (marker) is not explicit operator geometry");
+        check(r.allow_pin_fallback(),
+              "defaulted STREAM_SLOTS does not suppress the automatic fallback");
+    }
+    clear_env();
+}
+
 } // namespace
 
 int main() {
@@ -155,6 +264,8 @@ int main() {
     explicit_geometry_wins();
     device_resident_switch();
     resident_bytes();
+    pageable_policy();
+    auto_replan_policy();
     clear_env();
     if (failures != 0) {
         std::fprintf(stderr, "qsa kv stream pin fallback: FAIL (%d checks)\n", failures);
@@ -162,7 +273,9 @@ int main() {
     }
     std::printf(
         "OK qsa_kv_stream_pin_fallback (default on failure only; explicit STREAM_SLOTS / "
-        "HOST_TIER_WINDOW suppress; DEVICE_RESIDENT forces; C1 262K=%.1f MiB C8 262K=%.1f MiB)\n",
+        "HOST_TIER_WINDOW suppress device-resident, not pageable; DEVICE_RESIDENT forces; "
+        "PAGEABLE auto after ladder / forced=1 / off=0; auto-replan env gate; "
+        "C1 262K=%.1f MiB C8 262K=%.1f MiB)\n",
         static_cast<double>(kv_stream_device_resident_bytes(131072ULL, 2176ULL, 10)) / 1048576.0,
         static_cast<double>(kv_stream_device_resident_bytes(1048576ULL, 2176ULL, 10)) / 1048576.0);
     return 0;

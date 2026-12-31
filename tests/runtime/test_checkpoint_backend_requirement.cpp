@@ -39,6 +39,7 @@ namespace {
 using ninfer::models::text_arch::detail::applied_checkpoint_backend_requirement;
 using ninfer::models::text_arch::detail::checkpoint_backend_requirement;
 using ninfer::models::text_arch::detail::clamp_checkpoint_backend_requirement;
+using ninfer::models::text_arch::detail::reclaim_backend_frontier;
 
 int failures = 0;
 
@@ -147,6 +148,43 @@ int main() {
     // One surviving record whose committed value is already equal: no trim, requirement 651.
     applied = refresh(true, after_attach, /*committed=*/651, &trimmed);
     expect(applied == 651 && trimmed == 0, "committed 651 needs no trim");
+
+    // ---- task-40: reclaim quote accounting for an imported record (stored backend_frontier 0) ----
+    // reclaim.cpp feeds reclaim_backend_frontier() into kv_pages_for_frontier() (paged KV page =
+    // 64 tokens) for the backend owner map, the retained-suffix calculation and the demotion
+    // holder revalidation. An imported record (frontier 652, stored 0, history has a backend
+    // address attached by the first binding) covers frontier - 1 = 651 under MTP: 11 pages
+    // instead of the raw stored 0 (0 pages).
+    const auto pages_for = [](std::uint32_t frontier) -> std::uint32_t {
+        return frontier == 0 ? 0U : 1U + (frontier - 1U) / 64U;
+    };
+    const std::uint32_t imported_effective = reclaim_backend_frontier(true, 652, 0);
+    expect(imported_effective == 651, "reclaim: imported record covers frontier - 1 (651)");
+    expect(pages_for(imported_effective) == 11, "reclaim: imported backend coverage is 11 pages");
+    expect(pages_for(0) == 0, "reclaim: raw stored 0 covers no pages (the old under-quote)");
+    expect(imported_effective > 0 && pages_for(imported_effective) > pages_for(0),
+           "reclaim: imported record is a backend holder of a non-empty interval");
+    // Retained suffix: a surviving imported record retains 651 (11 pages). Releasing a later
+    // normal record (frontier 721, stored 720 -> 12 pages) may credit only the 1 page beyond the
+    // retained imported suffix; the raw 0 would over-credit all 12 pages.
+    const std::uint32_t surviving_imported_retained = reclaim_backend_frontier(true, 652, 0);
+    expect(surviving_imported_retained == 651,
+           "reclaim: surviving imported record retains 651");
+    expect(pages_for(720) == 12, "reclaim: 721-token record covers 12 backend pages");
+    expect(pages_for(720) - pages_for(surviving_imported_retained) == 1,
+           "reclaim: release credits only the page beyond the retained imported suffix");
+    expect(pages_for(720) - pages_for(0) == 12,
+           "reclaim: raw retained 0 would over-credit all 12 pages");
+    // Normal MTP records (stored already frontier - 1), non-MTP records and frontier 0 are
+    // unchanged by the reclaim view; a stored value above frontier - 1 is never lowered.
+    expect(reclaim_backend_frontier(true, 658, 657) == 657, "reclaim: normal record unchanged");
+    expect(reclaim_backend_frontier(true, 721, 720) == 720, "reclaim: continuation unchanged");
+    expect(reclaim_backend_frontier(false, 652, 0) == 0, "reclaim: non-MTP stale 0 stays 0");
+    expect(reclaim_backend_frontier(false, 652, 40) == 40, "reclaim: non-MTP stored unchanged");
+    expect(reclaim_backend_frontier(true, 0, 0) == 0, "reclaim: root record stays 0");
+    expect(reclaim_backend_frontier(true, 652, 700) == 700,
+           "reclaim: stored coverage above frontier - 1 is kept");
+    expect(reclaim_backend_frontier(true, 1, 0) == 0, "reclaim: frontier 1 covers no backend pages");
 
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <cuda_runtime.h>
@@ -16,6 +17,36 @@ struct KvStreamHostWindowResize {
     std::uint64_t after_blocks   = 0;
     std::uint64_t retained_blocks = 0; // mappings copied into the new window unchanged
     std::uint64_t flushed_blocks  = 0; // mappings that no longer fit, flushed to backing
+};
+
+// task-40: typed SSD growth refusal thrown by the QSA host tier when a dirty write cannot be
+// reserved against the volume headroom (sparse backing). Dropping the write would silently lose
+// KV bytes, so the refusal leaves EVERY dirty byte in the pinned window and writes nothing for
+// the refused operation; it is a std::runtime_error subclass so existing catch(const
+// std::exception&) sites keep working. Callers that can fail a single request (or use the
+// non-throwing try_* methods below) can catch this type specifically.
+class KvStreamHostSsdRefused : public std::runtime_error {
+public:
+    KvStreamHostSsdRefused(const std::string& what, ninfer::runtime::SsdReason reason,
+                           std::string operation, std::uint64_t need_bytes, bool free_known,
+                           std::uint64_t free_bytes, std::uint64_t shortfall_bytes,
+                           std::string path);
+    [[nodiscard]] ninfer::runtime::SsdReason reason() const noexcept { return reason_; }
+    [[nodiscard]] const std::string& operation() const noexcept { return operation_; }
+    [[nodiscard]] std::uint64_t need_bytes() const noexcept { return need_bytes_; }
+    [[nodiscard]] bool free_known() const noexcept { return free_known_; }
+    [[nodiscard]] std::uint64_t free_bytes() const noexcept { return free_bytes_; }
+    [[nodiscard]] std::uint64_t shortfall_bytes() const noexcept { return shortfall_bytes_; }
+    [[nodiscard]] const std::string& path() const noexcept { return path_; }
+
+private:
+    ninfer::runtime::SsdReason reason_ = ninfer::runtime::SsdReason::none;
+    std::string operation_;
+    std::uint64_t need_bytes_ = 0;
+    bool free_known_ = false;
+    std::uint64_t free_bytes_ = 0;
+    std::uint64_t shortfall_bytes_ = 0;
+    std::string path_;
 };
 
 // task-18: process-wide epoch bumped by every successful runtime window rebuild. Consumers that
@@ -112,8 +143,16 @@ public:
         ninfer::runtime::SsdDirSource dir_source = ninfer::runtime::SsdDirSource::temp;
     };
 
+    // task-42 (A7 Layer 2) pageable_window: build the tier with a pageable host window
+    // (malloc) + a cudaMalloc device mirror and a pageable host slot table + cudaMalloc slot-table
+    // mirror instead of the mapped-pinned window/slot-table allocations. Window semantics
+    // (pin_block/pin_blocks/flush_block/flush_all/drop/resize/upload, SSD backing, stats) are
+    // unchanged: host writes are pushed to the mirror before kernels read it and host reads pull
+    // the mirror first. Passing false keeps the historical mapped-pinned path bit-for-bit; a
+    // direct caller can still force pageable through NINFER_QSA_HOST_TIER_PAGEABLE=1.
     KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
-                     std::uint64_t window_blocks = 0, const SsdConfig* ssd = nullptr);
+                     std::uint64_t window_blocks = 0, const SsdConfig* ssd = nullptr,
+                     bool pageable_window = false);
     ~KvStreamHostTier();
     KvStreamHostTier(const KvStreamHostTier&) = delete;
     KvStreamHostTier& operator=(const KvStreamHostTier&) = delete;
@@ -137,6 +176,8 @@ public:
     // task-37: SSD-tier backing facts for logs and /control/state.tiers.ssd.
     [[nodiscard]] bool backing_is_ssd_file() const noexcept { return file_backed_; }
     [[nodiscard]] bool backing_sparse() const noexcept { return backing_sparse_; }
+    // task-42: true when this tier uses the pageable host window + device mirror.
+    [[nodiscard]] bool pageable_window() const noexcept { return pageable_window_; }
     [[nodiscard]] std::uint64_t ssd_logical_capacity_bytes() const noexcept {
         return logical_capacity_bytes_;
     }
@@ -145,6 +186,39 @@ public:
     [[nodiscard]] std::uint64_t backing_allocated_bytes() const;
     [[nodiscard]] ninfer::runtime::SsdStoreStats ssd_stats() const;
     [[nodiscard]] ninfer::runtime::SsdCounters ssd_counters() const;
+
+    // task-40: details of the last SSD growth refusal (whether it was reported through a
+    // throwing call or a try_* call). `operation` is the host flush/eviction entry point that
+    // refused (evict/flush_block/flush_all/resize_window/write_backing_block).
+    struct SsdRefusal {
+        bool refused = false;
+        ninfer::runtime::SsdReason reason = ninfer::runtime::SsdReason::none;
+        std::string operation;
+        std::uint64_t need_bytes = 0;
+        bool free_known = false;
+        std::uint64_t free_bytes = 0;
+        std::uint64_t shortfall_bytes = 0;
+    };
+    [[nodiscard]] const SsdRefusal& last_ssd_refusal() const noexcept { return last_refusal_; }
+
+    // task-40 non-throwing variants. On an SSD growth refusal they return false, write/drop
+    // nothing for the refused operation, keep every dirty byte in the pinned window, and record
+    // last_ssd_refusal()/ssd_stats().refusal_count. They do NOT throw KvStreamHostSsdRefused:
+    // callers can translate false into a single-request error instead of letting an exception
+    // unwind into the Engine worker's fail-all handler. Programming errors (out-of-range block
+    // id, null batch, allocation/CUDA failure) still throw as in the throwing forms.
+    // Partial progress before a refusal is safe: victims released earlier in a batch were fully
+    // flushed first, and a refused victim stays mapped+dirty; callers should treat a failed
+    // try_pin_blocks() as "requested blocks not all pinned" and retry/reject accordingly.
+    [[nodiscard]] bool try_pin_block(std::uint64_t global, std::int32_t* slot = nullptr);
+    [[nodiscard]] bool try_pin_blocks(const std::uint64_t* globals, std::size_t count,
+                                      cudaStream_t stream = nullptr);
+    [[nodiscard]] bool try_flush_block(std::uint64_t global);
+    [[nodiscard]] bool try_flush_all();
+    [[nodiscard]] bool try_write_backing_block(std::uint64_t global, const std::uint8_t* bytes);
+    [[nodiscard]] bool try_drop_window_mappings();
+    [[nodiscard]] bool try_resize_window(std::uint64_t new_window_blocks,
+                                         KvStreamHostWindowResize* result = nullptr);
 
     // Pageable authority.  CPU code may read/write blocks that are currently unmapped.
     [[nodiscard]] std::uint8_t* backing_block(std::uint64_t global) noexcept;
@@ -202,8 +276,11 @@ public:
     // is clamped, zero is refused.
     [[nodiscard]] KvStreamHostWindowResize resize_window(std::uint64_t new_window_blocks);
 
-    // Copy the CPU slot table to the device mirror used by future streamed kernels.
-    void publish_mapping();
+    // Copy the CPU slot table to the device mirror used by future streamed kernels. In pageable
+    // mode this queues the slot-table H2D copy on `stream` (synchronous cudaMemcpy when null).
+    // During an active stream capture the copy is skipped: the captured body cannot stage
+    // pageable host memory, and the host pre-pin before every graph launch republishes the table.
+    void publish_mapping(cudaStream_t stream = nullptr);
 
     // Idle graph-recapture helper: flush every mapped window block to its backing store and drop
     // all window->global slot mappings. A capture dry run pins its representative prefixes through
@@ -235,8 +312,17 @@ public:
 
 private:
     [[nodiscard]] std::uint32_t allocate_slot();
+    // task-42: host-only pin used by pin_block()/pin_blocks(); the public pin_block() additionally
+    // pushes the block bytes + slot table to the device mirror in pageable mode.
+    [[nodiscard]] std::int32_t pin_block_host(std::uint64_t global);
     void release_slot(std::uint32_t slot);
     void reset();
+    // task-42 pageable-window helpers (no-ops on the mapped-pinned path).
+    [[nodiscard]] bool stream_is_capturing(cudaStream_t stream) noexcept;
+    // D2H copy of one mapped slot's bytes from the device mirror into window_host_. The caller must
+    // have ensured the producing kernels completed (release_slot is called after the window-release
+    // wait; flush_* synchronize the device).
+    void pull_window_slot(std::uint32_t slot);
     // Sparse backing growth gate (task-37): reserve the first-write bytes of `count` blocks for
     // the file mapping. No-op for malloc-backed or fixed-layout tiers. Throws after logging and
     // counting when runtime::check_ssd_growth refuses; the caller must not have written yet.
@@ -259,6 +345,11 @@ private:
     std::uint8_t* window_device_ = nullptr;
     std::int32_t* slot_table_host_ = nullptr;
     std::int32_t* slot_table_device_ = nullptr;
+    // task-42: pageable-window mode owns window_device_ (cudaMalloc mirror) and, when
+    // slot_table_mirrored_ is set, slot_table_device_ (cudaMalloc mirror) + slot_table_host_
+    // (malloc). window_device_ is then NOT a UVA alias of window_host_.
+    bool pageable_window_ = false;
+    bool slot_table_mirrored_ = false;
     std::int32_t* slot_block_ = nullptr;
     std::uint8_t* slot_dirty_ = nullptr;
     std::uint64_t clock_ = 0;
@@ -294,6 +385,12 @@ private:
     // First-write accounting is what makes check_ssd_growth see real physical growth; rewrites of
     // an already allocated block add nothing. Empty for fixed/malloc backings.
     std::vector<std::uint64_t> written_bitmap_;
+    // task-40 refusal bookkeeping and deterministic test hook (off unless the explicit
+    // diagnostic env NINFER_QSA_SSD_GROW_REFUSE_AFTER=<n> is set on a sparse tier: after n
+    // distinct first-write blocks every further growth reservation is refused as free_low).
+    SsdRefusal last_refusal_;
+    std::uint64_t ssd_test_refuse_after_blocks_ = 0;
+    std::uint64_t ssd_first_write_blocks_ = 0;
 };
 
 } // namespace ninfer::ops::detail::qsa

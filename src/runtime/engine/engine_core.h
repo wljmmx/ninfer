@@ -24,6 +24,7 @@
 #include "models/common/text_arch/execution/host_expert_residency.h"
 #include "models/common/text_arch/program/program.h"
 #include "ops/loop/loop_adapter.hpp"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "text/grammar.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/ffn.h"
@@ -6221,6 +6222,28 @@ private:
                     "max_context, or serve one long prefix at a time)")));
     }
 
+    // task-40: an SSD backing-growth refusal is a capacity failure of the request(s) whose QSA
+    // host tier could not be pinned/flushed, not a reason to stop serving. The typed refusal
+    // (KvStreamHostSsdRefused) guarantees the host-tier state was left consistent (dirty pages
+    // preserved, no half-written window), so abort the affected sequence, complete its request
+    // with Unavailable and keep the worker alive. When a Program context transaction is open,
+    // abort() is a no-op; returning false lets the caller rethrow into the existing fail-all
+    // cleanup so no half-aborted state is left behind.
+    bool handle_ssd_backing_refusal(const std::shared_ptr<Request>& request,
+                                    const std::exception& refusal) {
+        if (!request || !request->sequence) { return false; }
+        if (instance_.program->has_context_transaction()) { return false; }
+        auto aborted                = instance_.program->abort(*request->sequence);
+        request->generation_timings = aborted.timings;
+        request->speculative_stats  = std::move(aborted.speculative);
+        complete_error(
+            request,
+            std::make_exception_ptr(RequestError(
+                RequestErrorKind::Unavailable,
+                std::string("SSD backing growth refused: ") + refusal.what())));
+        return true;
+    }
+
     bool pause_resident(std::uint32_t lane, bool force_replay = false) {
         if (instance_.program->has_context_transaction()) { return false; }
         auto request       = slots_[lane];
@@ -8587,7 +8610,18 @@ private:
                     models::text_arch::execution::policy_controller().observe_prefill(false);
                     const auto decode_round_started = Clock::now();
                     worker_phase_ = "decode round";
-                    run_decode_round(decode, cancelled);
+                    try {
+                        run_decode_round(decode, cancelled);
+                    } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                        bool handled = false;
+                        for (std::size_t row = 0; row < decode.size; ++row) {
+                            auto req = slots_[decode.lanes[row]];
+                            if (!req) { continue; }
+                            if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                            handled = true;
+                        }
+                        if (!handled) { throw; }
+                    }
                     observe_decode_round_wall(
                         std::chrono::duration<double>(Clock::now() - decode_round_started).count());
                     executed = true;
@@ -8930,10 +8964,34 @@ private:
                 // run_prefill_step). Started even when the attempt declines; only a committed
                 // merged result is recorded.
                 const auto merge_started = Clock::now();
-                auto merged = prefill_turn_allowed && prefill_merge_active() && merge_fit_ok &&
-                                      !scheduler_.progress_owner()
-                                  ? instance_.program->advance_prefill_batch()
-                                  : std::nullopt;
+                // The merged rectangle's member list is internal to the Program; on an SSD backing
+                // refusal fail every runnable prefill/replay lane of this turn (a shared-backing
+                // capacity event) so decode lanes and the worker keep going. Built by a lambda so
+                // the optional is move-constructed (MergedPrefillResult has no assignment).
+                auto advance_merged = [&]()
+                    -> decltype(instance_.program->advance_prefill_batch()) {
+                    if (!(prefill_turn_allowed && prefill_merge_active() && merge_fit_ok &&
+                          !scheduler_.progress_owner())) {
+                        return std::nullopt;
+                    }
+                    try {
+                        return instance_.program->advance_prefill_batch();
+                    } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                        bool handled = false;
+                        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                            const auto& req = slots_[lane];
+                            if (!req || !runnable_units_[lane] ||
+                                !(req->is_prefilling() || req->is_replaying())) {
+                                continue;
+                            }
+                            if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                            handled = true;
+                        }
+                        if (!handled) { throw; }
+                        return std::nullopt;
+                    }
+                };
+                auto merged = advance_merged();
                 if (merged) {
                     // Q67/S1: one merged pass carried several lanes' chunks. Every row that finished
                     // owns a pending token, and committing a multi-row pending is the same call the
@@ -8979,45 +9037,53 @@ private:
                     // task-52: the single-lane/replay turn wall is the long-prefill input for the
                     // dynamic P0-7 quota. Merged turns are recorded separately and keep the base.
                     const auto single_prefill_started = Clock::now();
-                    if (request->is_replaying()) {
-                        ProgramCallScope call(*this);
-                        auto progress = instance_.program->advance_replay(*request->sequence,
-                                                                          &call.failed_timing());
-                        call.finish(progress.timing);
-                        record_recovery(request->id, execution_elapsed_ns(progress.timing));
-                        if (!request->first_output_timing) {
-                            record_execution_work(request->replay_work, progress.timing);
-                        }
-                        request->replayed_tokens += progress.processed_tokens;
-                        cumulative_stats_.replayed_tokens += progress.processed_tokens;
-                        // The frontier advances only with completed work, and it is what a monitor
-                        // reports as "how far the rebuild has got".
-                        request->recovery.frontier = progress.frontier;
-                        if (progress.capture_ready) {
-                            if (state_grow_priority_) {
-                                instance_.program->skip_capture(*request->sequence);
-                                request->capture_pending = false;
-                            } else {
-                                reserve_active_capture(request, EngineRequestState::Replay);
+                    bool prefill_request_refused = false;
+                    try {
+                        if (request->is_replaying()) {
+                            ProgramCallScope call(*this);
+                            auto progress = instance_.program->advance_replay(
+                                *request->sequence, &call.failed_timing());
+                            call.finish(progress.timing);
+                            record_recovery(request->id, execution_elapsed_ns(progress.timing));
+                            if (!request->first_output_timing) {
+                                record_execution_work(request->replay_work, progress.timing);
                             }
+                            request->replayed_tokens += progress.processed_tokens;
+                            cumulative_stats_.replayed_tokens += progress.processed_tokens;
+                            // The frontier advances only with completed work, and it is what a
+                            // monitor reports as "how far the rebuild has got".
+                            request->recovery.frontier = progress.frontier;
+                            if (progress.capture_ready) {
+                                if (state_grow_priority_) {
+                                    instance_.program->skip_capture(*request->sequence);
+                                    request->capture_pending = false;
+                                } else {
+                                    reserve_active_capture(request, EngineRequestState::Replay);
+                                }
+                            }
+                            if (progress.complete) {
+                                ++cumulative_stats_.replay_restores;
+                                ++request->replay_restores;
+                                request->model_state = request->resume_phase;
+                                observe_scheduling(
+                                    request, GenerationSchedulingTransition::ReplayComplete);
+                            }
+                        } else {
+                            worker_phase_ = "prefill step";
+                            run_prefill_step(*lane, snapshot_cancellations());
                         }
-                        if (progress.complete) {
-                            ++cumulative_stats_.replay_restores;
-                            ++request->replay_restores;
-                            request->model_state = request->resume_phase;
-                            observe_scheduling(request,
-                                               GenerationSchedulingTransition::ReplayComplete);
-                        }
-                    } else {
-                        worker_phase_ = "prefill step";
-                        run_prefill_step(*lane, snapshot_cancellations());
+                    } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                        if (!handle_ssd_backing_refusal(request, refusal)) { throw; }
+                        prefill_request_refused = true;
                     }
-                    observe_prefill_turn_wall(
-                        std::chrono::duration<double>(Clock::now() - single_prefill_started)
-                            .count(),
-                        false);
-                    scheduler_.prefill_executed(*lane, max_concurrency_);
-                    update_recovery(request);
+                    if (!prefill_request_refused) {
+                        observe_prefill_turn_wall(
+                            std::chrono::duration<double>(Clock::now() - single_prefill_started)
+                                .count(),
+                            false);
+                        scheduler_.prefill_executed(*lane, max_concurrency_);
+                        update_recovery(request);
+                    }
                     executed = true;
                 }
                 // docs/design-kv-address-lifecycle.md step 3: one reclaim per scheduling pass, on

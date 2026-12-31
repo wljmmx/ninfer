@@ -25,10 +25,20 @@
 //                                    Unset keeps it enabled; the retry only ever runs on a
 //                                    failure, so the normal host-tiered path is unchanged.
 //   * NINFER_QSA_STREAM_SLOTS / NINFER_QSA_HOST_TIER_WINDOW present: the operator pinned the
-//                                    slot count or the pinned window; the automatic retry does
-//                                    not silently replace that geometry with n_slots = n_blocks.
-//                                    (NINFER_QSA_DEVICE_RESIDENT=1 still overrides, since it is
-//                                    the explicit request for the device-resident mode.)
+//                                    slot count or the pinned window; the automatic device-
+//                                    resident retry does not silently replace that geometry with
+//                                    n_slots = n_blocks. (NINFER_QSA_DEVICE_RESIDENT=1 still
+//                                    overrides, since it is the explicit request for that mode.)
+//                                    The QSA streamed-profile defaults installed by
+//                                    model_instance.cpp:set_env_default mark a defaulted
+//                                    NINFER_QSA_STREAM_SLOTS with NINFER_QSA_STREAM_SLOTS_DEFAULTED=1
+//                                    so a profile default is not mistaken for operator geometry.
+//   * task-42 (A7 Layer 2): NINFER_QSA_HOST_TIER_PAGEABLE=1 forces the pageable-window tier from
+//     the start (host window in pageable RAM + device mirror, no pinned window allocation). =0/
+//     false/off disables the automatic pageable fallback. Unset: automatic, after the pinned
+//     window-shrink ladder is exhausted and before the all-VRAM device-resident retry. The
+//     automatic pageable retry obeys NINFER_QSA_HOST_PIN_FALLBACK and the explicit-geometry rule
+//     above (an operator-pinned window/slot geometry is never silently switched to pageable).
 
 #include <cstdint>
 #include <cstdlib>
@@ -94,6 +104,65 @@ struct KvStreamResidencyPolicy {
     }
 };
 
+// task-42: A7 Layer 2 (pageable-window host tier) operator policy. The pageable tier keeps the
+// same window/slot-table semantics (window_block()/window_device_base()/device_slot_table(),
+// pin/flush/evict/resize, SSD backing) but stores the host window in ordinary pageable memory and
+// keeps its device-visible mirror in cudaMalloc memory; host<->mirror copies happen at the same
+// points the mapped-pinned window shares one allocation. It is a fallback: the pinned path is
+// byte-for-byte unchanged while it succeeds.
+struct KvStreamPageablePolicy {
+    bool forced = false;    // NINFER_QSA_HOST_TIER_PAGEABLE=1/true/on/force: pageable from start
+    bool disabled = false;  // NINFER_QSA_HOST_TIER_PAGEABLE=0/false/off/no: no automatic fallback
+
+    // Automatic pageable retry after the pinned window/ladder was refused. Never overrides an
+    // explicit pin-fallback opt-out (NINFER_QSA_HOST_PIN_FALLBACK=0), an explicit pageable=0 or
+    // the forced modes. Explicit slot/window geometry does NOT block it: the pageable retry keeps
+    // n_slots and the current (already ladder-reduced) window, it only changes where the window
+    // lives (pageable RAM + device mirror instead of pinned UVA). Replacing geometry wholesale
+    // (device-resident: n_slots = n_blocks) stays gated by allow_pin_fallback().
+    [[nodiscard]] bool auto_fallback_allowed(const KvStreamResidencyPolicy& residency) const noexcept {
+        return !forced && !disabled && residency.pin_fallback_allowed;
+    }
+};
+
+[[nodiscard]] inline KvStreamPageablePolicy kv_stream_pageable_policy_from_env() noexcept {
+    KvStreamPageablePolicy policy;
+    const char* value = std::getenv("NINFER_QSA_HOST_TIER_PAGEABLE");
+    if (value == nullptr || *value == '\0') return policy;
+    if (kv_stream_env_off_value(value)) {
+        policy.disabled = true;
+    } else {
+        policy.forced = true;
+    }
+    return policy;
+}
+
+// task-42 (A7 Layer 3 hook): is an automatic Program replan from streamed QSA to the non-streamed
+// paged-KV layout (host KV + SSD spill, same max_context) allowed by the operator environment?
+// Explicit storage/fallback choices win and keep the original streamed construction error:
+//   * NINFER_QSA_STREAMED set at all (1 pins streamed; 0 already requested non-streamed);
+//   * NINFER_QSA_DEVICE_RESIDENT=1 (force all-VRAM);
+//   * NINFER_QSA_HOST_TIER_PAGEABLE set (1 forced / 0 disabled);
+//   * NINFER_QSA_HOST_PIN_FALLBACK=0 (automatic fallback opt-out);
+//   * explicit geometry NINFER_QSA_STREAM_SLOTS / NINFER_QSA_HOST_TIER_WINDOW.
+// Unset keeps the automatic replan enabled; it only ever runs after the in-runtime fallbacks
+// (pinned window shrink ladder -> pageable window -> device-resident fit gate) were exhausted.
+[[nodiscard]] inline bool qsa_stream_auto_replan_allowed_from_env() noexcept {
+    if (kv_stream_env_present("NINFER_QSA_STREAMED")) return false;
+    const char* device_resident = std::getenv("NINFER_QSA_DEVICE_RESIDENT");
+    if (device_resident != nullptr && *device_resident != '\0' &&
+        !kv_stream_env_off_value(device_resident))
+        return false;
+    if (kv_stream_env_present("NINFER_QSA_HOST_TIER_PAGEABLE")) return false;
+    const char* fallback = std::getenv("NINFER_QSA_HOST_PIN_FALLBACK");
+    if (fallback != nullptr && *fallback != '\0' && kv_stream_env_off_value(fallback)) return false;
+    if ((!kv_stream_env_present("NINFER_QSA_STREAM_SLOTS_DEFAULTED") &&
+         kv_stream_env_present("NINFER_QSA_STREAM_SLOTS")) ||
+        kv_stream_env_present("NINFER_QSA_HOST_TIER_WINDOW"))
+        return false;
+    return true;
+}
+
 [[nodiscard]] inline KvStreamResidencyPolicy kv_stream_residency_policy_from_env() noexcept {
     KvStreamResidencyPolicy policy;
     {
@@ -106,8 +175,10 @@ struct KvStreamResidencyPolicy {
     // Unset / empty keeps the automatic retry enabled; an explicit off value disables it.
     policy.pin_fallback_allowed =
         (fallback == nullptr || *fallback == '\0') ? true : !kv_stream_env_off_value(fallback);
-    policy.explicit_geometry = kv_stream_env_present("NINFER_QSA_STREAM_SLOTS") ||
-                               kv_stream_env_present("NINFER_QSA_HOST_TIER_WINDOW");
+    policy.explicit_geometry =
+        (!kv_stream_env_present("NINFER_QSA_STREAM_SLOTS_DEFAULTED") &&
+         kv_stream_env_present("NINFER_QSA_STREAM_SLOTS")) ||
+        kv_stream_env_present("NINFER_QSA_HOST_TIER_WINDOW");
     return policy;
 }
 

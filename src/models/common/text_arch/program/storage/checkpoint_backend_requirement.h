@@ -57,4 +57,27 @@ applied_checkpoint_backend_requirement(bool mtp, std::uint32_t frontier,
         committed_frontier);
 }
 
+// task-40: reclaim-quote view of a record's backend coverage.
+//
+// reclaim.cpp attributes backend pages to checkpoint holders (physical_owner_sets), computes the
+// retained suffix after a release (released_resources) and revalidates demotion holders
+// (start_demote) through kv_pages_for_frontier(frontier). All three must use the same implied
+// coverage as refresh_history_requirements() above:
+//   * an imported record (LMCache / checkpoint bytes: text KV + state only, kv->backend attached
+//     to the shared history on the first binding) keeps backend_frontier == 0 in its payload,
+//     while the binding reuses draft KV through frontier - 1 under MTP. Feeding the raw 0 into
+//     the owner map gives the record a zero-page backend interval -> its backend pages are
+//     attributed to nobody and the reclaim quote underestimates (no release candidate / fewer
+//     backend pages than are really held);
+//   * the same raw 0 in released_resources() would leave retained_backend at 0 for a surviving
+//     imported record, over-crediting a release with pages the retained record still needs;
+//   * start_demote() would skip the imported record as a holder of pages it covers and refuse a
+//     valid demotion ("Holder" mismatch).
+// Normal records store frontier - 1 already (max() is a no-op); non-MTP keeps the stored value.
+[[nodiscard]] inline std::uint32_t
+reclaim_backend_frontier(bool mtp, std::uint32_t frontier,
+                         std::uint32_t stored_backend_frontier) noexcept {
+    return checkpoint_backend_requirement(mtp, frontier, stored_backend_frontier);
+}
+
 } // namespace ninfer::models::text_arch::detail

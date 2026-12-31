@@ -99,6 +99,58 @@ struct SsdTierObservation {
     double spill_allocated_mib = 0.0;
     double spill_written_mib = 0.0;
     std::int64_t stale_files = 0;
+    // task-39: live counters from the same SsdTierStats snapshot (counts; kv_spill_freed is bytes).
+    // counters_observed is true whenever a Program exists, independent of `observed` (which is
+    // about SSD stores being configured): a zero counter is then a measured zero.
+    bool counters_observed = false;
+    std::uint64_t qsa_backing_reads = 0;
+    std::uint64_t qsa_backing_writes = 0;
+    std::uint64_t qsa_backing_bytes_read = 0;
+    std::uint64_t qsa_backing_bytes_written = 0;
+    std::uint64_t spill_writes = 0;
+    std::uint64_t spill_grow_refusals = 0;
+    std::uint64_t kv_restored_bytes = 0;
+    // No producer exists for the spill need-event counter yet (HostKVExtentStore only logs it
+    // under NINFER_KV_SPILL_DEBUG), so kv_spill_need stays observed=false / JSON null.
+    bool kv_spill_need_observed = false;
+    std::uint64_t kv_spill_need = 0;
+    // KVSpillFile::spilled_bytes(): logical bytes spilled to the SSD file, i.e. host-arena bytes
+    // given back by spill. Always observed when a Program exists (0 when nothing ever spilled).
+    bool kv_spill_freed_observed = false;
+    std::uint64_t kv_spill_freed = 0;
+};
+
+// task-39: VRAM-plan/RAM/counter observations for GET /control/state.tiers beyond the SSD bytes.
+// Every `*_observed` false field is not published by the running Program and must stay JSON null.
+struct TierMemoryObservation {
+    // VRAM target free band high (tier_budget.h kTierVramBandHighBytes, the value the VRAM gate
+    // solves against) and the plan reserve. reserve_observed stays false: the TierBudgetPlan is a
+    // stack local in model_instance's tier solve and has no getter yet.
+    bool target_free_observed = false;
+    double vram_target_free_mib = 0.0;
+    bool reserve_observed = false;
+    double vram_reserve_mib = 0.0;
+    // Host expert arena actually installed: routed + read-ahead + second-chance grants from
+    // ModelInstance's core::TierPlan (the three host rows the tier was built with).
+    bool expert_arena_observed = false;
+    double expert_arena_mib = 0.0;
+    // Pinned prefix vs pageable tail of HostExpertResidency; no public byte getters exist yet.
+    bool expert_pinned_observed = false;
+    double expert_pinned_mib = 0.0;
+    double expert_pageable_mib = 0.0;
+    // Pinned QSA host-tier slot table and host-resident index planes (Program getter).
+    bool qsa_host_observed = false;
+    double qsa_slot_table_mib = 0.0;
+    double qsa_index_host_mib = 0.0;
+    // Process-wide QSA tier counters (ops/qsa/qsa_tier_stats.h): slot<0 host-fallback reads and
+    // demand-path whole-window accepts.
+    bool qsa_counters_observed = false;
+    std::uint64_t qsa_slot_misses = 0;
+    std::uint64_t qsa_window_hits = 0;
+    // StateImage replica drop counters (Program::state_replica_counts()).
+    bool checkpoint_replica_observed = false;
+    std::uint64_t checkpoint_replica_dropped = 0;
+    std::uint64_t checkpoint_device_only_records_dropped = 0;
 };
 
 class Engine {
@@ -250,6 +302,8 @@ public:
     [[nodiscard]] QsaStreamResizeState qsa_stream_capacity() const;
     // task-37: SSD third-tier stats (QSA backing + legacy spill + startup GC summary).
     [[nodiscard]] SsdTierObservation ssd_tier_observation() const;
+    // task-39: the remaining RAM/VRAM/counter observations for /control/state.tiers.
+    [[nodiscard]] TierMemoryObservation tier_memory_observation() const;
     // Synchronous idle-contract resize (throws when the engine is not idle). Returns observed
     // before/after; a no-op with enabled=false when the model has no enabled streamed QSA runtime.
     QsaStreamResizeState resize_qsa_stream_capacity(std::int32_t target_slots,
