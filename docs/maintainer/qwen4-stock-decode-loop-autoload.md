@@ -5,9 +5,10 @@ changes; the new test file and maintainer docs are untracked and must be added b
 
 > Follow-up (2026-12-31, later): default autoload was restored with default depth T=1. On
 > streamed-QSA large-C8 scenes the LOOP graph plan now keeps all logical KV pages device-resident
-> to clear the graph guard and trims the expert cache by the extra KV bytes + 384 MiB margin
-> (`NINFER_LOOP_GRAPH_EC_TRIM_MB`; 0 disables), so T=1 and runtime T=2 both capture/replay
-> graphs without WDDM pressure. The "opt-in" wording below describes the intermediate revision.
+> to clear the graph guard, moves the QSA index planes to mapped host memory, and trims the expert
+> cache by 576 MiB (`NINFER_LOOP_GRAPH_EC_TRIM_MB`; 0 disables), so T=1 and runtime T=2 both
+> capture/replay graphs without WDDM pressure. The "opt-in" wording below describes the
+> intermediate revision.
 
 Team task tree: `tree-0bad98aca95e7e96` (Ninfer 解码全量修复), tasks t1-graph / eager-pin /
 hostfetch / verify / review / docs.
@@ -43,9 +44,9 @@ Three separate issues were measured on the RTX 4090 24 GB box:
 is preloaded with T=1 bypass and default depth T=1 (`NINFER_LOOP_DEFAULT_PASSES=1`) while the
 planned capacity remains T=2 for runtime `t2`; `/control/loop auto` resolves to T=1 and explicit
 `t2..tN` selects a looped depth.  On streamed-QSA large-C8 scenes the automatic KV resident cap
-is lifted for LOOP graph plans and the expert cache is trimmed by the extra KV bytes + 384 MiB
-(`NINFER_LOOP_GRAPH_EC_TRIM_MB`; 0 disables), so the graph guard sees no host-resident KV and
-T=1 / runtime T=2 both capture.  `NINFER_LOOP_AUTOLOAD=0` or no adapter keeps the stock T=1
+is lifted for LOOP graph plans, the QSA index planes move to mapped host memory, and the expert
+cache is trimmed by 576 MiB (`NINFER_LOOP_GRAPH_EC_TRIM_MB`; 0 disables), so the graph guard sees
+no host-resident KV and T=1 / runtime T=2 both capture.  `NINFER_LOOP_AUTOLOAD=0` or no adapter keeps the stock T=1
 geometry and `/control/loop` returns `loop: no adapter is loaded; set NINFER_LOOP_ADAPTER at
 startup` until the operator preloads one.
 

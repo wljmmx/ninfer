@@ -135,8 +135,8 @@ Team work on the stock no-spec decode regression (RTX 4090 24 GB, master):
   always wins and `NINFER_LOOP_AUTOLOAD=0` opts out. Auto-discovered adapters start in T=1
   bypass and default to T=1 (`NINFER_LOOP_DEFAULT_PASSES=1`, capacity T=2), so `/control/loop
   auto` resolves to T=1 and explicit `t2` switches at runtime. On streamed-QSA large C8 scenes
-  the LOOP graph plan keeps KV fully device-resident (clearing the host-residency graph guard)
-  and trims the expert cache by the extra KV bytes + 384 MiB margin
+  the LOOP graph plan keeps KV fully device-resident (clearing the host-residency graph guard),
+  moves the QSA index planes to mapped host memory, and trims the expert cache by 576 MiB
   (`NINFER_LOOP_GRAPH_EC_TRIM_MB`; 0 disables), so T=1 and runtime T=2 capture/replay graphs
   without WDDM pressure. The old `loaded && bypass` forced-eager gate stays removed. A launch
   with no adapter (or `NINFER_LOOP_AUTOLOAD=0`) keeps the stock 8K no-spec memory

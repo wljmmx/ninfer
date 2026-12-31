@@ -3072,6 +3072,11 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
     if (!explicit_passes) { set_env_default("NINFER_LOOP_DEFAULT_PASSES", "1"); }
     const std::string auto_cap_text = std::to_string(auto_cap);
     set_env_default("NINFER_LOOP_MAX_PASSES", auto_cap_text.c_str());
+    // The streamed QSA index planes are ~1.3 GB at 262K and are already read through the
+    // graph-safe host-tier path. Move them to mapped host memory before the QSA runtime is
+    // constructed, so the full-KV graph plan fits without a large expert-cache cut.
+    set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
+    set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
     std::fprintf(stderr,
                  "[loop] auto-discovered adapter %s (stock T=1 bypass by default; "
                  "default depth T=1, capacity T=%d; /control/loop can switch modes; "
@@ -3084,6 +3089,13 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
 
 EngineOptions normalize_engine_options(EngineOptions options) {
     discover_loop_adapter_for_artifact(options.artifact_path);
+    // Explicit NINFER_LOOP_ADAPTER launches skip discovery; give them the same QSA index
+    // host default so their full-KV graph plan also fits. An explicit operator value wins.
+    if (const char* adapter = std::getenv("NINFER_LOOP_ADAPTER");
+        adapter != nullptr && *adapter != '\0') {
+        set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
+        set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
+    }
     apply_controller_recipe_defaults(options);
     // port (sm_89): a streamed expert bank uploads and synchronizes inside each layer, which a
     // captured graph cannot contain. The environment names the pool for command-line tools.
@@ -7327,10 +7339,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     }
     // A LOOP-loaded graph plan keeps every logical KV page on the Device; pay for those pages by
     // trimming the expert cache. The default trim is the extra resident-KV bytes (pages above the
-    // curve minimum times their real payload stride, ~2377 MiB at 262K/C8 T=2) plus a 384 MiB
-    // headroom margin, rounded up to 64 MiB. NINFER_LOOP_GRAPH_EC_TRIM_MB overrides in MiB and 0
+    // curve minimum times their real payload stride, ~2377 MiB at 262K/C8 T=2). The QSA index
+    // host default above pays most of that; a 576 MiB expert-cache trim keeps the steady free-VRAM
+    // band around the 1300 MiB WDDM mark. NINFER_LOOP_GRAPH_EC_TRIM_MB overrides in MiB and 0
     // disables the trim. The host-leg partition absorbs the smaller pool, so every layer still has
-    // a graphable seat and the steady free-VRAM band stays around the 1300 MiB WDDM mark.
+    // a graphable seat.
     if (loop_graph_full_kv && !resolution.kv_host_residency_active &&
         options.expert_cache_bytes != 0 &&
         options.expert_cache_bytes != std::numeric_limits<std::size_t>::max()) {
@@ -7338,11 +7351,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             static_cast<std::size_t>(resolution.resident_page_groups -
                                      capacity_curve.minimum_main_page_groups) *
             strides.payload_bytes_per_resident_page_group;
-        const std::size_t default_trim_bytes =
-            extra_kv_bytes == 0
-                ? 0
-                : ((extra_kv_bytes + (384ULL << 20) + (64ULL << 20) - 1) / (64ULL << 20)) *
-                      (64ULL << 20);
+        const std::size_t default_trim_bytes = extra_kv_bytes == 0 ? 0 : (576ULL << 20);
         std::size_t trim_mib = default_trim_bytes >> 20;
         if (const char* trim_env = std::getenv("NINFER_LOOP_GRAPH_EC_TRIM_MB");
             trim_env != nullptr && *trim_env != '\0') {

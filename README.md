@@ -46,8 +46,8 @@ console and docs). It builds on the v1.1.0-rtx4090 final7 line summarized below.
   or explicit `NINFER_LOOP_ADAPTER` opts out). Auto-discovered adapters start in T=1 bypass and
   default to T=1 (`NINFER_LOOP_DEFAULT_PASSES=1`, capacity T=2), so `/control/loop auto` resolves
   to T=1 and an explicit `t2` switches at runtime. With LOOP loaded on streamed-QSA large C8
-  scenes, the KV plan keeps all logical pages device-resident (clearing the graph guard) and
-  trims the expert cache by the extra KV bytes plus a 384 MiB margin
+  scenes, the KV plan keeps all logical pages device-resident (clearing the graph guard), moves
+  the QSA index planes to mapped host memory, and trims the expert cache by 576 MiB
   (`NINFER_LOOP_GRAPH_EC_TRIM_MB` overrides; 0 disables), so T=1 and runtime T=2 capture/replay
   graphs without WDDM pressure. T=1 bypass captures the stock single-pass graph,
   `/control/loop off|t2|off` release/refold/recaptures and replays frozen requests, and

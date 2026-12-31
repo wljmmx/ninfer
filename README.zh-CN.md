@@ -42,7 +42,7 @@ Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已为
   或显式 `NINFER_LOOP_ADAPTER` 可退出/覆盖）。自动发现 adapter 以 T=1 bypass 启动，默认深度
   T=1（`NINFER_LOOP_DEFAULT_PASSES=1`，容量 T=2），因此 `/control/loop auto` 解析为 T=1，
   显式 `t2` 才运行期切换。LOOP 加载后在 streamed-QSA 大 C8 场景下，KV 规划让全部逻辑页
-  驻留设备以通过图门禁，并按“额外 KV 字节 + 384 MiB 余量”下调 expert cache
+  驻留设备以通过图门禁，将 QSA index 平面移到映射 host 内存，并下调 expert cache 576 MiB
   （`NINFER_LOOP_GRAPH_EC_TRIM_MB` 可覆盖，0 关闭），使 T=1 与运行期 T=2 都能捕获/回放图且
   不触发 WDDM 压力。已加载 adapter 的 T=1 bypass 捕获并回放 stock 单 pass 图；
   `/control/loop off|t2|off` 释放/重折叠/重捕获并重放冻结请求；控制器模式自动刷新移到 worker
