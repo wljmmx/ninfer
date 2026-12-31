@@ -176,3 +176,38 @@ follow-up improvements`）。
   `ninfer_qsa_streamed_gqa_test` PASS；修复了 `test_fused_wide.cpp` 的临时 `DeviceContext{}`
   生命周期 bug 与 `block_input` 容差。
 - 发布与 live 结果见 §7（待更新）。
+
+## 7. 本轮最终发布与 live（cbbd96385）
+
+- 提交：`cbbd96385c59719f4ce196ffadf9f8ca37d8f9ee`
+  （`feat(strata): audit follow-ups - Tree-16 T16-C, QSA A3/A7, HC wide, KV fix, WDDM guards`）。
+- 发布目录 `R:\infer-a3b-release-20261224-final7` 四程序已更新（manifest task209，SHA256SUMS 同步）：
+  - `ninfer-serve.exe 759f59e817995f69308e80b1779135a2c76ae1b099b708d2073bfc4c3e8fb446`
+  - `ninfer.exe 7057e5004a390311e63508f484b4bd564dc7fbbeac0d0f3ecdbea2553fd03c01`
+  - `ninfer-perplexity.exe 40830d0ab6c2a10904e6c62a4082e2c206cc358bb293f90782684358a1949c2d`
+  - `ninfer_bench.exe eb33acdcae121b73d366925409ccb421288f1b6e6dc4b52840f0b6478ab6181a`
+- live 通过 console `/api/launch` 重启：pid **32264**，port 11438，`/health ok`；默认
+  `graph=True`、`loop.loaded=True`、`bypass=True`、`mode=off`、`active=1`、`default=1`、
+  `max=2`、`available=[2]`、free≈1357 MiB、`wddm_active=False`；无 `Q4-74` /
+  `Windows WDDM long-context` 默认日志。
+- `POST /control/loop {"mode":"t2"}` → `graph=True active=2 bypass=False free≈1280 MiB wddm=False`
+  （`graphs=recaptured`）；`{"mode":"off"}` → `active=1 bypass=True`（`graphs=recaptured`）。
+- live 上连续两次相同短请求均 HTTP 200（completion 8；wall 0.41s / 0.63s），无 worker failed；
+  验证 task-20 修复在发布二进制上生效。
+- A3 opt-in 探针（139264-token，`NINFER_QSA_OVERFLOW_CHUNK=1` + QSA_TIME/FALLBACK_PROBE）：
+  deep fallback 行 640 条、**nonzero=0**，`[qsa-time-sum]` calls=512 total=6334.3ms，prefill
+  2965.85 tok/s（仅尾部 chunks 触发分块，与 262K 全量分块不可直接比较）；默认不设该 env 时
+  回到原路径，live 走 recipe demand guard。
+
+### 仍未完成/下一轮跟踪
+
+- Tree-16 T16-D..F（KV/GDN/PLE per-node state、tree accept/采样、FullCap、默认与 `04a7b45f8`
+  自动门控）——task-19 保持 in_progress，完成后才可加默认。
+- QSA A3 默认修复不能直接开启（878 vs 1613 tok/s）；需改走 demand/增大 slot 或合并小块 launch
+  的替代方案；A7 的 Program 规划层全 VRAM 回退（C1 可行/C8 不可行）待定。
+- HC wide 默认前必须通过模型级 24-id/PPL/长上下文与 verify 场景门禁；`startup.cpp` 工作区
+  scratch 预留按需补一行（当前有数 MB 余量，需 `NINFER_ALLOC_DEBUG=1` 确认）。
+- N5 repeatable 策略头未接入 `normalize_engine_options`（默认 OFF，需显式 `--deterministic`/env
+  和回归）；Q8 TC 先做 Phase 0 `NINFER_NAN_PROBE=1` 分布 profile 再决定是否投入 4–6 人日；
+  prefill L39 Phase 1（约 200–250 LOC）与 `hc_tap_publish` guard（约 20 LOC）待实现；
+  batch-MTP C2/C4 P0 实测仍待 GPU 窗口。
