@@ -42,13 +42,18 @@ console and docs). It builds on the v1.1.0-rtx4090 final7 line summarized below.
 
 ### What is new
 
-- **Decode / LOOP fixes (v1.3.0).** Sibling LOOP autoload is now opt-in (`NINFER_LOOP_AUTOLOAD=1`
-  or explicit `NINFER_LOOP_ADAPTER`); the default stock launch no longer reserves T=2
-  StateImage/KV/QSA geometry or pays the old forced-eager penalty. A loaded adapter's T=1
-  bypass now captures and replays the stock single-pass graph, `/control/loop off|t2|off`
-  release/refold/recaptures and replays frozen requests, and controller-mode auto refresh is
-  deferred to the worker (no blocking HTTP control wait; explicit loop modes win). The eager
-  host-tier QSA path pins only new prefix tails per `(layer, table row, window epoch)`.
+- **Decode / LOOP fixes (v1.3.0).** Sibling LOOP autoload is default-on (`NINFER_LOOP_AUTOLOAD=0`
+  or explicit `NINFER_LOOP_ADAPTER` opts out). Auto-discovered adapters start in T=1 bypass and
+  default to T=1 (`NINFER_LOOP_DEFAULT_PASSES=1`, capacity T=2), so `/control/loop auto` resolves
+  to T=1 and an explicit `t2` switches at runtime. With LOOP loaded on streamed-QSA large C8
+  scenes, the KV plan keeps all logical pages device-resident (clearing the graph guard) and
+  trims the expert cache by the extra KV bytes plus a 384 MiB margin
+  (`NINFER_LOOP_GRAPH_EC_TRIM_MB` overrides; 0 disables), so T=1 and runtime T=2 capture/replay
+  graphs without WDDM pressure. T=1 bypass captures the stock single-pass graph,
+  `/control/loop off|t2|off` release/refold/recaptures and replays frozen requests, and
+  controller-mode auto refresh is deferred to the worker (no blocking HTTP control wait; explicit
+  loop modes win). The eager host-tier QSA path pins only new prefix tails per
+  `(layer, table row, window epoch)`.
 - **`--kv-capacity auto` captures the graph automatically.** When the default 1024 MiB
   automatic KV sizing headroom prevents the KV anchor from fitting under the WDDM-evictable
   budget (for example 8K serve with a loaded LOOP adapter), the planner retries the same budget

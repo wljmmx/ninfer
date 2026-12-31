@@ -1147,6 +1147,18 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.num_passes = num_passes;
     cfg.active_passes = num_passes;
     cfg.default_passes = num_passes;
+    // Auto-discovered adapters keep the full capacity for runtime t2..tN but resolve `auto` to
+    // T=1. An explicit operator value still wins (and must be within the planned capacity).
+    if (const char* def_env = std::getenv("NINFER_LOOP_DEFAULT_PASSES");
+        def_env != nullptr && *def_env != '\0') {
+        char* end = nullptr;
+        const long def = std::strtol(def_env, &end, 10);
+        if (end == def_env || *end != '\0' || def < 1 || def > num_passes) {
+            err = "loop_adapter: NINFER_LOOP_DEFAULT_PASSES must be 1..NINFER_LOOP_PASSES";
+            return false;
+        }
+        cfg.default_passes = static_cast<int>(def);
+    }
     cfg.cd_omega = cd_omega;
     cfg.cd_thinking = cd_thinking;
     cfg.think_start_id = think_start_id;

@@ -3,6 +3,12 @@
 Date: 2026-12-31.  Branch: master.  All changes described here are uncommitted worktree
 changes; the new test file and maintainer docs are untracked and must be added before commit.
 
+> Follow-up (2026-12-31, later): default autoload was restored with default depth T=1. On
+> streamed-QSA large-C8 scenes the LOOP graph plan now keeps all logical KV pages device-resident
+> to clear the graph guard and trims the expert cache by the extra KV bytes + 384 MiB margin
+> (`NINFER_LOOP_GRAPH_EC_TRIM_MB`; 0 disables), so T=1 and runtime T=2 both capture/replay
+> graphs without WDDM pressure. The "opt-in" wording below describes the intermediate revision.
+
 Team task tree: `tree-0bad98aca95e7e96` (Ninfer 解码全量修复), tasks t1-graph / eager-pin /
 hostfetch / verify / review / docs.
 
@@ -29,14 +35,19 @@ Three separate issues were measured on the RTX 4090 24 GB box:
 
 ## 2. Final changes
 
-### 2.1 LOOP autoload is opt-in
+### 2.1 LOOP autoload is default-on (T=1 default, `NINFER_LOOP_AUTOLOAD=0` opts out)
 
-`model_instance.cpp:discover_loop_adapter_for_artifact()` now requires
-`NINFER_LOOP_AUTOLOAD` (non-empty, first character not `0`) or an explicit
-`NINFER_LOOP_ADAPTER` (which always wins).  Default launches no longer load a sibling adapter:
-no `[loop]` startup lines, stock T=1 geometry, no forced-eager penalty, and `/control/loop`
-returns `loop: no adapter is loaded; set NINFER_LOOP_ADAPTER at startup` until the operator
-chooses to preload.
+`model_instance.cpp:discover_loop_adapter_for_artifact()` runs by default.  An explicit
+`NINFER_LOOP_ADAPTER` (which always wins, even empty) suppresses discovery, and
+`NINFER_LOOP_AUTOLOAD=0` opts out for a stock geometry launch.  A discoverable sibling adapter
+is preloaded with T=1 bypass and default depth T=1 (`NINFER_LOOP_DEFAULT_PASSES=1`) while the
+planned capacity remains T=2 for runtime `t2`; `/control/loop auto` resolves to T=1 and explicit
+`t2..tN` selects a looped depth.  On streamed-QSA large-C8 scenes the automatic KV resident cap
+is lifted for LOOP graph plans and the expert cache is trimmed by the extra KV bytes + 384 MiB
+(`NINFER_LOOP_GRAPH_EC_TRIM_MB`; 0 disables), so the graph guard sees no host-resident KV and
+T=1 / runtime T=2 both capture.  `NINFER_LOOP_AUTOLOAD=0` or no adapter keeps the stock T=1
+geometry and `/control/loop` returns `loop: no adapter is loaded; set NINFER_LOOP_ADAPTER at
+startup` until the operator preloads one.
 
 Runtime switching still requires the adapter to be loaded at startup (StateImage / KV table
 rows / QSA geometry are planned once).  There is no lazy load/rebuild in this change.
@@ -289,7 +300,9 @@ window as the 157-184 range); 262K D1 44.53 / pp1788.13 with expected `[graph] s
    serve C1 without `--kv-capacity` defaults to explicit `max_context` capacity and also
    captures.  True "preload by default with stock T=1 geometry and grow to
    T>=2 on switch" needs dynamic allocation/rebuild of StateImage slots, KV table rows and QSA
-   table rows; it is **not implemented** in this change.  Default autoload is therefore opt-in.
+   table rows; it is **not implemented** in this change.  Default autoload now accepts that T=2
+   geometry cost and offsets the extra KV residency with the expert-cache trim;
+   `NINFER_LOOP_AUTOLOAD=0` opts out.
 2. **Runtime switch requires preloaded adapter**; no lazy weight load/registration at runtime.
 3. **262K decode performance unresolved (~47-49 tok/s default; historical 133-156).**  The
    default dynamic eager path is ~20 ms/token; a captured host-leg graph body is ~14-19 ms/token

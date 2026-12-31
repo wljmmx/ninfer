@@ -3015,22 +3015,21 @@ std::filesystem::path find_loop_safetensors(const std::filesystem::path& dir,
     return {};
 }
 
-// LOOP is opt-in. An explicit NINFER_LOOP_ADAPTER (even empty) suppresses discovery; the explicit
-// path always wins. A user who wants the old convenience discovery can set
-// NINFER_LOOP_AUTOLOAD=1.
+// LOOP is default-on: discover a looped adapter from the artifact layout unless an explicit
+// NINFER_LOOP_ADAPTER (even empty) is set or NINFER_LOOP_AUTOLOAD=0 opts out.
 //
-// Auto-loading a sibling adapter changed the stock path even though it started in T=1 bypass:
-// the startup plan reserves the T=2 capacity (a second StateImage / KV table-row set and a 2x
-// QSA host-tier), which costs memory and can push a tight serve plan into host-fetch fallback.
-// The old forced-eager gate for loaded+bypass has been removed (graphs.cpp captures the schedule
-// currently installed and decode.cpp replays it), but the T=2 startup geometry remains. Autoload
-// is therefore an explicit choice, not a side effect of leaving a loop file next to the model;
-// NINFER_LOOP_AUTOLOAD=1 or an explicit NINFER_LOOP_ADAPTER preloads the adapter and enables
-// runtime /control/loop switching.
+// Auto-loaded adapters start in stock T=1 bypass and default to T=1 (`auto` resolves to
+// default_passes=1; explicit t2..tN still selects a looped depth). The startup plan still reserves
+// the T=2 capacity (a second StateImage / KV table-row set and a 2x QSA host-tier). On large
+// streamed-QSA C8 scenes the auto KV residency cap would otherwise leave the logical KV pages
+// host-backed, which makes the graph guard skip capture; when LOOP is loaded the planner keeps
+// those KV pages fully device-resident and trims the expert cache to preserve free-VRAM headroom.
+// That keeps T=1 and runtime T=2 graph-capturable. NINFER_LOOP_AUTOLOAD=0 restores the stock
+// geometry opt-out.
 void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_path) {
     if (std::getenv("NINFER_LOOP_ADAPTER") != nullptr || artifact_path.empty()) { return; }
     const char* autoload = std::getenv("NINFER_LOOP_AUTOLOAD");
-    if (autoload == nullptr || autoload[0] == '\0' || autoload[0] == '0') { return; }
+    if (autoload != nullptr && autoload[0] == '0') { return; }
     const auto dir = artifact_path.parent_path();
     const auto dir_name = dir.filename().string();
     if (dir_name.empty()) { return; }
@@ -3057,7 +3056,12 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
     // task-35: auto-loaded LOOP is a base capability, but its startup memory must not turn a
     // stock 262k/C4 scene into a WDDM pressure case. Default the planned capacity to T=2 (one
     // extra pass set) instead of the adapter metadata maximum (3 for dual-coda, up to 8 for v3).
-    // An explicit operator NINFER_LOOP_PASSES / NINFER_LOOP_MAX_PASSES still wins.
+    // The default depth stays T=1; explicit t2..tN selects a looped pass. An explicit operator
+    // NINFER_LOOP_PASSES / NINFER_LOOP_MAX_PASSES / NINFER_LOOP_DEFAULT_PASSES still wins.
+    const bool explicit_passes = [] {
+        const char* passes_env = std::getenv("NINFER_LOOP_PASSES");
+        return passes_env != nullptr && *passes_env != '\0';
+    }();
     int auto_cap = 2;
     if (const char* passes_env = std::getenv("NINFER_LOOP_PASSES");
         passes_env != nullptr && *passes_env != '\0') {
@@ -3065,12 +3069,13 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
         if (parsed > auto_cap) { auto_cap = std::min(parsed, 8); }
     }
     set_env_default("NINFER_LOOP_PASSES", "2");
+    if (!explicit_passes) { set_env_default("NINFER_LOOP_DEFAULT_PASSES", "1"); }
     const std::string auto_cap_text = std::to_string(auto_cap);
     set_env_default("NINFER_LOOP_MAX_PASSES", auto_cap_text.c_str());
     std::fprintf(stderr,
                  "[loop] auto-discovered adapter %s (stock T=1 bypass by default; "
-                 "default capacity T=%d; /control/loop can switch modes; "
-                 "explicit NINFER_LOOP_ADAPTER/PASSES/MAX_PASSES wins)\n",
+                 "default depth T=1, capacity T=%d; /control/loop can switch modes; "
+                 "explicit NINFER_LOOP_ADAPTER/PASSES/DEFAULT_PASSES/MAX_PASSES wins)\n",
                  found.string().c_str(), auto_cap);
     std::fflush(stderr);
 }
@@ -7085,13 +7090,21 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // the Device-resident set at the curve minimum (one lane's max_context) and let the existing
     // residency/host-KV/SSD-spill machinery back the extra lanes from the Host arena. Explicit
     // capacity, non-tiered plans and non-streamed scenes keep their existing residency.
+    // A loaded LOOP adapter that wants graph capture overrides that cap: full KV residency is
+    // what clears the model_instance.cpp graph guard below, and the expert cache is trimmed to
+    // pay for the extra resident pages without pushing the card into WDDM pressure.
+    bool loop_graph_full_kv = false;
     if (options.kv_capacity.mode == KvCapacityMode::Automatic && tiered_mode &&
         qsa_streamed_enabled(controller_mode(), options.max_context)) {
         const char* const qsa_host_tier = std::getenv("NINFER_QSA_HOST_TIER");
         const bool qsa_host_tier_on =
             qsa_host_tier != nullptr && qsa_host_tier[0] != '\0' && qsa_host_tier[0] != '0';
         if (qsa_host_tier_on) {
-            strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
+            loop_graph_full_kv =
+                ninfer::loop::loop_adapter().loaded() && options.use_cuda_graph;
+            if (!loop_graph_full_kv) {
+                strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
+            }
         }
     }
     const KvResidencySlackChoice slack_choice = kv_residency_slack_bytes();
@@ -7311,6 +7324,46 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             "resolved KV capacity of " + std::to_string(resolution.resolved_tokens) +
             " tokens cannot serve the configured max_context of " +
             std::to_string(options.max_context) + " tokens");
+    }
+    // A LOOP-loaded graph plan keeps every logical KV page on the Device; pay for those pages by
+    // trimming the expert cache. The default trim is the extra resident-KV bytes (pages above the
+    // curve minimum times their real payload stride, ~2377 MiB at 262K/C8 T=2) plus a 384 MiB
+    // headroom margin, rounded up to 64 MiB. NINFER_LOOP_GRAPH_EC_TRIM_MB overrides in MiB and 0
+    // disables the trim. The host-leg partition absorbs the smaller pool, so every layer still has
+    // a graphable seat and the steady free-VRAM band stays around the 1300 MiB WDDM mark.
+    if (loop_graph_full_kv && !resolution.kv_host_residency_active &&
+        options.expert_cache_bytes != 0 &&
+        options.expert_cache_bytes != std::numeric_limits<std::size_t>::max()) {
+        const std::size_t extra_kv_bytes =
+            static_cast<std::size_t>(resolution.resident_page_groups -
+                                     capacity_curve.minimum_main_page_groups) *
+            strides.payload_bytes_per_resident_page_group;
+        const std::size_t default_trim_bytes =
+            extra_kv_bytes == 0
+                ? 0
+                : ((extra_kv_bytes + (384ULL << 20) + (64ULL << 20) - 1) / (64ULL << 20)) *
+                      (64ULL << 20);
+        std::size_t trim_mib = default_trim_bytes >> 20;
+        if (const char* trim_env = std::getenv("NINFER_LOOP_GRAPH_EC_TRIM_MB");
+            trim_env != nullptr && *trim_env != '\0') {
+            const long parsed = std::strtol(trim_env, nullptr, 10);
+            if (parsed >= 0) { trim_mib = static_cast<std::size_t>(parsed); }
+        }
+        const std::size_t trim_bytes = trim_mib << 20;
+        const std::size_t min_pool = 1024ULL << 20;
+        std::size_t applied = 0;
+        if (trim_bytes != 0 && options.expert_cache_bytes > min_pool + trim_bytes) {
+            options.expert_cache_bytes -= trim_bytes;
+            applied = trim_bytes;
+        }
+        std::fprintf(stderr,
+                     "[loop] graph: KV fully resident %u/%u page(s) (+%zu MiB device); "
+                     "expert cache %zu -> %zu MiB (trim %zu MiB, NINFER_LOOP_GRAPH_EC_TRIM_MB)\n",
+                     resolution.resident_page_groups, resolution.logical_page_groups,
+                     extra_kv_bytes >> 20,
+                     (options.expert_cache_bytes + applied) >> 20,
+                     options.expert_cache_bytes >> 20, applied >> 20);
+        std::fflush(stderr);
     }
     // The KV plan is settled before the expert pool is sized, so the pool can take everything the
     // arena does not need instead of holding back a fixed amount.
