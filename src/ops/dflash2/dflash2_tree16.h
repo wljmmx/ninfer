@@ -407,4 +407,80 @@ inline constexpr bool cal_tree16_server_ev_enabled(bool cal_tree_active, bool di
     return cal_tree_active && !dink_on && !(draft_conf_set && draft_conf <= 0.0);
 }
 
+// ---- GPU selector slot contract (T16-B) --------------------------------------------------------
+// The GPU selector (`df2_select_tree16_calibrated`) writes a fixed set of slots in best-first order:
+// out_tok/out_parent/out_depth/out_anc/out_reach[u] for u in [0, budget). Slot 0 is the anchor
+// (parent -1, depth 0, anc 0, reach 1). An admitted node u >= 1 has parent[u] < u, depth[u] in
+// [1, rows], reach[u] > 0. When the selector cannot fill its budget it writes its sentinel into the
+// remaining slots: depth = rows, parent = 0, reach = 0, anc = 1, tok = anchor. Unlike the host
+// reference, which stops at the first empty step, the GPU output therefore has to be normalized
+// before it is used as a TreePlan16.
+
+/// Normalize the GPU selector's fixed slot output into a TreePlan16. `slots` is the budget passed as
+/// max_nodes (clamped to [1, 16]); slots at index >= slots are ignored. The first slot that fails
+/// the admitted-node predicate (the sentinel) ends the plan, so T >= 1 (the anchor). `tok[0]` is
+/// the selector's anchor token (copied from the device slot; the host does not need the anchor
+/// separately). `draft_p[u]` is taken from `draft_p` when supplied, else derived as
+/// reach[u] / reach[parent[u]]; the anchor's is 1. Reach of the anchor is normalized to 1.0 as in
+/// the TreePlan16 contract.
+inline TreePlan16 tree16_plan_from_selector_slots(int rows, int slots, const int32_t* tok,
+                                                  const int32_t* parent, const int32_t* depth,
+                                                  const uint32_t* anc_mask, const float* reach,
+                                                  const float* draft_p = nullptr) {
+    TreePlan16 plan{};
+    const int n_rows = std::max(rows, 1);
+    const int n_slots = std::clamp(slots, 1, 16);
+    plan.T = 1;
+    plan.tok[0] = tok[0];
+    plan.parent[0] = -1;
+    plan.depth[0] = 0;
+    plan.anc_mask[0] = 0u;
+    plan.reach[0] = 1.0f;
+    plan.draft_p[0] = 1.0f;
+    for (int u = 1; u < n_slots; ++u) {
+        const bool admitted = parent[u] >= 0 && parent[u] < u && depth[u] >= 1 &&
+                              depth[u] <= n_rows && reach[u] > 0.0f;
+        if (!admitted) { break; }
+        plan.tok[u] = tok[u];
+        plan.parent[u] = parent[u];
+        plan.depth[u] = depth[u];
+        plan.anc_mask[u] = anc_mask[u];
+        plan.reach[u] = reach[u];
+        if (draft_p != nullptr) {
+            plan.draft_p[u] = draft_p[u];
+        } else {
+            const float parent_reach = plan.reach[parent[u]];
+            plan.draft_p[u] = (parent_reach > 0.0f) ? (reach[u] / parent_reach) : 0.0f;
+        }
+        plan.T = u + 1;
+    }
+    return plan;
+}
+
+/// The best draft chain inside a plan: starting at the anchor, follow the highest-reach child (ties
+/// to the lower node index) for at most `max_drafts` edges. Writes the drafted tokens (the anchor is
+/// not written) to `out_tok` and returns their count in [0, max_drafts]. With the best-first plan
+/// this is the maximum-reach root-to-leaf path; it is the shape a chain-only verifier could consume
+/// while a real tree verifier (T16-C..F) consumes the whole plan.
+inline int tree16_best_spine(const TreePlan16& plan, int max_drafts, int32_t* out_tok) {
+    const int lim = std::clamp(max_drafts, 0, TreePlan16::kMaxT - 1);
+    int u = 0;
+    int n = 0;
+    while (n < lim) {
+        int best = -1;
+        for (int v = 1; v < plan.T; ++v) {
+            if (plan.parent[v] != u) { continue; }
+            if (best < 0 || plan.reach[v] > plan.reach[best] ||
+                (plan.reach[v] == plan.reach[best] && v < best)) {
+                best = v;
+            }
+        }
+        if (best < 0) { break; }
+        if (out_tok != nullptr) { out_tok[n] = plan.tok[best]; }
+        u = best;
+        ++n;
+    }
+    return n;
+}
+
 } // namespace strata::spec

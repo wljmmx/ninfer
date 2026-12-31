@@ -75,3 +75,12 @@ Rule for later edits: if `IndexerJobs`, or any other holder of these kernels' me
 templates, gains a template parameter, every `obj.build<...>` on the dependent object must
 gain the `template` keyword in the same change.
 
+## rk4v4 INT8 IMMA prompt attention (reserved, opt-in)
+
+`rk4v4_i8.h` is the CUDA-free arithmetic core for a future INT8 `m16n8k32` prompt-attention path on
+the rk4v4 streamed cache: split2 Q/P quantization, exact int4->int8 decode, per-64-dim group QK
+and per-row PV emulation, plus the `NINFER_QSA_RK4V4_I8` policy parser. The kernel that would
+consume it is designed in `docs/maintainer/qsa-rk4v4-int8-prompt-attention-plan-2026-12-31.md`
+and **not wired**: the env is reserved, default off, and when set the streamed launcher prints one
+notice and keeps the FP16 R0 path. Host gate: `tests/ops/softmax_attention/qsa/test_qsa_rk4v4_i8.cpp`
+(`ninfer_qsa_rk4v4_i8_math_test`).

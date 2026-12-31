@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <limits>
 #include <optional>
+#include <span>
 
 namespace {
 
@@ -160,6 +161,248 @@ void test_the_guard_never_grows_the_ask() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// WDDM shared-segment pin cap / automatic Windows pin ceiling (Strata 67c2a95ce + e24c03943 Q4-06):
+// the measured segment leaves budget - usage - reserve; an unreadable segment on a <96 GB PC falls
+// back to Strata's 29 GiB automatic pin default; a zero result locks nothing (the whole arena stays
+// pageable host RAM). The prefix-vs-whole-block decision and the 2 GiB refusal backoff are pure too.
+using ninfer::runtime::decide_host_pin;
+using ninfer::runtime::host_kv_budget_ceiling;
+using ninfer::runtime::host_kv_saturating_add;
+using ninfer::runtime::HostKvBudgetFacts;
+using ninfer::runtime::host_pin_prefix_target;
+using ninfer::runtime::HostPinDecision;
+using ninfer::runtime::kWddmAutoPinCapBytes;
+using ninfer::runtime::kWddmAutoPinThresholdBytes;
+using ninfer::runtime::kWddmPinRefusalReleaseBytes;
+using ninfer::runtime::pin_slices_to_release_on_refusal;
+using ninfer::runtime::wddm_auto_pin_cap;
+using ninfer::runtime::WddmSharedSegmentFacts;
+
+void test_wddm_auto_pin_cap_measured() {
+    WddmSharedSegmentFacts facts;
+    facts.measured     = true;
+    facts.budget_bytes = 16 * kGib;
+    facts.usage_bytes  = 1 * kGib;
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 32 * kGib) ==
+              16 * kGib - 1 * kGib - 1536 * kMib,
+          "measured: budget - usage - reserve is the automatic prefix allowance");
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 128 * kGib) ==
+              16 * kGib - 1 * kGib - 1536 * kMib,
+          "measured: the 29 GiB <96 GB default does not override a readable segment");
+    facts.usage_bytes = facts.budget_bytes;
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 32 * kGib) == 0,
+          "measured: usage at the budget leaves zero pin room");
+    facts.usage_bytes = facts.budget_bytes + 1 * kGib;
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 32 * kGib) == 0,
+          "measured: usage past the budget clamps to zero, never underflows");
+    facts.usage_bytes = 1 * kGib;
+    check(wddm_auto_pin_cap(facts, 16 * kGib, 32 * kGib) == 0,
+          "measured: a reserve that eats the whole room leaves zero");
+    check(wddm_auto_pin_cap(facts, 0, 32 * kGib) == 15 * kGib,
+          "measured: a zero reserve leaves budget - usage");
+}
+
+void test_wddm_auto_pin_cap_unmeasured() {
+    WddmSharedSegmentFacts facts; // measured == false
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 32 * kGib) == kWddmAutoPinCapBytes,
+          "unmeasured on a 32 GiB PC: Strata's 29 GiB automatic pin default");
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 64 * kGib) == kWddmAutoPinCapBytes,
+          "unmeasured on a 64 GiB PC: still under 96 GB RAM -> 29 GiB default");
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, kWddmAutoPinThresholdBytes) ==
+              std::numeric_limits<std::uint64_t>::max(),
+          "unmeasured at the 96 GB boundary: no cap");
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 128 * kGib) ==
+              std::numeric_limits<std::uint64_t>::max(),
+          "unmeasured on a >=96 GB PC: uncapped");
+    check(wddm_auto_pin_cap(facts, 1536 * kMib, 0) ==
+              std::numeric_limits<std::uint64_t>::max(),
+          "unmeasured with no total-RAM fact: uncapped (unknown is not small)");
+}
+
+void test_host_pin_prefix_target() {
+    check(host_pin_prefix_target(19000 * kMib, 30 * kGib, 28 * kGib) == 19000 * kMib,
+          "within both allowances the prefix is the whole arena");
+    check(host_pin_prefix_target(32 * kGib, 40 * kGib, 28 * kGib) == 28 * kGib,
+          "the WDDM allowance caps a larger prefix");
+    check(host_pin_prefix_target(32 * kGib, 20 * kGib, 40 * kGib) == 20 * kGib,
+          "the RAM/commit guard caps a larger prefix");
+    check(host_pin_prefix_target(32 * kGib, 20 * kGib, 16 * kGib) == 16 * kGib,
+          "the smaller of guard and WDDM allowance wins");
+    check(host_pin_prefix_target(32 * kGib, 0, 40 * kGib) == 0, "a zero guard locks nothing");
+    check(host_pin_prefix_target(32 * kGib, 40 * kGib, 0) == 0,
+          "a zero WDDM allowance locks nothing");
+    check(host_pin_prefix_target(0, 40 * kGib, 40 * kGib) == 0, "an empty arena needs no pin");
+}
+
+void test_pin_slices_to_release_on_refusal() {
+    check(kWddmPinRefusalReleaseBytes == 2 * kGib, "Q4-06 releases 2 GiB of headroom");
+    check(pin_slices_to_release_on_refusal(std::span<const std::uint64_t>{}) == 0,
+          "no registered slices releases none");
+    const std::uint64_t slices[4] = {512 * kMib, 1 * kGib, 1 * kGib, 512 * kMib};
+    check(pin_slices_to_release_on_refusal(slices) == 3,
+          "default 2 GiB target releases trailing 512M + 1G + 1G = 2.5 GiB");
+    check(pin_slices_to_release_on_refusal(slices, 1 * kGib) == 2,
+          "1 GiB target releases the trailing 512M then the 1G slice");
+    check(pin_slices_to_release_on_refusal(slices, 512 * kMib) == 1,
+          "512 MiB target releases exactly the last slice");
+    check(pin_slices_to_release_on_refusal(slices, 0) == 0, "a zero target releases none");
+    const std::uint64_t exact[2] = {1 * kGib, 1 * kGib};
+    check(pin_slices_to_release_on_refusal(exact, 2 * kGib) == 2,
+          "exact 2 GiB boundary releases both 1 GiB slices");
+    const std::uint64_t large[1] = {4 * kGib};
+    check(pin_slices_to_release_on_refusal(large) == 1,
+          "a single slice larger than the target is released whole");
+}
+
+void test_decide_host_pin_full_pin_and_prefix_paths() {
+    constexpr std::uint64_t arena    = 19000 * kMib;
+    constexpr std::uint64_t uncapped = std::numeric_limits<std::uint64_t>::max();
+    // full-pin within both budgets keeps the whole-block arm (existing behaviour).
+    HostPinDecision d = decide_host_pin(arena, true, false, 0, 40 * kGib, 29 * kGib, true, false);
+    check(d.whole_block && d.pin_bytes == arena,
+          "full_pin within WDDM/guard keeps the whole-block pin");
+    // full-pin over the WDDM allowance becomes a pinned prefix of the same arena.
+    d = decide_host_pin(arena, true, false, 0, 40 * kGib, 12 * kGib, true, false);
+    check(!d.whole_block && d.pin_bytes == 12 * kGib,
+          "full_pin over WDDM falls to a 12 GiB prefix");
+    // full-pin over the RAM/commit guard only: the guard caps the prefix too.
+    d = decide_host_pin(arena, true, false, 0, 10 * kGib, uncapped, true, false);
+    check(!d.whole_block && d.pin_bytes == 10 * kGib,
+          "full_pin over the guard falls to a prefix");
+    // NINFER_WDDM_PIN_CAP=0 restores the pre-port whole-block decision, even past both budgets.
+    d = decide_host_pin(arena, true, false, 0, 10 * kGib, 12 * kGib, false, false);
+    check(d.whole_block && d.pin_bytes == arena,
+          "WDDM_PIN_CAP=0 keeps the old whole-block arm");
+    // plain prefix mode (no full_pin): capped by min(guard, WDDM) when enabled, whole arena if not.
+    d = decide_host_pin(arena, false, false, 0, 40 * kGib, 12 * kGib, true, false);
+    check(!d.whole_block && d.pin_bytes == 12 * kGib,
+          "prefix mode is capped by the WDDM allowance");
+    d = decide_host_pin(arena, false, false, 0, 40 * kGib, 12 * kGib, false, false);
+    check(!d.whole_block && d.pin_bytes == arena,
+          "prefix mode with the cap disabled asks for the arena");
+    // explicit NINFER_HOST_PIN_GIB wins over the automatic cap (0 = lock nothing); full_pin ignores it.
+    d = decide_host_pin(arena, false, true, 8 * kGib, 6 * kGib, 4 * kGib, true, false);
+    check(!d.whole_block && d.pin_bytes == 8 * kGib,
+          "explicit PIN_GIB wins over guard/WDDM caps");
+    d = decide_host_pin(arena, false, true, 0, 40 * kGib, 12 * kGib, true, false);
+    check(!d.whole_block && d.pin_bytes == 0, "explicit PIN_GIB=0 locks nothing");
+    d = decide_host_pin(arena, false, true, 40 * kGib, 40 * kGib, 12 * kGib, true, false);
+    check(d.pin_bytes == arena, "a named pin never exceeds the arena");
+    d = decide_host_pin(arena, true, true, 8 * kGib, 40 * kGib, 12 * kGib, true, false);
+    check(!d.whole_block && d.pin_bytes == 12 * kGib, "full_pin ignores NINFER_HOST_PIN_GIB");
+    // mapped alias / freeze keep the whole-pin semantics: no automatic prefix cap.
+    d = decide_host_pin(arena, false, false, 0, 10 * kGib, 12 * kGib, true, true);
+    check(!d.whole_block && d.pin_bytes == arena,
+          "mapped alias/freeze keeps the whole pinned prefix");
+    d = decide_host_pin(arena, true, false, 0, 10 * kGib, 12 * kGib, true, true);
+    check(d.whole_block && d.pin_bytes == arena,
+          "mapped alias/freeze full_pin keeps whole-block");
+    // WDDM allowance 0 => lock nothing even for full_pin (the arena stays host RAM).
+    d = decide_host_pin(arena, true, false, 0, 40 * kGib, 0, true, false);
+    check(!d.whole_block && d.pin_bytes == 0,
+          "zero WDDM allowance skips pinning for full_pin too");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Host KV budget ceiling (Strata e24c03943 Q4-74): OS reserve, Windows commit guard, WDDM shared
+// ceiling, and the later_host_bytes unified expert-arena rule (fit branch / bounded 4-tier spill).
+void test_host_kv_budget_ceiling_without_later_host() {
+    HostKvBudgetFacts f;
+    check(host_kv_budget_ceiling(f) == 0, "no available RAM -> zero host KV budget");
+    f.avail_host_ram_bytes = 20 * kGib;
+    f.total_phys_ram_bytes = 32 * kGib;
+    check(host_kv_budget_ceiling(f) == 16 * kGib,
+          "<=34 GiB box: 4 GiB OS reserve, no Windows caps");
+    f.total_phys_ram_bytes = 64 * kGib;
+    check(host_kv_budget_ceiling(f) == 14 * kGib, "64 GiB box: 6 GiB OS reserve");
+    f.is_windows           = true;
+    f.commit_avail_bytes   = 10 * kGib;
+    // os_res 6 GiB; commit cap 4 GiB; WDDM fallback total/2 - 3 GiB = 29 GiB -> commit wins.
+    check(host_kv_budget_ceiling(f) == 4 * kGib, "Windows commit guard caps below RAM");
+    f.avail_host_ram_bytes       = 40 * kGib;
+    f.commit_avail_bytes         = 100 * kGib;
+    f.wddm_shared_budget_bytes   = 32 * kGib;
+    f.wddm_shared_usage_bytes    = 4 * kGib;
+    check(host_kv_budget_ceiling(f) == 25 * kGib, "WDDM shared ceiling: 32 - 4 - 3 = 25 GiB");
+    f.wddm_shared_usage_bytes = 30 * kGib;
+    check(host_kv_budget_ceiling(f) == 0,
+          "WDDM usage above budget - headroom leaves zero");
+    f.wddm_shared_budget_bytes = 0; // DXGI unknown
+    f.wddm_shared_usage_bytes  = 0;
+    // WDDM fallback half RAM - 3 GiB = 29 GiB; avail - 6 = 34 GiB; commit 94 -> 29 GiB.
+    check(host_kv_budget_ceiling(f) == 29 * kGib,
+          "DXGI unknown: half-RAM - 3 GiB fallback");
+    f.total_phys_ram_bytes = 32 * kGib;
+    f.avail_host_ram_bytes = 20 * kGib;
+    f.commit_avail_bytes   = 100 * kGib;
+    // os_res 4; avail - 4 = 16; WDDM fallback 16 - 3 = 13; commit 96 -> 13.
+    check(host_kv_budget_ceiling(f) == 13 * kGib,
+          "32 GiB Windows fallback WDDM is half - 3 GiB");
+}
+
+void test_host_kv_budget_ceiling_later_host_fit_and_spill() {
+    HostKvBudgetFacts f;
+    f.avail_host_ram_bytes = 40 * kGib;
+    f.total_phys_ram_bytes = 64 * kGib; // os_res 6 GiB, fit reserve 2 GiB
+    f.later_host_bytes     = 20 * kGib;
+    check(host_kv_budget_ceiling(f) == 18 * kGib,
+          "full experts fit: 40 - (20 + 2) = 18 GiB left for KV");
+    f.os_reserve_bytes = 3 * kGib; // explicit reserve is used as the fit reserve too
+    check(host_kv_budget_ceiling(f) == 17 * kGib,
+          "explicit OS/fit reserve 3 GiB: 40 - 20 - 3 = 17 GiB");
+    f.os_reserve_bytes = 0;
+    // The 1 GiB tolerance boundary belongs to the fit branch (0 left, not the spill share).
+    f.avail_host_ram_bytes = 19 * kGib;
+    f.later_host_bytes     = 20 * kGib;
+    check(host_kv_budget_ceiling(f) == 0,
+          "avail + 1 GiB >= later_host: fit branch at the boundary leaves zero for KV");
+    f.avail_host_ram_bytes = 19 * kGib - 1;
+    {
+        const std::uint64_t os_res = 6 * kGib; // total 64 GiB
+        const std::uint64_t floor  = os_res + 2 * kGib;
+        const std::uint64_t spill  = f.avail_host_ram_bytes - floor;
+        const std::uint64_t share  = (f.avail_host_ram_bytes - os_res) * 2 / 5;
+        check(host_kv_budget_ceiling(f) == std::min(spill, share),
+              "one byte below the tolerance takes the bounded 40% spill share");
+    }
+    // A full arena larger than available RAM: 30 avail, 40 later, 32 GiB total (os_res 4).
+    f.avail_host_ram_bytes = 30 * kGib;
+    f.total_phys_ram_bytes = 32 * kGib;
+    f.later_host_bytes     = 40 * kGib;
+    check(host_kv_budget_ceiling(f) == (30 * kGib - 4 * kGib) * 2 / 5,
+          "spill share is 40% of (avail - os_reserve) when tighter");
+    f.avail_host_ram_bytes = 5 * kGib;
+    check(host_kv_budget_ceiling(f) == 0, "avail under the OS reserve leaves zero");
+    // WDDM/commit still cap below the later_host fit result.
+    f.avail_host_ram_bytes = 40 * kGib;
+    f.total_phys_ram_bytes = 64 * kGib;
+    f.later_host_bytes     = 20 * kGib;
+    f.is_windows           = true;
+    f.commit_avail_bytes   = 100 * kGib;
+    f.wddm_shared_budget_bytes = 32 * kGib;
+    f.wddm_shared_usage_bytes  = 4 * kGib; // WDDM cap 25 GiB; fit cap 18 GiB -> 18.
+    check(host_kv_budget_ceiling(f) == 18 * kGib,
+          "commit/WDDM ceilings apply after the fit rule");
+    f.commit_avail_bytes = 10 * kGib; // commit cap 10 - 6 = 4 GiB
+    check(host_kv_budget_ceiling(f) == 4 * kGib,
+          "commit guard still caps the later_host fit result");
+}
+
+void test_host_kv_budget_ceiling_saturates() {
+    check(host_kv_saturating_add(1, 2) == 3, "saturating add behaves as add when it fits");
+    check(host_kv_saturating_add(std::numeric_limits<std::uint64_t>::max(), 1) ==
+              std::numeric_limits<std::uint64_t>::max(),
+          "saturating add never wraps");
+    HostKvBudgetFacts f;
+    f.avail_host_ram_bytes = std::numeric_limits<std::uint64_t>::max();
+    f.total_phys_ram_bytes = 64 * kGib;
+    f.later_host_bytes     = std::numeric_limits<std::uint64_t>::max();
+    // avail + 1 GiB saturates to max, so this is the fit branch; later + 2 GiB saturates to max;
+    // avail > max is false -> zero, never a wrapped huge budget.
+    check(host_kv_budget_ceiling(f) == 0, "saturating later_host/fit arithmetic never wraps");
+}
+
 } // namespace
 
 int main() {
@@ -176,6 +419,14 @@ int main() {
     test_an_unreadable_snapshot_keeps_the_ask();
     test_an_unreadable_commit_still_uses_physical_ram();
     test_the_guard_never_grows_the_ask();
+    test_wddm_auto_pin_cap_measured();
+    test_wddm_auto_pin_cap_unmeasured();
+    test_host_pin_prefix_target();
+    test_pin_slices_to_release_on_refusal();
+    test_decide_host_pin_full_pin_and_prefix_paths();
+    test_host_kv_budget_ceiling_without_later_host();
+    test_host_kv_budget_ceiling_later_host_fit_and_spill();
+    test_host_kv_budget_ceiling_saturates();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

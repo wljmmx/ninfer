@@ -18,6 +18,8 @@
 // are replicated, allocated lazily on first bind. The CLI/bench path uses sequence 0.
 #pragma once
 
+#include "ops/dflash2/dflash2_tree16.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -55,6 +57,40 @@ struct Geometry {
     }
 };
 
+// Device view of the calibrated Tree-16 plan from the most recent `select_tree16` call. Nodes are
+// in best-first selector order (node 0 is the anchor; parent[u] < u). Only the first `nodes` slots
+// were written; an admitted node u >= 1 has parent[u] < u, depth[u] in [1, rows] and reach[u] > 0,
+// and the selector's sentinel (depth = rows, reach = 0, tok = anchor) fills any remaining slots of
+// [1, nodes). Normalize to a `strata::spec::TreePlan16` with
+// `strata::spec::tree16_plan_from_selector_slots`. The view is valid until the next selection call
+// (and, in a batch, only for the row that just selected; `propose_dflash2_pack` selects row by row).
+struct Tree16PlanView {
+    int rows  = 0;  ///< selector rows of the call (the k passed to select_tree16, 1..14)
+    int nodes = 0;  ///< selector budget written (max_nodes clamped to [2, 16])
+    const std::int32_t* tok = nullptr;
+    const std::int32_t* parent = nullptr;
+    const std::int32_t* depth = nullptr;
+    const std::uint32_t* anc_mask = nullptr;
+    const float* reach = nullptr;
+};
+
+// Host copy of the plan slots, filled by `read_tree16_plan` (diagnostics/probe/tests). A plain
+// value type: no pointers into device memory survive the readback.
+struct Tree16HostPlan {
+    int rows  = 0;
+    int nodes = 0;
+    std::int32_t tok[16] = {};
+    std::int32_t parent[16] = {};
+    std::int32_t depth[16] = {};
+    std::uint32_t anc_mask[16] = {};
+    float reach[16] = {};
+};
+
+// Process-cached operator switch for the experimental Tree-16 drafter path: true when
+// NINFER_DF2_TREE16_CAL (or the upstream alias STRATA_DF2_TREE16_CAL) is truthy, default false.
+// See dflash2_tree16.h. Nothing changes when this is false.
+[[nodiscard]] bool tree16_enabled();
+
 class PackDrafter {
 public:
     // The pack's trained block is eight rows (anchor + seven masks); the engine also runs a true
@@ -63,6 +99,11 @@ public:
     // runs; a request of width > 7 uses it, wider than 7 drafts cannot come from the trained block.
     static constexpr int kBlockRowsMax = 16;
     static constexpr int kMaxSequences  = 8;
+    // Tree-16 selector contract (Strata v0.2.47 b2f155e9c): candidate rows k in [1, 14], node budget
+    // in [2, 16] including the anchor. A wider k (15 drafts) is outside the selector's domain and
+    // stays on the chain path.
+    static constexpr int kTree16MaxRows  = 14;
+    static constexpr int kTree16MaxNodes = 16;
 
     PackDrafter();
     ~PackDrafter();
@@ -115,6 +156,27 @@ public:
     bool select(const float* unary_scores, const std::int32_t* unary_ids, int k,
                 const std::int32_t* anchor_tok, std::int32_t* drafts, float* proposal_q,
                 cudaStream_t stream, std::string& err, bool row_major_inputs = false);
+
+    // Tree-16 selector (T16-B, experimental): the calibrated best-first selector over the same k
+    // top-16 rows / candidate ids / codebooks that `select` walks linearly. Stores the plan on the
+    // drafter (see tree16_plan / read_tree16_plan) instead of producing a draft chain: ninfer's
+    // verify/accept stack is still chain-shaped (T16-C..F), so the caller keeps verifying the chain
+    // drafts and this is the plan-acquisition half. `max_nodes` is clamped to [2, 16]; k must be in
+    // [1, 14] (`kTree16MaxRows`). Returns false with `err` set on any failure. Does not touch the
+    // drafts/proposal_q written by select().
+    bool select_tree16(const float* unary_scores, const std::int32_t* unary_ids, int k,
+                       const std::int32_t* anchor_tok, int max_nodes, cudaStream_t stream,
+                       std::string& err, bool row_major_inputs = false,
+                       strata::spec::Df2Tree16CalParams params = {});
+
+    // Device-resident plan of the most recent select_tree16() call (all-null / zero before the
+    // first successful call).
+    [[nodiscard]] Tree16PlanView tree16_plan() const;
+
+    // Copies the slots of the most recent select_tree16() call to the host and synchronizes
+    // `stream`. Intended for diagnostics, the NINFER_DF2_TREE16_PROBE dump and tests; not a hot-path
+    // readback.
+    bool read_tree16_plan(Tree16HostPlan& out, cudaStream_t stream, std::string& err) const;
 
     // The reference's head/top-k shape for an A/B: FP32 row-major [rows][n] logits and the vendored
     // reference `df2_topk`, writing row-major [rows][top_k] values and token ids.

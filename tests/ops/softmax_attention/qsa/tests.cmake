@@ -73,3 +73,10 @@ ninfer_add_op_test(ninfer_qsa_demand_group_plan_test
 ninfer_add_op_test(ninfer_qsa_eager_pin_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_eager_pin.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: numeric core for the reserved rk4v4 INT8 IMMA prompt-attention path (task-9) -
+# NINFER_QSA_RK4V4_I8 policy, split2 bounds, rk4v4 nibble convention, and the QK / PV / full
+# attention-row simulations against an FP64 reference and against the current FP16 path.
+ninfer_add_op_test(ninfer_qsa_rk4v4_i8_math_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_rk4v4_i8.cpp"
+  LIBRARIES ninfer_ops)

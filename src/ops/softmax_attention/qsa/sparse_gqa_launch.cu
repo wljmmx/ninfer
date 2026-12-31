@@ -2,6 +2,8 @@
 #include "ops/softmax_attention/qsa/sparse_gqa_prefill.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa_simt.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
+#include "ops/softmax_attention/qsa/rk4v4_i8.h"
+#include "ops/softmax_attention/qsa/storage.h"
 #include "core/paged_kv_storage.h"
 
 #include <cassert>
@@ -10,6 +12,23 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
+// Describes the kernel family the dispatcher actually launched. It is filled only when the caller
+// passes a non-null pointer (NINFER_QSA_TIME on the streamed prompt path) and never feeds a
+// decision: the launch branches below are unchanged whether or not it is recorded.
+struct SparseGqaLaunchVariant {
+    const char* kind    = "none";  // "mma" | "simt" | "all_select"
+    const char* load    = "-";     // "direct" | "inplace" | "staged"
+    const char* storage = "?";
+    int keys            = 0;       // key rows per tile
+    int warps           = 0;       // warps per CTA
+    int slices          = 0;       // output split count (z extent)
+    int single_kv       = 0;       // R0 single K/V buffer
+    int streamed        = 0;
+    int cache           = 0;       // vector (128-bit) cache route
+    int partial         = 0;
+    int z               = 1;
+};
+
 // The output route is fixed by the plan before the launch, so it is a template argument rather than
 // a run-time test: each kernel then carries one epilogue instead of both, which halves its body and
 // keeps the other route out of its register allocation.
@@ -45,7 +64,7 @@ inline int mma_kernel_key_rows(int queries) {
 
 template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, int Slices, bool Streamed>
 void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, unsigned z,
-                      DeviceExecutionView execution) {
+                      DeviceExecutionView execution, SparseGqaLaunchVariant* variant) {
     const bool small_chain = mma_small_chain(queries);
     const auto grid = dim3(queries * a.kv_heads, a.splits, z);
     // The small chain already keeps one CTA per (query, kv head), so the grid is large enough to
@@ -58,6 +77,21 @@ void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, uns
     // descriptor carries the generic 32-key width. `work().tiles` and the split bounds are
     // derived from `a.key_rows` on the device, so it must describe the kernel actually launched.
     a.key_rows = mma_kernel_key_rows(queries);
+    if (variant != nullptr) {
+        variant->kind      = "mma";
+        variant->storage   = qsa_storage_name(Storage);
+        variant->load      = Load == SparseGqaLoad::Direct     ? "direct"
+                             : Load == SparseGqaLoad::InPlace ? "inplace"
+                                                              : "staged";
+        variant->keys      = a.key_rows;
+        variant->warps     = (single_slice || small_chain) ? 1 : 2;
+        variant->slices    = single_slice ? 1 : Slices;
+        variant->single_kv = 0;
+        variant->streamed  = Streamed ? 1 : 0;
+        variant->cache     = VectorCache ? 1 : 0;
+        variant->partial   = plan.partial ? 1 : 0;
+        variant->z         = int(z);
+    }
     if (single_slice) {
         assert(a.key_rows == 16);
         const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
@@ -93,9 +127,10 @@ void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, uns
 
 template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, bool Streamed>
 void launch_mma(SparseGqaArguments a, SparseGqaPlan plan, int queries,
-                DeviceExecutionView execution) {
+                DeviceExecutionView execution, SparseGqaLaunchVariant* variant) {
     if constexpr (!kSparseSlicedValue<Storage>) {
-        launch_mma_slice<Storage, VectorCache, Load, 1, Streamed>(a, plan, queries, 1u, execution);
+        launch_mma_slice<Storage, VectorCache, Load, 1, Streamed>(a, plan, queries, 1u, execution,
+                                                                  variant);
         return;
     }
     // An extra slice repeats the QK pass but shortens each block's chain, so it only pays while the
@@ -110,19 +145,36 @@ void launch_mma(SparseGqaArguments a, SparseGqaPlan plan, int queries,
     const auto splits = std::min(a.splits, tiles);
     const auto blocks = std::int64_t(queries) * a.kv_heads * splits;
     if (blocks < execution.multiprocessor_count)
-        launch_mma_slice<Storage, VectorCache, Load, 4, Streamed>(a, plan, queries, 4u, execution);
+        launch_mma_slice<Storage, VectorCache, Load, 4, Streamed>(a, plan, queries, 4u, execution,
+                                                                  variant);
     else
-        launch_mma_slice<Storage, VectorCache, Load, 2, Streamed>(a, plan, queries, 2u, execution);
+        launch_mma_slice<Storage, VectorCache, Load, 2, Streamed>(a, plan, queries, 2u, execution,
+                                                                  variant);
 }
 
 // R0 single-buffer experiment: the K and V planes time-share one N*256 shared tile. This only
 // instantiates for the 16-key/1-warp/single-slice small-chain geometry selected above.
 template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, bool Streamed>
 void launch_mma_single_kv(SparseGqaArguments a, SparseGqaPlan plan, int queries,
-                          DeviceExecutionView execution) {
+                          DeviceExecutionView execution, SparseGqaLaunchVariant* variant) {
     // This is a 16-key/one-warp instantiation regardless of the generic plan descriptor.
     a.key_rows = 16;
     assert(a.key_rows == 16);
+    if (variant != nullptr) {
+        variant->kind      = "mma";
+        variant->storage   = qsa_storage_name(Storage);
+        variant->load      = Load == SparseGqaLoad::Direct     ? "direct"
+                             : Load == SparseGqaLoad::InPlace ? "inplace"
+                                                              : "staged";
+        variant->keys      = 16;
+        variant->warps     = 1;
+        variant->slices    = 1;
+        variant->single_kv = 1;
+        variant->streamed  = Streamed ? 1 : 0;
+        variant->cache     = VectorCache ? 1 : 0;
+        variant->partial   = plan.partial ? 1 : 0;
+        variant->z         = 1;
+    }
     const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load, true>);
     const auto grid1  = dim3(queries * a.kv_heads, a.splits, 1);
     if (plan.partial)
@@ -134,14 +186,32 @@ void launch_mma_single_kv(SparseGqaArguments a, SparseGqaPlan plan, int queries,
 }
 
 template <KvCacheStorage Storage, bool VectorCache, bool Streamed>
-void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecutionView execution) {
+void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecutionView execution,
+            SparseGqaLaunchVariant* variant) {
     // rk planes keep codes and scales in separate regions, so the packed-row staging routes do not
     // describe them; the direct read path decodes straight from the two planes.
     constexpr bool Async = kSparseQuantized<Storage> && VectorCache && !kSparseRk<Storage>;
     // V11-07 cuts the output row across z slices; a rotated-value block owns the whole row.
     constexpr unsigned Z = kSparseSlicedValue<Storage> ? 2u : 1u;
+    const auto note      = [&](const char* kind, const char* load_name, int keys, int warps,
+                               int slices, int single_kv, int z_extent) {
+        if (variant == nullptr) { return; }
+        variant->kind      = kind;
+        variant->storage   = qsa_storage_name(Storage);
+        variant->load      = load_name;
+        variant->keys      = keys;
+        variant->warps     = warps;
+        variant->slices    = slices;
+        variant->single_kv = single_kv;
+        variant->streamed  = Streamed ? 1 : 0;
+        variant->cache     = VectorCache ? 1 : 0;
+        variant->partial   = plan.partial ? 1 : 0;
+        variant->z         = z_extent;
+    };
     if (plan.instance == SparseGqaInstance::FullPrefix) {
         constexpr auto load   = Async ? SparseGqaLoad::InPlace : SparseGqaLoad::Direct;
+        note("all_select", load == SparseGqaLoad::InPlace ? "inplace" : "direct", 64, 4, int(Z), 0,
+             int(Z));
         constexpr auto kernel =
             sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load, Streamed>;
         constexpr int bytes =
@@ -152,6 +222,7 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
         CUDA_CHECK(status);
         kernel<<<dim3((queries + 3) / 4 * a.kv_heads, 1, Z), 128, bytes, execution.stream>>>(a);
     } else if (plan.instance == SparseGqaInstance::Simt) {
+        note("simt", "direct", 8, 8, 1, 0, 1);
         sparse_gqa_simt_kernel<Storage, 8, VectorCache, Streamed>
             <<<dim3(queries * a.query_heads, a.splits), 256, 0, execution.stream>>>(a);
     } else if constexpr (Async) {
@@ -176,10 +247,10 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
                                                    (blocks + 2 * sms - 1) / (2 * sms));
         if (inplace)
             launch_mma<Storage, VectorCache, SparseGqaLoad::InPlace, Streamed>(a, plan, queries,
-                                                                              execution);
+                                                                              execution, variant);
         else
             launch_mma<Storage, VectorCache, SparseGqaLoad::Staged, Streamed>(a, plan, queries,
-                                                                            execution);
+                                                                            execution, variant);
     } else if constexpr (Streamed && kSparseQuantized<Storage> && VectorCache &&
                          !kSparseRotatedValue<Storage>) {
         // R0 is the default for the streamed rk4v4 prefill small-chain path: one 8.3 KB K/V
@@ -197,19 +268,19 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
         }();
         if (single_kv == 1 && plan.instance == SparseGqaInstance::Mma && queries >= 256)
             launch_mma_single_kv<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(
-                a, plan, queries, execution);
+                a, plan, queries, execution, variant);
         else if (single_kv == 2 && plan.instance == SparseGqaInstance::Mma && queries >= 256)
             launch_mma_single_kv<Storage, VectorCache, SparseGqaLoad::InPlace, Streamed>(
-                a, plan, queries, execution);
+                a, plan, queries, execution, variant);
         else if (single_kv == 3 && plan.instance == SparseGqaInstance::Mma && queries >= 256)
             launch_mma_single_kv<Storage, VectorCache, SparseGqaLoad::Staged, Streamed>(
-                a, plan, queries, execution);
+                a, plan, queries, execution, variant);
         else
             launch_mma<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(a, plan, queries,
-                                                                              execution);
+                                                                              execution, variant);
     } else {
         launch_mma<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(a, plan, queries,
-                                                                          execution);
+                                                                          execution, variant);
     }
     if (plan.partial)
         sparse_gqa_merge_kernel<Storage><<<queries * a.query_heads, 128, 0, execution.stream>>>(a);
@@ -429,9 +500,9 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
         const int n         = int(std::min<std::int64_t>(slab, queries - a.begin));
         const auto dispatch = [&]<KvCacheStorage Storage>() {
             if (vector_cache)
-                launch<Storage, true, false>(a, plan, n, execution);
+                launch<Storage, true, false>(a, plan, n, execution, nullptr);
             else
-                launch<Storage, false, false>(a, plan, n, execution);
+                launch<Storage, false, false>(a, plan, n, execution, nullptr);
         };
         switch (cache.storage) {
         case KvCacheStorage::BFloat16:
@@ -579,11 +650,51 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
                               layout.block_bytes % 16 == 0 && layout.key_row % 16 == 0 &&
                               layout.value_row % 16 == 0 && layout.key_page % 16 == 0 &&
                               layout.value_page % 16 == 0;
+    const int queries = int(query.ne[2]) * int(query.ne[3]);
+    // NINFER_QSA_TIME=1: read-only kernel timing for the streamed fork. The paged launcher above
+    // has carried this probe since audit 182; the live rk4v4 prompt path goes through this
+    // launcher, so the "how much of the 262K prefill is QSA prompt attention" question needs the
+    // same measurement here. Only prompt-shaped launches (queries >= the direct-query threshold,
+    // i.e. the same bound that selects the sparse small-chain prefill geometry) are timed, so
+    // decode passes and the T2 capture never see an event or a synchronize. The probe does
+    // synchronize the stream, so run it with --no-cuda-graph. Default off; no launch changes.
+    static const bool time_debug = [] {
+        const char* value = std::getenv("NINFER_QSA_TIME");
+        return value != nullptr && *value != '\0';
+    }();
+    const bool time_this = time_debug && queries >= kSparseGqaDirectQueries;
+    cudaEvent_t time_begin = nullptr, time_end = nullptr;
+    if (time_this) {
+        (void)cudaEventCreate(&time_begin);
+        (void)cudaEventCreate(&time_end);
+        (void)cudaEventRecord(time_begin, execution.stream);
+    }
+    SparseGqaLaunchVariant variant;
+    // NINFER_QSA_RK4V4_I8 is reserved for the native INT8 IMMA prompt kernel designed in
+    // docs/maintainer/qsa-rk4v4-int8-prompt-attention-plan-2026-12-31.md. That kernel is not
+    // wired in this pass: a request is reported once (rk4v4 streamed calls only) and the launch
+    // below stays the FP16 R0 path. Default (unset) prints nothing.
+    {
+        static const bool i8_requested = rk4v4_i8::rk4v4_i8_requested();
+        static bool i8_notified         = false;
+        if (i8_requested && !i8_notified &&
+            cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64) {
+            i8_notified = true;
+            std::fprintf(stderr,
+                         "[qsa-rk4v4-i8] NINFER_QSA_RK4V4_I8 is set but the native INT8 IMMA "
+                         "prompt kernel is not implemented in this pass; keeping the FP16 R0 "
+                         "path (design: docs/maintainer/"
+                         "qsa-rk4v4-int8-prompt-attention-plan-2026-12-31.md)\n");
+            std::fflush(stderr);
+        }
+    }
     const auto dispatch = [&]<KvCacheStorage Storage>() {
         if (vector_cache)
-            launch<Storage, true, true>(a, plan, int(query.ne[2]) * int(query.ne[3]), execution);
+            launch<Storage, true, true>(a, plan, queries, execution,
+                                        time_this ? &variant : nullptr);
         else
-            launch<Storage, false, true>(a, plan, int(query.ne[2]) * int(query.ne[3]), execution);
+            launch<Storage, false, true>(a, plan, queries, execution,
+                                         time_this ? &variant : nullptr);
     };
     switch (cache.storage) {
     case KvCacheStorage::BFloat16:
@@ -597,6 +708,32 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
             "qsa_sparse_gqa_streamed: streamed kernel fork does not implement this KV storage");
     }
     CUDA_CHECK(cudaGetLastError());
+    if (time_this) {
+        (void)cudaEventRecord(time_end, execution.stream);
+        (void)cudaEventSynchronize(time_end);
+        float elapsed_ms = 0.0f;
+        (void)cudaEventElapsedTime(&elapsed_ms, time_begin, time_end);
+        static int streamed_time_calls = 0;
+        const int call                 = streamed_time_calls++;
+        // Bound the log: 4096 prompt-shaped launches cover a 262K prefill at chunk 4096
+        // (64 chunks x up to 40 layers) with margin; later calls stay silent.
+        if (call < 4096) {
+            std::fprintf(
+                stderr,
+                "[qsa-time] streamed=1 call=%d tokens=%d batch=%d queries=%d qh=%d kvh=%d "
+                "selected=%d plan={rows=%d splits=%d inst=%d partial=%d} vector=%d storage=%s "
+                "variant={kind=%s keys=%d warps=%d slices=%d single_kv=%d load=%s cache=%d z=%d} "
+                "ms=%.3f\n",
+                call, query.ne[2], query.ne[3], queries, query.ne[1], cache.num_kv_heads,
+                static_cast<int>(selected.block_ids.ne[0]), plan.key_rows, plan.splits,
+                int(plan.instance), plan.partial ? 1 : 0, vector_cache ? 1 : 0, variant.storage,
+                variant.kind, variant.keys, variant.warps, variant.slices, variant.single_kv,
+                variant.load, variant.cache, variant.z, static_cast<double>(elapsed_ms));
+            std::fflush(stderr);
+        }
+        (void)cudaEventDestroy(time_begin);
+        (void)cudaEventDestroy(time_end);
+    }
     if (fallback_probe != nullptr) {
         unsigned long long fallback_reads = 0;
         if (cudaStreamSynchronize(execution.stream) == cudaSuccess &&

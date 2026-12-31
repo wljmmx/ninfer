@@ -792,6 +792,18 @@ public:
     std::optional<PinnedHostBuffer> mtp_host;
     text_arch::MtpDecodeIngress* mtp_host_ingress = nullptr;
     text_arch::MtpDecodeEgress* mtp_host_egress   = nullptr;
+    // NINFER_MTP_SPEC_COST_PERSIST=1: per-lane cost-aware MTP window policy kept across requests
+    // (cost EMA by context bucket, per-position acceptance, proposal_q probability buckets). Only
+    // touched when NINFER_MTP_SPEC_COST=1 with the PERSIST switch; otherwise the policy is reset
+    // per request in RequestControl::mtp_spec_cost as in V1.
+    std::array<MtpCostWindowPolicy, kMaximumConcurrency> mtp_spec_cost_lanes{};
+    // NINFER_MTP_SPEC_COST_PROBS=1: pinned D2H destination for one round's raw proposal_q
+    // ([16, chosen_window, batch] FP32), enqueued on the round's stream after the draft launch and
+    // before the existing round wait. Allocated lazily on the first enabled round; untouched (null)
+    // when the switch is off.
+    std::optional<PinnedHostBuffer> mtp_cost_probs_host;
+    float* mtp_cost_probs            = nullptr;
+    bool mtp_cost_probs_unavailable = false;
     std::optional<PinnedHostBuffer> dflash_host;
     text_arch::DFlashDecodeIngress* dflash_host_ingress          = nullptr;
     text_arch::DFlashDecodeEgress* dflash_host_egress            = nullptr;

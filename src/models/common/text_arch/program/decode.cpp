@@ -393,11 +393,27 @@ bool mtp_spec_cost_enabled() {
     return enabled;
 }
 
+// NINFER_MTP_SPEC_COST_PROBS=1 / NINFER_MTP_SPEC_COST_PERSIST=1: V2 switches, only effective
+// together with NINFER_MTP_SPEC_COST=1. Read once; unset keeps the V1 cost-aware path
+// bit-identical (no egress copy, per-request policy reset).
+bool mtp_spec_cost_probs_enabled() {
+    static const bool enabled = mtp_spec_cost_enabled() && mtp_spec_cost_probs_env_enabled();
+    return enabled;
+}
+
+bool mtp_spec_cost_persist_enabled() {
+    static const bool enabled = mtp_spec_cost_enabled() && mtp_spec_cost_persist_env_enabled();
+    return enabled;
+}
+
 // P0 adaptive MTP window: keep both frames resident and periodically compare expected licensed
 // tokens per second. The first few rounds on each window are an exploration phase; afterwards the
 // policy uses a 5% hysteresis and re-probes the non-selected window every 32 decisions so a change
 // in the acceptance distribution (for example a much longer context) can still be tracked.
-void mtp_adaptive_init(RequestControl& request, std::uint32_t wide, std::uint32_t low) {
+// `lane_policy` (NINFER_MTP_SPEC_COST_PERSIST=1) selects a Program-lifetime per-lane policy whose
+// tables survive request boundaries; null keeps the per-request RequestControl policy of V1.
+void mtp_adaptive_init(RequestControl& request, std::uint32_t wide, std::uint32_t low,
+                       MtpCostWindowPolicy* lane_policy = nullptr) {
     if (low == 0) {
         request.mtp_adaptive_window = 0;
         return;
@@ -422,9 +438,15 @@ void mtp_adaptive_init(RequestControl& request, std::uint32_t wide, std::uint32_
     if (mtp_spec_cost_enabled()) {
         // Rows 1..wide+1: the widest planned frame is `wide` drafts plus the anchor. Strata calls
         // policy.set_robust(spec_cost) so a width's first round does not price it out and row
-        // costs switch by context length.
-        request.mtp_spec_cost.reset(static_cast<int>(wide) + 1);
-        request.mtp_spec_cost.set_robust(true);
+        // costs switch by context length. Persistent mode initialises the lane's tables on first
+        // use only (robust() is the initialised mark and is never cleared afterwards); the
+        // default path resets per request exactly as V1.
+        MtpCostWindowPolicy& spec_cost =
+            lane_policy != nullptr ? *lane_policy : request.mtp_spec_cost;
+        if (lane_policy == nullptr || !spec_cost.robust()) {
+            spec_cost.reset(static_cast<int>(wide) + 1);
+            spec_cost.set_robust(true);
+        }
     }
 }
 
@@ -444,10 +466,12 @@ double mtp_adaptive_expected_tokens(const RequestControl& request, std::uint32_t
     return expected;
 }
 
-void mtp_adaptive_observe(RequestControl& request, std::uint32_t lane, std::uint32_t wide,
+void mtp_adaptive_observe(RequestControl& request, std::uint32_t lane,
+                          MtpCostWindowPolicy& spec_cost, std::uint32_t wide,
                           std::uint32_t low, std::uint32_t chosen, double seconds,
                           std::uint32_t offered, std::uint32_t accepted_count,
-                          long long round_context_position) {
+                          long long round_context_position, const float* draft_probs,
+                          int draft_prob_count) {
     if (low == 0) { return; }
     if (execution::loop_extra_pass_rows() > 0 &&
         std::getenv("NINFER_MTP_ADAPTIVE_LOOP") == nullptr) {
@@ -456,7 +480,8 @@ void mtp_adaptive_observe(RequestControl& request, std::uint32_t lane, std::uint
     }
     if (request.mtp_window_rounds.size() != wide ||
         request.mtp_window_accepted.size() != wide) {
-        mtp_adaptive_init(request, wide, low);
+        mtp_adaptive_init(request, wide, low,
+                          mtp_spec_cost_persist_enabled() ? &spec_cost : nullptr);
     }
     offered       = std::min(offered, wide);
     accepted_count = std::min(accepted_count, offered);
@@ -489,29 +514,28 @@ void mtp_adaptive_observe(RequestControl& request, std::uint32_t lane, std::uint
     // belongs to the frame that ran (rows = frame drafts + 1), and `round_context_position` is the
     // round's context position (Strata set_context before its round's observe).
     if (mtp_spec_cost_enabled()) {
-        request.mtp_spec_cost.set_context(round_context_position);
-        request.mtp_spec_cost.observe_round(
-            static_cast<int>(offered), static_cast<int>(accepted_count),
-            static_cast<int>(chosen) + 1, seconds * 1000.0);
+        spec_cost.set_context(round_context_position);
+        // draft_probs (NINFER_MTP_SPEC_COST_PROBS=1): this round's top-1 proposal probability per
+        // draft step; null keeps the V1 per-position acceptance rule.
+        spec_cost.observe_round(static_cast<int>(offered), static_cast<int>(accepted_count),
+                                static_cast<int>(chosen) + 1, seconds * 1000.0, draft_probs,
+                                draft_prob_count);
         const int rows_wide     = static_cast<int>(wide) + 1;
         const int rows_low      = static_cast<int>(low) + 1;
         const int candidates[2] = {rows_low, rows_wide};
-        const int rows          = request.mtp_spec_cost.choose_rows(candidates, 2);
+        const int rows          = spec_cost.choose_rows(candidates, 2);
         std::uint32_t next      = rows == rows_low ? low : wide;
         if (std::getenv("NINFER_MTP_ADAPTIVE_LOW_ONLY") != nullptr) { next = low; }
         request.mtp_adaptive_window = next;
         if (std::getenv("NINFER_MTP_SPEC_COST_LOG") != nullptr) {
             std::fprintf(stderr,
                          "[draft-cost] lane=%u chosen=%u next=%u offered=%u accepted=%u bucket=%d "
-                         "low=%.3fms/%.1f wide=%.3fms/%.1f e_low=%.3f e_wide=%.3f\n",
-                         lane, chosen, next, offered, accepted_count,
-                         request.mtp_spec_cost.context_bucket(),
-                         request.mtp_spec_cost.cost_ms(rows_low),
-                         request.mtp_spec_cost.cost_samples(rows_low),
-                         request.mtp_spec_cost.cost_ms(rows_wide),
-                         request.mtp_spec_cost.cost_samples(rows_wide),
-                         request.mtp_spec_cost.expected_tokens(rows_low),
-                         request.mtp_spec_cost.expected_tokens(rows_wide));
+                         "low=%.3fms/%.1f wide=%.3fms/%.1f e_low=%.3f e_wide=%.3f pcount=%d\n",
+                         lane, chosen, next, offered, accepted_count, spec_cost.context_bucket(),
+                         spec_cost.cost_ms(rows_low), spec_cost.cost_samples(rows_low),
+                         spec_cost.cost_ms(rows_wide), spec_cost.cost_samples(rows_wide),
+                         spec_cost.expected_tokens(rows_low), spec_cost.expected_tokens(rows_wide),
+                         spec_cost.probability_count());
             std::fflush(stderr);
         }
         return;
@@ -568,7 +592,11 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
         .draft_window          = draft_window,
         .accepted_per_position = std::vector<std::uint64_t>(draft_window, 0),
     };
-    mtp_adaptive_init(request, draft_window, adaptive_draft_window);
+    MtpCostWindowPolicy* const lane_policy =
+        mtp_spec_cost_persist_enabled() && sequence.lane < mtp_spec_cost_lanes.size()
+            ? &mtp_spec_cost_lanes[sequence.lane]
+            : nullptr;
+    mtp_adaptive_init(request, draft_window, adaptive_draft_window, lane_policy);
     request.mtp_tier0_hold = 0;
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
@@ -2108,12 +2136,41 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         }
     }
 
+    // NINFER_MTP_SPEC_COST_PROBS=1: pinned destination for this round's proposal_q read-back.
+    // Allocated here, before any submit, so a first-use cudaMallocHost never runs while the round
+    // graph is in flight. A refused allocation disables the probability path for this Program
+    // (the policy falls back to the per-position rule) instead of failing the request.
+    // Only when the cost-aware policy actually runs this round: the switch without a planned low
+    // frame, or a loop request under the shared loop guard, must not pay for an unused copy.
+    const bool spec_cost_probs_active =
+        mtp_spec_cost_probs_enabled() && adaptive_draft_window != 0 &&
+        !(execution::loop_extra_pass_rows() > 0 &&
+          std::getenv("NINFER_MTP_ADAPTIVE_LOOP") == nullptr);
+    if (spec_cost_probs_active && mtp_cost_probs == nullptr && !mtp_cost_probs_unavailable) {
+        try {
+            mtp_cost_probs_host.emplace(16ULL * kMtpDecodeMaximumDrafts * kMaximumConcurrency *
+                                        sizeof(float));
+            mtp_cost_probs = static_cast<float*>(mtp_cost_probs_host->data());
+        } catch (const std::exception&) {
+            mtp_cost_probs_unavailable = true;
+            static bool told = false;
+            if (!told) {
+                told = true;
+                std::fprintf(stderr,
+                             "[draft-cost] proposal_q egress disabled: pinned staging allocation "
+                             "failed\n");
+                std::fflush(stderr);
+            }
+        }
+    }
+
     const auto started = Clock::now();
     try {
         std::optional<nvtx::ScopedRange> submit_range;
         submit_range.emplace(nvtx::Name::DecodeMtpSubmit, nvtx::Category::Mtp,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* round  = nullptr;
+        bool mtp_draft_ran            = false;
         execution::MtpCausalAttentionEnvelopes envelopes =
             mtp_causal_attention_envelopes(maximum_frontier, chosen_window, capacity);
         if (chosen_window == draft_window && use_cuda_graph && !decode_graphs_released &&
@@ -2454,6 +2511,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 ::SpecVerifyGraphScope verify_scope(true);
                 execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes, round,
                                             execution::SpeculativePhase::Round);
+                mtp_draft_ran = true;
                 if (std::getenv("NINFER_SPEC_TRACE") != nullptr) {
                     std::fprintf(stderr,
                                  "[spec-mtp] merged round graph queued (verify+accept+draft)\n");
@@ -2494,8 +2552,22 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                 if (std::getenv("NINFER_MTP_SKIP_DRAFT") == nullptr) {
                     execution::mtp_decode_batch(schedule_state, batch, chosen_window, envelopes,
                                                 nullptr, execution::SpeculativePhase::Draft);
+                    mtp_draft_ran = true;
                 }
             }
+        }
+        // NINFER_MTP_SPEC_COST_PROBS=1: read this round's raw proposal_q ([16, chosen_window,
+        // batch] FP32: the top-16 candidate probabilities per draft step and row) back to pinned
+        // host memory. Enqueued on the round's stream after the draft launch and before the single
+        // existing round wait, so it rides that completion with no extra host synchronize.
+        const bool spec_cost_probs_ready =
+            spec_cost_probs_active && mtp_cost_probs != nullptr && mtp_draft_ran &&
+            chosen_window != 0 && batch > 0;
+        if (spec_cost_probs_ready) {
+            const std::size_t prob_bytes = std::size_t{16} * chosen_window *
+                                           static_cast<std::size_t>(batch) * sizeof(float);
+            core::copy_bytes(mtp_cost_probs, mtp_frame->proposal_q.data, prob_bytes,
+                             core::TransferDirection::DeviceToHost, device.stream);
         }
         if (spec_ple_graph) { ple->stage().set_capture_embedding(false); }
         submit_range.reset();
@@ -2595,10 +2667,34 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                         1;
                 }
             }
-            mtp_adaptive_observe(request, lanes[row], draft_window, adaptive_draft_window,
-                                 chosen_window, seconds, pcur,
+            // Top-1 probability per draft step for this row (the greedy draft token's probability;
+            // proposal_q already carries the full-vocabulary softmax probabilities).
+            std::array<float, kMtpDecodeMaximumDrafts> row_draft_probs{};
+            int row_draft_prob_count = 0;
+            if (spec_cost_probs_ready) {
+                row_draft_prob_count = static_cast<int>(chosen_window);
+                for (int j = 0; j < row_draft_prob_count; ++j) {
+                    const float* const candidate_probs =
+                        mtp_cost_probs +
+                        (row * static_cast<std::size_t>(chosen_window) +
+                         static_cast<std::size_t>(j)) *
+                            16U;
+                    float top1 = candidate_probs[0];
+                    for (int c = 1; c < 16; ++c) {
+                        if (candidate_probs[c] > top1) { top1 = candidate_probs[c]; }
+                    }
+                    row_draft_probs[static_cast<std::size_t>(j)] = top1;
+                }
+            }
+            MtpCostWindowPolicy& spec_cost =
+                mtp_spec_cost_persist_enabled() ? mtp_spec_cost_lanes[lanes[row]]
+                                                : request.mtp_spec_cost;
+            mtp_adaptive_observe(request, lanes[row], spec_cost, draft_window,
+                                 adaptive_draft_window, chosen_window, seconds, pcur,
                                  accepted_i > 0 ? static_cast<std::uint32_t>(accepted_i) : 0U,
-                                 static_cast<long long>(base_E));
+                                 static_cast<long long>(base_E),
+                                 spec_cost_probs_ready ? row_draft_probs.data() : nullptr,
+                                 spec_cost_probs_ready ? row_draft_prob_count : 0);
             request.pending = PendingCandidate{
                 .kind          = PendingKind::Speculative,
                 .base_E        = base_E,

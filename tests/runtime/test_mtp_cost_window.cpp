@@ -14,12 +14,17 @@
 //   * without robust the cost is the plain 0.1 EMA and set_context is a no-op;
 //   * seed_costs only fills unmeasured widths;
 //   * keep_draft reproduces Strata's E and probe walk; choose_rows only returns a planned width.
+//   * V2: Strata's 8-bucket probability->acceptance table (draft_rate/observe_probs, kCalDecay),
+//     its use as the marginal acceptance of the last round's probability profile, the fallback to
+//     the per-position table where no probability is available, and the NINFER_MTP_SPEC_COST_PROBS
+//     / _PERSIST env parsing.
 #include "models/common/text_arch/program/speculative/mtp_cost_window.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace {
 
@@ -36,17 +41,19 @@ void require(bool condition, const char* what) {
 
 bool near(double a, double b, double tol = 1e-6) { return std::abs(a - b) <= tol; }
 
-void set_spec_cost_env(const char* value) {
+void set_env(const char* name, const char* value) {
 #if defined(_WIN32)
-    (void)_putenv_s("NINFER_MTP_SPEC_COST", value);
+    (void)_putenv_s(name, value);
 #else
     if (value[0] == '\0') {
-        unsetenv("NINFER_MTP_SPEC_COST");
+        unsetenv(name);
     } else {
-        (void)setenv("NINFER_MTP_SPEC_COST", value, 1);
+        (void)setenv(name, value, 1);
     }
 #endif
 }
+
+void set_spec_cost_env(const char* value) { set_env("NINFER_MTP_SPEC_COST", value); }
 
 void env_switch_defaults_off() {
     set_spec_cost_env("");
@@ -58,6 +65,23 @@ void env_switch_defaults_off() {
     set_spec_cost_env("1");
     require(ninfer::models::text_arch::mtp_spec_cost_env_enabled(), "NINFER_MTP_SPEC_COST=1 is on");
     set_spec_cost_env("");
+    set_env("NINFER_MTP_SPEC_COST_PROBS", "");
+    require(!ninfer::models::text_arch::mtp_spec_cost_probs_env_enabled(),
+            "unset NINFER_MTP_SPEC_COST_PROBS is off");
+    set_env("NINFER_MTP_SPEC_COST_PROBS", "1");
+    require(ninfer::models::text_arch::mtp_spec_cost_probs_env_enabled(),
+            "NINFER_MTP_SPEC_COST_PROBS=1 is on");
+    set_env("NINFER_MTP_SPEC_COST_PROBS", "0");
+    require(!ninfer::models::text_arch::mtp_spec_cost_probs_env_enabled(),
+            "NINFER_MTP_SPEC_COST_PROBS=0 is off");
+    set_env("NINFER_MTP_SPEC_COST_PROBS", "");
+    set_env("NINFER_MTP_SPEC_COST_PERSIST", "");
+    require(!ninfer::models::text_arch::mtp_spec_cost_persist_env_enabled(),
+            "unset NINFER_MTP_SPEC_COST_PERSIST is off");
+    set_env("NINFER_MTP_SPEC_COST_PERSIST", "1");
+    require(ninfer::models::text_arch::mtp_spec_cost_persist_env_enabled(),
+            "NINFER_MTP_SPEC_COST_PERSIST=1 is on");
+    set_env("NINFER_MTP_SPEC_COST_PERSIST", "");
 }
 
 void fresh_policy_probes_the_widest_candidate() {
@@ -211,6 +235,155 @@ void candidate_restriction_only_returns_planned_widths() {
     require(p.choose_rows(one, 1) == 1, "anchor-only candidate returns 1");
 }
 
+void probability_buckets_follow_strata() {
+    using P = MtpCostWindowPolicy;
+    require(P::probability_bucket(-1.0F) == 0, "bucket clamps negatives to 0");
+    require(P::probability_bucket(0.0F) == 0, "p=0 is bucket 0");
+    require(P::probability_bucket(0.125F) == 1, "p=0.125 is bucket 1");
+    require(P::probability_bucket(0.999F) == 7, "p<1 is bucket 7");
+    require(P::probability_bucket(1.0F) == 7, "p=1 clamps to bucket 7");
+    require(P::clamp_probability(std::numeric_limits<float>::quiet_NaN()) == 0.0F,
+            "NaN probability clamps to 0");
+    require(P::clamp_probability(2.0F) == 1.0F, "p>1 clamps to 1");
+
+    MtpCostWindowPolicy p;
+    p.reset(5);
+    p.set_robust(true);
+    // No observations: draft_rate(p) is the draft's own probability (prior centre).
+    require(near(p.draft_rate(0.9F), 0.9), "prior draft_rate(0.9)");
+    require(near(p.draft_rate(0.05F), 0.05), "prior draft_rate(0.05)");
+    // One reached draft that held: (ok=1, n=1), smoothed as (1 + 4*0.9) / (1 + 4).
+    const float one[1] = {0.9F};
+    p.observe_probs(one, 1, 1);
+    require(near(p.draft_rate(0.9F), (1.0 + 4.0 * 0.9) / 5.0), "draft_rate after one hold");
+    // One reached draft that missed, same bucket: decayed 0.995 then (ok += 0, n += 1).
+    p.observe_probs(one, 1, 0);
+    const double ok = 0.995 * 1.0;
+    const double n  = 0.995 * 1.0 + 1.0;
+    require(near(p.draft_rate(0.9F), (ok + 4.0 * 0.9) / (n + 4.0)),
+            "draft_rate after a decayed miss");
+    // Observe loop: j < n && j <= accepted - the first miss counts, later drafts do not.
+    MtpCostWindowPolicy q;
+    q.reset(5);
+    q.set_robust(true);
+    const float four[4] = {0.95F, 0.9F, 0.05F, 0.02F};
+    q.observe_round(4, 2, 5, 40.0, four, 4);
+    // j=0,1 held (bucket 7 twice), j=2 missed (bucket 0), j=3 never reached (bucket 0 untouched).
+    const double ok7 = 0.995 * 1.0 + 1.0;  // second update in the same bucket
+    const double n7  = 0.995 * 1.0 + 1.0;
+    require(near(q.draft_rate(0.9F), (ok7 + 4.0 * 0.9) / (n7 + 4.0)),
+            "two holds in bucket 7");
+    require(near(q.draft_rate(0.02F), (0.0 + 4.0 * 0.02) / (1.0 + 4.0)),
+            "unreached draft j=3 did not update its bucket");
+    require(near(q.draft_rate(0.1F), (0.0 + 4.0 * 0.1) / (1.0 + 4.0)),
+            "bucket 0 carries only the first miss");
+}
+
+void probability_profile_supplies_marginal_acceptance() {
+    MtpCostWindowPolicy p;
+    p.reset(5);
+    p.set_robust(true);
+    const float probs[4] = {0.95F, 0.9F, 0.05F, 0.02F};
+    p.observe_round(4, 2, 5, 40.0, probs, 4);
+    require(p.probability_count() == 4, "probability profile covers the frame's drafts");
+    // Marginal acceptance is draft_rate of the last round's top-1 probability.
+    const double a0 = p.draft_rate(0.95F);
+    const double a1 = p.draft_rate(0.9F);
+    const double a2 = p.draft_rate(0.05F);
+    const double a3 = p.draft_rate(0.02F);
+    // Bucket 7 saw two holds (p=0.95 and p=0.90): pa_ok = pa_n = 1.995.
+    require(near(a0, (1.995 + 4.0 * 0.95) / (1.995 + 4.0)), "a0 from bucket 7");
+    require(near(a1, (1.995 + 4.0 * 0.9) / (1.995 + 4.0)), "a1 from bucket 7");
+    require(near(a2, 0.2 / 5.0), "a2 from bucket 0");
+    require(near(a3, 0.08 / 5.0), "a3 from bucket 0 (prior only)");
+    require(near(p.chain_acceptance(0, 1.0), a0, 1e-12), "chain_acceptance(0) is draft_rate(p0)");
+    require(near(p.chain_acceptance(3, 0.5), a3, 1e-12),
+            "chain_acceptance(3) is draft_rate(p3) while a probability is available");
+    const double q0 = a0;
+    const double q1 = q0 * a1;
+    const double q2 = q1 * a2;
+    const double q3 = q2 * a3;
+    require(near(p.expected_tokens(3), 1.0 + q0 + q1, 1e-9), "probability E(3)");
+    require(near(p.expected_tokens(5), 1.0 + q0 + q1 + q2 + q3, 1e-9), "probability E(5)");
+    require(near(p.expected_tokens(1), 1.0, 1e-12), "E(1) is the anchor alone");
+}
+
+void probabilities_move_the_choice_to_the_narrow_frame() {
+    // Same round outcome with and without probabilities: the per-position V1 rule has no
+    // evidence about positions 2..3 beyond the prior and probes wide again; the probability table
+    // sees the low-confidence tail (0.05, 0.02) and keeps the narrow frame.
+    const float probs[4] = {0.95F, 0.9F, 0.05F, 0.02F};
+    MtpCostWindowPolicy v1;
+    v1.reset(5);
+    v1.set_robust(true);
+    v1.observe_round(4, 2, 5, 40.0);
+    MtpCostWindowPolicy v2;
+    v2.reset(5);
+    v2.set_robust(true);
+    v2.observe_round(4, 2, 5, 40.0, probs, 4);
+    const int candidates[2] = {3, 5};
+    require(v1.probability_count() == 0, "V1 carries no probability profile");
+    require(v1.choose_rows(candidates, 2) == 5, "V1 probes the wide frame again");
+    require(v2.probability_count() == 4, "V2 carries the probability profile");
+    require(v2.choose_rows(candidates, 2) == 3, "probability tail moves the choice to the low frame");
+    // A second wide round keeps the low frame as long as the tail stays low.
+    v2.observe_round(4, 2, 5, 40.0, probs, 4);
+    require(v2.choose_rows(candidates, 2) == 3, "low frame retained on repeated low tail");
+}
+
+void probability_profile_falls_back_where_no_probability_was_read() {
+    // A low-frame round carries probabilities for positions 0..1 only; positions 2..3 fall back
+    // to the per-position table (prior 0.8 here, since wide has never been offered).
+    MtpCostWindowPolicy p;
+    p.reset(5);
+    p.set_robust(true);
+    const float low_probs[2] = {0.9F, 0.8F};
+    p.observe_round(2, 2, 3, 30.0, low_probs, 2);
+    require(p.probability_count() == 2, "only two positions carry a probability");
+    require(near(p.draft_rate(0.9F), (1.0 + 4.0 * 0.9) / 5.0), "position 0 draft_rate");
+    require(near(p.draft_rate(0.8F), (1.0 + 4.0 * 0.8) / 5.0), "position 1 draft_rate");
+    require(near(p.chain_acceptance(0, 1.0), p.draft_rate(0.9F), 1e-12),
+            "position 0 uses draft_rate");
+    const double q0 = p.chain_acceptance(0, 1.0);
+    require(near(p.chain_acceptance(1, q0), p.draft_rate(0.8F), 1e-12),
+            "position 1 uses draft_rate");
+    const double q01 = q0 * p.draft_rate(0.8F);
+    // Position 2 was never offered: its measured cumulative rate is 4*.8^3 / 4 = .512, and the
+    // fallback re-anchors the chain to it (a = rate / q) instead of multiplying a marginal ratio.
+    require(near(p.position_rate(2), 0.512, 1e-9), "unoffered position 2 cumulative rate");
+    require(near(p.chain_acceptance(2, q01), std::min(1.0, 0.512 / q01), 1e-9),
+            "position 2 fallback re-anchors the chain to the per-position rate");
+    // A round without probabilities returns to the V1 per-position rule entirely.
+    p.observe_round(2, 2, 3, 30.0);
+    require(p.probability_count() == 0, "a round without probabilities clears the profile");
+    require(near(p.chain_acceptance(0, 1.0), p.position_acceptance(0), 1e-12),
+            "without a profile chain_acceptance is position_acceptance");
+}
+
+void probability_state_resets_and_persists_with_the_policy() {
+    MtpCostWindowPolicy p;
+    p.reset(5);
+    p.set_robust(true);
+    const float probs[4] = {0.9F, 0.85F, 0.6F, 0.4F};
+    for (int i = 0; i < 3; ++i) { p.observe_round(4, 3, 5, 40.0, probs, 4); }
+    const double rate_before = p.draft_rate(0.9F);
+    const double cost_before = p.cost_ms(5);
+    const double e_before    = p.expected_tokens(5);
+    // Persistent per-lane mode simply keeps this policy across requests (no reset).
+    require(p.probability_count() == 4, "probability profile persisted");
+    require(near(p.draft_rate(0.9F), rate_before, 1e-12), "bucket rate persisted");
+    require(near(p.cost_ms(5), cost_before, 1e-12), "cost table persisted");
+    require(near(p.expected_tokens(5), e_before, 1e-12), "expected tokens persisted");
+    // A reset (the default per-request V1/V2 behaviour) clears every table.
+    p.reset(5);
+    p.set_robust(true);
+    require(p.probability_count() == 0, "reset clears the probability profile");
+    require(near(p.draft_rate(0.9F), 0.9), "reset clears the probability buckets");
+    require(near(p.cost_ms(5), 2.45, 1e-9), "reset clears the cost table");
+    require(near(p.expected_tokens(5), 1.0 + 0.8 + 0.64 + 0.512 + 0.4096, 1e-9),
+            "reset restores the V1 prior");
+}
+
 } // namespace
 
 int main() {
@@ -224,6 +397,11 @@ int main() {
     seed_costs_only_fill_unmeasured_widths();
     keep_draft_walks_to_the_cap_with_the_prior();
     candidate_restriction_only_returns_planned_widths();
+    probability_buckets_follow_strata();
+    probability_profile_supplies_marginal_acceptance();
+    probabilities_move_the_choice_to_the_narrow_frame();
+    probability_profile_falls_back_where_no_probability_was_read();
+    probability_state_resets_and_persists_with_the_policy();
     if (failures != 0) {
         std::fprintf(stderr, "FAIL mtp_cost_window: %d assertion(s)\n", failures);
         return 1;

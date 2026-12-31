@@ -26,9 +26,16 @@
 // draft at position i is counted accepted only when every earlier draft held (decode.cpp
 // mtp_adaptive_observe), smoothed with Strata's draft_rate prior weight around kPriorAcceptance
 // per step (V1 has no per-draft probability on the host). Round costs are the measured host round
-// milliseconds of the frame that ran (rows = frame drafts + 1). Strata's 8-bucket a(p) table
-// (draft_rate/observe_probs) can replace the per-position table later without changing the rest
-// of this module.
+// milliseconds of the frame that ran (rows = frame drafts + 1).
+//
+// V2 (NINFER_MTP_SPEC_COST_PROBS=1, only with NINFER_MTP_SPEC_COST=1): the round's proposal_q
+// top-1 probabilities are read back to the host by decode.cpp and fed here. Strata's 8-bucket
+// a(p) table (draft_rate: (pa_ok + kPriorN * p) / (pa_n + kPriorN), bucket = int(p * 8);
+// observe_probs: decayed pa_ok/pa_n per bucket over the reached drafts; kCalDecay = 0.995) then
+// supplies the marginal acceptance of a position, and the last round's probabilities are the
+// confidence profile the next choice walks. ninfer drafts a whole frame at once, so the profile is
+// one round old rather than Strata's live chain value; positions without a fresh probability keep
+// the per-position fallback. Without probabilities the policy is exactly the V1 rule.
 //
 // Pure C++, no CUDA and no I/O, so the policy can be unit-tested on the host.
 
@@ -48,10 +55,28 @@ namespace ninfer::models::text_arch {
     return value != nullptr && value[0] == '1';
 }
 
+// V2 switches, both only effective together with NINFER_MTP_SPEC_COST=1:
+//   NINFER_MTP_SPEC_COST_PROBS=1    read the round's proposal_q top-1 probabilities back to the
+//                                   host (one small async D2H on the round's stream) and use
+//                                   Strata's probability-bucket acceptance table.
+//   NINFER_MTP_SPEC_COST_PERSIST=1  keep the per-lane policy tables (costs, acceptance,
+//                                   probability buckets) across requests instead of resetting
+//                                   them in mtp_adaptive_init.
+[[nodiscard]] inline bool mtp_spec_cost_probs_env_enabled() noexcept {
+    const char* const value = std::getenv("NINFER_MTP_SPEC_COST_PROBS");
+    return value != nullptr && value[0] == '1';
+}
+
+[[nodiscard]] inline bool mtp_spec_cost_persist_env_enabled() noexcept {
+    const char* const value = std::getenv("NINFER_MTP_SPEC_COST_PERSIST");
+    return value != nullptr && value[0] == '1';
+}
+
 class MtpCostWindowPolicy {
 public:
     static constexpr int kMaxT       = 64;  // rows (1 + drafts), Strata DraftPolicy::kMaxT
     static constexpr int kCtxBuckets = 3;   // round cost by context length: <6K, <24K, longer
+    static constexpr int kProbBuckets = 8;  // Strata p_bucket: int(p * 8), clamped to 0..7
 
     // Strata DraftPolicy(max_t, margin = 0.03): a wider window must beat the incumbent by
     // margin/3 (~1%) to replace it.
@@ -69,6 +94,8 @@ public:
     static constexpr int    kProbes          = 3;
     static constexpr double kPriorWeight     = 4.0;
     static constexpr double kPriorAcceptance = 0.8;
+    // Strata kCalDecay: the MTP probability -> acceptance table fades slowly.
+    static constexpr double kCalDecay        = 0.995;
 
     // Strata DraftPolicy::ChainState: the state of a chain drafted step by step.
     struct ChainState {
@@ -91,6 +118,10 @@ public:
         cost_n_   = {};
         reached_  = {};
         accepted_ = {};
+        pa_ok_    = {};
+        pa_n_     = {};
+        last_prob_ = {};
+        prob_count_ = 0;
     }
 
     // STRATA_SPEC_COST sets policy.set_robust(spec_cost): the first use of a width (a graph
@@ -186,14 +217,33 @@ public:
     // `round_ms` milliseconds (<= 0: untimed, the cost model learns nothing from it). The cost
     // belongs to the frame that ran even when confidence pruning capped the verified prefix below
     // it (the frame's compute is fixed by its width).
-    void observe_round(int drafts_offered, int accepted, int round_rows,
-                       double round_ms) noexcept {
+    //
+    // `draft_probs[0..prob_count)` are the round's top-1 proposal probabilities per draft step
+    // (proposal_q top-1: the probability of the greedy draft token, Strata's dwin/dprob). When
+    // present, the reached drafts (positions < drafts_offered, up to and including the first miss)
+    // update the 8-bucket probability->acceptance table (Strata observe_probs) and the frame's
+    // probabilities become the confidence profile the next choice walks. prob_count == 0 keeps
+    // the V1 per-position rule exactly.
+    void observe_round(int drafts_offered, int accepted, int round_rows, double round_ms,
+                       const float* draft_probs = nullptr, int prob_count = 0) noexcept {
         const int positions = max_rows_ - 1;
         drafts_offered      = std::clamp(drafts_offered, 0, positions);
         accepted            = std::clamp(accepted, 0, drafts_offered);
         for (int j = 0; j < drafts_offered; ++j) {
             ++reached_[j];
             if (j < accepted) { ++accepted_[j]; }
+        }
+        if (draft_probs != nullptr && prob_count > 0) {
+            prob_count_ = std::clamp(prob_count, 0, positions);
+            for (int j = 0; j < prob_count_; ++j) {
+                last_prob_[j] = clamp_probability(draft_probs[j]);
+            }
+            // Strata observe_probs: draft j was reached when the drafts before it held; it held
+            // when j < accepted. Only verified drafts have a known outcome: n = min(frame
+            // drafts, offered drafts).
+            observe_probs(last_prob_.data(), std::min(prob_count_, drafts_offered), accepted);
+        } else {
+            prob_count_ = 0;
         }
         if (!(round_ms > 0.0)) { return; }
         round_rows = std::clamp(round_rows, 1, max_rows_);
@@ -207,6 +257,42 @@ public:
                                      : round_ms;
         cost_n_[bk_][round_rows] += 1.0;
     }
+
+    // Clamps a proposal probability to [0, 1]; a NaN answers 0.
+    [[nodiscard]] static float clamp_probability(float p) noexcept {
+        return p > 0.0F ? (p > 1.0F ? 1.0F : p) : 0.0F;
+    }
+
+    // Strata p_bucket(p) = clamp(int(p * 8), 0, 7).
+    [[nodiscard]] static int probability_bucket(float p) noexcept {
+        const int b = static_cast<int>(p * 8.0F);
+        return b < 0 ? 0 : (b > 7 ? 7 : b);
+    }
+
+    // Strata DraftPolicy::draft_rate: acceptance measured for drafts whose top-1 proposal
+    // probability fell in the same bucket of eight, smoothed toward the draft's own probability
+    // (kPriorN observations, so a bucket with no data answers p).
+    [[nodiscard]] double draft_rate(float p) const noexcept {
+        const float q       = clamp_probability(p);
+        const int b         = probability_bucket(q);
+        const double centre = static_cast<double>(q);
+        return (pa_ok_[b] + kPriorWeight * centre) / (pa_n_[b] + kPriorWeight);
+    }
+
+    // Strata DraftPolicy::observe_probs: draft j was reached when the drafts before it held; it
+    // held when j < accepted. Buckets fade with kCalDecay.
+    void observe_probs(const float* p, int n, int accepted) noexcept {
+        if (p == nullptr || n <= 0) { return; }
+        accepted = std::clamp(accepted, 0, n);
+        for (int j = 0; j < n && j <= accepted; ++j) {
+            const int b = probability_bucket(clamp_probability(p[j]));
+            pa_ok_[b]   = kCalDecay * pa_ok_[b] + (j < accepted ? 1.0 : 0.0);
+            pa_n_[b]    = kCalDecay * pa_n_[b] + 1.0;
+        }
+    }
+
+    // Number of leading draft positions that carry a probability from the last observed round.
+    [[nodiscard]] int probability_count() const noexcept { return prob_count_; }
 
     // Smoothed cumulative acceptance q_i = P(drafts 0..i all held): the per-position statistic the
     // host already tracks, accepted_i / reached_i, with Strata's draft_rate smoothing around the
@@ -233,14 +319,34 @@ public:
         return std::clamp(position_rate(position) / q_prev, 0.0, 1.0);
     }
 
+    // Marginal acceptance multiplying the running cumulative q (the probability that all drafts
+    // before `position` held) for the next window choice:
+    //   * position < probability_count(): Strata's probability-bucket rate draft_rate(p) of the
+    //     last round's top-1 probability;
+    //   * otherwise the per-position table. With probability_count() == 0 this is exactly V1's
+    //     position_acceptance(). After a probability-covered prefix the fallback re-anchors the
+    //     chain to the measured cumulative position_rate(position) (a = rate / q), so a frame that
+    //     ran narrower (only its own probabilities) does not leave the wider positions estimated
+    //     from a mix of two estimators.
+    [[nodiscard]] double chain_acceptance(int position, double q_so_far) const noexcept {
+        if (position < 0) { return 1.0; }
+        if (position < prob_count_) { return draft_rate(last_prob_[position]); }
+        if (prob_count_ == 0) { return position_acceptance(position); }
+        const double target = position_rate(position);
+        if (!(q_so_far > 0.0)) { return 0.0; }
+        return std::clamp(target / q_so_far, 0.0, 1.0);
+    }
+
     // Expected licensed tokens of a window of `rows` rows: Strata E_j = 1 + q_0 + ... + q_j with
-    // q_i the product of the per-position acceptance (the positions telescope to position_rate).
+    // q_i the product of the chain acceptance of positions 0..i (the positions telescope to
+    // position_rate without probabilities).
     [[nodiscard]] double expected_tokens(int rows) const noexcept {
         rows = std::clamp(rows, 1, max_rows_);
         double q = 1.0;
         double e = 1.0;
         for (int position = 0; position + 1 < rows; ++position) {
-            q *= position_acceptance(position);
+            const double a = chain_acceptance(position, q);
+            q *= a;
             e += q;
         }
         return e;
@@ -265,7 +371,7 @@ public:
             state        = ChainState{};
             state.best_v = 1.0 / cost_ms(1);
         }
-        const double a = position_acceptance(index);
+        const double a = chain_acceptance(index, state.q);
         state.q *= a;
         state.e += state.q;
         const int rows = index + 2;
@@ -349,6 +455,13 @@ private:
     // them accepted it (and every earlier draft). accepted/reached is q_i.
     std::array<std::uint64_t, kMaxT> reached_{};
     std::array<std::uint64_t, kMaxT> accepted_{};
+    // Strata pa_ok_/pa_n_: decayed acceptance per probability bucket (V2 probability egress).
+    std::array<double, kProbBuckets> pa_ok_{};
+    std::array<double, kProbBuckets> pa_n_{};
+    // The last round's top-1 proposal probability per position (V2): the confidence profile the
+    // next choice walks. Only the leading prob_count_ positions carry a fresh value.
+    std::array<float, kMaxT> last_prob_{};
+    int prob_count_ = 0;
 };
 
 } // namespace ninfer::models::text_arch

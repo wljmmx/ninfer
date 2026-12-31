@@ -1638,6 +1638,16 @@ std::uint32_t cost_aware_draft_window(std::uint32_t requested) {
 // rule; NINFER_MTP_ADAPTIVE=1 without it keeps the prototype two-width policy.
 std::uint32_t adaptive_mtp_draft_window(const EngineOptions& options, std::uint32_t wide) {
     const bool spec_cost = mtp_spec_cost_env_enabled();
+    if (!spec_cost && (mtp_spec_cost_probs_env_enabled() || mtp_spec_cost_persist_env_enabled())) {
+        static const bool told = [] {
+            std::fprintf(stderr,
+                         "[draft] NINFER_MTP_SPEC_COST_PROBS/_PERSIST need NINFER_MTP_SPEC_COST=1; "
+                         "ignored\n");
+            std::fflush(stderr);
+            return true;
+        }();
+        (void)told;
+    }
     if (options.speculative.backend != SpeculativeBackend::Mtp || wide <= 1) {
         if (spec_cost) {
             static const bool told = [] {
@@ -1679,6 +1689,18 @@ std::uint32_t adaptive_mtp_draft_window(const EngineOptions& options, std::uint3
     } else {
         static const bool told = [=] {
             std::fprintf(stderr, "[draft] adaptive MTP window wide=%u low=%u\n", wide, low);
+            std::fflush(stderr);
+            return true;
+        }();
+        (void)told;
+    }
+    if (spec_cost && (mtp_spec_cost_probs_env_enabled() || mtp_spec_cost_persist_env_enabled())) {
+        static const bool told = [] {
+            std::fprintf(stderr,
+                         "[draft] MTP SPEC_COST V2: proposal_q probability buckets=%d, persistent "
+                         "per-lane tables=%d\n",
+                         mtp_spec_cost_probs_env_enabled() ? 1 : 0,
+                         mtp_spec_cost_persist_env_enabled() ? 1 : 0);
             std::fflush(stderr);
             return true;
         }();

@@ -303,6 +303,38 @@ inline std::uint64_t host_pin_prefix_target(std::uint64_t arena_bytes,
     return std::min(arena_bytes, std::min(host_pin_limit, wddm_allowance));
 }
 
+// The pin decision for one non-pageable host arena (the pure part of attach_expert_cache()):
+// returns the CUDA-pinned prefix and whether the whole-block cudaHostAlloc arm is still legal.
+//   * a named NINFER_HOST_PIN_GIB prefix wins over the automatic WDDM/guard cap (and `full_pin`
+//     keeps ignoring it, as it always has);
+//   * the WDDM/guard cap applies ONLY when no explicit pin was named and the whole-pin-required
+//     alias/freeze paths are off. It never grows the ask and never changes `arena_bytes`;
+//   * the whole-block arm is chosen only when `full_pin` was requested AND the pinned prefix still
+//     covers the whole arena - i.e. when the arena fits the WDDM shared segment and the guard.
+//     Over budget the same arena is kept in host RAM with a smaller pinned prefix.
+struct HostPinDecision {
+    std::uint64_t pin_bytes   = 0;
+    bool          whole_block = false;
+};
+
+inline HostPinDecision decide_host_pin(std::uint64_t arena_bytes, bool full_pin, bool pin_named,
+                                       std::uint64_t named_pin_bytes,
+                                       std::uint64_t host_pin_limit,
+                                       std::uint64_t wddm_allowance,
+                                       bool          wddm_pin_cap_enabled,
+                                       bool          whole_pin_required) {
+    HostPinDecision out;
+    std::uint64_t   pin_bytes = arena_bytes;
+    if (!full_pin && pin_named) {
+        pin_bytes = std::min(named_pin_bytes, arena_bytes);
+    } else if (wddm_pin_cap_enabled && !whole_pin_required) {
+        pin_bytes = host_pin_prefix_target(arena_bytes, host_pin_limit, wddm_allowance);
+    }
+    out.pin_bytes   = pin_bytes;
+    out.whole_block = full_pin && pin_bytes >= arena_bytes;
+    return out;
+}
+
 // Slices to unregister after a driver refusal: trailing slices (lowest priority, registered last)
 // until `target_release_bytes` is reached. `slice_bytes` is in registration order, sizes as given.
 inline std::size_t pin_slices_to_release_on_refusal(
@@ -319,35 +351,81 @@ inline std::size_t pin_slices_to_release_on_refusal(
 
 // ---------------------------------------------------------------------------------------------------
 // Windows commit + WDDM ceiling for the DEFAULT host KV budget (port of the host KV pin ceiling
-// from Strata e24c03943, kv_auto_spill.hpp: compute_host_kv_pin_ceiling).
+// from Strata e24c03943, kv_auto_spill.hpp: compute_host_kv_pin_ceiling, including the Q4-74
+// later_host_bytes rule from #10908/#11275).
 //
-// Strata's rule has three parts: an OS reserve, a Windows commit limit, and the WDDM shared-memory
-// budget minus a 3 GiB headroom; it also subtracts the full expert arena before handing the rest
-// to KV. ninfer derives its default Host KV budget in normalize_engine_options(), BEFORE the host
-// expert tier has been sized (attach_expert_cache runs later in construct_model_once), so only the
-// commit and WDDM ceilings are mapped here; the full-expert-arena subtraction has no input at this
-// point and is deliberately not invented. Callers apply this to the derived default only - an
-// explicit --host-context-mib / ContextCacheOptions::host_capacity_bytes always wins.
+// Strata's rule:
+//   * `later_host_bytes == 0`: KV may take `avail - os_reserve`.
+//   * full experts (+ explicit conversation cache, passed as `later_host_bytes`) fit in available
+//     RAM alone within the 1 GiB measurement tolerance (`avail + 1 GiB >= later_host_bytes`):
+//     KV gets only what remains beside them minus the fit reserve (2 GiB, or `os_reserve_bytes`
+//     when explicitly named). This is the "KV never evicts a full expert arena" branch.
+//   * otherwise (4-tier spill): KV gets the bounded share
+//     `min(avail - (os_reserve + 2 GiB), 40% * (avail - os_reserve))`.
+// Then the Windows commit guard (`commit_avail - os_reserve`) and the WDDM shared-memory ceiling
+// (`budget - usage - 3 GiB`, or `total/2 - 3 GiB` when DXGI is unavailable) apply on top.
+//
+// ninfer derives its default Host KV budget in normalize_engine_options() BEFORE the host expert
+// tier exists (attach_expert_cache sizes it later in construct_model_once), so normalize passes
+// later_host_bytes = 0. construct_model_once() can apply the later_host_bytes rule to the derived
+// default once NINFER_EXPERT_HOST_ARENA_MB names the arena (see the NINFER_HOST_KV_EXPERT_RESERVE
+// path there); an arena whose size is only discovered at attach time still has no input here.
+// Callers apply this to the derived default only - an explicit --host-context-mib /
+// ContextCacheOptions::host_capacity_bytes always wins.
 struct HostKvBudgetFacts {
     std::uint64_t avail_host_ram_bytes     = 0; // ullAvailPhys
     std::uint64_t total_phys_ram_bytes     = 0; // ullTotalPhys
     std::uint64_t commit_avail_bytes       = 0; // ullAvailPageFile (0 = unknown / not Windows)
     std::uint64_t wddm_shared_budget_bytes = 0; // DXGI non-local budget (0 = unknown)
     std::uint64_t wddm_shared_usage_bytes  = 0; // DXGI non-local current usage
+    std::uint64_t later_host_bytes         = 0; // host expert arena reserved first (0 = none known)
+    std::uint64_t os_reserve_bytes         = 0; // explicit OS reserve (0 = auto 4/6 GiB)
     bool          is_windows               = false;
 };
 
 inline constexpr std::uint64_t kHostKvWddmHeadroomBytes = 3ull << 30;
+inline constexpr std::uint64_t kHostKvFitReserveBytes   = 2ull << 30;
+inline constexpr std::uint64_t kHostKvSpillReserveBytes = 2ull << 30;
+inline constexpr std::uint64_t kHostKvFitToleranceBytes = 1ull << 30;
+
+inline std::uint64_t host_kv_saturating_add(std::uint64_t a, std::uint64_t b) noexcept {
+    return a > std::numeric_limits<std::uint64_t>::max() - b
+               ? std::numeric_limits<std::uint64_t>::max()
+               : a + b;
+}
 
 inline std::uint64_t host_kv_budget_ceiling(const HostKvBudgetFacts& facts) {
     constexpr std::uint64_t kGiB = 1ull << 30;
     if (facts.avail_host_ram_bytes == 0) { return 0; }
     const std::uint64_t os_reserve =
-        (facts.total_phys_ram_bytes > 0 && facts.total_phys_ram_bytes <= 34ull * kGiB)
-            ? 4ull * kGiB
-            : 6ull * kGiB;
-    std::uint64_t cap =
-        facts.avail_host_ram_bytes > os_reserve ? facts.avail_host_ram_bytes - os_reserve : 0;
+        facts.os_reserve_bytes > 0
+            ? facts.os_reserve_bytes
+            : ((facts.total_phys_ram_bytes > 0 && facts.total_phys_ram_bytes <= 34ull * kGiB)
+                   ? 4ull * kGiB
+                   : 6ull * kGiB);
+    std::uint64_t cap = 0;
+    if (facts.later_host_bytes == 0) {
+        cap = facts.avail_host_ram_bytes > os_reserve
+                  ? facts.avail_host_ram_bytes - os_reserve
+                  : 0;
+    } else if (host_kv_saturating_add(facts.avail_host_ram_bytes, kHostKvFitToleranceBytes) >=
+               facts.later_host_bytes) {
+        // Full experts fit in RAM beside KV: reserve them first, then leave KV what remains.
+        const std::uint64_t fit_reserve = facts.os_reserve_bytes > 0 ? facts.os_reserve_bytes
+                                                                      : kHostKvFitReserveBytes;
+        const std::uint64_t need = host_kv_saturating_add(facts.later_host_bytes, fit_reserve);
+        cap = facts.avail_host_ram_bytes > need ? facts.avail_host_ram_bytes - need : 0;
+    } else {
+        // The full arena does not fit: bounded 4-tier spill share for KV.
+        const std::uint64_t spill_floor =
+            host_kv_saturating_add(os_reserve, kHostKvSpillReserveBytes);
+        if (facts.avail_host_ram_bytes > spill_floor) {
+            cap = facts.avail_host_ram_bytes - spill_floor;
+            const std::uint64_t share_cap =
+                (facts.avail_host_ram_bytes - os_reserve) * 2ull / 5ull;
+            cap = std::min(cap, share_cap);
+        }
+    }
     if (facts.is_windows && facts.commit_avail_bytes > 0 &&
         facts.commit_avail_bytes != ~std::uint64_t{0}) {
         const std::uint64_t commit_cap =
@@ -357,11 +435,8 @@ inline std::uint64_t host_kv_budget_ceiling(const HostKvBudgetFacts& facts) {
     if (facts.is_windows) {
         std::uint64_t wddm_cap = std::numeric_limits<std::uint64_t>::max();
         if (facts.wddm_shared_budget_bytes > 0) {
-            const std::uint64_t head =
-                facts.wddm_shared_usage_bytes >
-                        std::numeric_limits<std::uint64_t>::max() - kHostKvWddmHeadroomBytes
-                    ? std::numeric_limits<std::uint64_t>::max()
-                    : facts.wddm_shared_usage_bytes + kHostKvWddmHeadroomBytes;
+            const std::uint64_t head = host_kv_saturating_add(facts.wddm_shared_usage_bytes,
+                                                              kHostKvWddmHeadroomBytes);
             wddm_cap = facts.wddm_shared_budget_bytes > head
                            ? facts.wddm_shared_budget_bytes - head
                            : 0;

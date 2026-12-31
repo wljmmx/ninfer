@@ -1276,7 +1276,6 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
     const std::int32_t block_rows =
         wide_block ? ninfer::dflash2::PackDrafter::kBlockRowsMax : geometry.block;
     const std::int32_t real_columns = std::min<std::int32_t>(mask_columns, block_rows - 1);
-        std::min<std::int32_t>(mask_columns, block_rows - 1);
     const std::int32_t top_k      = dimension(config.dflash2->selector_top_k);
     const std::int32_t mask_token = dimension(config.mask_token_id);
     const std::int32_t vocab_rows =
@@ -1393,6 +1392,57 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
         }
     }
     pack_subphase_timing().mark(PackSubphaseTiming::kSelectDone, stream);
+    // ---- Tree-16 T16-B: calibrated Tree-16 plan acquisition (experimental, default off) ---------
+    // NINFER_DF2_TREE16_CAL=1 (upstream alias STRATA_DF2_TREE16_CAL) runs the ported calibrated
+    // selector on the same top-16 rows / candidate ids as the chain walk and publishes its plan on
+    // the drafter (tree16_plan()). ninfer's verify and accept stack is still chain/rectangle-shaped
+    // (T16-C..F), so the round's verified proposals remain the chain drafts written above: this
+    // block adds the plan-acquisition half only and does not change drafts, candidate_ids or
+    // proposal_q. With the switch off nothing here runs and the round is bit-identical to the chain
+    // path. The selector's row contract is k in [1, 14]; wider windows stay on the chain path.
+    // NINFER_DF2_TREE16_PROBE=1 prints one line per round from a host readback of the plan (it
+    // synchronizes the stream; diagnostics only).
+    if (ninfer::dflash2::tree16_enabled() && real_columns >= 1 &&
+        real_columns <= ninfer::dflash2::PackDrafter::kTree16MaxRows) {
+        static const bool tree16_probe = [] {
+            const char* value = std::getenv("NINFER_DF2_TREE16_PROBE");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
+        const bool tree16_row_major = linear_head || tier0_head != nullptr;
+        const int tree16_nodes =
+            std::min(static_cast<int>(ninfer::dflash2::PackDrafter::kTree16MaxNodes),
+                     static_cast<int>(real_columns) + 1);
+        if (!drafter->select_tree16(
+                static_cast<const float*>(score_real.data),
+                static_cast<const std::int32_t*>(candidate_real.data), real_columns,
+                static_cast<const std::int32_t*>(anchors.data), tree16_nodes, stream, error,
+                tree16_row_major)) {
+            static std::atomic<bool> tree16_warned{false};
+            if (!tree16_warned.exchange(true)) {
+                std::fprintf(stderr,
+                             "[tree16] selector failed (%s); chain drafts remain the proposals\n",
+                             error.c_str());
+                std::fflush(stderr);
+            }
+        } else if (tree16_probe) {
+            ninfer::dflash2::Tree16HostPlan host_plan;
+            if (drafter->read_tree16_plan(host_plan, stream, error)) {
+                const strata::spec::TreePlan16 plan =
+                    strata::spec::tree16_plan_from_selector_slots(
+                        host_plan.rows, host_plan.nodes, host_plan.tok, host_plan.parent,
+                        host_plan.depth, host_plan.anc_mask, host_plan.reach);
+                std::int32_t spine[16] = {};
+                const int spine_n = strata::spec::tree16_best_spine(plan, host_plan.rows, spine);
+                std::fprintf(
+                    stderr,
+                    "[tree16] rows=%d budget=%d T=%d anchor=%d spine=%d first=%d,%d,%d\n",
+                    host_plan.rows, host_plan.nodes, plan.T, plan.tok[0], spine_n,
+                    spine_n > 0 ? spine[0] : -1, spine_n > 1 ? spine[1] : -1,
+                    spine_n > 2 ? spine[2] : -1);
+                std::fflush(stderr);
+            }
+        }
+    }
     // Land the real rectangle in the round's tensors (both are [candidate][column] with the same
     // candidate-fastest per-column order, so the real prefix is one contiguous copy) and fill the
     // columns the block has no rows for.

@@ -82,6 +82,12 @@ std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks);
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks);
 using Clock = std::chrono::steady_clock;
 
+// Same-thread hand-off from normalize_engine_options() to construct_model_once(): true when
+// ContextCacheOptions::host_capacity_bytes was derived by the normalizer rather than named by the
+// operator/CLI. Only the derived default may take the construct-time Q4-74 later_host_bytes cap.
+// Engine::Impl runs both calls on one thread, and each normalize resets it.
+thread_local bool host_context_budget_was_derived = false;
+
 // P0 soak (2026-12-28): the automatic prediction-region trial is off by default. On live-like
 // q4native the first activation measured a 0.70% hit rate with coverage falling 0.7794 -> 0.6954,
 // and the release replan triggered pivot refusals. Explicit NINFER_PREFETCH_SLOTS stays the
@@ -1467,41 +1473,38 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 host_block = allocate_pageable_host_arena(host_ask);
                 return false;
             };
-            std::uint64_t pin_bytes = host_ask;
             const char* pin_gib_env = std::getenv("NINFER_HOST_PIN_GIB");
             const bool  pin_named   = pin_gib_env != nullptr && *pin_gib_env != '\0';
-            if (!full_pin && pin_named) {
-                // 0 is a real answer here: "lock nothing", i.e. the pageable arm at this same
-                // grant size. It is how the prefix's own contribution is measured without also
-                // changing how many slots the tier has. An explicit pin budget wins over the
-                // automatic WDDM/guard cap below and still passes through admit_pin() as before.
-                pin_bytes =
-                    std::min<std::uint64_t>(std::strtoull(pin_gib_env, nullptr, 10) << 30,
-                                            host_ask);
-            } else if (wddm_pin_cap_enabled && !whole_pin_required) {
-                // Strata 67c2a95ce: cap only the CUDA-pinned prefix. The arena size is untouched -
-                // the rest stays in host RAM as the pageable tail (committed slot by slot).
-                const std::uint64_t target =
-                    host_pin_prefix_target(host_ask, host_pin_cap, wddm_pin_allowance_bytes);
-                if (target < host_ask) {
-                    const bool wddm_governed = wddm_pin_allowance_bytes < host_pin_cap;
-                    std::fprintf(stderr,
-                                 "[ctl] host tier pin: the %s caps the CUDA-pinned prefix at %llu MiB "
-                                 "(for a %llu MiB arena); the rest stays in host RAM "
-                                 "(NINFER_HOST_PIN_GIB names a prefix, NINFER_WDDM_SHARED_RESERVE_MIB "
-                                 "the WDDM reserve, NINFER_WDDM_PIN_CAP=0 disables)\n",
-                                 wddm_governed ? "WDDM shared segment / automatic pin ceiling"
-                                               : "host memory guard",
-                                 static_cast<unsigned long long>(target >> 20),
-                                 static_cast<unsigned long long>(host_ask >> 20));
-                    std::fflush(stderr);
-                }
-                pin_bytes = target;
+            const std::uint64_t named_pin_bytes =
+                pin_named ? std::min<std::uint64_t>(
+                                std::strtoull(pin_gib_env, nullptr, 10) << 30, host_ask)
+                          : 0;
+            // The pure decision lives in host_arena_budget.h (decide_host_pin) with its unit test:
+            // explicit NINFER_HOST_PIN_GIB wins (0 is a real answer: "lock nothing" at the same
+            // grant size); otherwise the automatic WDDM/guard allowance caps only the CUDA-pinned
+            // prefix (Strata 67c2a95ce) and the arena size stays host_ask.
+            const HostPinDecision pin =
+                decide_host_pin(host_ask, full_pin, pin_named, named_pin_bytes, host_pin_cap,
+                                wddm_pin_allowance_bytes, wddm_pin_cap_enabled, whole_pin_required);
+            const std::uint64_t pin_bytes = pin.pin_bytes;
+            if (!(!full_pin && pin_named) && wddm_pin_cap_enabled && !whole_pin_required &&
+                pin_bytes < host_ask) {
+                const bool wddm_governed = wddm_pin_allowance_bytes < host_pin_cap;
+                std::fprintf(stderr,
+                             "[ctl] host tier pin: the %s caps the CUDA-pinned prefix at %llu MiB "
+                             "(for a %llu MiB arena); the rest stays in host RAM "
+                             "(NINFER_HOST_PIN_GIB names a prefix, NINFER_WDDM_SHARED_RESERVE_MIB "
+                             "the WDDM reserve, NINFER_WDDM_PIN_CAP=0 disables)\n",
+                             wddm_governed ? "WDDM shared segment / automatic pin ceiling"
+                                           : "host memory guard",
+                             static_cast<unsigned long long>(pin_bytes >> 20),
+                             static_cast<unsigned long long>(host_ask >> 20));
+                std::fflush(stderr);
             }
             // Whole-block arm only while the whole arena fits both the WDDM segment and the guard.
             // When it does not (or when the explicit pin budget named a prefix), the pinned-prefix
             // allocator keeps the same arena with the rest pageable in host RAM.
-            const bool whole_block_arm = full_pin && pin_bytes >= host_ask;
+            const bool whole_block_arm = pin.whole_block;
             if (!admit_pin(pin_bytes, whole_block_arm ? "whole-block" : "tier")) {
                 // host_block is pageable now; the pin line below reports pinned=0.
             } else if (whole_block_arm) {
@@ -3368,6 +3371,7 @@ void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_pa
 } // namespace
 
 EngineOptions normalize_engine_options(EngineOptions options) {
+    host_context_budget_was_derived = false;
     discover_loop_adapter_for_artifact(options.artifact_path);
     // Explicit NINFER_LOOP_ADAPTER launches skip discovery; give them the same QSA index
     // host default so their full-KV graph plan also fits. An explicit operator value wins.
@@ -3499,6 +3503,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                 std::fflush(stderr);
             }
             cache.host_capacity_bytes = budget;
+            host_context_budget_was_derived = true;
             std::fprintf(stderr,
                          "[host-context] budget: %.0f MiB (derived: 1/%zu of %.0f MiB free physical "
                          "RAM, floor %.0f MiB; --host-context-mib overrides it)\n",
@@ -7417,11 +7422,68 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     const std::size_t host_context_budget =
         options.context_cache.host_capacity_bytes.value_or(
             8ULL * 1024 * 1024 * 1024 + host_state_reserve);
-    const std::size_t host_kv_budget =
+    const std::size_t base_host_kv_budget =
         host_context_budget > host_state_reserve ? host_context_budget - host_state_reserve : 0;
-    const bool tiering_allowed = kv_host_residency_requested(options) && host_kv_budget != 0;
+    std::size_t host_kv_budget = base_host_kv_budget;
+    const bool tiering_allowed = kv_host_residency_requested(options) && base_host_kv_budget != 0;
     const bool tiered_mode =
         tiering_allowed && strides.payload_bytes_per_resident_page_group != 0;
+    // Q4-74 host expert-arena pre-reservation (opt-in, see host_arena_budget.h): reserve the named
+    // host expert arena before handing RAM to the default host KV budget, using Strata's unified
+    // later_host_bytes rule (fit branch / bounded 4-tier spill branch) on top of the commit and
+    // WDDM ceilings normalize_engine_options() already applied. Only an explicitly named arena
+    // (NINFER_EXPERT_HOST_ARENA_MB, which the q4native recipe defaults to 19000 MiB) gives a
+    // later_host_bytes here; an arena sized only at attach time has no input yet. The cap is
+    // tentative: if the capped plan cannot serve max_context, the resolution below retries with
+    // the original derived budget, so the default behaviour is never broken. An explicit
+    // --host-context-mib never enters this path (host_context_budget_was_derived is false).
+    bool          unified_host_kv_cap_applied = false;
+    std::uint64_t unified_later_host_bytes    = 0;
+    if (host_context_budget_was_derived && base_host_kv_budget != 0) {
+        const char* reserve_env = std::getenv("NINFER_HOST_KV_EXPERT_RESERVE");
+        const bool  reserve_opt_in =
+            reserve_env != nullptr && reserve_env[0] != '\0' && reserve_env[0] != '0';
+        std::uint64_t later_host_bytes = 0;
+        if (reserve_opt_in) {
+            if (const char* arena_mb = std::getenv("NINFER_EXPERT_HOST_ARENA_MB");
+                arena_mb != nullptr && *arena_mb != '\0') {
+                const unsigned long long mib = std::strtoull(arena_mb, nullptr, 10);
+                if (mib != 0 && mib <= (std::numeric_limits<std::uint64_t>::max() >> 20)) {
+                    later_host_bytes = static_cast<std::uint64_t>(mib) << 20;
+                }
+            }
+        }
+        if (later_host_bytes != 0) {
+            HostKvBudgetFacts kv_facts;
+            kv_facts.avail_host_ram_bytes = current_free_host_bytes();
+            kv_facts.total_phys_ram_bytes = current_total_physical_bytes();
+            kv_facts.commit_avail_bytes   = current_commit_available_bytes();
+            kv_facts.later_host_bytes     = later_host_bytes;
+#if defined(_WIN32)
+            kv_facts.is_windows = true;
+            const WddmSharedSegmentFacts shared = current_wddm_shared_segment_for_cuda_device();
+            if (shared.measured) {
+                kv_facts.wddm_shared_budget_bytes = shared.budget_bytes;
+                kv_facts.wddm_shared_usage_bytes  = shared.usage_bytes;
+            }
+#endif
+            const std::uint64_t ceiling = host_kv_budget_ceiling(kv_facts);
+            if (ceiling < base_host_kv_budget) {
+                unified_host_kv_cap_applied = true;
+                unified_later_host_bytes    = later_host_bytes;
+                host_kv_budget              = static_cast<std::size_t>(ceiling);
+                std::fprintf(stderr,
+                             "[host-context] Q4-74 expert-arena pre-reservation "
+                             "(NINFER_HOST_KV_EXPERT_RESERVE): reserving %llu MiB for the host "
+                             "expert arena first; derived host KV budget %llu -> %llu MiB "
+                             "(tentative; falls back if max_context cannot be backed)\n",
+                             static_cast<unsigned long long>(later_host_bytes >> 20),
+                             static_cast<unsigned long long>(base_host_kv_budget >> 20),
+                             static_cast<unsigned long long>(host_kv_budget >> 20));
+                std::fflush(stderr);
+            }
+        }
+    }
     // Streamed QSA keeps its real KV in the QSA host tier (pinned window + RAM/page-cache/SSD
     // backing). The legacy paged plane is only the small auxiliary plane. Automatic capacity now
     // declares max_concurrency x max_context logical pages so C8+1M is admitted; keeping every
@@ -7589,7 +7651,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         std::fflush(stderr);
         return plan_kv_at(budget, retry_headroom);
     };
-    auto resolution = [&]() -> KvCapacityResolution {
+    auto compute_resolution = [&]() -> KvCapacityResolution {
         // A tiered plan is priced against what the driver can give back WITHOUT taking pages away
         // from somebody else. The WDDM evictable budget below deliberately plans into memory the
         // driver then has to reclaim, and reclaiming it from this process means paging the KV pool -
@@ -7648,7 +7710,45 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                 return relax_auto_headroom(retry_error, optimistic);
             }
         }
-    }();
+    };
+    KvCapacityResolution resolution;
+    if (unified_host_kv_cap_applied) {
+        try {
+            resolution = compute_resolution();
+            if (resolution.resolved_tokens < options.max_context) {
+                throw std::invalid_argument(
+                    "the host KV budget cannot back the configured max_context");
+            }
+        } catch (const std::invalid_argument& error) {
+            std::fprintf(stderr,
+                         "[host-context] Q4-74 expert-arena pre-reservation cannot back this plan "
+                         "(host KV %llu MiB after %llu MiB reserved for the host expert arena: %s); "
+                         "restoring the derived default host KV budget %llu MiB\n",
+                         static_cast<unsigned long long>(host_kv_budget >> 20),
+                         static_cast<unsigned long long>(unified_later_host_bytes >> 20),
+                         error.what(),
+                         static_cast<unsigned long long>(base_host_kv_budget >> 20));
+            std::fflush(stderr);
+            host_kv_budget              = base_host_kv_budget;
+            unified_host_kv_cap_applied = false;
+            resolution                  = compute_resolution();
+        }
+    } else {
+        resolution = compute_resolution();
+    }
+    if (unified_host_kv_cap_applied) {
+        std::fprintf(stderr,
+                     "[host-context] Q4-74 expert-arena pre-reservation kept: host expert arena "
+                     "%llu MiB holds host RAM first; host KV budget %llu -> %llu MiB; resolved "
+                     "%llu tokens (%u logical / %u resident page groups, host KV payload %llu MiB)\n",
+                     static_cast<unsigned long long>(unified_later_host_bytes >> 20),
+                     static_cast<unsigned long long>(base_host_kv_budget >> 20),
+                     static_cast<unsigned long long>(host_kv_budget >> 20),
+                     static_cast<unsigned long long>(resolution.resolved_tokens),
+                     resolution.logical_page_groups, resolution.resident_page_groups,
+                     static_cast<unsigned long long>(resolution.host_kv_payload_bytes >> 20));
+        std::fflush(stderr);
+    }
     // The same instant the plan was priced against: after the weights, before the expert pool and
     // the KV/state pools exist. Comparing this against free_after_startup_bytes is what tells
     // "the device changed under us" apart from "we spent it ourselves".

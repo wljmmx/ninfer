@@ -1,8 +1,10 @@
 // See pack_drafter.h. The kernel layer is a verbatim vendored copy of Strata origin/main
 // (engine/src/kernels/cuda/dflash2.cu, engine 0.1.79); this file is the host driver, ported from
 // engine/src/core/dflash2.cpp but stripped to the paths this engine uses: one stream, no CUDA
-// graphs, no ring log/rebuild, no deferred or async context, no tree mode, no layer splits, no
-// target-head MMVQ (the head runs through our own linear_topk) and single-sequence only.
+// graphs, no ring log/rebuild, no deferred or async context, no layer splits, no target-head MMVQ
+// (the head runs through our own linear_topk) and single-sequence only. Tree mode is the plan-only
+// T16-B half: the calibrated selector runs under NINFER_DF2_TREE16_CAL and publishes its TreePlan16
+// slots; the round's verified proposals remain the linear `select` chain until T16-C..F.
 #include "ops/dflash2/pack_drafter.h"
 
 #include "ops/dflash2/strata/kernels/dflash2.hpp"
@@ -268,6 +270,17 @@ struct PackDrafter::Impl {
     float* out_prob_          = nullptr;
     float* pair_scratch_      = nullptr;
     std::uint32_t* topk_scratch_ = nullptr;   // the reference df2_topk's scratch words
+    // Tree-16 plan (T16-B): selector lattice scratch + best-first node slots. Allocated in load()
+    // unconditionally (14 KiB of lattice plus five 16-entry slot arrays); written only by
+    // select_tree16(), which the engine calls only under NINFER_DF2_TREE16_CAL.
+    float* tree_lattice_      = nullptr;   // 14 * 256 floats
+    std::int32_t* tree_tok_   = nullptr;   // 16
+    std::int32_t* tree_parent_ = nullptr;  // 16
+    std::int32_t* tree_depth_ = nullptr;   // 16
+    std::uint32_t* tree_anc_  = nullptr;   // 16
+    float* tree_reach_        = nullptr;   // 16
+    int tree_rows_            = 0;
+    int tree_nodes_           = 0;
     void* kring_all_[PackDrafter::kMaxSequences][kMaxLayers]  = {};
     void* vring_all_[PackDrafter::kMaxSequences][kMaxLayers]  = {};
     void* kring_[kMaxLayers]  = {};   // current sequence's rings (bound_)
@@ -536,6 +549,12 @@ PackDrafter::~PackDrafter() {
     fr(i.out_prob_);
     fr(i.pair_scratch_);
     fr(i.topk_scratch_);
+    fr(i.tree_lattice_);
+    fr(i.tree_tok_);
+    fr(i.tree_parent_);
+    fr(i.tree_depth_);
+    fr(i.tree_anc_);
+    fr(i.tree_reach_);
     fr(i.tag_base_);
     fr(i.tmp_);
     fr(i.graph_anchor_);
@@ -804,6 +823,12 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
                                     kernels::kDf2TopK * 2);
         i.dev(&i.topk_scratch_, static_cast<std::size_t>(Bblk - 1) *
                                 kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
+        i.dev(&i.tree_lattice_, static_cast<std::size_t>(PackDrafter::kTree16MaxRows) * 256u);
+        i.dev(&i.tree_tok_, PackDrafter::kTree16MaxNodes);
+        i.dev(&i.tree_parent_, PackDrafter::kTree16MaxNodes);
+        i.dev(&i.tree_depth_, PackDrafter::kTree16MaxNodes);
+        i.dev(&i.tree_anc_, PackDrafter::kTree16MaxNodes);
+        i.dev(&i.tree_reach_, PackDrafter::kTree16MaxNodes);
         i.dev(&i.tag_base_, static_cast<std::size_t>(kRing) * PackDrafter::kMaxSequences);
         i.tag_ = i.tag_base_;
         i.ring_bf16_ = kernels::df2_bf16_ring_supported();
@@ -1208,6 +1233,114 @@ bool PackDrafter::select(const float* unary_scores, const std::int32_t* unary_id
                                                                           top_k, k);
             check_cuda("proposal distribution");
         }
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool tree16_enabled() { return strata::spec::df2_tree16_cal_enabled(); }
+
+bool PackDrafter::select_tree16(const float* unary_scores, const std::int32_t* unary_ids, int k,
+                                const std::int32_t* anchor_tok, int max_nodes, cudaStream_t stream,
+                                std::string& err, bool row_major_inputs,
+                                strata::spec::Df2Tree16CalParams params) {
+    Impl& i = *impl_;
+    // A failed call must not leave the previous round's plan readable as if it were current.
+    i.tree_rows_ = 0;
+    i.tree_nodes_ = 0;
+    try {
+        if (k < 1 || k > kTree16MaxRows) {
+            throw std::runtime_error("tree16 draft rows out of range (selector accepts 1..14)");
+        }
+        const int nodes = std::clamp(max_nodes, 2, kTree16MaxNodes);
+        const int N = i.g.hidden;
+        // Same selector projection and row-major input conversion as select(); the calibrated
+        // selector consumes the reference's row-fastest unary/token layout.
+        kernels::df2_quant_rows(i.fn_ + N, N, k, i.xqp_, i.xdp_, stream);
+        for (int col = 0; col < k; col += kRows) {
+            const int cols = std::min(kRows, k - col);
+            i.gemm_half({"candidate_selector.hidden_projection.weight"}, {i.hsel_}, cols, col, col,
+                        N, stream, i.xqp_, i.xdp_, false);
+        }
+        const int top_k = kernels::kDf2TopK;
+        const float* unary = unary_scores;
+        const std::int32_t* tok = unary_ids;
+        if (!row_major_inputs) {
+            unary_rows_f32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
+                unary_scores, i.unary_rows_, top_k, k);
+            unary_rows_i32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
+                unary_ids, i.unary_tok_rows_, top_k, k);
+            check_cuda("tree16 selector input layout");
+            unary = i.unary_rows_;
+            tok   = i.unary_tok_rows_;
+        }
+        const Tensor& pred = i.find("candidate_selector.predecessor_codebook");
+        const Tensor& succ = i.find("candidate_selector.successor_codebook");
+        const bool cb_q4 = pred.dtype == "q4_0";
+        // No log_z_tail producer exists in ninfer yet (linear_topk returns only the top-16 scores),
+        // so the selector runs with p_in_top = 1.0, as documented in
+        // docs/maintainer/dflash2-tree16-v0247-port.md.
+        kernels::df2_select_tree16_calibrated(
+            i.hsel_, unary, tok, reinterpret_cast<const std::uint16_t*>(i.blob_ + pred.off),
+            reinterpret_cast<const std::uint16_t*>(i.blob_ + succ.off), i.g.rank, k, nodes,
+            anchor_tok, params.tau, params.beta0, params.beta_deep, params.gamma, i.tree_lattice_,
+            i.tree_tok_, i.tree_parent_, i.tree_depth_, i.tree_anc_, i.tree_reach_, stream, cb_q4,
+            /*log_z_tail=*/nullptr);
+        check_cuda("tree16 selector");
+        i.tree_rows_ = k;
+        i.tree_nodes_ = nodes;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+Tree16PlanView PackDrafter::tree16_plan() const {
+    const Impl& i = *impl_;
+    Tree16PlanView view;
+    view.rows = i.tree_rows_;
+    view.nodes = i.tree_nodes_;
+    view.tok = i.tree_tok_;
+    view.parent = i.tree_parent_;
+    view.depth = i.tree_depth_;
+    view.anc_mask = i.tree_anc_;
+    view.reach = i.tree_reach_;
+    return view;
+}
+
+bool PackDrafter::read_tree16_plan(Tree16HostPlan& out, cudaStream_t stream,
+                                   std::string& err) const {
+    const Impl& i = *impl_;
+    try {
+        if (i.tree_nodes_ <= 0) {
+            throw std::runtime_error("no Tree-16 plan has been selected");
+        }
+        const std::size_t n = static_cast<std::size_t>(i.tree_nodes_);
+        Tree16HostPlan host;
+        host.rows = i.tree_rows_;
+        host.nodes = i.tree_nodes_;
+        const cudaError_t copy = cudaMemcpyAsync(host.tok, i.tree_tok_, n * sizeof(std::int32_t),
+                                                 cudaMemcpyDeviceToHost, stream);
+        const cudaError_t cp = cudaMemcpyAsync(host.parent, i.tree_parent_,
+                                               n * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                               stream);
+        const cudaError_t cd = cudaMemcpyAsync(host.depth, i.tree_depth_,
+                                               n * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                               stream);
+        const cudaError_t ca = cudaMemcpyAsync(host.anc_mask, i.tree_anc_,
+                                               n * sizeof(std::uint32_t), cudaMemcpyDeviceToHost,
+                                               stream);
+        const cudaError_t cr = cudaMemcpyAsync(host.reach, i.tree_reach_, n * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream);
+        if (copy != cudaSuccess || cp != cudaSuccess || cd != cudaSuccess || ca != cudaSuccess ||
+            cr != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            throw std::runtime_error("reading the Tree-16 plan failed");
+        }
+        out = host;
         return true;
     } catch (const std::exception& e) {
         err = e.what();
