@@ -233,6 +233,7 @@ ninfer_add_op_test(ninfer_moe_int8_mma_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_int8_mma.cu"
   LIBRARIES ninfer_ops)
 include("${CMAKE_CURRENT_LIST_DIR}/gated_residual/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/dflash2/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/qsa/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_control/tests.cmake")

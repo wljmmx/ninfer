@@ -12,7 +12,7 @@
 //   ninfer_add_op_test(ninfer_tree16_plan_test
 //     SOURCES "${CMAKE_CURRENT_LIST_DIR}/dflash2/test_tree16_plan.cpp"
 //     LIBRARIES ninfer_ops)
-#include "dflash2_tree16.h"
+#include "ops/dflash2/dflash2_tree16.h"
 
 #include <algorithm>
 #include <cmath>
