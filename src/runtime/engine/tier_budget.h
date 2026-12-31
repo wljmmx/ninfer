@@ -430,34 +430,33 @@ inline RamTierGrant solve_ram_tier(const RamTierFacts& facts) {
             g.fallback               = "reject";
         } else {
             const std::uint64_t room = facts.avail_host_ram_bytes - fixed_other;
-            // Shrink the pinned QSA window first when it squeezes the arena + host KV minimum,
-            // never below the policy floor unless even the floor cannot be backed.
+            // Shrink the pinned QSA window first when it squeezes the arena + host KV minimum.
+            // An explicit window (or a caller that sets the floor to the request) is never
+            // shrunk: a plan-only window change would disagree with the runtime QSA geometry.
+            const std::uint64_t window_floor =
+                facts.qsa_window_explicit
+                    ? facts.qsa_pinned_window_bytes
+                    : std::min(facts.qsa_window_floor_bytes, facts.qsa_pinned_window_bytes);
             const std::uint64_t wanted = tier_sat_add(
                 facts.qsa_pinned_window_bytes,
                 tier_sat_add(facts.host_arena_bytes, facts.host_kv_min_bytes));
             if (wanted > room) {
                 const std::uint64_t excess = wanted - room;
                 const std::uint64_t reducible =
-                    facts.qsa_pinned_window_bytes > facts.qsa_window_floor_bytes
-                        ? facts.qsa_pinned_window_bytes - facts.qsa_window_floor_bytes
+                    facts.qsa_pinned_window_bytes > window_floor
+                        ? facts.qsa_pinned_window_bytes - window_floor
                         : 0;
                 const std::uint64_t take = std::min(excess, reducible);
                 if (take > 0) {
                     g.qsa_window_grant_bytes -= take;
                     g.qsa_window_reduced = true;
                 }
-                if (excess > reducible && facts.qsa_window_floor_bytes > 0) {
-                    // The floor itself does not fit in RAM beside the requests: keep the floor as
-                    // the request and report the shortfall below (arena/pageable decisions show it).
-                    g.qsa_window_below_floor = true;
-                }
             }
             if (g.qsa_window_grant_bytes > room) {
-                const std::uint64_t forced = room;
-                g.qsa_window_grant_bytes  = forced;
-                g.qsa_window_reduced      = true;
-                g.qsa_window_below_floor  =
-                    g.qsa_window_grant_bytes < facts.qsa_window_floor_bytes;
+                // The window (at or above its floor) does not fit in RAM by itself. Never
+                // rewrite it in the plan: keep the request, mark the shortfall, and let the
+                // arena/host-KV spill decisions carry the squeeze.
+                g.qsa_window_below_floor = true;
             }
         }
     }
@@ -563,6 +562,9 @@ inline RamTierGrant solve_ram_tier(const RamTierFacts& facts) {
         g.fallback = "none";
     } else if (g.qsa_window_reduced) {
         g.reason   = g.qsa_window_below_floor ? "qsa_window_below_floor" : "qsa_window_reduced";
+        g.fallback = "qsa_window_shrink";
+    } else if (g.qsa_window_below_floor) {
+        g.reason   = "qsa_window_below_floor";
         g.fallback = "qsa_window_shrink";
     } else if (g.pin_refused) {
         g.reason   = "ram_pin_refused";

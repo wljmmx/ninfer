@@ -7,21 +7,23 @@
 // no clock/adaptive swaps or CPU expert spill, STRATA_PREFILL_CPU_SHARE=0 (overriding auto),
 // STRATA_PREFILL_GROUP_GATHER=0, per-request cpu_experts counter.
 //
-// NInfer has no single equivalent switch today. This header is the standalone policy resolver;
-// it is NOT wired into the runtime by the audit pass that added it. The intended call site is
-// normalize_engine_options() in runtime/engine/model_instance.cpp, immediately after
-// apply_controller_recipe_defaults(options) (a91bb9083 line 3383):
+// This header is the pure policy resolver. It is wired into normalize_engine_options() in
+// runtime/engine/model_instance.cpp immediately after apply_controller_recipe_defaults(options)
+// (task-38): only NINFER_REPEATABLE=1/true (or a future EngineOptions::deterministic_requested
+// passed as deterministic_flag) activates it; default OFF leaves options and the environment
+// untouched. The call site there is:
 //
 //   const auto repeatable = ninfer::runtime::resolve_repeatable_policy(
-//       options.deterministic_requested, options.speculative.draft_tokens);
+//       false /* deterministic_requested; see model_instance.cpp */,
+//       options.speculative.draft_tokens);
 //   if (repeatable.active) {
 //       ninfer::runtime::apply_repeatable_overrides(repeatable);
 //       options.speculative.draft_tokens = repeatable.draft_tokens;
+//       // format_repeatable_banner() / format_repeatable_spill_conflict_warning() -> stderr
 //   }
 //
-// `options.deterministic_requested` does not exist yet: add it to EngineOptions and map
-// `--deterministic` / NINFER_REPEATABLE in product/config. `--deterministic` may instead be
-// parsed directly as the bool argument; NINFER_REPEATABLE is read by the resolver itself.
+// EngineOptions has no deterministic_requested field yet; if one is added (with `--deterministic`
+// / NINFER_REPEATABLE mapped in product/config), pass it as deterministic_flag instead of false.
 //
 // Three-tier repeatable policy (design: docs/maintainer/three-tier-memory-design-2026-12-31.md §2
 // "模式即策略表", §3.2 "CPU-half 路径会改变数值，repeatable 模式禁用", §6, §7 task-31):
@@ -90,7 +92,9 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -227,6 +231,30 @@ inline const char* read_process_env(void* /*context*/, const char* name) noexcep
         {"NINFER_EXPERT_SPILL_SLOTS", "64"},
     };
     return policy;
+}
+
+// `[tier-plan]` startup line for the repeatable mode (three-tier design §6.2). Empty when the
+// policy is inactive so callers can print it unconditionally after checking active. Kept here as a
+// pure formatter so the exact key=value contract is host-testable without capturing stderr.
+[[nodiscard]] inline std::string format_repeatable_banner(const RepeatablePolicy& policy) {
+    if (!policy.active) { return {}; }
+    char buffer[256];
+    std::snprintf(buffer, sizeof buffer,
+                  "[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=%u verify_rows=%u "
+                  "overrides=%zu spill_pct_conflict=%d",
+                  policy.draft_tokens, policy.draft_tokens + 1U, policy.overrides.size(),
+                  policy.expert_spill_pct_present ? 1 : 0);
+    return std::string(buffer);
+}
+
+// Warning line when NINFER_EXPERT_SPILL_PCT is present: that variable wins over the 64-slot
+// override in expert_stream.cpp (PCT is read first), so the resolver reports the conflict instead
+// of claiming the overflow slot count is guaranteed. Empty when there is nothing to report.
+[[nodiscard]] inline std::string
+format_repeatable_spill_conflict_warning(const RepeatablePolicy& policy) {
+    if (!policy.active || !policy.expert_spill_pct_present) { return {}; }
+    return "[tier-plan] warning: NINFER_EXPERT_SPILL_PCT is set and wins over "
+           "NINFER_EXPERT_SPILL_SLOTS=64; unset it for the repeatable overflow slot count";
 }
 
 // Writes every override with overwrite semantics. Only call when policy.active is true, after

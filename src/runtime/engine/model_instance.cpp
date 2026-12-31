@@ -20,6 +20,8 @@
 #include "runtime/engine/context_capacity.h"
 #include "runtime/engine/host_arena_budget.h"
 #include "runtime/engine/tier_budget.h"
+#include "runtime/engine/ssd_tier_runtime.h"
+#include "runtime/engine/repeatable_mode.h"
 #include "models/common/text_arch/execution/cpu_path_policy.h"
 #include "models/common/text_arch/execution/expert_prefetch.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
@@ -351,10 +353,59 @@ std::uint64_t expert_step_slots(const Banks& banks, std::uint64_t lanes,
     return slots;
 }
 
+// task-36: the real expert-cache policy floor is one full expert window (entry_bytes * widest
+// bank), the same quantity attach_expert_cache() computes below. The budget-phase tier gate needs
+// it before the pool exists, so the spec walk is repeated here. Keep the two in sync: both call
+// describe_expert_cache() with the same ExpertBankSpec list.
+std::uint64_t expert_cache_window_floor_bytes(ModelInstance& instance) {
+    std::vector<ExpertStream*> streams;
+    std::uint32_t routed_top_k = 0;
+    for (const auto& layer : instance.parameters.text.layers) {
+        collect_streams(layer.ffn, streams, routed_top_k);
+    }
+    if (instance.parameters.mtp) {
+        collect_streams(instance.parameters.mtp->ffn, streams, routed_top_k);
+    }
+    if (streams.empty()) { return 0; }
+    const auto spare_matrix = [](const WeightGeometry& expert) {
+        const std::uint64_t shape[2] = {1, expert.shape.empty() ? 0 : expert.shape.back()};
+        return weight_geometry(expert.format, expert.layout, shape);
+    };
+    std::vector<ExpertBankSpec> specs;
+    specs.reserve(streams.size() * 3);
+    for (const auto* stream : streams) {
+        if (!stream->split_banks()) {
+            specs.push_back({{stream->gate_up_expert_geometry()}, {stream->down_expert_geometry()},
+                             stream->count(), false});
+            continue;
+        }
+        for (const auto role : {models::text_arch::execution::ExpertMatrixRole::Gate,
+                                models::text_arch::execution::ExpertMatrixRole::Up,
+                                models::text_arch::execution::ExpertMatrixRole::Down}) {
+            const auto& expert = stream->split_expert_geometry(role);
+            specs.push_back({ExpertMatrixSpec{expert}, ExpertMatrixSpec{spare_matrix(expert)},
+                             stream->count(), false});
+        }
+    }
+    if (specs.empty()) { return 0; }
+    const auto probe = describe_expert_cache(specs, {.capacity_bytes = 256});
+    std::uint64_t widest = 0;
+    for (const auto& spec : specs) {
+        widest = std::max<std::uint64_t>(widest, spec.count);
+    }
+    const std::uint64_t entry = probe.max_entry_bytes;
+    if (entry == 0 || widest == 0 ||
+        entry > std::numeric_limits<std::uint64_t>::max() / widest) {
+        return 0;
+    }
+    return entry * widest;
+}
+
 ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions& options,
                                     DeviceContext& device, std::size_t kv_reserve_bytes,
                                     std::size_t kv_floor_bytes, const KvLegFacts& kv_leg,
-                                    bool rebind_allowed) {
+                                    bool rebind_allowed,
+                                    std::size_t* requested_out = nullptr) {
     ExpertPlacement placement;
     std::vector<ExpertStream*> streams;
     std::uint32_t routed_top_k = 0;
@@ -508,6 +559,57 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         widest = std::max<std::uint64_t>(widest, spec.count);
         routed_slots += spec.count;
     }
+    // task-36: hard VRAM gate with the real expert-window floor. plan_device_split()/the named
+    // clamp above produced `requested`; the tier solver may lower it down to one full window
+    // (EC first), keeps the [1200, 1300] MiB free band, and rejects when even the floor cannot fit
+    // beside the settled KV reservation at the WDDM LOW watermark. `kv_reserve_bytes` is fixed
+    // here because the KV plan is already settled and must not be silently changed inside attach.
+    const bool allow_oversized_pool = std::getenv("NINFER_ALLOW_OVERSIZED_POOL") != nullptr;
+    if (requested != 0 && !allow_oversized_pool) {
+        const std::uint64_t window_floor_bytes =
+            (widest != 0 && entry != 0 &&
+             entry <= std::numeric_limits<std::uint64_t>::max() / widest)
+                ? entry * widest
+                : 0;
+        VramTierFacts gate_facts;
+        gate_facts.free_bytes = free_bytes;
+        gate_facts.kv_request_bytes = kv_reserve_bytes;
+        gate_facts.kv_min_bytes = kv_reserve_bytes;
+        gate_facts.kv_explicit = options.kv_capacity.mode != KvCapacityMode::Automatic;
+        gate_facts.ec_request_bytes = requested;
+        gate_facts.ec_min_bytes = window_floor_bytes;
+        gate_facts.ec_explicit = true;
+#if defined(_WIN32)
+        gate_facts.windows_host = true;
+#else
+        gate_facts.windows_host = false;
+#endif
+        const VramTierGrant gate = solve_vram_tier(gate_facts);
+        if (gate.rejected) {
+            throw std::invalid_argument(
+                "tier-plan expert cache rejected: reason=" + std::string(gate.reason) +
+                " deficit=" + std::to_string(gate.deficit_bytes) + " bytes (free=" +
+                std::to_string(free_bytes) + ", kv=" + std::to_string(kv_reserve_bytes) +
+                ", ec_request=" + std::to_string(requested) + ", ec_floor=" +
+                std::to_string(window_floor_bytes) + ")");
+        }
+        if (gate.ec_bytes < requested) {
+            const std::size_t before = requested;
+            requested = static_cast<std::size_t>(gate.ec_bytes);
+            std::fprintf(stderr,
+                         "[tier-gate] expert cache %llu -> %llu MiB (free=%llu MiB, kv=%llu MiB, "
+                         "ec_floor=%llu MiB, reserve=%llu MiB, reason=%s, fallback=%s)\n",
+                         static_cast<unsigned long long>(before >> 20),
+                         static_cast<unsigned long long>(requested >> 20),
+                         static_cast<unsigned long long>(free_bytes >> 20),
+                         static_cast<unsigned long long>(kv_reserve_bytes >> 20),
+                         static_cast<unsigned long long>(window_floor_bytes >> 20),
+                         static_cast<unsigned long long>(gate.reserve_bytes >> 20),
+                         gate.reason, gate.fallback);
+            std::fflush(stderr);
+        }
+    }
+    if (requested_out != nullptr) { *requested_out = requested; }
     auto capacity = requested / entry * entry;
     // A pool that cannot hold a whole layer keeps whatever slots fit and the host tier covers the
     // rest of the layer; rounding to zero here would refuse a pool that is perfectly usable.
@@ -3451,6 +3553,25 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
     }
     apply_controller_recipe_defaults(options);
+    // task-38: opt-in repeatable three-tier policy (NINFER_REPEATABLE=1/true; default OFF).
+    // Runs AFTER the recipe's env defaults (set_env_default, where an explicit operator value
+    // wins, so the repeatable guarantees must overwrite them here) and BEFORE the Ada MTP
+    // SPEC_COST auto-default in construct_model_once (which only writes when the env is empty,
+    // so the forced "0" below wins). Inactive: no env write, no option change, no log line.
+    {
+        const auto repeatable = ninfer::runtime::resolve_repeatable_policy(
+            /*deterministic_flag=*/false, options.speculative.draft_tokens);
+        if (repeatable.active) {
+            (void)ninfer::runtime::apply_repeatable_overrides(repeatable);
+            options.speculative.draft_tokens = repeatable.draft_tokens;
+            const std::string banner = ninfer::runtime::format_repeatable_banner(repeatable);
+            if (!banner.empty()) { std::fprintf(stderr, "%s\n", banner.c_str()); }
+            const std::string conflict =
+                ninfer::runtime::format_repeatable_spill_conflict_warning(repeatable);
+            if (!conflict.empty()) { std::fprintf(stderr, "%s\n", conflict.c_str()); }
+            std::fflush(stderr);
+        }
+    }
     // port (sm_89): a streamed expert bank uploads and synchronizes inside each layer, which a
     // captured graph cannot contain. The environment names the pool for command-line tools.
     if (const char* host = std::getenv("NINFER_EXPERT_HOST"); host != nullptr && *host && *host != 0x30) {
@@ -7622,14 +7743,14 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                     qsa_n_blocks, qsa_host_tier_window_cap(controller_mode(), qsa_n_blocks));
             }
             if (window_blocks > qsa_n_blocks) { window_blocks = qsa_n_blocks; }
-            const std::uint64_t window_floor_blocks =
-                requested_window != 0 ? window_blocks
-                                      : std::min<std::uint64_t>(window_blocks, 32768ULL);
             tier_input.ram.qsa_window_explicit = requested_window != 0;
             tier_input.ram.qsa_pinned_window_bytes =
                 static_cast<std::uint64_t>(qsa_layers) * window_blocks * block_bytes;
-            tier_input.ram.qsa_window_floor_bytes =
-                static_cast<std::uint64_t>(qsa_layers) * window_floor_blocks * block_bytes;
+            // task-36: the plan never shrinks the QSA window. The runtime window is owned by
+            // qsa_stream_runtime / task-28 and is not resized from this budget pass, so the floor
+            // is the request itself (conservative, consistent plan). A caller that learns the
+            // runtime floor can lower this deliberately.
+            tier_input.ram.qsa_window_floor_bytes = tier_input.ram.qsa_pinned_window_bytes;
             tier_input.ram.qsa_slot_table_bytes = static_cast<std::uint64_t>(qsa_layers) *
                                                   qsa_n_blocks * sizeof(std::int32_t);
             const bool q4 = tier_env_truthy("NINFER_QSA_INDEX_Q4");
@@ -8002,12 +8123,24 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                      options.expert_cache_bytes >> 20, applied >> 20);
         std::fflush(stderr);
     }
-    // task-33: finalize and print the unified [tier-plan] line (key=value, all MiB) once the KV
-    // resolution and the LOOP graph EC trim are settled. The VRAM side is an accounting read of
-    // the settled plan (the existing planner/attach_expert_cache still own the actual VRAM
-    // allocations); the RAM side reports the solver's grants beside the host KV budget actually
-    // applied; SSD is the pre-Program request estimate (QSA backing file + explicit legacy spill).
-    {
+    // task-36: hard VRAM gate + unified [tier-plan] line (key=value, all MiB). The tier solver is
+    // no longer just an accounting read:
+    //   * the real EC floor (one expert window = entry_bytes * widest bank) is passed;
+    //   * EC drops to that floor first, then an automatic tiered KV plan may give up Device pages
+    //     (re-solved with a smaller Device budget; max_context and the host KV budget are kept);
+    //   * the 1300 MiB free band (WDDM LOW 850 floor) is enforced; below that the startup is
+    //     rejected with the exact reason/deficit;
+    //   * explicit EC is trimmed to the solver grant with a [tier-gate] line (never silent);
+    //     explicit KV is never rewritten - an infeasible plan is rejected.
+    // attach_expert_cache() repeats the gate with the actual free-VRAM reading and the same floor.
+    const std::uint64_t expert_cache_floor_bytes =
+        (options.expert_cache_bytes != 0) ? expert_cache_window_floor_bytes(*instance) : 0;
+    bool kv_device_reduction_allowed =
+        tiered_mode && options.kv_capacity.mode == KvCapacityMode::Automatic &&
+        strides.payload_bytes_per_resident_page_group != 0;
+    bool kv_device_locked = false;
+    auto build_vram_facts = [&]() -> VramTierFacts {
+        VramTierFacts vf;
         const std::uint64_t anchor_payload =
             static_cast<std::uint64_t>(capacity_curve.minimum_main_page_groups) *
             strides.payload_bytes_per_resident_page_group;
@@ -8021,140 +8154,293 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // (startup.cpp device_reservation_bytes). Split the state term out of anchor_fixed for
         // reporting, never add it on top: fixed = weights + (anchor_fixed - state) + state.
         const std::uint64_t state_in_anchor = std::min(state_bytes_for_plan, anchor_fixed);
-        const std::uint64_t non_state_anchor_fixed = anchor_fixed - state_in_anchor;
-        const std::uint64_t kv_ledger =
+        vf.total_bytes = 0;
+        vf.free_bytes = conservative;
+        vf.weights_bytes = weights_bytes;
+        vf.workspace_bytes = anchor_fixed - state_in_anchor;
+        vf.state_bytes = state_in_anchor;
+        vf.graphs_bytes = 0;
+        vf.other_fixed_bytes =
             resolution.runtime_reservation_bytes >
                     anchor_fixed + resolution.device_kv_payload_bytes
                 ? resolution.runtime_reservation_bytes - anchor_fixed -
                       resolution.device_kv_payload_bytes
                 : 0;
-        tier_input.vram.total_bytes = 0;
-        tier_input.vram.free_bytes = conservative;
-        tier_input.vram.weights_bytes = weights_bytes;
-        tier_input.vram.workspace_bytes = non_state_anchor_fixed;
-        tier_input.vram.state_bytes = state_in_anchor;
-        tier_input.vram.graphs_bytes = 0;
-        tier_input.vram.other_fixed_bytes = kv_ledger;
-        tier_input.vram.kv_request_bytes = resolution.device_kv_payload_bytes;
-        tier_input.vram.kv_min_bytes = anchor_payload;
-        tier_input.vram.kv_explicit = options.kv_capacity.mode != KvCapacityMode::Automatic;
+        vf.kv_request_bytes = resolution.device_kv_payload_bytes;
+        vf.kv_explicit = options.kv_capacity.mode != KvCapacityMode::Automatic || kv_device_locked;
+        const std::uint64_t page_payload = strides.payload_bytes_per_resident_page_group;
+        vf.kv_min_bytes = (!kv_device_locked && kv_device_reduction_allowed && page_payload != 0)
+                              ? std::min<std::uint64_t>(vf.kv_request_bytes, page_payload)
+                              : vf.kv_request_bytes;
         if (options.expert_cache_bytes == 0) {
-            tier_input.vram.ec_request_bytes = 0;
-            tier_input.vram.ec_min_bytes = 0;
-            tier_input.vram.ec_explicit = true;
+            vf.ec_request_bytes = 0;
+            vf.ec_min_bytes = 0;
+            vf.ec_explicit = true;
         } else if (options.expert_cache_bytes == kExpertCacheAuto) {
-            tier_input.vram.ec_request_bytes = 0;
-            tier_input.vram.ec_min_bytes = 0;
-            tier_input.vram.ec_explicit = false;
+            vf.ec_request_bytes = 0;
+            vf.ec_min_bytes = expert_cache_floor_bytes;
+            vf.ec_explicit = false;
         } else {
-            tier_input.vram.ec_request_bytes = options.expert_cache_bytes;
-            tier_input.vram.ec_min_bytes = 0;
-            tier_input.vram.ec_explicit = true;
+            vf.ec_request_bytes = options.expert_cache_bytes;
+            vf.ec_min_bytes = expert_cache_floor_bytes;
+            vf.ec_explicit = true;
         }
-        tier_input.vram.target_free_low_bytes = 0;
-        tier_input.vram.target_free_high_bytes = 0;
-        tier_input.vram.wddm_low_bytes = 0;
-        tier_input.vram.wddm_high_bytes = 0;
-        tier_input.vram.auto_kv_headroom_bytes = 0;
-        tier_input.ssd.qsa_backing_request_bytes = tier_qsa_backing_bytes;
-        tier_input.ssd.qsa_backing_explicit = false;
-        tier_input.ssd.legacy_spill_request_bytes = 0;
-        tier_input.ssd.legacy_spill_explicit = false;
-        if (const char* spill_mb = std::getenv("NINFER_KV_SPILL_MB");
-            spill_mb != nullptr && *spill_mb != '\0') {
-            const long long spill_mib = std::strtoll(spill_mb, nullptr, 10);
-            if (spill_mib > 0) {
-                tier_input.ssd.legacy_spill_request_bytes =
-                    static_cast<std::uint64_t>(spill_mib) << 20;
-                tier_input.ssd.legacy_spill_explicit = true;
+        vf.target_free_low_bytes = 0;
+        vf.target_free_high_bytes = 0;
+        vf.wddm_low_bytes = 0;
+        vf.wddm_high_bytes = 0;
+        vf.auto_kv_headroom_bytes = 0;
+        return vf;
+    };
+    VramTierFacts vram_facts_final;
+    VramTierGrant vram_gate;
+    bool vram_gate_valid = false;
+    const bool tier_gate_oversized_allowed =
+        std::getenv("NINFER_ALLOW_OVERSIZED_POOL") != nullptr;
+    const std::uint64_t saved_available_after_startup = resolution.available_after_startup_bytes;
+    for (int gate_iter = 0; gate_iter < 6; ++gate_iter) {
+        VramTierFacts vf = build_vram_facts();
+        const VramTierGrant g = solve_vram_tier(vf);
+        if (g.rejected) {
+            if (tier_gate_oversized_allowed) {
+                std::fprintf(stderr,
+                             "[tier-gate] VRAM plan would reject (reason=%s deficit=%llu MiB) "
+                             "but NINFER_ALLOW_OVERSIZED_POOL keeps the request\n",
+                             g.reason,
+                             static_cast<unsigned long long>(g.deficit_bytes >> 20));
+                std::fflush(stderr);
+                vram_facts_final = vf;
+                vram_gate = g;
+                vram_gate_valid = true;
+                break;
             }
+            std::fprintf(stderr,
+                         "[tier-gate] VRAM rejected: reason=%s deficit=%llu MiB (free=%llu, "
+                         "fixed=%llu, kv_req=%llu, kv_min=%llu, ec_req=%llu, ec_min=%llu, "
+                         "reserve=%llu, band=[%llu,%llu], wddm_low=%llu)\n",
+                         g.reason, static_cast<unsigned long long>(g.deficit_bytes >> 20),
+                         static_cast<unsigned long long>(conservative >> 20),
+                         static_cast<unsigned long long>(g.fixed_bytes >> 20),
+                         static_cast<unsigned long long>(g.kv_request_bytes >> 20),
+                         static_cast<unsigned long long>(g.kv_min_bytes >> 20),
+                         static_cast<unsigned long long>(g.ec_request_bytes >> 20),
+                         static_cast<unsigned long long>(g.ec_min_bytes >> 20),
+                         static_cast<unsigned long long>(g.reserve_bytes >> 20),
+                         static_cast<unsigned long long>(g.target_band_low_bytes >> 20),
+                         static_cast<unsigned long long>(g.target_band_high_bytes >> 20),
+                         static_cast<unsigned long long>(g.wddm_low_bytes >> 20));
+            std::fflush(stderr);
+            throw std::invalid_argument(
+                "tier-plan VRAM hard gate rejected: reason=" + std::string(g.reason) +
+                " deficit=" + std::to_string(g.deficit_bytes) + " bytes");
         }
-        tier_input.ssd.volume_known = false;
-        try {
-            std::filesystem::path dir;
-            if (const char* qdir = std::getenv("NINFER_QSA_HOST_TIER_DIR");
-                qdir != nullptr && *qdir != '\0') {
-                dir = qdir;
-            } else if (const char* sdir = std::getenv("NINFER_KV_SPILL_DIR");
-                       sdir != nullptr && *sdir != '\0') {
-                dir = sdir;
+        if (!tier_gate_oversized_allowed && !kv_device_locked && kv_device_reduction_allowed &&
+            g.kv_device_bytes < vf.kv_request_bytes) {
+            const std::uint64_t delta = vf.kv_request_bytes - g.kv_device_bytes;
+            const std::uint64_t page_payload = strides.payload_bytes_per_resident_page_group;
+            bool replanned_ok = false;
+            if (page_payload != 0 && delta > 0 && conservative > 0) {
+                const std::uint64_t pages = (delta + page_payload - 1) / page_payload;
+                const std::uint64_t release = pages * page_payload;
+                if (conservative > release) {
+                    try {
+                        const auto replanned = plan_kv_at(
+                            conservative - release, resolution.automatic_headroom_bytes);
+                        if (replanned.resolved_tokens >= options.max_context &&
+                            replanned.device_kv_payload_bytes <= g.kv_device_bytes) {
+                            const std::uint64_t before_kv = resolution.device_kv_payload_bytes;
+                            resolution = replanned;
+                            resolution.available_after_startup_bytes = saved_available_after_startup;
+                            std::fprintf(stderr,
+                                         "[tier-gate] KV device lowered %llu -> %llu MiB for the "
+                                         "EC floor/band (logical %u, resident %u of %u page(s)); "
+                                         "host KV budget %llu MiB\n",
+                                         static_cast<unsigned long long>(before_kv >> 20),
+                                         static_cast<unsigned long long>(
+                                             resolution.device_kv_payload_bytes >> 20),
+                                         resolution.logical_page_groups,
+                                         resolution.resident_page_groups,
+                                         resolution.main_page_groups,
+                                         static_cast<unsigned long long>(host_kv_budget >> 20));
+                            std::fflush(stderr);
+                            replanned_ok = true;
+                        }
+                    } catch (const std::invalid_argument& error) {
+                        std::fprintf(stderr,
+                                     "[tier-gate] KV device reduction refused (%s); keeping the "
+                                     "settled KV plan\n",
+                                     error.what());
+                        std::fflush(stderr);
+                    }
+                }
+            }
+            if (replanned_ok) { continue; }
+            kv_device_locked = true;
+            continue;
+        }
+        vram_facts_final = vf;
+        vram_gate = g;
+        vram_gate_valid = true;
+        break;
+    }
+    if (!vram_gate_valid) {
+        // After the bounded replans, lock KV at the settled request: no plan-only KV change may
+        // diverge from the runtime geometry. A rejection here is the hard startup refusal.
+        kv_device_locked = true;
+        vram_facts_final = build_vram_facts();
+        vram_gate = solve_vram_tier(vram_facts_final);
+        vram_gate_valid = true;
+        if (vram_gate.rejected) {
+            if (tier_gate_oversized_allowed) {
+                std::fprintf(stderr,
+                             "[tier-gate] VRAM plan would reject (reason=%s deficit=%llu MiB) "
+                             "but NINFER_ALLOW_OVERSIZED_POOL keeps the request\n",
+                             vram_gate.reason,
+                             static_cast<unsigned long long>(vram_gate.deficit_bytes >> 20));
+                std::fflush(stderr);
             } else {
-                dir = std::filesystem::temp_directory_path();
+            std::fprintf(stderr, "[tier-gate] VRAM rejected: reason=%s deficit=%llu MiB\n",
+                         vram_gate.reason,
+                         static_cast<unsigned long long>(vram_gate.deficit_bytes >> 20));
+            std::fflush(stderr);
+            throw std::invalid_argument(
+                "tier-plan VRAM hard gate rejected: reason=" +
+                std::string(vram_gate.reason) + " deficit=" +
+                std::to_string(vram_gate.deficit_bytes) + " bytes");
             }
-            const auto space = std::filesystem::space(dir);
-            tier_input.ssd.volume_free_bytes = static_cast<std::uint64_t>(space.available);
-            tier_input.ssd.volume_known = true;
-        } catch (...) {
-            tier_input.ssd.volume_known = false;
         }
-        tier_plan = solve_tier_budget(tier_input);
-        const TierVramAdmission admission = tier_vram_admission(conservative, tier_windows_host);
-        const auto mib = [](std::uint64_t bytes) {
-            return static_cast<unsigned long long>(bytes >> 20);
-        };
-        std::fprintf(
-            stderr,
-            "[tier-plan] mode=%s | vram: cap=%llu fixed=%llu (weights=%llu "
-            "workspace_graphs=%llu state=%llu other=%llu) avail=%llu band=[%llu,%llu] "
-            "wddm=[%llu,%llu] reserve=%llu kv_req=%llu kv_min=%llu kv_grant=%llu "
-            "ec_req=%llu ec_min=%llu ec_grant=%llu used=%llu free_after=%llu "
-            "ec_explicit=%d kv_explicit=%d ec_reduced=%d kv_reduced=%d reserve_lowered=%d "
-            "below_band=%d wddm_low_ok=%d wddm_high_ok=%d auto_kv_headroom_ok=%d rejected=%d "
-            "deficit=%llu reason=%s fallback=%s | ram: avail=%llu fixed_host=%llu "
-            "(qsa_window=%llu/%llu slot_table=%llu index=%llu state=%llu staging=%llu) "
-            "arena_req=%llu arena_backed=%llu arena_pinned=%llu pageable_tail=%llu "
-            "host_kv_req=%llu host_kv_grant=%llu host_kv_ceiling=%llu host_kv_applied=%llu "
-            "later_host=%d capped=%d over_ceiling=%d pin_allow=%llu pin_req=%llu "
-            "pin_grant=%llu pin_refused=%d qsa_window_reduced=%d arena_spills=%d rejected=%d "
-            "deficit=%llu reason=%s fallback=%s | ssd: free=%llu known=%d qsa_req=%llu "
-            "qsa_grant=%llu spill_req=%llu spill_grant=%llu headroom=%llu free_after=%llu "
-            "rejected=%d deficit=%llu reason=%s fallback=%s | admission: free_now=%llu "
-            "evict_graphs=%d restore_ok=%d reason=%s | plan: rejected=%d reason=%s\n",
-            tier_policy_mode_name(tier_plan.mode),
-            mib(tier_plan.vram.capacity_bytes), mib(tier_plan.vram.fixed_bytes),
-            mib(tier_plan.vram.weights_bytes), mib(tier_plan.vram.workspace_bytes),
-            mib(tier_plan.vram.state_bytes), mib(tier_plan.vram.other_fixed_bytes),
-            mib(tier_plan.vram.available_bytes), mib(tier_plan.vram.target_band_low_bytes),
-            mib(tier_plan.vram.target_band_high_bytes), mib(tier_plan.vram.wddm_low_bytes),
-            mib(tier_plan.vram.wddm_high_bytes), mib(tier_plan.vram.reserve_bytes),
-            mib(tier_plan.vram.kv_request_bytes), mib(tier_plan.vram.kv_min_bytes),
-            mib(tier_plan.vram.kv_device_bytes), mib(tier_plan.vram.ec_request_bytes),
-            mib(tier_plan.vram.ec_min_bytes), mib(tier_plan.vram.ec_bytes),
-            mib(tier_plan.vram.used_bytes), mib(tier_plan.vram.free_after_bytes),
-            tier_plan.vram.ec_explicit ? 1 : 0, tier_plan.vram.kv_explicit ? 1 : 0,
-            tier_plan.vram.ec_reduced ? 1 : 0, tier_plan.vram.kv_reduced ? 1 : 0,
-            tier_plan.vram.reserve_lowered ? 1 : 0, tier_plan.vram.below_band ? 1 : 0,
-            tier_plan.vram.wddm_low_ok ? 1 : 0, tier_plan.vram.wddm_high_ok ? 1 : 0,
-            tier_plan.vram.auto_kv_headroom_ok ? 1 : 0, tier_plan.vram.rejected ? 1 : 0,
-            mib(tier_plan.vram.deficit_bytes), tier_plan.vram.reason,
-            tier_plan.vram.fallback, mib(tier_plan.ram.avail_bytes),
-            mib(tier_plan.ram.fixed_host_bytes), mib(tier_plan.ram.qsa_window_grant_bytes),
-            mib(tier_plan.ram.qsa_window_request_bytes),
-            mib(tier_plan.ram.qsa_slot_table_bytes), mib(tier_plan.ram.qsa_host_index_bytes),
-            mib(tier_plan.ram.state_host_bytes), mib(tier_plan.ram.staging_bytes),
-            mib(tier_plan.ram.host_arena_request_bytes),
-            mib(tier_plan.ram.host_arena_backed_bytes),
-            mib(tier_plan.ram.host_arena_pinned_bytes), mib(tier_plan.ram.pageable_tail_bytes),
-            mib(tier_plan.ram.host_kv_request_bytes), mib(tier_plan.ram.host_kv_grant_bytes),
-            mib(tier_plan.ram.host_kv_ceiling_bytes),
-            static_cast<unsigned long long>(host_kv_budget >> 20),
-            tier_plan.ram.later_host_applied ? 1 : 0, tier_plan.ram.host_kv_capped ? 1 : 0,
-            tier_plan.ram.host_kv_over_ceiling ? 1 : 0,
-            mib(tier_plan.ram.pinned_allowance_bytes), mib(tier_plan.ram.pinned_request_bytes),
-            mib(tier_plan.ram.pinned_grant_bytes), tier_plan.ram.pin_refused ? 1 : 0,
-            tier_plan.ram.qsa_window_reduced ? 1 : 0, tier_plan.ram.arena_spills ? 1 : 0,
-            tier_plan.ram.rejected ? 1 : 0, mib(tier_plan.ram.deficit_bytes),
-            tier_plan.ram.reason, tier_plan.ram.fallback,
-            mib(tier_plan.ssd.volume_free_bytes), tier_plan.ssd.volume_known ? 1 : 0,
-            mib(tier_plan.ssd.qsa_request_bytes), mib(tier_plan.ssd.qsa_grant_bytes),
-            mib(tier_plan.ssd.spill_request_bytes), mib(tier_plan.ssd.spill_grant_bytes),
-            mib(tier_plan.ssd.headroom_bytes), mib(tier_plan.ssd.free_after_bytes),
-            tier_plan.ssd.rejected ? 1 : 0, mib(tier_plan.ssd.deficit_bytes),
-            tier_plan.ssd.reason, tier_plan.ssd.fallback, mib(conservative),
-            admission.evict_graphs_before_instantiate ? 1 : 0, admission.allow_restore ? 1 : 0,
-            admission.reason, tier_plan.rejected ? 1 : 0, tier_plan.reason);
+    }
+    if (!tier_gate_oversized_allowed && options.expert_cache_bytes != 0 &&
+        options.expert_cache_bytes != kExpertCacheAuto &&
+        vram_gate.ec_bytes < options.expert_cache_bytes) {
+        const std::size_t before_ec = options.expert_cache_bytes;
+        options.expert_cache_bytes = static_cast<std::size_t>(vram_gate.ec_bytes);
+        std::fprintf(stderr,
+                     "[tier-gate] expert cache %llu -> %llu MiB (floor=%llu MiB, free_after=%llu "
+                     "MiB, reason=%s, fallback=%s; applied before attach_expert_cache)\n",
+                     static_cast<unsigned long long>(before_ec >> 20),
+                     static_cast<unsigned long long>(options.expert_cache_bytes >> 20),
+                     static_cast<unsigned long long>(expert_cache_floor_bytes >> 20),
+                     static_cast<unsigned long long>(vram_gate.free_after_bytes >> 20),
+                     vram_gate.reason, vram_gate.fallback);
         std::fflush(stderr);
     }
+    tier_input.vram = vram_facts_final;
+    {
+        const auto ssd_gc = run_ssd_tier_startup_gc();
+        std::fprintf(stderr,
+                     "[tier-plan] ssd-gc executed=%d roots=%llu scanned=%llu live=%llu stale=%llu "
+                     "removed=%llu reclaimed_mib=%llu owner_unknown=%llu errors=%llu\n",
+                     ssd_gc.executed ? 1 : 0,
+                     static_cast<unsigned long long>(ssd_gc.roots),
+                     static_cast<unsigned long long>(ssd_gc.scanned_files),
+                     static_cast<unsigned long long>(ssd_gc.live_files),
+                     static_cast<unsigned long long>(ssd_gc.stale_files),
+                     static_cast<unsigned long long>(ssd_gc.removed_files),
+                     static_cast<unsigned long long>((ssd_gc.removed_bytes + ssd_gc.quarantined_bytes) >> 20),
+                     static_cast<unsigned long long>(ssd_gc.owner_unknown_files),
+                     static_cast<unsigned long long>(ssd_gc.errors));
+        std::fflush(stderr);
+    }
+    tier_input.ssd.qsa_backing_request_bytes = tier_qsa_backing_bytes;
+    tier_input.ssd.qsa_backing_explicit = false;
+    tier_input.ssd.legacy_spill_request_bytes = 0;
+    tier_input.ssd.legacy_spill_explicit = false;
+    if (const char* spill_mb = std::getenv("NINFER_KV_SPILL_MB");
+        spill_mb != nullptr && *spill_mb != '\0') {
+        const long long spill_mib = std::strtoll(spill_mb, nullptr, 10);
+        if (spill_mib > 0) {
+            tier_input.ssd.legacy_spill_request_bytes =
+                static_cast<std::uint64_t>(spill_mib) << 20;
+            tier_input.ssd.legacy_spill_explicit = true;
+        }
+    }
+    tier_input.ssd.volume_known = false;
+    try {
+        std::filesystem::path dir;
+        if (const char* qdir = std::getenv("NINFER_QSA_HOST_TIER_DIR");
+            qdir != nullptr && *qdir != '\0') {
+            dir = qdir;
+        } else if (const char* sdir = std::getenv("NINFER_KV_SPILL_DIR");
+                   sdir != nullptr && *sdir != '\0') {
+            dir = sdir;
+        } else {
+            dir = std::filesystem::temp_directory_path();
+        }
+        const auto space = std::filesystem::space(dir);
+        tier_input.ssd.volume_free_bytes = static_cast<std::uint64_t>(space.available);
+        tier_input.ssd.volume_known = true;
+    } catch (...) {
+        tier_input.ssd.volume_known = false;
+    }
+    tier_plan = solve_tier_budget(tier_input);
+    tier_plan.vram = vram_gate; // the gate's final grant is authoritative for the log
+    const TierVramAdmission admission = tier_vram_admission(conservative, tier_windows_host);
+    const auto mib = [](std::uint64_t bytes) {
+        return static_cast<unsigned long long>(bytes >> 20);
+    };
+    std::fprintf(
+        stderr,
+        "[tier-plan] mode=%s | vram: cap=%llu fixed=%llu (weights=%llu "
+        "workspace_graphs=%llu state=%llu other=%llu) avail=%llu band=[%llu,%llu] "
+        "wddm=[%llu,%llu] reserve=%llu kv_req=%llu kv_min=%llu kv_grant=%llu "
+        "ec_req=%llu ec_min=%llu ec_grant=%llu used=%llu free_after=%llu "
+        "ec_explicit=%d kv_explicit=%d ec_reduced=%d kv_reduced=%d reserve_lowered=%d "
+        "below_band=%d wddm_low_ok=%d wddm_high_ok=%d auto_kv_headroom_ok=%d rejected=%d "
+        "deficit=%llu reason=%s fallback=%s | ram: avail=%llu fixed_host=%llu "
+        "(qsa_window=%llu/%llu slot_table=%llu index=%llu state=%llu staging=%llu) "
+        "arena_req=%llu arena_backed=%llu arena_pinned=%llu pageable_tail=%llu "
+        "host_kv_req=%llu host_kv_grant=%llu host_kv_ceiling=%llu host_kv_applied=%llu "
+        "later_host=%d capped=%d over_ceiling=%d pin_allow=%llu pin_req=%llu "
+        "pin_grant=%llu pin_refused=%d qsa_window_reduced=%d arena_spills=%d rejected=%d "
+        "deficit=%llu reason=%s fallback=%s | ssd: free=%llu known=%d qsa_req=%llu "
+        "qsa_grant=%llu spill_req=%llu spill_grant=%llu headroom=%llu free_after=%llu "
+        "rejected=%d deficit=%llu reason=%s fallback=%s | admission: free_now=%llu "
+        "evict_graphs=%d restore_ok=%d reason=%s | plan: rejected=%d reason=%s\n",
+        tier_policy_mode_name(tier_plan.mode),
+        mib(tier_plan.vram.capacity_bytes), mib(tier_plan.vram.fixed_bytes),
+        mib(tier_plan.vram.weights_bytes), mib(tier_plan.vram.workspace_bytes),
+        mib(tier_plan.vram.state_bytes), mib(tier_plan.vram.other_fixed_bytes),
+        mib(tier_plan.vram.available_bytes), mib(tier_plan.vram.target_band_low_bytes),
+        mib(tier_plan.vram.target_band_high_bytes), mib(tier_plan.vram.wddm_low_bytes),
+        mib(tier_plan.vram.wddm_high_bytes), mib(tier_plan.vram.reserve_bytes),
+        mib(tier_plan.vram.kv_request_bytes), mib(tier_plan.vram.kv_min_bytes),
+        mib(tier_plan.vram.kv_device_bytes), mib(tier_plan.vram.ec_request_bytes),
+        mib(tier_plan.vram.ec_min_bytes), mib(tier_plan.vram.ec_bytes),
+        mib(tier_plan.vram.used_bytes), mib(tier_plan.vram.free_after_bytes),
+        tier_plan.vram.ec_explicit ? 1 : 0, tier_plan.vram.kv_explicit ? 1 : 0,
+        tier_plan.vram.ec_reduced ? 1 : 0, tier_plan.vram.kv_reduced ? 1 : 0,
+        tier_plan.vram.reserve_lowered ? 1 : 0, tier_plan.vram.below_band ? 1 : 0,
+        tier_plan.vram.wddm_low_ok ? 1 : 0, tier_plan.vram.wddm_high_ok ? 1 : 0,
+        tier_plan.vram.auto_kv_headroom_ok ? 1 : 0, tier_plan.vram.rejected ? 1 : 0,
+        mib(tier_plan.vram.deficit_bytes), tier_plan.vram.reason,
+        tier_plan.vram.fallback, mib(tier_plan.ram.avail_bytes),
+        mib(tier_plan.ram.fixed_host_bytes), mib(tier_plan.ram.qsa_window_grant_bytes),
+        mib(tier_plan.ram.qsa_window_request_bytes),
+        mib(tier_plan.ram.qsa_slot_table_bytes), mib(tier_plan.ram.qsa_host_index_bytes),
+        mib(tier_plan.ram.state_host_bytes), mib(tier_plan.ram.staging_bytes),
+        mib(tier_plan.ram.host_arena_request_bytes),
+        mib(tier_plan.ram.host_arena_backed_bytes),
+        mib(tier_plan.ram.host_arena_pinned_bytes), mib(tier_plan.ram.pageable_tail_bytes),
+        mib(tier_plan.ram.host_kv_request_bytes), mib(tier_plan.ram.host_kv_grant_bytes),
+        mib(tier_plan.ram.host_kv_ceiling_bytes),
+        static_cast<unsigned long long>(host_kv_budget >> 20),
+        tier_plan.ram.later_host_applied ? 1 : 0, tier_plan.ram.host_kv_capped ? 1 : 0,
+        tier_plan.ram.host_kv_over_ceiling ? 1 : 0,
+        mib(tier_plan.ram.pinned_allowance_bytes), mib(tier_plan.ram.pinned_request_bytes),
+        mib(tier_plan.ram.pinned_grant_bytes), tier_plan.ram.pin_refused ? 1 : 0,
+        tier_plan.ram.qsa_window_reduced ? 1 : 0, tier_plan.ram.arena_spills ? 1 : 0,
+        tier_plan.ram.rejected ? 1 : 0, mib(tier_plan.ram.deficit_bytes),
+        tier_plan.ram.reason, tier_plan.ram.fallback,
+        mib(tier_plan.ssd.volume_free_bytes), tier_plan.ssd.volume_known ? 1 : 0,
+        mib(tier_plan.ssd.qsa_request_bytes), mib(tier_plan.ssd.qsa_grant_bytes),
+        mib(tier_plan.ssd.spill_request_bytes), mib(tier_plan.ssd.spill_grant_bytes),
+        mib(tier_plan.ssd.headroom_bytes), mib(tier_plan.ssd.free_after_bytes),
+        tier_plan.ssd.rejected ? 1 : 0, mib(tier_plan.ssd.deficit_bytes),
+        tier_plan.ssd.reason, tier_plan.ssd.fallback, mib(conservative),
+        admission.evict_graphs_before_instantiate ? 1 : 0, admission.allow_restore ? 1 : 0,
+        admission.reason, tier_plan.rejected ? 1 : 0, tier_plan.reason);
+    std::fflush(stderr);
     // The KV plan is settled before the expert pool is sized, so the pool can take everything the
     // arena does not need instead of holding back a fixed amount.
     if (options.expert_cache_bytes != 0) {
@@ -8174,55 +8460,161 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // to both attaches, so the first plan and the re-solve price the same page.
         const KvLegFacts kv_leg{strides.payload_bytes_per_resident_page_group,
                                 resolution.logical_page_groups};
-        try {
-            placement = attach_expert_cache(*instance, options, device,
-                                            resolution.runtime_reservation_bytes, kv_floor(), kv_leg,
-                                            /*rebind_allowed=*/true);
-        } catch (const CapacityRebindRequest& rebind) {
-            const auto released = rebind.kv_release_bytes;
-            const auto budget   = conservative > released ? conservative - released : 0;
-            bool       rebound  = false;
-            if (budget != 0 && budget < conservative) {
+        // task-36 F14: load-time OOM shrink retry. The expert cache / VMM reservation failing with
+        // an allocation error is retried with wddm_oom_shrink_next (15/16 for the first 16
+        // attempts, then 3/4 up to 32), never below one expert window (entry_bytes * widest).
+        // Only actual allocation errors enter this path; logic/IO refusals keep their old result.
+        std::uint32_t oom_attempts = 0;
+        std::size_t   attempted_request = 0;
+        std::uint64_t original_oom_request = 0;
+        const auto expert_cache_oom = [](const std::exception& error) {
+            const std::string what = error.what();
+            return what.find("vmm_pool") != std::string::npos ||
+                   what.find("out of memory") != std::string::npos ||
+                   what.find("OutOfMemory") != std::string::npos ||
+                   what.find("CUDA_ERROR_OUT_OF_MEMORY") != std::string::npos ||
+                   what.find("cudaErrorMemoryAllocation") != std::string::npos;
+        };
+        const auto shrink_after_oom = [&](const char* what) {
+            std::uint64_t current = attempted_request != 0
+                                        ? static_cast<std::uint64_t>(attempted_request)
+                                        : (options.expert_cache_bytes == kExpertCacheAuto
+                                               ? 0ULL
+                                               : static_cast<std::uint64_t>(
+                                                     options.expert_cache_bytes));
+            if (current == 0) { return false; }
+            if (original_oom_request == 0) { original_oom_request = current; }
+            const std::uint64_t next = wddm_oom_shrink_next(current, oom_attempts);
+            const std::uint64_t floor = expert_cache_window_floor_bytes(*instance);
+            if (next == 0 || (floor != 0 && next < floor)) {
+                std::fprintf(stderr,
+                             "[tier-gate] expert cache OOM at %llu MiB (%s); shrink target is "
+                             "empty or below the %llu MiB window floor - giving up\n",
+                             static_cast<unsigned long long>(current >> 20), what,
+                             static_cast<unsigned long long>(floor >> 20));
+                std::fflush(stderr);
+                return false;
+            }
+            ++oom_attempts;
+            options.expert_cache_bytes = static_cast<std::size_t>(next);
+            std::fprintf(stderr,
+                         "[tier-gate] expert cache allocation failed at %llu MiB (%s); shrinking "
+                         "to %llu MiB (attempt %u/%u, floor %llu MiB)\n",
+                         static_cast<unsigned long long>(current >> 20), what,
+                         static_cast<unsigned long long>(next >> 20), oom_attempts,
+                         static_cast<unsigned int>(kWddmOomShrinkMaxAttempts),
+                         static_cast<unsigned long long>(floor >> 20));
+            std::fflush(stderr);
+            // Drop any partially built pool before re-attaching (the streams are re-attached on
+            // the next call); the host arena is allocated later in attach, after the pool exists.
+            instance->expert_cache.reset();
+            attempted_request = 0;
+            return true;
+        };
+        for (;;) {
+            try {
                 try {
-                    const auto replanned =
-                        plan_kv_at(budget, resolution.automatic_headroom_bytes);
-                    // A re-plan may only give bytes back, and it may not trade the configured
-                    // context for them: both are the arena's contract, not the bet's.
-                    if (replanned.resolved_tokens >= options.max_context &&
-                        replanned.runtime_reservation_bytes < resolution.runtime_reservation_bytes) {
-                        resolution = replanned;
-                        rebound    = true;
+                    placement = attach_expert_cache(*instance, options, device,
+                                                    resolution.runtime_reservation_bytes, kv_floor(),
+                                                    kv_leg, /*rebind_allowed=*/true,
+                                                    &attempted_request);
+                } catch (const CapacityRebindRequest& rebind) {
+                    const auto released = rebind.kv_release_bytes;
+                    const auto budget   = conservative > released ? conservative - released : 0;
+                    bool       rebound  = false;
+                    if (budget != 0 && budget < conservative) {
+                        try {
+                            const auto replanned =
+                                plan_kv_at(budget, resolution.automatic_headroom_bytes);
+                            // A re-plan may only give bytes back, and it may not trade the
+                            // configured context for them: both are the arena's contract, not the
+                            // bet's.
+                            if (replanned.resolved_tokens >= options.max_context &&
+                                replanned.runtime_reservation_bytes <
+                                    resolution.runtime_reservation_bytes) {
+                                resolution = replanned;
+                                rebound    = true;
+                            }
+                        } catch (const std::invalid_argument& error) {
+                            std::fprintf(stderr,
+                                         "[plan] capacity: the KV leg cannot give up %llu MiB "
+                                         "(%s)\n",
+                                         static_cast<unsigned long long>(released >> 20),
+                                         error.what());
+                            std::fflush(stderr);
+                        }
                     }
-                } catch (const std::invalid_argument& error) {
-                    std::fprintf(stderr,
-                                 "[plan] capacity: the KV leg cannot give up %llu MiB (%s)\n",
-                                 static_cast<unsigned long long>(released >> 20), error.what());
-                    std::fflush(stderr);
+                    if (rebound) {
+                        resolution.available_after_startup_bytes = current_free_device_bytes(
+                            options.wddm_evictable_budget,
+                            instance->model->storage_stats().device_capacity_bytes);
+                        std::fprintf(stderr,
+                                     "[plan] capacity: KV pages lowered to %llu MiB (%u of %u "
+                                     "page(s) resident) - the pool takes the %llu MiB the bet "
+                                     "released\n",
+                                     static_cast<unsigned long long>(
+                                         resolution.runtime_reservation_bytes >> 20),
+                                     resolution.resident_page_groups,
+                                     resolution.main_page_groups,
+                                     static_cast<unsigned long long>(released >> 20));
+                        std::fflush(stderr);
+                    } else {
+                        std::fprintf(stderr,
+                                     "[plan] capacity: the re-solve kept the KV plan; the pool "
+                                     "keeps the bytes the split already gave it\n");
+                        std::fflush(stderr);
+                    }
+                    // The second attach never re-throws the bet: one re-solve is the contract, and
+                    // a pool that still does not fit after it is the fault the caller asked for.
+                    placement = attach_expert_cache(*instance, options, device,
+                                                    resolution.runtime_reservation_bytes, kv_floor(),
+                                                    kv_leg, /*rebind_allowed=*/false,
+                                                    &attempted_request);
                 }
+                break;
+            } catch (const std::bad_alloc&) {
+                if (!shrink_after_oom("bad_alloc")) { throw; }
+            } catch (const std::exception& error) {
+                if (!expert_cache_oom(error) || !shrink_after_oom(error.what())) { throw; }
             }
-            if (rebound) {
-                resolution.available_after_startup_bytes = current_free_device_bytes(
-                    options.wddm_evictable_budget,
-                    instance->model->storage_stats().device_capacity_bytes);
-                std::fprintf(stderr,
-                             "[plan] capacity: KV pages lowered to %llu MiB (%u of %u page(s) "
-                             "resident) - the pool takes the %llu MiB the bet released\n",
-                             static_cast<unsigned long long>(
-                                 resolution.runtime_reservation_bytes >> 20),
-                             resolution.resident_page_groups, resolution.main_page_groups,
-                             static_cast<unsigned long long>(released >> 20));
-                std::fflush(stderr);
+        }
+        // task-36 F19: if the startup OOM shrink left free VRAM above the 1300 MiB band + 512 MiB
+        // surplus (+128 MiB kept, gain > 256 MiB), regrow once toward the original request while
+        // no decode graph or Program exists yet. A failed grow keeps the working reduced pool.
+        if (original_oom_request != 0 && instance->expert_cache != nullptr) {
+            std::size_t free_after_oom = 0, total_after_oom = 0;
+            if (cudaMemGetInfo(&free_after_oom, &total_after_oom) == cudaSuccess) {
+                const std::uint64_t current =
+                    static_cast<std::uint64_t>(instance->expert_cache->capacity_bytes());
+                const std::uint64_t target = wddm_expert_cache_regrow_target(
+                    static_cast<std::uint64_t>(free_after_oom), kTierVramBandHighBytes, current,
+                    original_oom_request);
+                if (target > current) {
+                    try {
+                        const auto after = instance->resize_expert_pool(
+                            target, /*allow_graph_release=*/false);
+                        if (after > current) {
+                            options.expert_cache_bytes = static_cast<std::size_t>(after);
+                            std::fprintf(stderr,
+                                         "[tier-gate] F19 expert cache regrow %llu -> %llu MiB "
+                                         "(free=%llu MiB, original request %llu MiB)\n",
+                                         static_cast<unsigned long long>(current >> 20),
+                                         static_cast<unsigned long long>(after >> 20),
+                                         static_cast<unsigned long long>(free_after_oom >> 20),
+                                         static_cast<unsigned long long>(
+                                             original_oom_request >> 20));
+                            std::fflush(stderr);
+                        }
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr,
+                                     "[tier-gate] F19 expert cache regrow deferred: %s\n",
+                                     error.what());
+                        std::fflush(stderr);
+                    }
+                }
             } else {
-                std::fprintf(stderr,
-                             "[plan] capacity: the re-solve kept the KV plan; the pool keeps the "
-                             "bytes the split already gave it\n");
-                std::fflush(stderr);
+                (void)cudaGetLastError();
             }
-            // The second attach never re-throws the bet: one re-solve is the contract, and a pool
-            // that still does not fit after it is the fault the caller asked for.
-            placement = attach_expert_cache(*instance, options, device,
-                                            resolution.runtime_reservation_bytes, kv_floor(), kv_leg,
-                                            /*rebind_allowed=*/false);
         }
         // One window per bank means no layer ever evicts another, so the resident set is fixed and
         // the decode graph may be captured. Uploading the whole set first keeps the capture from

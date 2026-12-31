@@ -22,6 +22,7 @@
 #include "models/common/text_arch/state/state_image_slot_layout.h"
 #include "models/common/text_arch/program/prefix_identity.h"
 #include "models/common/text_arch/program/speculative/mtp_cost_window.h"
+#include "runtime/engine/ssd_tier_policy.h"
 #include "core/host_context_arena.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/text.h"
@@ -411,6 +412,12 @@ public:
     // the corresponding pool is not up yet, which is a caller error, not a valid geometry.
     [[nodiscard]] CheckpointTierGeometry checkpoint_geometry() const;
     [[nodiscard]] KvSpillStatus kv_spill_status() const;
+    // task-37: SSD third-tier stats. ssd_spill_stats() reports the legacy spill store (plan-time
+    // fields from the Program constructor plus the live KVSpillFile state); ssd_tier_stats()
+    // aggregates the QSA backing store (QsaStreamRuntime::ssd_stats()) and the spill store with
+    // the startup GC summary for /control/state.tiers.ssd and the [tier-plan] ssd wiring.
+    [[nodiscard]] ninfer::runtime::SsdStoreStats ssd_spill_stats() const;
+    [[nodiscard]] ninfer::runtime::SsdTierStats ssd_tier_stats() const;
     // Live occupancy of the Device page pool. Read per restore, not cached: what matters is whether
     // the pages are free at the moment the restore wants them.
     [[nodiscard]] CheckpointPoolHeadroom checkpoint_pool_headroom() const;
@@ -711,6 +718,10 @@ public:
     std::unique_ptr<LogicalKVPageStore> backend_kv_pages;
     std::unique_ptr<KVAddressSpaceStore> backend_kv_addresses;
     std::unique_ptr<HostKVExtentStore> host_kv_extents;
+    // task-37: SSD-tier planning result for the legacy spill store (directory/source/requested/
+    // granted/refusal from the Program constructor; live file facts are filled by
+    // ssd_spill_stats()).
+    ninfer::runtime::SsdStoreStats ssd_spill_plan_info_;
     std::size_t text_host_kv_page_stride    = 0;
     std::size_t backend_host_kv_page_stride = 0;
     std::unique_ptr<text_arch::StateImageDevicePool> state_images;

@@ -351,3 +351,51 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   window=32768 demand_expected=1`。
   T=2：`graphs=recaptured graph=True active=2 free≈1280.4 MiB wddm=False`；切回 `off`：
   `active=1 bypass=True`；两次相同短请求均 HTTP 200（0.32s/0.42s，completion 8）。
+
+## 10. 收尾轮结果（task-36/37/38 + task-19 续）
+
+- **task-36（wddm-pin）**：`solve_vram_tier` 接入为硬门禁——预算阶段拒绝（`[tier-gate] VRAM rejected`）或按
+  真实 EC floor（`describe_expert_cache(...).max_entry_bytes * widest`）降 EC / 重解 KV（仅保持
+  `resolved_tokens >= max_context`）；`attach_expert_cache` 二次门禁；`NINFER_ALLOW_OVERSIZED_POOL=1`
+  保留逃生口；QSA window 估算保守不缩窗（`qsa_window_reduced=0`）。#8817 已接入 graph 实例化
+  （<192 MiB 驱逐非 active 旧 graph family，decode `covers()` 回退 eager）；restore 前逐卡 <256 MiB
+  跳过（普通 miss）；F14 OOM shrink（15/16→3/4，≤32 次，不低于真实 floor）与 F19 startup regrow
+  （free > want+512 MiB 且增益 >256 MiB）已接入 attach。单测通过。
+- **task-37（tier-ssd）**：SSD 策略接入 QSA host tier 与 legacy spill：目录优先级/run 子目录、总逻辑容量
+  准入（QSA C8+1M 42.5 GiB required + 共享 2 GiB headroom）、启动 PID GC（`call_once`）、sparse
+  **opt-in**（`NINFER_QSA_HOST_TIER_SPARSE=1` / `NINFER_KV_SPILL_SPARSE=1`，默认 fixed）、写前
+  growth 检查/安全拒绝、spill 自动配额与同卷 QSA 预留扣减；`ProgramImpl` 提供 `ssd_tier_stats()`。
+  model_instance 已调用启动 GC 并打印 `[tier-plan] ssd-gc`。
+- **task-38（longchat）**：`NINFER_REPEATABLE=1/true` 接入 `normalize_engine_options`（recipe defaults 后、
+  Ada MTP auto-default 前）：20 项 env 覆盖、draft clamp≤7、`NINFER_EXPERT_SPILL_PCT` 冲突报告、
+  `[tier-plan] mode=repeatable ...` 日志；默认 OFF 不改任何 env/选项；`EngineOptions::deterministic_requested`
+  不存在，未加 `--deterministic` CLI；`ninfer_normalize_repeatable_test` 通过。
+- **task-19（dflash-tree，仍 in_progress）**：新增 dense-only gate（`IndexedAttention` 留 chain、
+  `KvStorageUnsupported`）、5 个设备树 op（BF16 masked dense attention、BF16 KV stage/commit、
+  accepted-path hidden gather、PLE 9 列 path commit）、host dense key/PLE history 参考与测试
+  （1,078,386 checks）；`target_verification` 的 tree accept 分支已接 `df2_tree16_accept_greedy` +
+  gather（`tree_rows` 空时走原 chain，**draft.cpp 尚未填 tree_rows，dormant**）。原因为
+  attention/GDN per-node/PLE per-node/program forward 仍未接；QSA tree-aware 暂留 chain；默认 OFF。
+- **构建/运行验证（build-win，收尾提交）**：四程序重编 0 error；14 个收尾测试全部 exit 0
+  （tier_budget、host_arena_budget、ssd_tier_policy、kv_spill_file、checkpoint_accounting、
+  three_tier_telemetry、tree16_state/verify/plan、qsa_tier_policy、prefill_last_layer_prune、
+  hc_fused_wide_plan、repeatable_mode、normalize_repeatable）。
+  - 默认 262K/C8/MTP k7 启动：`graph=True active=1 default=1 free≈1334.4 MiB pool=12109.5 MiB
+    wddm=False tiers=True`；`[tier-plan] rejected=0 ec_min=168 kv_min=0 free_after=3116`；
+    `[tier-plan] ssd-gc executed=1 roots=1 scanned=360 live=0 stale=0 removed=0`；
+    `[tier-plan] ssd store=qsa dir=<temp>\ninfer-run-<pid>\qsa free=81179.4 usable=79131.4
+    qsa_req=grant=21760.0 sparse_req=0`；`[qsa-stream] host_tier ... pinned_host_total=2370 MiB
+    (window 680 + slot_table 40 + leaf 1320 + coarse 330) sparse=0 grow=fixed`；
+    `[spill] auto capacity=2853 MiB ... dir=<temp>\ninfer-run-<pid>\legacy-spill reason=none (lazy)`。
+  - 同一 658/64 prompt 3 次：HTTP 200（1.74/0.78/0.99s），cache 99.1%，decode
+    100.5/109.0/110.7 tok/s；cleanup `dropped 0 host-backed, 1 unreferenced DeviceOnly`。
+- **仍需后续（本轮未闭合）**：
+  1) Tree-16 端到端 attention/GDN/PLE/program forward 与默认门控（task-19 保持 in_progress，默认 OFF）。
+  2) QSA demand 262K bench（后台运行中；结果见后续记录）/ A7 Layer 2 pageable-window 与 Layer 3
+     Program 非 streamed 重规划。
+  3) HC wide、L39 prune、Q8 Phase0、batch-MTP C2/C4 的 GPU 门禁脚本/测试尚未由 lead 全量执行。
+  4) SSD sparse 默认仍关闭（开启需实测 sparse 行为）；`qsa_layer.cpp` 等 flush 路径遇
+     SSD grow 拒绝会抛异常，上层是否转成请求失败需确认；`program.h` 尚未转发 `ssd_tier_stats()`
+     到 `/control/state.tiers.ssd`（当前该字段仍多为 null/unobserved）。
+  5) 硬门禁在极端场景可能下调显式 EC 或拒绝启动（`NINFER_ALLOW_OVERSIZED_POOL=1` 可逃生）；
+     多场景（C1/小上下文）需 A/B 确认。

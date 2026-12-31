@@ -11,6 +11,9 @@
 #include "runtime/engine/context_cache/joint_planning.h"
 #include "runtime/engine/context_cache/prefix_index.h"
 #include "runtime/engine/context_cache/types.h"
+#include "runtime/engine/host_arena_budget.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
@@ -31,6 +34,55 @@
 #include <vector>
 
 namespace ninfer::runtime {
+
+// task-36 (#8817): before a conversation-cache restore imports Device pages, check the WDDM
+// restore floor (256 MiB free on *any* Windows card, host_arena_budget.h:wddm_restore_vram_ok).
+// A skipped restore is an ordinary cache miss that falls through to prefill; it must never fail
+// the request. Query errors / CPU-only host tests leave the restore allowed (unknown != tight).
+namespace wddm_restore_admission_detail {
+inline bool allowed(const char* reason_tag) {
+#if defined(_WIN32)
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    int original = -1;
+    if (cudaGetDevice(&original) != cudaSuccess) {
+        (void)cudaGetLastError();
+        original = -1;
+    }
+    bool ok = true;
+    for (int d = 0; d < devices; ++d) {
+        if (cudaSetDevice(d) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+        }
+        if (!wddm_restore_vram_ok(static_cast<std::uint64_t>(free_bytes), true)) {
+            std::fprintf(stderr,
+                         "[lmcache] restore declined: WDDM admission %s (device=%d free=%llu MiB "
+                         "< %llu MiB)\n",
+                         reason_tag != nullptr ? reason_tag : "before restore", d,
+                         static_cast<unsigned long long>(free_bytes >> 20),
+                         static_cast<unsigned long long>(kWddmRestoreVramFloorBytes >> 20));
+            std::fflush(stderr);
+            ok = false;
+            break;
+        }
+    }
+    if (original >= 0 && cudaSetDevice(original) != cudaSuccess) { (void)cudaGetLastError(); }
+    return ok;
+#else
+    (void)reason_tag;
+    return true;
+#endif
+}
+} // namespace wddm_restore_admission_detail
 
 // Policy owns bounded logical continuations. Native owns checkpoint contents and every byte.
 template <class Model>
@@ -446,6 +498,11 @@ public:
         if (!loop_restore_enabled(base.loop_key())) { return std::nullopt; }
         const auto tokens = base.prompt_tokens();
         if (tokens.empty()) { return std::nullopt; }
+        // task-36 (#8817): a low-VRAM Windows card skips the restore before any transfer so the
+        // post-restore graph capture keeps its 256 MiB headroom. A skip is a normal cache miss.
+        if (!wddm_restore_admission_detail::allowed("before conversation-cache restore")) {
+            return std::nullopt;
+        }
         // Refuse before the transfer, not after it: a speculative-backend engine has no address space
         // to bind the record's main KV to (the payload carries no draft KV), so fetching the prefix
         // only to decline it costs the whole block in bandwidth and answers nothing. Said once, because

@@ -14,6 +14,7 @@
 #include "ops/loop/loop_adapter.hpp"
 #include "core/nvtx.h"
 #include "core/device.h"
+#include "runtime/engine/host_arena_budget.h"
 
 #include <algorithm>
 #include <array>
@@ -91,6 +92,69 @@ void wait_warm_stream(cudaStream_t stream) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 #endif
     }
+}
+
+// task-36 (#8817): WDDM graph-instantiate admission for ProgramImpl. When free VRAM is below
+// 192 MiB, release older graph families (a missing family is a safe eager fallback: decode checks
+// covers() before selecting) before cudaGraphInstantiate. The family being instantiated is never
+// evicted. The gate is installed for the duration of instantiate_graph_family() only.
+struct WddmGraphAdmissionContext {
+    ProgramImpl*             impl   = nullptr;
+    const DecodeGraphFamily* active = nullptr;
+};
+
+bool evict_graph_family_for_wddm(DecodeGraphFamily& family, const char* name,
+                                 std::uint64_t& free_bytes) {
+    if (family.topologies.empty() && family.profiles.empty()) { return false; }
+    family.topologies.clear();
+    for (auto& profile : family.profiles) { profile.definition.reset(); }
+    family.profiles.clear();
+    std::size_t free_after = 0, total = 0;
+    if (cudaMemGetInfo(&free_after, &total) == cudaSuccess) {
+        free_bytes = static_cast<std::uint64_t>(free_after);
+    } else {
+        (void)cudaGetLastError();
+    }
+    std::fprintf(stderr,
+                 "[graph] wddm admission: evicted older %s graph family; free=%llu MiB\n", name,
+                 static_cast<unsigned long long>(free_bytes >> 20));
+    std::fflush(stderr);
+    return true;
+}
+
+bool wddm_graph_admission_gate(void* raw_context, std::uint64_t free_bytes) {
+#if defined(_WIN32)
+    auto* context = static_cast<WddmGraphAdmissionContext*>(raw_context);
+    if (context == nullptr || context->impl == nullptr) { return false; }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    ProgramImpl* impl    = context->impl;
+    bool         evicted = false;
+    const auto evict_until_safe = [&](DecodeGraphFamily& family, const char* name) {
+        if (&family == context->active ||
+            free_bytes >= ninfer::runtime::kWddmGraphEvictFloorBytes) {
+            return;
+        }
+        if (evict_graph_family_for_wddm(family, name, free_bytes)) { evicted = true; }
+    };
+    // Fallback family first, then older speculative families; the active family is protected.
+    evict_until_safe(impl->ordinary_graphs, "ordinary");
+    evict_until_safe(impl->speculative_round_tier0_graphs, "speculative tier0 round");
+    if (impl->speculative_round_tier0_graphs.profiles.empty()) {
+        impl->speculative_round_tier0_source = nullptr;
+        impl->speculative_round_tier0_rows   = 0;
+    }
+    evict_until_safe(impl->speculative_forward_graphs, "speculative forward");
+    evict_until_safe(impl->speculative_finish_graphs, "speculative finish");
+    evict_until_safe(impl->speculative_round_graphs, "speculative round");
+    return evicted;
+#else
+    (void)raw_context;
+    (void)free_bytes;
+    return false;
+#endif
 }
 
 void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device) {
@@ -894,7 +958,12 @@ void ProgramImpl::prepare_graphs() {
                          cudaGetErrorName(pending), ordinary_graphs.profiles.size());
             std::fflush(stderr);
         }
-        instantiate_graph_family(ordinary_graphs, "ordinary", device);
+        {
+            WddmGraphAdmissionContext admission_context{this, &ordinary_graphs};
+            ninfer::runtime::WddmGraphAdmissionScope admission_scope(
+                &wddm_graph_admission_gate, &admission_context);
+            instantiate_graph_family(ordinary_graphs, "ordinary", device);
+        }
         if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
             std::fprintf(stderr, "[warm-ts] t=%.0f ordinary instantiated\n", warm_ms());
             std::fflush(stderr);
@@ -1256,6 +1325,9 @@ void ProgramImpl::prepare_graphs() {
                     }
                 }
                 if (!family.profiles.empty()) {
+                    WddmGraphAdmissionContext admission_context{this, &family};
+                    ninfer::runtime::WddmGraphAdmissionScope admission_scope(
+                        &wddm_graph_admission_gate, &admission_context);
                     instantiate_graph_family(family, name, device);
                     if (std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
                         std::fprintf(stderr, "[warm-ts] t=%.0f instantiated %s\n", warm_ms(),
@@ -1314,6 +1386,9 @@ void ProgramImpl::prepare_graphs() {
                 }
             }
             if (!family.profiles.empty()) {
+                WddmGraphAdmissionContext admission_context{this, &family};
+                ninfer::runtime::WddmGraphAdmissionScope admission_scope(
+                    &wddm_graph_admission_gate, &admission_context);
                 instantiate_graph_family(family, "speculative finish", device);
             }
             for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {

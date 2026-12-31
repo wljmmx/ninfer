@@ -1,15 +1,20 @@
 # 三层 repeatable 策略与遥测 schema（2026-12-31）
 
-- 任务：`task-31`（设计依据：`docs/maintainer/three-tier-memory-design-2026-12-31.md` §2、§3.2、§6、§7）。
+- 任务：`task-31`（初版策略/遥测）+ `task-38`（收尾：把 repeatable 接入 `normalize_engine_options`，
+  补集成测试）。设计依据：`docs/maintainer/three-tier-memory-design-2026-12-31.md` §2、§3.2、§6、§7。
 - 写入日期：2026-12-31。
-- 本任务**未运行项目构建 / GPU / 服务**，未提交 commit；仅用独立 g++ 17 编译并运行了纯头
-  `test_repeatable_mode`（通过）。以下代码改动仅限
-  `src/runtime/engine/repeatable_mode.h`、`src/serve/**`、`tests/runtime/new tests`、`docs/**`。
-  `model_instance.cpp`、`execution/**`、`qsa/**`、`dflash2/**`、`program/storage/**`、
-  `controller_recipe.h`、`build-win`、`release`、`live` 均未触碰。
-- 审计基线：任务开始时 ninfer HEAD `fc65705a1`；编写期间其他任务（task-19/28/29/30/33 等）仍在
-  并发修改共享工作树，`model_instance.cpp` 等文件行号可能继续漂移。本文中的接线锚点同时给出
-  函数名与调用文本，按文本匹配为准。
+- **未运行项目构建 / GPU / 服务**，未提交 commit；用独立 g++ 17 编译并运行了纯头
+  `test_repeatable_mode`（通过，含新增 banner/warning 断言）。`test_normalize_repeatable` 需要
+  `ninfer_engine` 链接，未在本轮独立构建中执行（注册与验证命令见 §4）。
+- 改动范围：`src/runtime/engine/repeatable_mode.h`、`src/runtime/engine/model_instance.cpp`
+  （仅 `normalize_engine_options` 内 task-38 接线小块）、`src/serve/**`、`tests/runtime/**`、`docs/**`。
+  `execution/**`、`qsa/**`、`dflash2/**`、`program/storage/**`、`controller_recipe.h`、`build-win`、
+  `release`、`live` 未触碰。
+- 基线：task-31 开始时 HEAD `fc65705a1`；task-38 接线基于 HEAD `224ccabdd`，先前插入
+  `model_instance.cpp` 的位置为 `normalize_engine_options()` 内
+  `apply_controller_recipe_defaults(options);` 之后（当时 `:3453`）与 Ada MTP SPEC_COST
+  auto-default（`:7026-7040`）之前。task-36 同时在改 `model_instance.cpp` 的 budget/attach
+  区域；本文的接线锚点同时给出函数名与调用文本，按文本匹配为准。
 - 默认路径不变：repeatable 默认 OFF；pretty 运维日志、`runtime_control_json()` 字段、现有
   JSONL 字段均未改；`request_done` 仅**新增**字段（schema 26 → 27）。
 
@@ -17,18 +22,20 @@
 
 | 文件 | 改动 |
 |---|---|
-| `src/runtime/engine/repeatable_mode.h` | 扩展为三层 repeatable 策略：`RepeatableTierPlan` 标志 + 覆盖 14 → 20 个 env；draft clamp ≤7 与 `NINFER_EXPERT_SPILL_PCT` 冲突报告保留 |
+| `src/runtime/engine/repeatable_mode.h` | 扩展为三层 repeatable 策略：`RepeatableTierPlan` 标志 + 覆盖 14 → 20 个 env；draft clamp ≤7 与 `NINFER_EXPERT_SPILL_PCT` 冲突报告保留；task-38 新增纯格式化 `format_repeatable_banner()` / `format_repeatable_spill_conflict_warning()` |
+| `src/runtime/engine/model_instance.cpp` | task-38：`normalize_engine_options()` 内仅 `normalize` 接线小块（include + recipe 默认之后、Ada SPEC_COST 默认之前）调用 resolver/覆盖/draft clamp/`[tier-plan]` 日志；未改 budget/attach 区域 |
 | `src/serve/control.h` / `control.cpp` | 新增 `TierStateObservation` / `tier_state_json()`（纯函数）与 `GET /control/state.tiers` 字段；handler 用现有 Engine getter 填充可观测字段，其余 null 并列入 `unobserved` |
 | `src/serve/generation_service.h` / `.cpp` | `GenerationMetrics` 新增 `speculative_draft_ms`、`kv_in_vram_bytes`、`copies_declined`、`cpu_experts`、`tier_fallback`；`run()` 填 `kv_in_vram_bytes` 与 serve 侧可推导的 `tier_fallback` |
 | `src/serve/request_log.cpp` | `request_done` 增 `speculative.draft_ms`、`memory.kv_in_vram_bytes`、`memory.copies_declined`、`cpu_experts`、`tier_fallback` |
 | `src/serve/request_log.h` | `kRequestLogSchemaVersion` 26 → 27 |
 | `docs/serving.md` | request log 版本 26 → 27、`request_done` 行与新字段说明（契约同步） |
-| `tests/runtime/test_repeatable_mode.cpp` | 断言三层 plan 标志与 20 个覆盖条目；默认 OFF 时 `tier_plan.fixed=false` |
+| `tests/runtime/test_repeatable_mode.cpp` | 断言三层 plan 标志与 20 个覆盖条目；默认 OFF 时 `tier_plan.fixed=false`；task-38 增加 `[tier-plan]` banner 与冲突 warning 的精确字符串断言 |
+| `tests/runtime/test_normalize_repeatable.cpp`（新） | task-38 集成测试：调用真实 `normalize_engine_options()`，覆盖默认 OFF/`NINFER_REPEATABLE=0`、`=1`/`=true`、20 项 env、draft clamp（15/8→7、5→5）、显式值被覆盖、`NINFER_EXPERT_SPILL_PCT` 冲突保留并上报 |
 | `tests/runtime/test_three_tier_telemetry.cpp`（新） | `/control/state.tiers` JSON 形状/null/unobserved 与 `request_done` 新字段（含默认 null、schema 27）host 测试 |
 | `tests/cmake/ProductTests.cmake`（**未改**，片段见 §4） | 需要 lead 加 `ninfer_three_tier_telemetry_test` 注册 |
 
-`tests/cmake/RuntimeTests.cmake` 中的 `ninfer_repeatable_mode_test` 已由 lead 在前一轮接入
-（当前 line 104–105），本任务只更新测试内容。
+`tests/cmake/RuntimeTests.cmake` 中的 `ninfer_repeatable_mode_test` 已由 lead 在前一轮接入；
+task-38 新测试的注册片段见 §4.1（本任务未改 cmake）。
 
 ---
 
@@ -89,60 +96,74 @@ operator 设置了 `NINFER_EXPERT_SPILL_PCT`，`NINFER_EXPERT_SPILL_SLOTS=64` �
 头文件不尝试 unset（无标准可移植方式）。接线日志必须显式警告，或由 lead 决定在 repeatable 模式
 下拒绝启动/忽略该 env。
 
-### 1.3 `normalize_engine_options` 接线 patch（**未改 `model_instance.cpp`**）
+### 1.3 `normalize_engine_options` 接线（**task-38 已应用**）
 
-锚点（当前工作树，`model_instance.cpp` 有并发 task-33 修改，按文本匹配）：
+锚点（按文本匹配；`model_instance.cpp` 有 task-36 并发修改，行号会漂移）：
 
-- `void apply_controller_recipe_defaults(EngineOptions& options)` 在 `:3110`；recipe env 默认在
-  `:3273-3275` 用 `set_env_default` 写入（显式 operator 值优先）。
-- `EngineOptions normalize_engine_options(EngineOptions options)` 在 `:3443`，其内
-  `apply_controller_recipe_defaults(options);` 在 `:3453`。
-- Ada `NINFER_MTP_SPEC_COST=1` 自动默认在 `:7026-7040`（只在 env 为空时写）。
+- `void apply_controller_recipe_defaults(EngineOptions& options)`；recipe env 默认用
+  `set_env_default` 写入（显式 operator 值优先）。
+- `EngineOptions normalize_engine_options(EngineOptions options)` 内紧接
+  `apply_controller_recipe_defaults(options);` 的位置（task-38 插入时在 `:3453`）。
+- Ada `NINFER_MTP_SPEC_COST=1` 自动默认在 `construct_model_once` 内（task-38 时在 `:7026-7040`，
+  只在 env 为空时写）。
 
-建议 patch（`src/runtime/engine/model_instance.cpp`，本任务未应用）：
+已应用代码（`src/runtime/engine/model_instance.cpp`，仅这一小块 + 顶部 include）：
 
-```diff
-@@ EngineOptions normalize_engine_options(EngineOptions options) {
-     apply_controller_recipe_defaults(options);
-+    // task-31: opt-in repeatable three-tier policy (NINFER_REPEATABLE=1 / --deterministic).
-+    // Overwrites only adaptive/value-changing variants; budgets and tier geometry stay operator-owned.
-+    {
-+        const auto repeatable = ninfer::runtime::resolve_repeatable_policy(
-+            options.deterministic_requested, options.speculative.draft_tokens);
-+        if (repeatable.active) {
-+            (void)ninfer::runtime::apply_repeatable_overrides(repeatable);
-+            options.speculative.draft_tokens = repeatable.draft_tokens;
-+            std::fprintf(stderr,
-+                         "[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=%u "
-+                         "verify_rows=%u overrides=%zu spill_pct_conflict=%d\n",
-+                         repeatable.draft_tokens, repeatable.draft_tokens + 1U,
-+                         repeatable.overrides.size(),
-+                         repeatable.expert_spill_pct_present ? 1 : 0);
-+            std::fflush(stderr);
-+        }
-+    }
+```cpp
+#include "runtime/engine/repeatable_mode.h"   // 与 host_arena_budget.h / tier_budget.h 同区
+...
+    apply_controller_recipe_defaults(options);
+    // task-38: opt-in repeatable three-tier policy (NINFER_REPEATABLE=1/true; default OFF).
+    // Runs AFTER the recipe's env defaults (set_env_default, where an explicit operator value
+    // wins, so the repeatable guarantees must overwrite them here) and BEFORE the Ada MTP
+    // SPEC_COST auto-default in construct_model_once (which only writes when the env is empty,
+    // so the forced "0" below wins). Inactive: no env write, no option change, no log line.
+    {
+        const auto repeatable = ninfer::runtime::resolve_repeatable_policy(
+            /*deterministic_flag=*/false, options.speculative.draft_tokens);
+        if (repeatable.active) {
+            (void)ninfer::runtime::apply_repeatable_overrides(repeatable);
+            options.speculative.draft_tokens = repeatable.draft_tokens;
+            const std::string banner = ninfer::runtime::format_repeatable_banner(repeatable);
+            if (!banner.empty()) { std::fprintf(stderr, "%s\n", banner.c_str()); }
+            const std::string conflict =
+                ninfer::runtime::format_repeatable_spill_conflict_warning(repeatable);
+            if (!conflict.empty()) { std::fprintf(stderr, "%s\n", conflict.c_str()); }
+            std::fflush(stderr);
+        }
+    }
 ```
 
-并在 `model_instance.cpp` 顶部 includes 增加
-`#include "runtime/engine/repeatable_mode.h"`。
+`format_repeatable_banner()` 输出：
 
-配套但不在本任务写范围的两个小改动（由 lead 决定是否加 `--deterministic`）：
+```text
+[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=<D> verify_rows=<D+1> overrides=20 spill_pct_conflict=<0|1>
+```
 
-1. `include/ninfer/types.h` 的 `EngineOptions`（`:326` 起）末尾增加：
-   `bool deterministic_requested = false; // --deterministic / NINFER_REPEATABLE; default OFF`
-2. product config 若要 `--deterministic` flag：在 `src/product/config/schema.cpp`（`Field::DraftTokens`
-   附近 `:77`）加 bool 字段，`options.cpp`（`:446` 附近）解析进
-   `engine.speculative`/`deterministic_requested`，`configuration.cpp` 同步；不接 CLI 时只设
-   `NINFER_REPEATABLE=1` 即可，resolver 自己读 env。
+冲突时再输出一行：
 
-**为什么不会改动默认路径**：resolver 在未设 `NINFER_REPEATABLE` 且 `deterministic_requested=false`
-时返回 `active=false`、空 `overrides`、原样 `draft_tokens`；上述 patch 的 `if` 不进入，没有任何
-env 写入、没有 stderr 行。
+```text
+[tier-plan] warning: NINFER_EXPERT_SPILL_PCT is set and wins over NINFER_EXPERT_SPILL_SLOTS=64; unset it for the repeatable overflow slot count
+```
 
-**为什么必须在 recipe 默认之后**：recipe 的 `set_env_default` 只在 env 为空时写（`model_instance.cpp:3273-3275`），
-显式 operator 值优先；repeatable 的保证必须覆盖 recipe/operator 对“数值相关自适应开关”的设置，
-所以用 `apply_repeatable_overrides()`（`_putenv_s`/`setenv(...,1)`）在其后覆盖。对 Ada 自动
-`NINFER_MTP_SPEC_COST=1` 而言，`env` 此时已是非空 `"0"`，自动默认不会覆盖。
+**触发条件（当前为 env-only）**：`NINFER_REPEATABLE=1`/`true`（resolver 还接受 `on`/`yes`/任意非
+`0`/非 `off`/`false`/`no` 值；`0`/空/`off`/`false`/`no` 为 OFF）。`EngineOptions` 目前**没有**
+`deterministic_requested` 字段（`git grep` 无此成员），本任务按写范围未改
+`include/ninfer/types.h`，因此传 `deterministic_flag=false` 并在调用点注释：若 lead 将来加
+`EngineOptions::deterministic_requested`（并映射 `--deterministic`/env），只需把该实参由 `false`
+改为 `options.deterministic_requested`；`--deterministic` CLI 的 product config patch 见 task-31
+版本文档/提交历史（`schema.cpp` 的 `Field::DraftTokens` 附近、`options.cpp:446` 附近）。
+
+**为什么不会改动默认路径**：resolver 在未设 truthy `NINFER_REPEATABLE` 且 flag=false 时返回
+`active=false`、空 `overrides`、原样 `draft_tokens`；`if` 不进入，没有 env 写入、没有 option
+改动、没有 stderr 行（集成测试 `test_normalize_repeatable` 断言 env 与 draft width 均不变）。
+
+**为什么必须在 recipe 默认之后**：recipe 的 `set_env_default` 只在 env 为空时写，显式 operator
+值优先；repeatable 的保证必须覆盖 recipe/operator 对“数值相关自适应开关”的设置，所以用
+`apply_repeatable_overrides()`（`_putenv_s`/`setenv(...,1)`）在其后覆盖。对 Ada 自动
+`NINFER_MTP_SPEC_COST=1` 而言，`env` 此时已是非空 `"0"`，自动默认不会覆盖（集成测试在
+`NINFER_CONTROLLER_RECIPE=0` 的 host 路径下断言强制值为 `"0"`；Ada 默认本身只在真实
+model_instance 构造路径触发，未在 host 测试执行）。
 
 **何时读 env**：`NINFER_CPU_PATH_POLICY` 等是首次使用时 `static` 缓存；`normalize_engine_options`
 在 Program 构造与任何执行之前，写入时机有效。
@@ -370,16 +391,34 @@ tools 时，`tests/test_serve_corpus.py` 因用同一 `corpus.SERVER_LOG_SCHEMA_
 
 ## 4. 测试与验证
 
-### 4.1 host 单测（已写）
+### 4.1 host 单测与集成测试（已写）
 
 纯头 `tests/runtime/test_repeatable_mode.cpp` 已用
 `g++ -std=c++17 -Wall -Wextra -Werror -I src tests/runtime/test_repeatable_mode.cpp` 独立编译
-运行通过（`test_repeatable_mode: all checks passed`）。`test_three_tier_telemetry.cpp` 需要链接
-`ninfer_serve` 与项目构建，本次未编译运行；其余 ctest 也未运行。
+运行通过（`test_repeatable_mode: all checks passed`，含 task-38 新增的 `[tier-plan]` banner /
+warning 精确字符串断言）。`test_normalize_repeatable.cpp` 需要链接 `ninfer_engine ninfer_core`
+与项目构建，`test_three_tier_telemetry.cpp` 需要链接 `ninfer_serve`，本次未编译运行；其余 ctest
+也未运行。
 
 - `tests/runtime/test_repeatable_mode.cpp`（已注册 `ninfer_repeatable_mode_test`，
-  `tests/cmake/RuntimeTests.cmake:104-105`）：新增 `tier_plan.fixed`/各 `allow_*` 断言、20 项覆盖
-  精确匹配、默认 OFF 的 `tier_plan.fixed=false`。
+  `tests/cmake/RuntimeTests.cmake:104-105`）：`tier_plan.fixed`/各 `allow_*` 断言、20 项覆盖
+  精确匹配、默认 OFF 的 `tier_plan.fixed=false`；task-38 新增 `format_repeatable_banner`
+  （`[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=7 verify_rows=8 overrides=20
+  spill_pct_conflict=0`）与 `format_repeatable_spill_conflict_warning` 的精确断言。
+- `tests/runtime/test_normalize_repeatable.cpp`（新，task-38 集成测试）：
+  - 调用真实 `ninfer::runtime::normalize_engine_options()`（`artifact_path` 为空、`NINFER_CONTROLLER_RECIPE=0`、
+    `context_cache.host_capacity_bytes=0`，避免任何 CUDA 查询与 Host 预算派生）；
+    `EnvBackup` 在 main 结束恢复全部相关 env。
+  - 默认 OFF：`NINFER_HEAT_POLICY=1`/`NINFER_MTP_SPEC_COST=1` 等既有值不被改，draft 15 不变，
+    无新 env 写入。
+  - `NINFER_REPEATABLE=0`：同 OFF。
+  - `NINFER_REPEATABLE=1`：draft 15→7、20 项 env 精确值（heat/CPU/prefill/verify/prefetch/spill
+    slots=64）。
+  - `NINFER_REPEATABLE=true`：draft 8→7、MTP 5→5。
+  - 显式 operator/recipe 值（`NINFER_HEAT_POLICY=1`、`NINFER_HEAT_SWAP_BUDGET=192`、
+    `NINFER_MTP_SPEC_COST=1`、`NINFER_PREFETCH=1`）被 repeatable 覆盖为 `0`。
+  - `NINFER_EXPERT_SPILL_PCT=50`：不被 unset，`NINFER_EXPERT_SPILL_SLOTS` 仍写 `64`，resolver
+    报 `expert_spill_pct_present`，banner 含 `spill_pct_conflict=1`。
 - `tests/runtime/test_three_tier_telemetry.cpp`（新）：
   - `tier_state_json` 默认形状：`vram/ram/ssd/policy/counters/unobserved` 存在；无来源字段为 null；
     `unobserved` 列出相应路径；policy 默认 `mode=auto/source=controller/repeatable=false`。
@@ -400,6 +439,15 @@ ninfer_add_test(ninfer_three_tier_telemetry_test
   LIBRARIES ninfer_serve)
 ```
 
+**task-38 normalize 集成测试注册片段（需加到 `tests/cmake/RuntimeTests.cmake`，与
+`ninfer_sampling_defaults_test` 的 `LIBRARIES ninfer_engine ninfer_core` 同型；本任务未改 cmake）：**
+
+```cmake
+ninfer_add_test(ninfer_normalize_repeatable_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_normalize_repeatable.cpp"
+  LIBRARIES ninfer_engine ninfer_core)
+```
+
 （`test_repeatable_mode.cpp` 的注册已在 `tests/cmake/RuntimeTests.cmake`：）
 
 ```cmake
@@ -411,8 +459,14 @@ ninfer_add_test(ninfer_repeatable_mode_test
 
 ```powershell
 # 1) host 单测（构建目录按现场 CMakePresets 选择；以下是已注册/注册后的 ctest 名）
-cmake --build build-win --target ninfer_repeatable_mode_test ninfer_three_tier_telemetry_test ninfer_request_log_test ninfer_runtime_control_test
-ctest --test-dir build-win -R "ninfer_(repeatable_mode|three_tier_telemetry|request_log|runtime_control)_test" --output-on-failure
+cmake --build build-win-tests --target ninfer_repeatable_mode_test ninfer_normalize_repeatable_test ninfer_three_tier_telemetry_test ninfer_request_log_test ninfer_runtime_control_test
+ctest --test-dir build-win-tests -R "ninfer_(repeatable_mode|normalize_repeatable|three_tier_telemetry|request_log|runtime_control)_test" --output-on-failure
+
+# 1b) repeatable 启动日志（真实引擎，lead/verifier 用）：
+#     NINFER_REPEATABLE=1 <serve 启动> 2>&1 | findstr /C:"[tier-plan]"
+#     期望：[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=<D> verify_rows=<D+1> overrides=20 spill_pct_conflict=0
+#     若 NINFER_EXPERT_SPILL_PCT 同时设置，额外出现 warning 行且 spill_pct_conflict=1；
+#     未设 NINFER_REPEATABLE 时不得出现 [tier-plan] 行，draft_tokens 与基线一致（逐位不变）。
 
 # 2) 启动 serve 后查 tiers（端口按启动参数）
 curl.exe -s http://127.0.0.1:18500/control/state | python -c "import json,sys; t=json.load(sys.stdin)['tiers']; print(json.dumps(t,indent=2)); assert t['policy']['repeatable'] in (True,False)"
@@ -428,10 +482,14 @@ python -c "import json; [print(json.dumps({k:r.get(k) for k in ('schema_version'
 
 ### 4.3 未完成 / 需 lead 决策
 
-1. 是否应用 §1.3 的 `normalize_engine_options` 接线 patch（若应用，由 lead 在 A/B 后决定是否
-   默认开启 `NINFER_REPEATABLE`——本任务建议默认 OFF）。
-2. 是否补 `--deterministic` CLI（env-only 已足够；CLI 需 `EngineOptions` + product config 改动）。
+1. §1.3 接线已应用（task-38，env-only，默认 OFF）；是否默认开启 `NINFER_REPEATABLE` 仍由 lead
+   在 A/B 后决定——本任务建议默认 OFF。
+2. 是否补 `EngineOptions::deterministic_requested` + `--deterministic` CLI（env-only 已足够；
+   CLI 需 `include/ninfer/types.h` + product config 改动，本任务写范围外；接线处已留注释，
+   将来把 `resolve_repeatable_policy(false, ...)` 的第一个实参改为该字段即可）。
 3. 预算数字是否/何时由 task-33 的 TierBudgetPlan 接管；本任务未改任何预算。
 4. `tools/bench/run_serve_corpus.py` 的 schema 27 镜像（§3.3）。
 5. 引擎侧 §2.3/§3.2 patch 的归属与排期（均未应用）。
 6. 是否在 `ProductTests.cmake` 注册 `ninfer_three_tier_telemetry_test`（片段见 §4.1）。
+7. 是否在 `RuntimeTests.cmake` 注册 `ninfer_normalize_repeatable_test`（片段见 §4.1）；注册后
+   lead/verifier 需跑一次以确认 `normalize_engine_options` 的 host-only 路径（无 CUDA 查询）。

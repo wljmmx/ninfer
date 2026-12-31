@@ -3,6 +3,7 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/speculative_round.h"
+#include "ops/dflash2/strata/kernels/dflash2.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -54,25 +55,70 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                    TargetVerifyFrameView frame,
                    std::int64_t continuation_hidden_slot_stride_bytes) {
     accept_trace("enter");
-    if (frame.proposal_q.data != nullptr) {
-        ops::speculative_accept_sparse_drafts(
-            frame.target_tokens, frame.target_logits, frame.drafts, frame.candidate_ids,
-            frame.proposal_q, frame.current_extents, frame.frontiers, frame.anchors,
-            frame.licensed_tokens, frame.licensed_counts, frame.accepted_drafts,
-            dimension(execution.parameters.model.resources().public_token_count), frame.sampling,
-            {false}, execution.work, execution.device.stream);
+    if (!frame.tree_rows.empty()) {
+        // T16-E: dense greedy tree accept. Callers fill tree_rows only when target_verify_forward
+        // ran the tree-shaped verifier (never on a chain-verified rectangle).
+        const auto rows = static_cast<std::int32_t>(frame.tree_rows.size());
+        const std::int32_t columns = frame.licensed_tokens.ne[0];
+        if (columns < 1 || columns > 16 || frame.target_tokens.ne[0] != columns ||
+            frame.licensed_counts.ne[0] != rows || frame.accepted_drafts.ne[0] != rows ||
+            frame.target_hidden.ne[1] != columns || frame.target_hidden.ne[2] != rows) {
+            throw std::invalid_argument("tree target accept: frame shape does not match tree rows");
+        }
+        Tensor path = execution.work.alloc(DType::I32, {columns, rows});
+        Tensor emitted = execution.work.alloc(DType::I32, {columns, rows});
+        auto* const path_data = static_cast<std::int32_t*>(path.data);
+        auto* const emitted_data = static_cast<std::int32_t*>(emitted.data);
+        auto* const target_tokens = static_cast<const std::int32_t*>(frame.target_tokens.data);
+        auto* const accepted = static_cast<std::int32_t*>(frame.accepted_drafts.data);
+        auto* const counts = static_cast<std::int32_t*>(frame.licensed_counts.data);
+        auto* const tokens = static_cast<std::int32_t*>(frame.licensed_tokens.data);
+        for (std::int32_t row = 0; row < rows; ++row) {
+            strata::kernels::df2_tree16_accept_greedy(
+                frame.tree_rows[static_cast<std::size_t>(row)].ids,
+                frame.tree_rows[static_cast<std::size_t>(row)].parent,
+                target_tokens + static_cast<std::size_t>(row) * columns, columns, columns,
+                path_data + static_cast<std::size_t>(row) * columns,
+                emitted_data + static_cast<std::size_t>(row) * columns, accepted + row, counts + row,
+                tokens + static_cast<std::size_t>(row) * columns, execution.device.stream);
+        }
+        accept_trace("tree-licensed");
+        // The continuation hidden is the hidden at the last accepted node column path[accepted].
+        strata::kernels::df2_tree16_gather_hidden_bf16(
+            frame.target_hidden.data, static_cast<const std::int32_t*>(path.data),
+            static_cast<const std::int32_t*>(frame.accepted_drafts.data),
+            frame.selected_hidden.data, frame.target_hidden.ne[0], columns, rows,
+            execution.device.stream);
+        accept_trace("tree-selected-hidden");
+        if (execution.ple != nullptr && execution.ple->window_deferred()) {
+            // The prefix commit_verify(licensed_counts) below would advance by columns 0..a instead
+            // of the accepted path. The PLE path commit op (df2_tree16_ple_commit_path) exists but
+            // the PleTextStage path-commit API is not wired yet, so refuse instead of corrupting
+            // the nine-column history.
+            throw std::logic_error(
+                "tree target accept: PLE path commit is not wired (licensed_counts is prefix-shaped)");
+        }
     } else {
-        ops::speculative_accept_greedy_drafts(
-            frame.target_tokens, frame.target_logits, frame.drafts, frame.current_extents,
-            frame.frontiers, frame.anchors, frame.licensed_tokens, frame.licensed_counts,
-            frame.accepted_drafts,
-            dimension(execution.parameters.model.resources().public_token_count), frame.sampling,
-            execution.work, execution.device.stream);
+        if (frame.proposal_q.data != nullptr) {
+            ops::speculative_accept_sparse_drafts(
+                frame.target_tokens, frame.target_logits, frame.drafts, frame.candidate_ids,
+                frame.proposal_q, frame.current_extents, frame.frontiers, frame.anchors,
+                frame.licensed_tokens, frame.licensed_counts, frame.accepted_drafts,
+                dimension(execution.parameters.model.resources().public_token_count),
+                frame.sampling, {false}, execution.work, execution.device.stream);
+        } else {
+            ops::speculative_accept_greedy_drafts(
+                frame.target_tokens, frame.target_logits, frame.drafts, frame.current_extents,
+                frame.frontiers, frame.anchors, frame.licensed_tokens, frame.licensed_counts,
+                frame.accepted_drafts,
+                dimension(execution.parameters.model.resources().public_token_count),
+                frame.sampling, execution.work, execution.device.stream);
+        }
+        ops::speculative_select_accepted_hidden(frame.target_hidden, frame.accepted_drafts,
+                                                frame.selected_hidden, execution.device.stream);
     }
     accept_trace("licensed");
-    ops::speculative_select_accepted_hidden(frame.target_hidden, frame.accepted_drafts,
-                                            frame.selected_hidden, execution.device.stream);
-    accept_trace("selected-hidden");
+    if (frame.tree_rows.empty()) { accept_trace("selected-hidden"); }
     ops::scatter(frame.selected_hidden, frame.state_destination_slots, continuation_hidden_store,
                  execution.device.stream, continuation_hidden_slot_stride_bytes);
     accept_trace("scatter");
@@ -81,7 +127,7 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
     // accepted column count per row - the anchor plus the accepted drafts - which is exactly the
     // prefix of the rectangle that became tokens. Without this the next round would convolve over a
     // history that either skipped the round or kept a rejected draft.
-    if (execution.ple != nullptr && execution.ple->window_deferred()) {
+    if (frame.tree_rows.empty() && execution.ple != nullptr && execution.ple->window_deferred()) {
         accept_trace("ple-window");
         const bool committed =
             window_capture()

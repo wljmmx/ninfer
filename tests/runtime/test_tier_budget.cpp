@@ -333,6 +333,42 @@ void test_ram_qsa_window_shrinks_before_host_kv() {
     check(g.pin_refused, "pinning 19000+968 still exceeds the RAM/commit pin allowance");
 }
 
+void test_ram_qsa_window_never_shrinks_below_floor() {
+    RamTierFacts f = base_ram_facts();
+    f.avail_host_ram_bytes = mib(19000);
+    f.host_arena_bytes = mib(19000);
+    f.host_arena_pinned_bytes = mib(19000);
+    f.qsa_pinned_window_bytes = mib(1024);
+    f.qsa_window_floor_bytes = mib(1024); // conservative: floor == request
+    f.host_kv_auto_budget_bytes = mib(8192);
+    const auto g = solve_ram_tier(f);
+    check(!g.qsa_window_reduced && g.qsa_window_grant_bytes == mib(1024),
+          "a non-reducible window is never shrunk in the plan");
+    check(g.arena_spills && g.host_kv_grant_bytes == 0,
+          "the arena gives way instead of a plan-only window change");
+
+    RamTierFacts e = base_ram_facts();
+    e.avail_host_ram_bytes = mib(19000);
+    e.host_arena_bytes = mib(19000);
+    e.qsa_pinned_window_bytes = mib(1024);
+    e.qsa_window_floor_bytes = 0;
+    e.qsa_window_explicit = true;
+    e.host_kv_auto_budget_bytes = mib(8192);
+    const auto ge = solve_ram_tier(e);
+    check(!ge.qsa_window_reduced && ge.qsa_window_grant_bytes == mib(1024),
+          "an explicit QSA window is never reduced by the plan");
+
+    RamTierFacts t = base_ram_facts();
+    t.avail_host_ram_bytes = mib(512);
+    t.qsa_pinned_window_bytes = mib(1024);
+    t.qsa_window_floor_bytes = mib(1024);
+    t.host_kv_auto_budget_bytes = mib(8192);
+    const auto gt = solve_ram_tier(t);
+    check(!gt.qsa_window_reduced && gt.qsa_window_grant_bytes == mib(1024) &&
+              gt.qsa_window_below_floor && same(gt.reason, "qsa_window_below_floor"),
+          "a window that cannot fit is reported below_floor, not rewritten");
+}
+
 void test_ram_unmeasured_keeps_asks() {
     RamTierFacts f;
     f.total_phys_ram_bytes = mib(65536);
@@ -530,6 +566,7 @@ int main() {
     test_ram_explicit_host_kv_over_ceiling();
     test_ram_auto_budget_defaults_to_ceiling();
     test_ram_qsa_window_shrinks_before_host_kv();
+    test_ram_qsa_window_never_shrinks_below_floor();
     test_ram_unmeasured_keeps_asks();
     test_ram_fixed_exceeded();
     test_ssd_headroom_and_shared_quota();

@@ -181,4 +181,56 @@ void df2_tree16_accept_greedy(const int32_t* tree_tok, const int32_t* tree_paren
                               int32_t* out_licensed_count, int32_t* out_licensed_tokens,
                               void* stream);
 
+/// T16-E accepted-path continuation hidden gather (BF16). `hidden` is device [rows, columns, batch]
+/// (the verify rectangle's target_hidden), `path` is device I32 [columns, batch] from
+/// df2_tree16_accept_greedy, `accepted` is device I32 [batch] (a per row) and `out` is device
+/// [rows, batch]. For each row: out[d, b] = hidden[d, path[b, accepted[b]], b], or 0 when the
+/// selector is out of range. Chain verify uses speculative_select_accepted_hidden with selector a.
+void df2_tree16_gather_hidden_bf16(const void* hidden, const int32_t* path,
+                                   const int32_t* accepted, void* out, int rows, int columns,
+                                   int batch, void* stream);
+
+/// T16-D PLE nine-column history commit along an accepted tree path. `history`/`history_out` are
+/// the same BF16 pool view [channels, 9, slots] (may alias; the nine values are loaded before any
+/// write), `records` is the verify window's BF16 [channels, columns, batch], `path` is device I32
+/// [columns, batch], `counts` is device I32 [batch] = licensed_count (a + 1), `slots` is device I32
+/// [batch] naming each row's history slot. Mirrors ops::ple_state_extract, selecting the records
+/// at the path columns instead of a prefix.
+void df2_tree16_ple_commit_path(const void* history, const void* records, const int32_t* path,
+                                const int32_t* counts, const int32_t* slots, void* history_out,
+                                int channels, int columns, int batch, void* stream);
+
+/// T16-D dense KV scratch staging: copies the current verify columns' K (BF16) and converts V to
+/// the BF16 cache profile's FP16_RNE. Inputs are [D, Hkv, columns, batch] contiguous; outputs are
+/// the layer's column-addressed VRAM scratch in the same layout. No persistent cache byte is read
+/// or written.
+void df2_tree16_stage_kv_bf16(const void* k, const void* v, void* k_scratch, void* v_scratch,
+                              int head_dim, int kv_heads, int columns, int batch, void* stream);
+
+/// T16-D accepted-path KV commit into a BF16 paged cache: for each row b and accepted path step
+/// k in [0, counts[b]), copies column path[b, k] from the layer scratch into the persistent cache
+/// at position base_positions[b] + k (contiguous accepted positions). `block_tables` is the batch
+/// view [logical_pages, table_rows] (row = kv_table_rows[b], null = row 0); absent pages
+/// (negative entries) are skipped. head_dim is the cache leading extent (256 for D256 profiles).
+void df2_tree16_commit_kv_bf16(const void* k_scratch, const void* v_scratch, void* k_pages,
+                               void* v_pages, const int32_t* block_tables,
+                               const int32_t* kv_table_rows, const int32_t* path,
+                               const int32_t* counts, const int32_t* base_positions, int head_dim,
+                               int kv_heads, int columns, int batch, int logical_pages,
+                               void* stream);
+
+/// T16-D masked dense tree attention over a BF16 paged KV cache (reference route). q is [D, Hq,
+/// columns, batch] BF16, k_scratch/v_scratch are [D, Hkv, columns, batch] (BF16 / FP16),
+/// cache_positions and visible (band bits) are [columns, batch], valid_nodes is [batch] (T),
+/// k_pages/v_pages are the BF16 cache planes [D, 64, Hkv, physical_pages] and block_tables is the
+/// batch view [logical_pages, table_rows]. Query column u attends persistent positions [0,
+/// cache_positions[0, b]) plus scratch columns set in visible[u, b]; absent pages are masked out;
+/// tail columns write exact BF16 zero. Requires D % 32 == 0 and D/32 <= 16. O(base) per query:
+/// correctness-first building block, not the tiled production attention.
+void df2_tree16_attention_masked_bf16(
+    const void* q, const void* k_scratch, const void* v_scratch, const int32_t* cache_positions,
+    const uint32_t* visible, const int32_t* valid_nodes, const void* k_pages, const void* v_pages,
+    const int32_t* block_tables, const int32_t* kv_table_rows, int head_dim, int query_heads,
+    int kv_heads, int columns, int batch, int logical_pages, float scale, void* out, void* stream);
+
 }  // namespace strata::kernels

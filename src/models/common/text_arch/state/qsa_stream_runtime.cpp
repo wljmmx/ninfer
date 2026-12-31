@@ -6,6 +6,7 @@
 #include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
 #include "ops/softmax_attention/qsa/qsa_tier_policy.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
+#include "runtime/engine/ssd_tier_runtime.h"
 
 #include <cstdlib>
 #include <cstdio>
@@ -120,13 +121,15 @@ std::uint64_t next_tier_window(std::uint64_t current) {
 QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
                                              std::uint64_t block_bytes, bool tiered,
                                              std::uint64_t tier_window_blocks,
-                                             bool device_resident_mode)
+                                             bool device_resident_mode,
+                                             const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd)
     : host(device_resident_mode || tiered
                ? nullptr
                : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
       host_tier(!device_resident_mode && tiered
                     ? std::make_unique<ops::detail::qsa::KvStreamHostTier>(n_blocks, block_bytes,
-                                                                           tier_window_blocks)
+                                                                           tier_window_blocks,
+                                                                           ssd)
                     : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
           static_cast<std::int32_t>(n_blocks),
@@ -360,8 +363,57 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     kv_heads_ = kv_heads;
     const int index_bits = index_key_bits_enabled();
 
+    // task-37: unified SSD-tier startup GC runs before any backing file is planned or created.
+    (void)ninfer::runtime::run_ssd_tier_startup_gc();
+
     layers_.reserve(indexed_layers);
     const bool host_tiered = env_positive("NINFER_QSA_HOST_TIER") > 0;
+    const auto residency_policy = ops::detail::qsa::kv_stream_residency_policy_from_env();
+    // task-37: total-logical SSD admission for the file-backed host tier (all layers at once)
+    // before the first layer creates its file. The per-layer constructor no longer checks its
+    // own file: with sparse backing that check would see the same free space for every layer.
+    ops::detail::qsa::KvStreamHostTier::SsdConfig ssd_config;
+    const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd_config_ptr = nullptr;
+    if (host_tiered && !residency_policy.use_device_resident_from_start()) {
+        const auto plan = ops::detail::qsa::plan_kv_stream_host_tier_backing(
+            static_cast<std::uint64_t>(n_blocks_), block_bytes_, indexed_layers);
+        ssd_dir_ = plan.directory;
+        ssd_requested_bytes_ = plan.requested_bytes;
+        ssd_headroom_bytes_ = plan.headroom_bytes;
+        ssd_free_known_ = plan.free_known;
+        ssd_free_bytes_ = plan.free_bytes;
+        ssd_dir_source_ = plan.dir_source;
+        ssd_plan_reason_ = plan.reason;
+        ssd_spill_reserved_bytes_ = plan.spill_reserved ? plan.spill_reserved_bytes : 0;
+        if (plan.requested) {
+            if (!plan.ok) {
+                throw std::runtime_error(plan.detail.empty()
+                                             ? "QSA stream runtime: SSD backing admission failed"
+                                             : plan.detail);
+            }
+            ssd_config.preplanned = true;
+            ssd_config.directory = plan.directory;
+            ssd_config.sparse_requested = plan.sparse_requested;
+            ssd_config.dir_source = plan.dir_source;
+            ssd_config_ptr = &ssd_config;
+            std::fprintf(stderr,
+                         "[tier-plan] ssd store=qsa dir=%s dir_source=%s free_known=%d "
+                         "free_mib=%.1f headroom_mib=%.0f usable_mib=%.1f qsa_req_mib=%.1f "
+                         "qsa_grant_mib=%.1f reason=%s sparse_req=%d spill_reserved_mib=%.1f\n",
+                         plan.directory.c_str(),
+                         ninfer::runtime::ssd_dir_source_name(plan.dir_source),
+                         plan.free_known ? 1 : 0,
+                         static_cast<double>(plan.free_bytes) / 1048576.0,
+                         static_cast<double>(plan.headroom_bytes) / 1048576.0,
+                         static_cast<double>(plan.usable_bytes) / 1048576.0,
+                         static_cast<double>(plan.requested_bytes) / 1048576.0,
+                         static_cast<double>(plan.granted_bytes) / 1048576.0,
+                         ninfer::runtime::ssd_reason_name(plan.reason),
+                         plan.sparse_requested ? 1 : 0,
+                         static_cast<double>(ssd_spill_reserved_bytes_) / 1048576.0);
+            std::fflush(stderr);
+        }
+    }
     std::uint64_t attempt_window = residency.window_blocks;
     // task-22 (port of Strata 71d0c1038 A7 part 3, #10942): when the OS/driver refuses to pin the
     // host copy of the streamed KV (cudaHostAllocMapped / mapped slot table / mapped resolver
@@ -374,7 +426,6 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     //   * explicit NINFER_QSA_STREAM_SLOTS / NINFER_QSA_HOST_TIER_WINDOW win: no silent override.
     // A failed retry (e.g. the device cannot hold every block resident) rethrows the original
     // pin-refusal error with the retry failure appended.
-    const auto residency_policy = ops::detail::qsa::kv_stream_residency_policy_from_env();
     bool pin_fallback_pending = false;
     std::string pin_failure;
     if (!residency_policy.use_device_resident_from_start()) {
@@ -383,7 +434,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                 try {
                     layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
                         static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered,
-                        attempt_window));
+                        attempt_window, false, ssd_config_ptr));
                     break;
                 } catch (const std::exception& error) {
                     // A smaller pinned window cannot fix a backing-store (directory/free-space) or
@@ -557,6 +608,19 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                          tier0.backing_is_file() ? "file" : "ram");
             if (tier0.backing_is_file())
                 std::fprintf(stderr, " path=%s", tier0.backing_file_path().c_str());
+            if (tier0.backing_is_ssd_file()) {
+                std::fprintf(stderr,
+                             " sparse=%d grow=%s dir_source=%s qsa_logical_mib=%.1f free_mib=%.1f",
+                             tier0.backing_sparse() ? 1 : 0,
+                             ninfer::runtime::ssd_growth_mode_name(
+                                 tier0.ssd_stats().growth_mode),
+                             ninfer::runtime::ssd_dir_source_name(ssd_dir_source_),
+                             static_cast<double>(tier0.ssd_logical_capacity_bytes()) *
+                                 static_cast<double>(indexed_layers) / 1048576.0,
+                             ssd_free_known_
+                                 ? static_cast<double>(ssd_free_bytes_) / 1048576.0
+                                 : -1.0);
+            }
             std::fprintf(stderr, "\n");
 #ifdef _WIN32
             log_host_physical_memory(pinned_host_total_mib);
@@ -641,6 +705,62 @@ QsaStreamRuntime::CapacitySnapshot QsaStreamRuntime::qsa_stream_capacity() const
         out.window_blocks_max = std::max(out.window_blocks_max, window);
     }
     if (out.window_blocks_max == 0) out.window_blocks_min = 0;
+    return out;
+}
+
+ninfer::runtime::SsdStoreStats QsaStreamRuntime::ssd_stats() const {
+    ninfer::runtime::SsdStoreStats out;
+    out.store = ninfer::runtime::SsdStoreKind::qsa_backing;
+    out.dir = ssd_dir_;
+    out.dir_source = ssd_dir_source_;
+    out.requested_capacity_bytes = ssd_requested_bytes_;
+    out.free_known = ssd_free_known_;
+    out.free_bytes = ssd_free_bytes_;
+    out.refusal = ssd_plan_reason_;
+    bool first = true;
+    bool all_sparse = true;
+    for (const auto& layer : layers_) {
+        if (layer == nullptr || layer->host_tier == nullptr) { continue; }
+        const ninfer::runtime::SsdStoreStats layer_stats = layer->host_tier->ssd_stats();
+        if (layer_stats.logical_capacity_bytes == 0 && !layer_stats.enabled) { continue; }
+        if (first) {
+            out.dir = layer_stats.dir;
+            out.path = layer_stats.path;
+            out.dir_source = layer_stats.dir_source;
+            out.growth_mode = layer_stats.growth_mode;
+            if (layer_stats.free_known) {
+                out.free_known = true;
+                out.free_bytes = layer_stats.free_bytes;
+            }
+            first = false;
+        }
+        out.enabled = true;
+        out.file_created = out.file_created || layer_stats.file_created;
+        all_sparse = all_sparse && layer_stats.sparse;
+        out.logical_capacity_bytes += layer_stats.logical_capacity_bytes;
+        out.allocated_bytes += layer_stats.allocated_bytes;
+        out.written_bytes += layer_stats.written_bytes;
+        out.refusal_count += layer_stats.refusal_count;
+        if (layer_stats.refusal != ninfer::runtime::SsdReason::none &&
+            out.refusal == ninfer::runtime::SsdReason::none) {
+            out.refusal = layer_stats.refusal;
+        }
+    }
+    out.sparse = out.enabled && all_sparse;
+    return out;
+}
+
+ninfer::runtime::SsdCounters QsaStreamRuntime::ssd_counters() const {
+    ninfer::runtime::SsdCounters out;
+    for (const auto& layer : layers_) {
+        if (layer == nullptr || layer->host_tier == nullptr) { continue; }
+        const ninfer::runtime::SsdCounters layer_counters = layer->host_tier->ssd_counters();
+        out.qsa_backing_reads += layer_counters.qsa_backing_reads;
+        out.qsa_backing_writes += layer_counters.qsa_backing_writes;
+        out.qsa_backing_bytes_read += layer_counters.qsa_backing_bytes_read;
+        out.qsa_backing_bytes_written += layer_counters.qsa_backing_bytes_written;
+        out.qsa_backing_grow_refusals += layer_counters.qsa_backing_grow_refusals;
+    }
     return out;
 }
 

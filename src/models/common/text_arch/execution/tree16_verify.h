@@ -120,22 +120,35 @@ inline void tree16_visible_matrix(const Tree16VerifyFrame& frame, std::uint8_t* 
 // An explicit zero / non-positive temperature is greedy; the caller evaluates `all_rows_greedy`
 // from the request sampling configs, `any_grammar_masked` from whether any row carries a
 // non-trivial grammar bitmap, and `plan_fits` from the tree width (<= 16) and a valid plan.
+//
+// Dense-only tree path (T16-D/E): the tree verifier has no tree-aware QSA/indexed-attention prepare
+// or sparse GQA, so a model (or layer set) carrying indexed attention layers stays on the chain
+// verifier (`IndexedAttention`). Likewise the dense masked verifier is written for the BF16 paged
+// KV profile only; any other dense KV storage stays on the chain (`KvStorageUnsupported`). Both
+// conditions are caller-supplied model facts and default to the permissive value so the original
+// four-argument call sites remain valid.
 enum class Tree16VerifyGate : std::uint8_t {
     Ready = 0,
     EnvOff,
     NonGreedy,
     GrammarMasked,
     TooWide,
+    IndexedAttention,
+    KvStorageUnsupported,
 };
 
 [[nodiscard]] inline constexpr Tree16VerifyGate tree16_verify_gate(bool env_on,
                                                                   bool all_rows_greedy,
                                                                   bool any_grammar_masked,
-                                                                  bool plan_fits) noexcept {
+                                                                  bool plan_fits,
+                                                                  bool indexed_attention_present = false,
+                                                                  bool dense_kv_bf16_supported = true) noexcept {
     if (!env_on) { return Tree16VerifyGate::EnvOff; }
     if (!all_rows_greedy) { return Tree16VerifyGate::NonGreedy; }
     if (any_grammar_masked) { return Tree16VerifyGate::GrammarMasked; }
     if (!plan_fits) { return Tree16VerifyGate::TooWide; }
+    if (indexed_attention_present) { return Tree16VerifyGate::IndexedAttention; }
+    if (!dense_kv_bf16_supported) { return Tree16VerifyGate::KvStorageUnsupported; }
     return Tree16VerifyGate::Ready;
 }
 
@@ -149,6 +162,11 @@ enum class Tree16VerifyGate : std::uint8_t {
     case Tree16VerifyGate::GrammarMasked:
         return "grammar-masked rows stay on the chain verifier (per-node grammar is not implemented)";
     case Tree16VerifyGate::TooWide: return "tree plan does not fit the 16-column verify width";
+    case Tree16VerifyGate::IndexedAttention:
+        return "tree verify is dense-only: QSA/indexed attention layers stay on the chain verifier";
+    case Tree16VerifyGate::KvStorageUnsupported:
+        return "tree verify supports the BF16 paged KV profile only; other KV storage stays on the "
+               "chain verifier";
     }
     return "unknown";
 }

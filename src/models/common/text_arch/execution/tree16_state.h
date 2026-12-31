@@ -342,6 +342,79 @@ struct Tree16GreedyAccept {
     return true;
 }
 
+// Host reference for the T16-E accepted-hidden gather (kernels::df2_tree16_gather_hidden_bf16).
+// The continuation hidden of an accepted round is the hidden at the last accepted node column:
+// path[accepted]. Chain verify uses the bonus column index `accepted`; under a tree the bonus
+// column is path[accepted], not rectangle column `accepted`.
+[[nodiscard]] inline std::int32_t tree16_selected_hidden_column(
+    const Tree16GreedyAccept& accept) noexcept {
+    if (!accept.valid || accept.accepted < 0 || accept.accepted >= kTree16VerifyColumns) {
+        return -1;
+    }
+    const std::int32_t column = accept.path[accept.accepted];
+    return (column >= 0 && column < kTree16VerifyColumns) ? column : -1;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Host reference for the dense masked verifier's key set (kernels::df2_tree16_attention_masked_bf16).
+// Query column u attends the persistent cache positions [0, base) where base is the row's anchor
+// position (cache_positions[0]) plus the scratch tree columns c whose bit is set in visible[u]
+// (strict ancestors | self, limited to the live nodes T). Tail columns (u >= T) and columns with an
+// empty band are inert: the kernel writes exact zero and never touches state or cache.
+struct Tree16DenseKeyPlan {
+    std::int32_t query_column = -1;
+    std::int32_t persistent_keys = 0; // positions [0, base) of the committed context
+    std::uint32_t scratch_mask = 0;   // bit c: scratch column c contributes a key
+    bool live = false;
+};
+
+[[nodiscard]] inline Tree16DenseKeyPlan tree16_dense_key_plan(const Tree16VerifyFrame& frame,
+                                                              std::int32_t query) noexcept {
+    Tree16DenseKeyPlan plan;
+    if (query < 0 || query >= frame.columns || frame.T < 1 || query >= frame.T) { return plan; }
+    const std::uint32_t live_mask =
+        (frame.T >= 32) ? 0xffffffffu : ((1u << static_cast<unsigned>(frame.T)) - 1u);
+    plan.query_column = query;
+    plan.persistent_keys = frame.cache_positions[0];
+    plan.scratch_mask = frame.visible[query] & live_mask;
+    plan.live = plan.scratch_mask != 0u;
+    return plan;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Host reference for the PLE nine-column history commit (kernels::df2_tree16_ple_commit_path).
+// `path[0..licensed_count-1]` are the accepted token columns (path[0] = anchor column 0,
+// licensed_count = accepted + 1). Slot j (0 oldest .. 8 newest) of the new history is either
+// from_before with index k+9 (0..8, the column inside the pre-verify history) or the record at tree
+// column `index`. Returns false for an invalid path/count.
+struct Tree16PleHistorySource {
+    bool from_before = true;
+    int index = 0;
+};
+
+[[nodiscard]] inline bool tree16_ple_history_sources(const std::int32_t* path,
+                                                    int licensed_count, int columns,
+                                                    Tree16PleHistorySource* out) noexcept {
+    if (path == nullptr || out == nullptr || columns < 1 ||
+        columns > static_cast<int>(kTree16VerifyColumns) || licensed_count < 1 ||
+        licensed_count > columns) {
+        return false;
+    }
+    for (int j = 0; j < 9; ++j) {
+        const int k = licensed_count - 9 + j;
+        if (k < 0) {
+            out[j].from_before = true;
+            out[j].index = k + 9;
+        } else {
+            const int column = path[k];
+            if (column < 0 || column >= columns) { return false; }
+            out[j].from_before = false;
+            out[j].index = column;
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------------
 // TierBudgetPlan integration request. The engine adds `vram_workspace_bytes` to
 // VramTierFacts::workspace_bytes (fixed VRAM, solved before KV/EC and the [1200, 1300] MiB band),

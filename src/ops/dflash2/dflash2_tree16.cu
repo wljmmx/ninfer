@@ -20,9 +20,11 @@
 //     (same tie-break as `strata::spec::select_tree16_calibrated_host`).
 #include "strata/kernels/dflash2.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -579,6 +581,316 @@ __global__ void df2_tree16_accept_greedy_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// T16-D/E dense tree verify kernels.
+//
+// These are the acceptance and dense-attention half of the tree verifier. They are VRAM-only and
+// default-off: the policy gate (execution/tree16_verify.h) refuses indexed (QSA) layers and
+// non-BF16 dense KV, and the verifier wiring into TextContext is still gated until the GDN/PLE
+// per-node path lands (see docs/maintainer/dflash2-tree16-t16e-dense-ops.md).
+//
+// All tensors are batch-major in the same column layout the verify rectangle uses: column index
+// (u, batch) is stored at flat `u + columns * b` for [columns, batch] tensors and at
+// `d + D * (head + Hheads * (u + columns * b))` for [D, heads, columns, batch] tensors.
+
+// Greedy tree accept correction/bonus hidden: out[d, b] = hidden[d, path[b, accepted[b]], b] where
+// accepted[b] is the number of accepted draft tokens (0..columns-1) and path[b, a] is the last
+// accepted node column (the node whose target token is the bonus/correction token). Chain verifies
+// this with speculative_select_accepted_hidden using selector = accepted column index = a.
+__global__ void df2_tree16_gather_hidden_kernel(const uint16_t* __restrict__ hidden,
+                                                const int32_t* __restrict__ path,
+                                                const int32_t* __restrict__ accepted,
+                                                uint16_t* __restrict__ out, int rows, int columns,
+                                                int batch) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(rows) * batch;
+    if (idx >= total) { return; }
+    const int d = static_cast<int>(idx % rows);
+    const int b = static_cast<int>(idx / rows);
+    uint16_t value = 0;
+    const int a = accepted[b];
+    if (a >= 0 && a < columns) {
+        const int col = path[static_cast<int64_t>(b) * columns + a];
+        if (col >= 0 && col < columns) {
+            value = hidden[(static_cast<int64_t>(b) * columns + col) * rows + d];
+        }
+    }
+    out[idx] = value;
+}
+
+// PLE nine-column history commit along an accepted tree path. Mirrors ops::ple_state_extract,
+// which advances by the prefix count: here the accepted tokens are records at the path columns
+// path[b, 0..count-1] (count = licensed_count = a + 1). `before`/`after` address the same history
+// pool [channels, 9, slots] (<= 2-byte strides in elements), `records` is [channels, columns,
+// batch] from the verify window. The complete result is loaded before any write, so before and
+// after may be the same tensor.
+__global__ void df2_tree16_ple_commit_path_kernel(const uint16_t* __restrict__ before,
+                                                  const uint16_t* __restrict__ records,
+                                                  const int32_t* __restrict__ path,
+                                                  const int32_t* __restrict__ counts,
+                                                  const int32_t* __restrict__ slots,
+                                                  uint16_t* __restrict__ after, int channels,
+                                                  int columns) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) { return; }
+    const int b = blockIdx.y;
+    const int count = counts[b];
+    if (count < 1 || count > columns) { return; }
+    uint16_t values[9];
+    for (int j = 0; j < 9; ++j) {
+        const int k = count - 9 + j;
+        if (k < 0) {
+            const int slot = slots[b];
+            values[j] = before[static_cast<int64_t>(c) + static_cast<int64_t>(channels) *
+                                                              ((k + 9) + 9 * static_cast<int64_t>(slot))];
+        } else {
+            const int col = path[static_cast<int64_t>(b) * columns + k];
+            if (col < 0 || col >= columns) { return; }
+            values[j] = records[static_cast<int64_t>(c) +
+                                static_cast<int64_t>(channels) *
+                                    (col + static_cast<int64_t>(columns) * b)];
+        }
+    }
+    const int slot = slots[b];
+    for (int j = 0; j < 9; ++j) {
+        after[static_cast<int64_t>(c) +
+              static_cast<int64_t>(channels) * (j + 9 * static_cast<int64_t>(slot))] = values[j];
+    }
+}
+
+// Column-addressed KV scratch staging for the dense masked verifier: K stays BF16 and V is the
+// cache profile's FP16_RNE(BF16 input). Layout matches the per-column K/V operands [D, Hkv,
+// columns, batch]; no persistent cache byte is touched here.
+__global__ void df2_tree16_stage_kv_kernel(const uint16_t* __restrict__ k,
+                                           const uint16_t* __restrict__ v,
+                                           uint16_t* __restrict__ k_scratch,
+                                           uint16_t* __restrict__ v_scratch, int64_t n) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        k_scratch[i] = k[i];
+        const float value = tree16_bf16(v[i]);
+        v_scratch[i] = __half_as_ushort(__float2half_rn(value));
+    }
+}
+
+// Accepted-path KV commit into a BF16 paged cache: for each row b and each accepted path step k in
+// [0, count), copies column path[b, k] from the layer scratch into the persistent cache row at the
+// contiguous position base_position[b] + k (page = pos >> 6, entry = pos & 63). Absent pages
+// (negative block-table entries) are skipped. K is BF16 and V is FP16, matching the cache profile.
+__global__ void df2_tree16_commit_kv_kernel(const uint16_t* __restrict__ k_scratch,
+                                            const uint16_t* __restrict__ v_scratch,
+                                            uint16_t* __restrict__ k_pages,
+                                            uint16_t* __restrict__ v_pages,
+                                            const int32_t* __restrict__ block_tables,
+                                            const int32_t* __restrict__ kv_table_rows,
+                                            const int32_t* __restrict__ path,
+                                            const int32_t* __restrict__ counts,
+                                            const int32_t* __restrict__ base_positions,
+                                            int head_dim, int kv_heads, int columns,
+                                            int logical_pages) {
+    const int k = blockIdx.x;
+    const int b = blockIdx.y;
+    const int h = blockIdx.z;
+    const int count = counts[b];
+    if (k >= count) { return; }
+    const int col = path[static_cast<int64_t>(b) * columns + k];
+    if (col < 0 || col >= columns) { return; }
+    const int pos = base_positions[b] + k;
+    const int table_row = kv_table_rows != nullptr ? kv_table_rows[b] : 0;
+    const int page = block_tables[static_cast<int64_t>(table_row) * logical_pages + (pos >> 6)];
+    if (page < 0) { return; }
+    const int off = pos & 63;
+    const int64_t cache_base = static_cast<int64_t>(head_dim) * 64 *
+                               (h + static_cast<int64_t>(kv_heads) * page);
+    const int64_t scratch_base =
+        static_cast<int64_t>(head_dim) *
+        (h + static_cast<int64_t>(kv_heads) * (col + static_cast<int64_t>(columns) * b));
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        k_pages[cache_base + static_cast<int64_t>(head_dim) * off + d] =
+            k_scratch[scratch_base + d];
+        v_pages[cache_base + static_cast<int64_t>(head_dim) * off + d] =
+            v_scratch[scratch_base + d];
+    }
+}
+
+// Masked dense tree attention (BF16 paged KV). One block per (query column, batch row, query
+// head), 256 threads arranged as 8 warps: warp w computes the score of key tile slot w (one key
+// per warp, eight keys per tile), then every thread updates its own online-softmax partial and
+// its share of the output row. Query column u attends the persistent cache positions [0, base)
+// (base = cache_positions[0, b]) plus the scratch columns c whose bit is set in visible[u, b]
+// (strict ancestors | self); absent pages (negative table entry) are masked out. Tail columns
+// (u >= T or visible == 0) write exact BF16 zero. This reference route is O(base) per query and
+// is a correctness-first building block, not the tiled production attention.
+__global__ void df2_tree16_attention_masked_bf16_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k_scratch,
+    const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ cache_positions,
+    const uint32_t* __restrict__ visible, const int32_t* __restrict__ valid_nodes,
+    const uint16_t* __restrict__ k_pages, const uint16_t* __restrict__ v_pages,
+    const int32_t* __restrict__ block_tables, const int32_t* __restrict__ kv_table_rows,
+    int head_dim, int query_heads, int kv_heads, int columns, int logical_pages, float scale,
+    uint16_t* __restrict__ out) {
+    constexpr int kWarps = 8;
+    constexpr int kLanes = 32;
+    const int u = blockIdx.x;
+    const int b = blockIdx.y;
+    const int hq = blockIdx.z;
+    const int D = head_dim;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kLanes - 1);
+    const int warp = tid >> 5;
+    const int dims_per_lane = D / kLanes;
+    const int64_t out_base =
+        static_cast<int64_t>(D) *
+        (hq + static_cast<int64_t>(query_heads) * (u + static_cast<int64_t>(columns) * b));
+    int T = valid_nodes[b];
+    if (T > columns) { T = columns; }
+    const uint32_t band =
+        T > 0 ? (visible[u + columns * b] & ((1u << T) - 1u)) : 0u;
+    if (u >= T || band == 0u || dims_per_lane < 1 || dims_per_lane > 16) {
+        for (int d = tid; d < D; d += blockDim.x) { out[out_base + d] = 0; }
+        return;
+    }
+
+    float qreg[16];
+    float oreg[16];
+    const int64_t q_base =
+        static_cast<int64_t>(D) *
+        (hq + static_cast<int64_t>(query_heads) * (u + static_cast<int64_t>(columns) * b));
+    for (int i = 0; i < dims_per_lane; ++i) {
+        qreg[i] = tree16_bf16(q[q_base + lane + 32 * i]);
+        oreg[i] = 0.0f;
+    }
+    const int group = query_heads / kv_heads;
+    const int hkv = hq / group;
+    const int base = cache_positions[columns * b];
+    const int table_row = kv_table_rows != nullptr ? kv_table_rows[b] : 0;
+    const int32_t* table =
+        block_tables + static_cast<int64_t>(table_row) * logical_pages;
+
+    __shared__ float s_scores[kWarps];
+    __shared__ int s_scratch_cols[16];
+    __shared__ int s_scratch_count;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const auto read_key_k = [&](int key, int warp_index) {
+        const int page = table[key >> 6];
+        if (page < 0) {
+            if (lane == 0) { s_scores[warp_index] = -INFINITY; }
+            return;
+        }
+        const int off = key & 63;
+        const int64_t kb =
+            static_cast<int64_t>(D) * 64 * (hkv + static_cast<int64_t>(kv_heads) * page) +
+            static_cast<int64_t>(D) * off;
+        float dot = 0.0f;
+        for (int i = 0; i < dims_per_lane; ++i) {
+            dot += qreg[i] * tree16_bf16(k_pages[kb + lane + 32 * i]);
+        }
+#pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) { dot += __shfl_xor_sync(0xffffffffu, dot, sh); }
+        if (lane == 0) { s_scores[warp_index] = dot * scale; }
+    };
+    int k0 = 0;
+    while (k0 < base) {
+        const int key = k0 + warp;
+        if (key < base) {
+            read_key_k(key, warp);
+        } else if (lane == 0) {
+            s_scores[warp] = -INFINITY;
+        }
+        __syncthreads();
+        const int tile_n = (base - k0) < kWarps ? (base - k0) : kWarps;
+        float tile_max = -INFINITY;
+        for (int j = 0; j < tile_n; ++j) { tile_max = fmaxf(tile_max, s_scores[j]); }
+        if (tile_max > -INFINITY) {
+            const float m_new = fmaxf(m, tile_max);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
+            l *= alpha;
+            for (int i = 0; i < dims_per_lane; ++i) { oreg[i] *= alpha; }
+            m = m_new;
+            for (int j = 0; j < tile_n; ++j) {
+                const float score = s_scores[j];
+                if (score == -INFINITY) { continue; }
+                const int key_j = k0 + j;
+                const int page = table[key_j >> 6];
+                if (page < 0) { continue; }
+                const int off = key_j & 63;
+                const int64_t vb =
+                    static_cast<int64_t>(D) * 64 *
+                        (hkv + static_cast<int64_t>(kv_heads) * page) +
+                    static_cast<int64_t>(D) * off;
+                const float p = __expf(score - m);
+                l += p;
+                for (int i = 0; i < dims_per_lane; ++i) {
+                    oreg[i] += p * __half2float(__ushort_as_half(v_pages[vb + lane + 32 * i]));
+                }
+            }
+        }
+        k0 += kWarps;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int n = 0;
+        for (int c = 0; c < T && c < columns; ++c) {
+            if ((band >> c) & 1u) { s_scratch_cols[n++] = c; }
+        }
+        s_scratch_count = n;
+    }
+    __syncthreads();
+    const int n_scratch = s_scratch_count;
+    int k0s = 0;
+    while (k0s < n_scratch) {
+        const int idx = k0s + warp;
+        if (idx < n_scratch) {
+            const int col = s_scratch_cols[idx];
+            const int64_t kb =
+                static_cast<int64_t>(D) *
+                (hkv + static_cast<int64_t>(kv_heads) * (col + static_cast<int64_t>(columns) * b));
+            float dot = 0.0f;
+            for (int i = 0; i < dims_per_lane; ++i) {
+                dot += qreg[i] * tree16_bf16(k_scratch[kb + lane + 32 * i]);
+            }
+#pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) { dot += __shfl_xor_sync(0xffffffffu, dot, sh); }
+            if (lane == 0) { s_scores[warp] = dot * scale; }
+        } else if (lane == 0) {
+            s_scores[warp] = -INFINITY;
+        }
+        __syncthreads();
+        const int tile_n = (n_scratch - k0s) < kWarps ? (n_scratch - k0s) : kWarps;
+        float tile_max = -INFINITY;
+        for (int j = 0; j < tile_n; ++j) { tile_max = fmaxf(tile_max, s_scores[j]); }
+        if (tile_max > -INFINITY) {
+            const float m_new = fmaxf(m, tile_max);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
+            l *= alpha;
+            for (int i = 0; i < dims_per_lane; ++i) { oreg[i] *= alpha; }
+            m = m_new;
+            for (int j = 0; j < tile_n; ++j) {
+                const float score = s_scores[j];
+                if (score == -INFINITY) { continue; }
+                const int col = s_scratch_cols[k0s + j];
+                const int64_t vb =
+                    static_cast<int64_t>(D) *
+                    (hkv + static_cast<int64_t>(kv_heads) *
+                               (col + static_cast<int64_t>(columns) * b));
+                const float p = __expf(score - m);
+                l += p;
+                for (int i = 0; i < dims_per_lane; ++i) {
+                    oreg[i] += p * __half2float(__ushort_as_half(v_scratch[vb + lane + 32 * i]));
+                }
+            }
+        }
+        k0s += kWarps;
+        __syncthreads();
+    }
+    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
+    for (int i = 0; i < dims_per_lane; ++i) {
+        const __nv_bfloat16 value = __float2bfloat16(oreg[i] * inv_l);
+        out[out_base + lane + 32 * i] = *reinterpret_cast<const uint16_t*>(&value);
+    }
+}
+
 } // namespace
 
 void df2_select_tree16_calibrated(const float* hp, const float* unary, const int32_t* tok,
@@ -657,6 +969,108 @@ void df2_tree16_accept_greedy(const int32_t* tree_tok, const int32_t* tree_paren
         tree_tok, tree_parent, target_tokens, active_T, columns, out_path, out_emitted,
         out_accepted, out_licensed_count, out_licensed_tokens);
     check("df2_tree16_accept_greedy");
+}
+
+void df2_tree16_gather_hidden_bf16(const void* hidden, const int32_t* path,
+                                   const int32_t* accepted, void* out, int rows, int columns,
+                                   int batch, void* stream) {
+    if (rows < 1 || columns < 1 || columns > 16 || batch < 1) {
+        throw std::invalid_argument("df2_tree16_gather_hidden_bf16: shape out of range");
+    }
+    if (hidden == nullptr || path == nullptr || accepted == nullptr || out == nullptr) {
+        throw std::invalid_argument("df2_tree16_gather_hidden_bf16: null argument");
+    }
+    const int64_t total = static_cast<int64_t>(rows) * batch;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    df2_tree16_gather_hidden_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(hidden), path, accepted, static_cast<uint16_t*>(out), rows,
+        columns, batch);
+    check("df2_tree16_gather_hidden_bf16");
+}
+
+void df2_tree16_ple_commit_path(const void* history, const void* records, const int32_t* path,
+                                const int32_t* counts, const int32_t* slots, void* history_out,
+                                int channels, int columns, int batch, void* stream) {
+    if (channels < 1 || columns < 1 || columns > 16 || batch < 1) {
+        throw std::invalid_argument("df2_tree16_ple_commit_path: shape out of range");
+    }
+    if (history == nullptr || records == nullptr || path == nullptr || counts == nullptr ||
+        slots == nullptr || history_out == nullptr) {
+        throw std::invalid_argument("df2_tree16_ple_commit_path: null argument");
+    }
+    constexpr int threads = 256;
+    const int blocks = (channels + threads - 1) / threads;
+    df2_tree16_ple_commit_path_kernel<<<dim3(blocks, batch), threads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(history), static_cast<const uint16_t*>(records), path, counts,
+        slots, static_cast<uint16_t*>(history_out), channels, columns);
+    check("df2_tree16_ple_commit_path");
+}
+
+void df2_tree16_stage_kv_bf16(const void* k, const void* v, void* k_scratch, void* v_scratch,
+                              int head_dim, int kv_heads, int columns, int batch, void* stream) {
+    if (head_dim < 1 || kv_heads < 1 || columns < 1 || columns > 16 || batch < 1) {
+        throw std::invalid_argument("df2_tree16_stage_kv_bf16: shape out of range");
+    }
+    if (k == nullptr || v == nullptr || k_scratch == nullptr || v_scratch == nullptr) {
+        throw std::invalid_argument("df2_tree16_stage_kv_bf16: null argument");
+    }
+    const int64_t n = static_cast<int64_t>(head_dim) * kv_heads * columns * batch;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>(
+        std::min<int64_t>((n + threads - 1) / threads, static_cast<int64_t>(65535)));
+    df2_tree16_stage_kv_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(k), static_cast<const uint16_t*>(v),
+        static_cast<uint16_t*>(k_scratch), static_cast<uint16_t*>(v_scratch), n);
+    check("df2_tree16_stage_kv_bf16");
+}
+
+void df2_tree16_commit_kv_bf16(const void* k_scratch, const void* v_scratch, void* k_pages,
+                               void* v_pages, const int32_t* block_tables,
+                               const int32_t* kv_table_rows, const int32_t* path,
+                               const int32_t* counts, const int32_t* base_positions, int head_dim,
+                               int kv_heads, int columns, int batch, int logical_pages,
+                               void* stream) {
+    if (head_dim < 1 || kv_heads < 1 || columns < 1 || columns > 16 || batch < 1 ||
+        logical_pages < 1) {
+        throw std::invalid_argument("df2_tree16_commit_kv_bf16: shape out of range");
+    }
+    if (k_scratch == nullptr || v_scratch == nullptr || k_pages == nullptr || v_pages == nullptr ||
+        block_tables == nullptr || path == nullptr || counts == nullptr ||
+        base_positions == nullptr) {
+        throw std::invalid_argument("df2_tree16_commit_kv_bf16: null argument");
+    }
+    df2_tree16_commit_kv_kernel<<<dim3(columns, batch, kv_heads), 256, 0,
+                                  (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(k_scratch), static_cast<const uint16_t*>(v_scratch),
+        static_cast<uint16_t*>(k_pages), static_cast<uint16_t*>(v_pages), block_tables,
+        kv_table_rows, path, counts, base_positions, head_dim, kv_heads, columns, logical_pages);
+    check("df2_tree16_commit_kv_bf16");
+}
+
+void df2_tree16_attention_masked_bf16(
+    const void* q, const void* k_scratch, const void* v_scratch, const int32_t* cache_positions,
+    const uint32_t* visible, const int32_t* valid_nodes, const void* k_pages, const void* v_pages,
+    const int32_t* block_tables, const int32_t* kv_table_rows, int head_dim, int query_heads,
+    int kv_heads, int columns, int batch, int logical_pages, float scale, void* out, void* stream) {
+    if (head_dim < 32 || head_dim % 32 != 0 || head_dim / 32 > 16 || query_heads < 1 ||
+        kv_heads < 1 || query_heads % kv_heads != 0 || columns < 1 || columns > 16 || batch < 1 ||
+        logical_pages < 1) {
+        throw std::invalid_argument("df2_tree16_attention_masked_bf16: shape out of range");
+    }
+    if (q == nullptr || k_scratch == nullptr || v_scratch == nullptr ||
+        cache_positions == nullptr || visible == nullptr || valid_nodes == nullptr ||
+        k_pages == nullptr || v_pages == nullptr || block_tables == nullptr || out == nullptr) {
+        throw std::invalid_argument("df2_tree16_attention_masked_bf16: null argument");
+    }
+    df2_tree16_attention_masked_bf16_kernel<<<dim3(columns, batch, query_heads), 256, 0,
+                                              (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(q), static_cast<const uint16_t*>(k_scratch),
+        static_cast<const uint16_t*>(v_scratch), cache_positions, visible, valid_nodes,
+        static_cast<const uint16_t*>(k_pages), static_cast<const uint16_t*>(v_pages), block_tables,
+        kv_table_rows, head_dim, query_heads, kv_heads, columns, logical_pages, scale,
+        static_cast<uint16_t*>(out));
+    check("df2_tree16_attention_masked_bf16");
 }
 
 } // namespace strata::kernels

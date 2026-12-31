@@ -561,4 +561,30 @@ inline bool wddm_restore_vram_ok(std::uint64_t free_bytes, bool windows_host) no
     return !windows_host || free_bytes >= kWddmRestoreVramFloorBytes;
 }
 
+// task-36 (#8817): scoped admission hook for DecodeGraphExecutable::instantiate(). graphs.cpp
+// installs a ProgramImpl-backed gate around graph-family instantiation; decode_graph.cpp consults
+// it on Windows when free VRAM is below kWddmGraphEvictFloorBytes and may evict older graph
+// families. Thread-local so concurrent Programs/threads never observe another's context, and
+// default-null so every other caller (tests, ad-hoc graphs) keeps the old instantiate path.
+using WddmGraphAdmissionGate = bool (*)(void* context, std::uint64_t free_bytes);
+inline thread_local WddmGraphAdmissionGate wddm_graph_admission_gate = nullptr;
+inline thread_local void* wddm_graph_admission_context = nullptr;
+
+struct WddmGraphAdmissionScope {
+    WddmGraphAdmissionGate previous_gate    = nullptr;
+    void*                  previous_context = nullptr;
+    WddmGraphAdmissionScope(WddmGraphAdmissionGate gate, void* context)
+        : previous_gate(wddm_graph_admission_gate),
+          previous_context(wddm_graph_admission_context) {
+        wddm_graph_admission_gate    = gate;
+        wddm_graph_admission_context = context;
+    }
+    ~WddmGraphAdmissionScope() {
+        wddm_graph_admission_gate    = previous_gate;
+        wddm_graph_admission_context = previous_context;
+    }
+    WddmGraphAdmissionScope(const WddmGraphAdmissionScope&)            = delete;
+    WddmGraphAdmissionScope& operator=(const WddmGraphAdmissionScope&) = delete;
+};
+
 } // namespace ninfer::runtime

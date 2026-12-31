@@ -770,3 +770,12 @@ ninfer_add_test(ninfer_ssd_tier_policy_test
    拒绝则保留 pinned 数据安全失败；不支持时回退固定 SetLength（仍需总准入）；chunk 文件否决。
 5. 统计：`SsdTierStats`/`SsdCounters` 为 `/control/state.tiers.ssd` 与 `[tier-plan] ssd` 的单一
    来源；保留设计 §6.1 全部字段名。
+
+## 13. task-37 接线补记（2026-12-31 收尾轮）
+
+本文档 §5.2/§6 的"sparse 默认开启"只是 task-34 的策略建议；**task-37 的实际接线改为显式
+opt-in：仅 `NINFER_QSA_HOST_TIER_SPARSE=1` 才启用 sparse，默认关闭保持旧行为**（policy 头的
+`ssd_qsa_sparse_enabled` 同步收紧为仅 `"1"`）。运行期接线、legacy spill 统一配额/目录、启动 GC
+执行器、`KVSpillFile` 可选 sparse、stats/日志以及给 lead 的 model_instance 启动 GC /
+`[tier-plan] ssd` patch 见
+`docs/maintainer/ssd-tier-wiring-2026-12-31.md`。

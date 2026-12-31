@@ -10,6 +10,12 @@
 - 本任务**未运行构建 / GPU / 服务 / 单测**；除本文档外只新增两个独立新文件（见 §6），未修改任何现有
   `src`、`controller_recipe.h`、`build-win`、`release`、`live`，未提交。
 - 多卡 G1-G3、`STRATA_BATCH_WINDOW_PLANNER=2`、N4 release grid 与 ninfer 单卡设计无关，按任务说明
+
+> **后续状态（覆盖 §4/§6 中“未接线”的表述）**：N5 的 `repeatable_mode.h` 已在后续任务中落地并
+> 扩展为三层固定策略（task-31），并在 task-38 接入 `normalize_engine_options()`（默认 OFF，
+> `NINFER_REPEATABLE=1/true` 触发，20 项 env 覆盖 + draft clamp≤7 + `[tier-plan]` 日志）。
+> 最新策略/遥测说明以 `docs/maintainer/three-tier-telemetry-2026-12-31.md` 为准；本文保留
+> chunk-4 审计证据与 S1/S2/S5/N7 结论。
   不展开。
 
 ## 0. 结论速览

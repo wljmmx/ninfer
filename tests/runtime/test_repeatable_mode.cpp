@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -199,6 +200,46 @@ void test_verify_row_ceiling() {
     check(seven.draft_tokens == 7U && !seven.draft_tokens_clamped, "ceiling: 7 drafts stay 7");
 }
 
+// The `[tier-plan]` startup line and the spill-pct conflict warning are pure string contracts.
+void test_banner_and_conflict_warning() {
+    const FakeEnv off_env[] = {{nullptr, nullptr}};
+    const RepeatablePolicy off =
+        ninfer::runtime::resolve_repeatable_policy(false, 15U, &fake_lookup,
+                                                   const_cast<FakeEnv*>(off_env));
+    check(ninfer::runtime::format_repeatable_banner(off).empty(),
+          "banner: inactive policy prints nothing");
+    check(ninfer::runtime::format_repeatable_spill_conflict_warning(off).empty(),
+          "warning: inactive policy prints nothing");
+
+    const FakeEnv env[] = {{"NINFER_REPEATABLE", "1"}, {nullptr, nullptr}};
+    const RepeatablePolicy active =
+        ninfer::runtime::resolve_repeatable_policy(false, 15U, &fake_lookup,
+                                                   const_cast<FakeEnv*>(env));
+    check(ninfer::runtime::format_repeatable_banner(active) ==
+              "[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=7 verify_rows=8 "
+              "overrides=20 spill_pct_conflict=0",
+          "banner: exact key=value line");
+    check(ninfer::runtime::format_repeatable_spill_conflict_warning(active).empty(),
+          "warning: absent without NINFER_EXPERT_SPILL_PCT");
+
+    const FakeEnv conflict_env[] = {{"NINFER_REPEATABLE", "1"},
+                                    {"NINFER_EXPERT_SPILL_PCT", "50"},
+                                    {nullptr, nullptr}};
+    const RepeatablePolicy conflict =
+        ninfer::runtime::resolve_repeatable_policy(false, 5U, &fake_lookup,
+                                                   const_cast<FakeEnv*>(conflict_env));
+    check(ninfer::runtime::format_repeatable_banner(conflict) ==
+              "[tier-plan] mode=repeatable fixed_tier_plan=1 draft_tokens=5 verify_rows=6 "
+              "overrides=20 spill_pct_conflict=1",
+          "banner: conflict flag set");
+    const std::string warning =
+        ninfer::runtime::format_repeatable_spill_conflict_warning(conflict);
+    check(warning.rfind("[tier-plan] warning: ", 0) == 0 &&
+              warning.find("NINFER_EXPERT_SPILL_PCT") != std::string::npos &&
+              warning.find("NINFER_EXPERT_SPILL_SLOTS=64") != std::string::npos,
+          "warning: names the winning PCT and the overridden SLOTS");
+}
+
 }  // namespace
 
 int main() {
@@ -209,6 +250,7 @@ int main() {
     test_spill_pct_conflict_is_reported();
     test_mtp_width_not_clamped();
     test_verify_row_ceiling();
+    test_banner_and_conflict_warning();
     if (failures != 0) {
         std::fprintf(stderr, "test_repeatable_mode: %d failure(s)\n", failures);
         return 1;

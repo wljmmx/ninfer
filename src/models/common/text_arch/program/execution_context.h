@@ -142,6 +142,18 @@ struct DFlashEnvelopes {
     ops::KVCacheAppendPrefixExecutionEnvelope append;
 };
 
+// T16-E dense tree accept descriptor, one entry per verify-rectangle row (empty = chain rectangle).
+// Each row's `ids` and `parent` are device I32 [width] arrays from
+// PackDrafter::tree16_verify_frame(lane): best-first selector order, parent[u] < u, tail parent -1.
+// The greedy tree accept is therefore callable with active_T = width (no device readback of T).
+// The descriptor is consumed only by target_accept; target_verify_forward still runs the chain
+// verifier until the tree attention/GDN/PLE kernels are wired, so draft.cpp leaves `tree_rows`
+// empty (a chain-verified rectangle must never be accepted with the tree walk).
+struct Tree16AcceptRow {
+    const std::int32_t* ids = nullptr;
+    const std::int32_t* parent = nullptr;
+};
+
 struct TargetVerifyFrameView {
     Tensor ids;
     Tensor cache_positions;
@@ -189,6 +201,8 @@ struct TargetVerifyFrameView {
     // as `ids` (b * width + t), so the loop schedule inside the verify uses the round's sticky
     // per-token flags instead of the eager path's host values.
     const Tensor* loop_cd_flags = nullptr;
+    // T16-E: per-row tree accept frames (empty = chain accept path).
+    std::span<const Tree16AcceptRow> tree_rows;
 };
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,

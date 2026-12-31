@@ -366,8 +366,21 @@ void test_gate() {
     check(tree16_verify_gate(true, true, false, false) == G::TooWide,
           "gate: plan too wide exits to chain");
     check(tree16_verify_gate(true, true, false, true) == G::Ready, "gate: ready");
+    // Dense-only path: QSA/indexed attention layers and non-BF16 dense KV stay on the chain.
+    check(tree16_verify_gate(true, true, false, true, true) == G::IndexedAttention,
+          "gate: indexed (QSA) attention exits to chain");
+    check(tree16_verify_gate(true, true, false, true, false, false) == G::KvStorageUnsupported,
+          "gate: non-BF16 dense KV exits to chain");
+    check(tree16_verify_gate(true, true, false, true, false, true) == G::Ready,
+          "gate: dense BF16 ready");
+    check(tree16_verify_gate(false, true, false, true, true, false) == G::EnvOff,
+          "gate: env off precedes capability gates");
+    check(tree16_verify_gate(true, true, false, true, true, false) == G::IndexedAttention,
+          "gate: indexed precedes KV storage");
     check(tree16_verify_gate_reason(G::NonGreedy) != nullptr &&
-              tree16_verify_gate_reason(G::Ready) != nullptr,
+              tree16_verify_gate_reason(G::Ready) != nullptr &&
+              tree16_verify_gate_reason(G::IndexedAttention) != nullptr &&
+              tree16_verify_gate_reason(G::KvStorageUnsupported) != nullptr,
           "gate: reasons available");
 }
 

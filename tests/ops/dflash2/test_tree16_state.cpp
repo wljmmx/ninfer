@@ -24,17 +24,24 @@
 
 using ninfer::models::text_arch::execution::Tree16DfsStep;
 using ninfer::models::text_arch::execution::Tree16GreedyAccept;
+using ninfer::models::text_arch::execution::Tree16DenseKeyPlan;
+using ninfer::models::text_arch::execution::Tree16PleHistorySource;
 using ninfer::models::text_arch::execution::Tree16StateGate;
 using ninfer::models::text_arch::execution::Tree16StateGeometry;
 using ninfer::models::text_arch::execution::Tree16StatePlan;
+using ninfer::models::text_arch::execution::Tree16VerifyFrame;
 using ninfer::models::text_arch::execution::Tree16VerifyGate;
+using ninfer::models::text_arch::execution::build_tree16_verify_frame;
 using ninfer::models::text_arch::execution::kTree16StateCopies;
 using ninfer::models::text_arch::execution::plan_tree16_state;
 using ninfer::models::text_arch::execution::tree16_build_dfs_schedule;
+using ninfer::models::text_arch::execution::tree16_dense_key_plan;
 using ninfer::models::text_arch::execution::tree16_dfs_stack_bound;
 using ninfer::models::text_arch::execution::tree16_greedy_accept;
+using ninfer::models::text_arch::execution::tree16_ple_history_sources;
 using ninfer::models::text_arch::execution::tree16_qwen4_35b_state_geometry;
 using ninfer::models::text_arch::execution::tree16_scratch_fits;
+using ninfer::models::text_arch::execution::tree16_selected_hidden_column;
 using ninfer::models::text_arch::execution::tree16_state_gate;
 using ninfer::models::text_arch::execution::tree16_state_gate_reason;
 using ninfer::models::text_arch::execution::tree16_tier_request;
@@ -596,6 +603,102 @@ void test_gate() {
     }
 }
 
+// T16-D/E dense tree helpers: masked key plan, accepted-hidden selector and PLE path history
+// sources (the host references of the device ops in dflash2_tree16.cu).
+void test_dense_helpers() {
+    // Branching plan: 0 -> {1, 2}; 1 -> {3}; 2 -> {4, 5}.
+    TreePlan16 plan;
+    plan.T = 6;
+    const std::int32_t parent[6] = {-1, 0, 0, 1, 2, 2};
+    const std::int32_t depth[6] = {0, 1, 1, 2, 2, 2};
+    for (int u = 0; u < 6; ++u) {
+        plan.tok[u] = 10 + u;
+        plan.parent[u] = parent[u];
+        plan.depth[u] = depth[u];
+        plan.anc_mask[u] = (u == 0) ? 0u : (plan.anc_mask[parent[u]] | (1u << parent[u]));
+    }
+    const Tree16VerifyFrame frame = build_tree16_verify_frame(plan, 8, 100, 100);
+    check(frame.columns == 8 && frame.T == 6, "dense frame: columns 8, T 6");
+    check(frame.cache_positions[0] == 100 && frame.cache_positions[5] == 102,
+          "dense frame: positions are base + depth (non-monotone)");
+
+    // Query column u attends persistent [0, base) plus scratch columns in visible[u].
+    for (int u = 0; u < 6; ++u) {
+        const Tree16DenseKeyPlan keys = tree16_dense_key_plan(frame, u);
+        const std::uint32_t expected = plan.anc_mask[u] | (1u << u);
+        check(keys.live, "dense keys: live column");
+        check(keys.persistent_keys == 100, "dense keys: persistent [0, base)");
+        check(keys.scratch_mask == expected, "dense keys: band = ancestors | self");
+        check((keys.scratch_mask & (1u << u)) != 0, "dense keys: self key in scratch");
+    }
+    for (int u = 6; u < 8; ++u) {
+        const Tree16DenseKeyPlan keys = tree16_dense_key_plan(frame, u);
+        check(!keys.live && keys.scratch_mask == 0, "dense keys: tail inert");
+    }
+    check(!tree16_dense_key_plan(frame, -1).live && !tree16_dense_key_plan(frame, 8).live,
+          "dense keys: out-of-range inert");
+    // Equal-depth siblings share a position yet never see each other (no position-causal leak).
+    check((tree16_dense_key_plan(frame, 1).scratch_mask & (1u << 2)) == 0,
+          "dense keys: sibling 2 invisible to 1");
+    check((tree16_dense_key_plan(frame, 4).scratch_mask & (1u << 5)) == 0,
+          "dense keys: sibling 5 invisible to 4");
+    check((tree16_dense_key_plan(frame, 4).scratch_mask & (1u << 0)) != 0 &&
+              (tree16_dense_key_plan(frame, 4).scratch_mask & (1u << 2)) != 0,
+          "dense keys: query 4 sees ancestor 0, parent 2 and itself");
+
+    // Accepted path 0 -> 2 -> 4 with bonus token at the leaf (target 77).
+    const std::int32_t targets[6] = {12, 11, 14, 13, 77, 55};
+    Tree16GreedyAccept accept;
+    check(tree16_greedy_accept(plan, 6, targets, 100, accept), "dense accept: valid");
+    check(accept.accepted == 2 && accept.path[2] == 4, "dense accept: path 0,2,4");
+    check(tree16_selected_hidden_column(accept) == 4,
+          "dense hidden: selector is path[accepted], not rectangle column accepted");
+    check(accept.commit_positions[2] == 102, "dense accept: last commit position base + 2");
+    const std::int32_t root_mismatch[6] = {55, 11, 12, 13, 14, 15};
+    Tree16GreedyAccept root_accept;
+    check(tree16_greedy_accept(plan, 6, root_mismatch, 100, root_accept), "dense accept: root miss");
+    check(root_accept.accepted == 0 && tree16_selected_hidden_column(root_accept) == 0,
+          "dense hidden: root mismatch selects the anchor column 0");
+    Tree16GreedyAccept empty_accept;
+    check(tree16_selected_hidden_column(empty_accept) == -1, "dense hidden: invalid accept -> -1");
+
+    // PLE history sources. licensed_count = 3 (anchor + 2 accepted drafts): the newest 3 slots are
+    // path[0..2] records, the older 6 slots are before-history slots 3..8.
+    Tree16PleHistorySource src[9];
+    check(tree16_ple_history_sources(accept.path, accept.licensed_count, frame.columns, src),
+          "ple sources: valid");
+    for (int j = 0; j < 6; ++j) {
+        check(src[j].from_before && src[j].index == j + 3, "ple sources: older slots from before");
+    }
+    for (int j = 6; j < 9; ++j) {
+        check(!src[j].from_before && src[j].index == accept.path[j - 6],
+              "ple sources: newer slots from accepted path records");
+    }
+    // licensed_count = 9: all nine slots come from path[0..8]; 10: path[1..9].
+    std::int32_t p16[16] = {};
+    for (int i = 0; i < 16; ++i) { p16[i] = i; }
+    check(tree16_ple_history_sources(p16, 9, 16, src), "ple sources: 9 valid");
+    for (int j = 0; j < 9; ++j) {
+        check(!src[j].from_before && src[j].index == j, "ple sources: 9 records at path[0..8]");
+    }
+    check(tree16_ple_history_sources(p16, 10, 16, src), "ple sources: 10 valid");
+    for (int j = 0; j < 9; ++j) {
+        check(!src[j].from_before && src[j].index == j + 1, "ple sources: 10 -> path[1..9]");
+    }
+    check(!tree16_ple_history_sources(nullptr, 3, 8, src), "ple sources invalid: null path");
+    check(!tree16_ple_history_sources(p16, 0, 16, src), "ple sources invalid: count 0");
+    check(!tree16_ple_history_sources(p16, 17, 16, src), "ple sources invalid: count > 16");
+    check(!tree16_ple_history_sources(p16, 3, 0, src), "ple sources invalid: columns 0");
+    check(!tree16_ple_history_sources(p16, 3, 17, src), "ple sources invalid: columns 17");
+    check(tree16_ple_history_sources(p16, 4, 4, src), "ple sources: count == columns ok");
+    std::int32_t bad_path[16] = {};
+    bad_path[0] = 20;
+    check(!tree16_ple_history_sources(bad_path, 1, 16, src),
+          "ple sources invalid: path column out of range");
+    Tree16PleHistorySource* const no_out = nullptr;
+    check(!tree16_ple_history_sources(p16, 3, 16, no_out), "ple sources invalid: null out");
+}
+
 } // namespace
 
 int main() {
@@ -604,9 +707,10 @@ int main() {
     test_dfs_schedule();
     test_greedy_accept();
     test_gate();
+    test_dense_helpers();
     if (g_fail == 0) {
         std::printf("tree16_state_test: OK (%d checks: budget + geometry + exhaustive/random DFS "
-                    "schedule + greedy accept vs walk + tier gate)\n",
+                    "schedule + greedy accept vs walk + tier gate + dense helpers)\n",
                     g_checks);
     } else {
         std::printf("tree16_state_test: %d failure(s) of %d checks\n", g_fail, g_checks);

@@ -34,12 +34,15 @@
 //      spill is refused instead. Refusals never overwrite or discard data that is still in RAM.
 //
 //   4. Sparse/lazy physical growth (policy decision, see the design doc).
-//      QSA backing: NTFS sparse file (FSCTL_SET_SPARSE) + full logical length (SetEndOfFile) +
-//      fixed-length mapping. Physical clusters grow with the host-side flush writes; the linear
-//      CPU backing pointer and the existing mapping/cleanup contract do not change. If the volume
-//      does not support sparse files the policy falls back to the fixed SetLength layout, which
-//      must pass the logical admission check. Chunk files are rejected (they break the linear
-//      backing pointer). Legacy spill keeps its lazy fixed-length creation for now.
+//      QSA backing: opt-in NTFS sparse file (NINFER_QSA_HOST_TIER_SPARSE=1 at the runtime wiring;
+//      default OFF keeps the fixed SetLength layout) -- FSCTL_SET_SPARSE on the empty file BEFORE
+//      SetEndOfFile sets the full logical length + fixed-length mapping. Physical clusters grow
+//      with the host-side flush writes; the linear CPU backing pointer and the existing
+//      mapping/cleanup contract do not change. If the volume does not support sparse files the
+//      policy falls back to the fixed SetLength layout, which must pass the logical admission
+//      check. Chunk files are rejected (they break the linear backing pointer). Legacy spill
+//      keeps lazy fixed-length creation by default and accepts the same opt-in sparse layout via
+//      its own NINFER_KV_SPILL_SPARSE=1 wiring.
 //
 //   5. Startup GC.
 //      Classify strictly by name/shape: `ninfer-run-<pid>/qsa/ninfer_qsa_tier_<pid>_<n>.bin`,
@@ -83,8 +86,8 @@ inline constexpr std::uint64_t kSsdTierMibBytes = 1ULL << 20;
 inline constexpr const char* kSsdTierUnifiedDirEnv = "NINFER_TIER_SSD_DIR";
 inline constexpr const char* kSsdTierQsaDirEnv = "NINFER_QSA_HOST_TIER_DIR";
 inline constexpr const char* kSsdTierSpillDirEnv = "NINFER_KV_SPILL_DIR";
-// "0" forces the pre-sparse fixed SetLength QSA backing; unset/empty (or any other value) asks for
-// sparse when the volume supports it.
+// Opt-in sparse QSA backing: only the exact value "1" asks for sparse; unset/empty/any other value
+// keeps the pre-sparse fixed SetLength layout (default OFF preserves the existing behaviour).
 inline constexpr const char* kSsdTierQsaSparseEnv = "NINFER_QSA_HOST_TIER_SPARSE";
 
 inline constexpr const char* kSsdRunDirPrefix = "ninfer-run-";
@@ -982,6 +985,19 @@ inline SsdGrowthDecision check_ssd_growth(const SsdGrowthRequest& request) {
     return out;
 }
 
+// task-37: how much of an already-admitted store's logical capacity is still unallocated on the
+// volume. A fixed-length store allocates its whole capacity at creation (0); a sparse store
+// reserves the logical capacity but only consumes free space as clusters are written. A later
+// store on the same volume subtracts this from the current free space before planning, so the
+// shared invariant sum(logical) <= free - headroom keeps holding after a sparse QSA backing was
+// created before the legacy spill tier was planned.
+inline std::uint64_t ssd_unallocated_reservation_bytes(std::uint64_t logical_capacity_bytes,
+                                                       std::uint64_t allocated_bytes) noexcept {
+    return logical_capacity_bytes > allocated_bytes
+               ? logical_capacity_bytes - allocated_bytes
+               : 0;
+}
+
 // ---------------------------------------------------------------------------------------------
 // 4. Sparse / lazy physical growth policy (QSA backing)
 // ---------------------------------------------------------------------------------------------
@@ -1036,12 +1052,11 @@ inline SsdQsaGrowthPolicy choose_qsa_backing_growth_policy(std::uint64_t logical
     return policy;
 }
 
-// NINFER_QSA_HOST_TIER_SPARSE: unset/empty enables sparse; "0" disables; anything else enables
-// (same convention as NINFER_QSA_HOST_TIER_FILE).
+// NINFER_QSA_HOST_TIER_SPARSE: opt-in. Only the exact value "1" enables sparse; unset, empty and
+// every other value keep the historical fixed SetLength layout (default OFF preserves behaviour).
 inline bool ssd_qsa_sparse_enabled(SsdEnvLookup lookup, void* context) noexcept {
     const std::string_view value = ssd_env_value(lookup, context, kSsdTierQsaSparseEnv);
-    if (value.empty()) { return true; }
-    return !(value.size() == 1 && value[0] == '0');
+    return value.size() == 1 && value[0] == '1';
 }
 
 // ---------------------------------------------------------------------------------------------

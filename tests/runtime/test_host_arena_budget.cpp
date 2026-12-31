@@ -515,6 +515,28 @@ void test_wddm_graph_and_restore_headroom() {
     check(wddm_restore_vram_ok(0, false), "non-Windows never applies the WDDM restore floor");
 }
 
+void test_wddm_graph_admission_hook_scope() {
+    using ninfer::runtime::WddmGraphAdmissionScope;
+    using ninfer::runtime::wddm_graph_admission_context;
+    using ninfer::runtime::wddm_graph_admission_gate;
+    const auto gate = [](void*, std::uint64_t) { return true; };
+    check(wddm_graph_admission_gate == nullptr, "graph admission hook starts null");
+    check(wddm_graph_admission_context == nullptr, "graph admission context starts null");
+    {
+        WddmGraphAdmissionScope scope(gate, reinterpret_cast<void*>(std::uintptr_t{0x1234}));
+        check(wddm_graph_admission_gate == gate, "scope installs the admission gate");
+        check(wddm_graph_admission_context == reinterpret_cast<void*>(std::uintptr_t{0x1234}),
+              "scope installs the admission context");
+        {
+            WddmGraphAdmissionScope inner(nullptr, nullptr);
+            check(wddm_graph_admission_gate == nullptr, "inner scope overrides the outer gate");
+        }
+        check(wddm_graph_admission_gate == gate, "nested scope restores the outer hook");
+    }
+    check(wddm_graph_admission_gate == nullptr && wddm_graph_admission_context == nullptr,
+          "scope destructor restores the previous hook");
+}
+
 } // namespace
 
 int main() {
@@ -543,6 +565,7 @@ int main() {
     test_wddm_transient_low_vram_and_retry_schedule();
     test_wddm_oom_shrink_and_regrow_arithmetic();
     test_wddm_graph_and_restore_headroom();
+    test_wddm_graph_admission_hook_scope();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

@@ -1,17 +1,19 @@
 #pragma once
 
 #include "core/paged_kv_storage.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+#include "runtime/engine/ssd_tier_policy.h"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace ninfer::ops::detail::qsa {
 class KvStreamHostPool;
 class KvStreamDeviceState;
-class KvStreamHostTier;
 } // namespace ninfer::ops::detail::qsa
 
 namespace ninfer::models::text_arch {
@@ -23,7 +25,8 @@ struct QsaStreamLayerRuntime {
     QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
                           std::uint64_t block_bytes, bool tiered = false,
                           std::uint64_t tier_window_blocks = 0,
-                          bool device_resident_mode = false);
+                          bool device_resident_mode = false,
+                          const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd = nullptr);
     ~QsaStreamLayerRuntime();
 
     QsaStreamLayerRuntime(const QsaStreamLayerRuntime&) = delete;
@@ -161,6 +164,11 @@ public:
         std::uint32_t layers             = 0;
     };
     [[nodiscard]] CapacitySnapshot qsa_stream_capacity() const noexcept;
+    // task-37: SSD-tier backing stats of the streamed host tier (aggregated over every layer's
+    // file-backed KvStreamHostTier; enabled=false when the tier is RAM-backed, device-resident or
+    // the host tier is disabled). Counters cover backing reads/writes and growth refusals.
+    [[nodiscard]] ninfer::runtime::SsdStoreStats ssd_stats() const;
+    [[nodiscard]] ninfer::runtime::SsdCounters ssd_counters() const;
     // Runtime resize (task-18): rebuild each tiered layer's pinned window at new_window_blocks
     // (0 keeps the current window) and each layer's device slot pool at new_slots (0 keeps the
     // current count). Needs the idle contract: no kernel may reference the old window/slots and
@@ -229,6 +237,15 @@ private:
     KvCacheStorage storage_ = KvCacheStorage::BFloat16;
     std::int32_t kv_heads_ = 0;
     bool device_resident_ = false;
+    // task-37: SSD-tier backing plan captured at construction for stats/logging.
+    ninfer::runtime::SsdDirSource ssd_dir_source_ = ninfer::runtime::SsdDirSource::temp;
+    std::string ssd_dir_;
+    std::uint64_t ssd_requested_bytes_ = 0;
+    std::uint64_t ssd_headroom_bytes_ = ninfer::runtime::kSsdTierHeadroomBytes;
+    std::uint64_t ssd_free_bytes_ = 0;
+    bool ssd_free_known_ = false;
+    std::uint64_t ssd_spill_reserved_bytes_ = 0;
+    ninfer::runtime::SsdReason ssd_plan_reason_ = ninfer::runtime::SsdReason::none;
 };
 
 } // namespace ninfer::models::text_arch

@@ -10,6 +10,7 @@ extern "C" void ninfer_layer_gpu_report();
 
 #include "core/device.h"
 #include "core/nvtx.h"
+#include "runtime/engine/host_arena_budget.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -196,6 +197,43 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
         throw std::logic_error("cannot instantiate an empty CUDA Graph definition");
     }
     reset();
+
+#if defined(_WIN32)
+    // task-36 / Strata #8817: on Windows WDDM CUDA, instantiating a new graph with <192 MiB free
+    // can push the driver into page-out / nvlddmkm Event 153. Give the caller one chance to
+    // evict older graph families (ProgramImpl in graphs.cpp) before the instantiate call. The
+    // hook is a scoped thread-local set by graphs.cpp so decode_graph.h keeps its ABI/signature.
+    const auto admission = ninfer::runtime::wddm_graph_admission_gate;
+    if (admission != nullptr) {
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            if (ninfer::runtime::wddm_graph_needs_eviction(
+                    static_cast<std::uint64_t>(free_bytes), true)) {
+                std::fprintf(stderr,
+                             "[graph] wddm admission: free=%llu MiB < %llu MiB; evicting older "
+                             "graphs before instantiate\n",
+                             static_cast<unsigned long long>(free_bytes >> 20),
+                             static_cast<unsigned long long>(
+                                 ninfer::runtime::kWddmGraphEvictFloorBytes >> 20));
+                std::fflush(stderr);
+                const bool evicted =
+                    admission(ninfer::runtime::wddm_graph_admission_context,
+                              static_cast<std::uint64_t>(free_bytes));
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                    std::fprintf(stderr,
+                                 "[graph] wddm admission: evicted=%d free=%llu MiB after eviction\n",
+                                 evicted ? 1 : 0,
+                                 static_cast<unsigned long long>(free_bytes >> 20));
+                } else {
+                    (void)cudaGetLastError();
+                }
+                std::fflush(stderr);
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+#endif
 
     cudaGraphExec_t exec  = nullptr;
     const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);

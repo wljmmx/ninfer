@@ -1,6 +1,7 @@
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
 #include "core/controller_mode.h"
+#include "runtime/engine/ssd_tier_runtime.h"
 
 #include <cuda_runtime.h>
 
@@ -8,7 +9,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <winioctl.h>
 #endif
 
 #include <algorithm>
@@ -16,10 +21,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cwchar>
+#include <filesystem>
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -27,136 +34,167 @@ namespace ninfer::ops::detail::qsa {
 
 namespace {
 std::atomic<std::uint64_t> g_window_epoch{0};
-
-#ifdef _WIN32
-// Keep a real reserve on the backing volume: the 10 layer files at C8+1M already occupy 42.5 GiB
-// and the SSD must still have room for Windows, the pagefile and the rest of the workload. Every
-// layer's create check therefore requires its bytes PLUS this headroom to be free, so the volume
-// is never filled to the last byte.
-constexpr std::uint64_t kBackingDiskHeadroomBytes = 2ULL << 30;
-
-struct BackingDir {
-    std::wstring wide; // trailing backslash included
-    std::string utf8;  // for diagnostics only
-};
-
-std::wstring widen_utf8(const char* text) {
-    if (text == nullptr || *text == '\0') return {};
-    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0);
-    if (size <= 0)
-        throw std::runtime_error("kv stream host tier: backing dir is not valid UTF-8");
-    std::wstring out(static_cast<std::size_t>(size), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, out.data(), size) <= 0)
-        throw std::runtime_error("kv stream host tier: backing dir is not valid UTF-8");
-    out.resize(static_cast<std::size_t>(size - 1));
-    return out;
-}
-
-std::string narrow_utf8(const std::wstring& text) {
-    if (text.empty()) return {};
-    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr,
-                                         nullptr);
-    if (size <= 0) return {};
-    std::string out(static_cast<std::size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, out.data(), size, nullptr, nullptr);
-    out.resize(static_cast<std::size_t>(size - 1));
-    return out;
-}
-
-BackingDir choose_backing_dir() {
-    BackingDir out;
-    const char* dir_env = std::getenv("NINFER_QSA_HOST_TIER_DIR");
-    if (dir_env != nullptr && *dir_env != '\0') {
-        out.wide = widen_utf8(dir_env);
-    } else {
-        wchar_t temp[MAX_PATH];
-        const DWORD length = GetTempPathW(MAX_PATH, temp);
-        if (length == 0 || length >= MAX_PATH)
-            throw std::runtime_error("kv stream host tier: temp directory lookup failed");
-        out.wide.assign(temp, length);
-    }
-    if (out.wide.empty())
-        throw std::runtime_error("kv stream host tier: empty backing directory");
-    const DWORD attributes = GetFileAttributesW(out.wide.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES ||
-        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        const std::string shown =
-            dir_env != nullptr && *dir_env != '\0' ? std::string(dir_env) : narrow_utf8(out.wide);
-        throw std::runtime_error(
-            "kv stream host tier: backing directory does not exist or is not a directory: " +
-            shown + " (set NINFER_QSA_HOST_TIER_DIR to an existing data SSD directory)");
-    }
-    if (out.wide.back() != L'\\' && out.wide.back() != L'/') out.wide.push_back(L'\\');
-    out.utf8 = narrow_utf8(out.wide);
-    return out;
-}
-
-bool directory_free_bytes(const std::wstring& directory, std::uint64_t& free_bytes) {
-    ULARGE_INTEGER available{};
-    ULARGE_INTEGER total{};
-    ULARGE_INTEGER total_free{};
-    if (!GetDiskFreeSpaceExW(directory.c_str(), &available, &total, &total_free)) return false;
-    free_bytes = static_cast<std::uint64_t>(available.QuadPart);
-    return true;
-}
-
-// Startup warning for backing files left in the directory. The files are DELETE_ON_CLOSE, so
-// leftovers only matter after a crash or while the previous process is still tearing down; this
-// never deletes another process's file (a live PID is reported as live, a dead one as stale for
-// the operator to remove after checking no ninfer process is still running).
-void sweep_stale_backing_files(const BackingDir& dir) {
-    const std::wstring pattern = dir.wide + L"ninfer_qsa_tier_*.bin";
-    WIN32_FIND_DATAW entry{};
-    HANDLE find = FindFirstFileW(pattern.c_str(), &entry);
-    if (find == INVALID_HANDLE_VALUE) return;
-    unsigned long stale = 0, live = 0;
-    std::uint64_t stale_bytes = 0, live_bytes = 0;
-    do {
-        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-        unsigned long pid = 0, serial = 0;
-        if (swscanf_s(entry.cFileName, L"ninfer_qsa_tier_%lu_%lu.bin", &pid, &serial) != 2 ||
-            pid == 0)
-            continue;
-        const std::uint64_t bytes =
-            (static_cast<std::uint64_t>(entry.nFileSizeHigh) << 32) | entry.nFileSizeLow;
-        bool alive = pid == GetCurrentProcessId();
-        if (!alive) {
-            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (process != nullptr) {
-                (void)CloseHandle(process);
-                alive = true;
-            } else if (GetLastError() != ERROR_INVALID_PARAMETER) {
-                alive = true; // access denied or transient: assume the owner is still alive
-            }
-        }
-        if (alive) {
-            ++live;
-            live_bytes += bytes;
-        } else {
-            ++stale;
-            stale_bytes += bytes;
-        }
-    } while (FindNextFileW(find, &entry));
-    (void)FindClose(find);
-    if (stale != 0 || live != 0) {
-        std::fprintf(stderr,
-                     "[qsa-tier] backing dir %s: existing backing files stale=%lu (%.1f MiB), "
-                     "live=%lu (%.1f MiB); stale files are left untouched (remove "
-                     "ninfer_qsa_tier_*.bin only after confirming no ninfer process is running)\n",
-                     dir.utf8.c_str(), stale, static_cast<double>(stale_bytes) / 1048576.0,
-                     live, static_cast<double>(live_bytes) / 1048576.0);
-        std::fflush(stderr);
-    }
-}
-#endif
 } // namespace
 
 std::uint64_t qsa_host_tier_window_epoch() noexcept {
     return g_window_epoch.load(std::memory_order_acquire);
 }
 
+KvStreamHostTierBackingPlan plan_kv_stream_host_tier_backing(std::uint64_t n_blocks,
+                                                              std::uint64_t block_bytes,
+                                                              std::uint64_t layers) {
+    using namespace ninfer::runtime;
+    KvStreamHostTierBackingPlan out;
+    out.headroom_bytes = kSsdTierHeadroomBytes;
+    if (n_blocks == 0 || block_bytes == 0 || layers == 0 ||
+        n_blocks > std::numeric_limits<std::uint64_t>::max() / block_bytes) {
+        out.ok = false;
+        out.reason = SsdReason::invalid_argument;
+        out.detail = "kv stream host tier: invalid backing geometry";
+        return out;
+    }
+    const std::uint64_t per_layer = n_blocks * block_bytes;
+    const char* file_env = std::getenv("NINFER_QSA_HOST_TIER_FILE");
+    const bool file_mapping =
+        per_layer >= (512ULL << 20) &&
+        (file_env == nullptr || *file_env == '\0' || std::strcmp(file_env, "0") != 0);
+    if (!file_mapping) { return out; } // RAM-backed/malloc: no SSD store
+    out.requested = true;
+    if (layers > std::numeric_limits<std::uint64_t>::max() / per_layer) {
+        out.ok = false;
+        out.reason = SsdReason::invalid_argument;
+        out.detail = "kv stream host tier: total backing size overflows";
+        return out;
+    }
+    out.requested_bytes = layers * per_layer;
+    out.sparse_requested = ssd_qsa_sparse_enabled(&ssd_process_env, nullptr);
+
+    SsdDirRequest request;
+    request.store = SsdStoreKind::qsa_backing;
+    request.pid = ssd_current_pid();
+    request.temp_dir = ssd_temp_dir_utf8();
+    request.qsa_file_serial = 0;
+    const SsdStoreDir dir = resolve_ssd_store_dir(request, &ssd_process_env, nullptr);
+    if (!dir.ok) {
+        out.ok = false;
+        out.reason = dir.reason;
+        out.dir_source = dir.source;
+        out.detail = dir.detail.empty()
+                         ? std::string("kv stream host tier: backing directory is unavailable")
+                         : dir.detail;
+        return out;
+    }
+    out.root = dir.root;
+    out.directory = dir.directory;
+    out.dir_source = dir.source;
+    std::error_code error;
+    const std::filesystem::path root_path = ssd_path_from_utf8(dir.root);
+    if (!std::filesystem::is_directory(root_path, error)) {
+        out.ok = false;
+        out.reason = SsdReason::invalid_directory;
+        out.detail =
+            "kv stream host tier: backing directory does not exist or is not a directory: " +
+            dir.root +
+            (dir.explicit_override
+                 ? " (set NINFER_QSA_HOST_TIER_DIR to an existing data SSD directory)"
+                 : " (create the SSD tier root or unset NINFER_TIER_SSD_DIR)");
+        return out;
+    }
+    if (dir.use_run_subdir) {
+        error.clear();
+        std::filesystem::create_directories(ssd_path_from_utf8(dir.directory), error);
+        if (error) {
+            out.ok = false;
+            out.reason = SsdReason::invalid_directory;
+            out.detail = "kv stream host tier: backing directory create failed at " + dir.directory +
+                         ": " + error.message();
+            return out;
+        }
+    }
+    const SsdSpaceSample space = ssd_volume_free_bytes(dir.root);
+    out.free_known = space.known;
+    out.free_bytes = space.free_bytes;
+
+    SsdTierQuotaInput input;
+    input.allow_unmeasured_free = false;
+    SsdVolumeFacts volume;
+    volume.free_known = space.known;
+    volume.free_bytes = space.free_bytes;
+    volume.headroom_bytes = kSsdTierHeadroomBytes;
+    input.volumes.push_back(volume);
+    SsdTierStoreRequest qsa;
+    qsa.store = SsdStoreKind::qsa_backing;
+    qsa.policy = SsdStorePolicy::required;
+    qsa.requested_bytes = out.requested_bytes;
+    qsa.volume_index = 0;
+    input.stores.push_back(qsa);
+
+    // An explicit NINFER_KV_SPILL_MB capacity on the same volume has operator priority over the
+    // required QSA store (policy order explicit > required > automatic). Reserve it here so the
+    // QSA plan does not consume space the explicit spill will need when ProgramImpl plans it.
+    if (const std::string_view spill_text_view =
+            ssd_env_value(&ssd_process_env, nullptr, "NINFER_KV_SPILL_MB");
+        !spill_text_view.empty()) {
+        const std::string spill_text(spill_text_view);
+        char* end = nullptr;
+        const long long spill_mib = std::strtoll(spill_text.c_str(), &end, 10);
+        if (end != spill_text.c_str() && *end == '\0' && spill_mib > 0 &&
+            static_cast<std::uint64_t>(spill_mib) <=
+                (std::numeric_limits<std::uint64_t>::max() >> 20)) {
+            SsdDirRequest spill_request;
+            spill_request.store = SsdStoreKind::legacy_kv_spill;
+            spill_request.pid = request.pid;
+            spill_request.temp_dir = request.temp_dir;
+            spill_request.legacy_explicit_capacity = true;
+            const SsdStoreDir spill_dir =
+                resolve_ssd_store_dir(spill_request, &ssd_process_env, nullptr);
+            if (spill_dir.ok &&
+                ssd_volume_key_from_dir(spill_dir.root) == ssd_volume_key_from_dir(dir.root)) {
+                SsdTierStoreRequest spill;
+                spill.store = SsdStoreKind::legacy_kv_spill;
+                spill.policy = SsdStorePolicy::explicit_capacity;
+                spill.requested_bytes = static_cast<std::uint64_t>(spill_mib) << 20;
+                spill.volume_index = 0;
+                input.stores.push_back(spill);
+                out.spill_reserved = true;
+                out.spill_reserved_bytes = spill.requested_bytes;
+            }
+        }
+    }
+
+    const SsdTierQuotaPlan plan = plan_ssd_tier_quota(input);
+    const SsdStoreGrant& grant = plan.stores[0];
+    out.usable_bytes = plan.volumes[0].usable_bytes;
+    out.available_bytes = grant.available_bytes;
+    out.granted_bytes = grant.granted_bytes;
+    out.shortfall_bytes = grant.shortfall_bytes;
+    out.reason = grant.reason;
+    if (!grant.enabled || grant.granted_bytes < out.requested_bytes) {
+        out.ok = false;
+        if (grant.reason == SsdReason::free_unknown) {
+            out.detail = "kv stream host tier: backing free space is unknown in " + dir.root +
+                         " (reason=free_unknown; free-space check unavailable)";
+        } else if (grant.reason == SsdReason::free_low) {
+            out.detail = "kv stream host tier: backing needs " +
+                         std::to_string(out.requested_bytes / 1048576ULL) + " MiB + " +
+                         std::to_string(kSsdTierHeadroomBytes / 1048576ULL) +
+                         " MiB disk headroom but the usable free space is " +
+                         std::to_string(grant.available_bytes / 1048576ULL) + " MiB in " +
+                         dir.root +
+                         " (reason=free_low; set NINFER_QSA_HOST_TIER_DIR or NINFER_TIER_SSD_DIR "
+                         "to a data SSD with free space)";
+        } else {
+            out.detail = "kv stream host tier: backing admission refused in " + dir.root +
+                         " (reason=" + ssd_reason_name(grant.reason) + ")";
+        }
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
+
 KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
-                                   std::uint64_t window_blocks) {
+                                   std::uint64_t window_blocks, const SsdConfig* ssd_config) {
     if (n_blocks == 0 || block_bytes == 0 ||
         n_blocks > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
         n_blocks > std::numeric_limits<std::uint64_t>::max() / block_bytes) {
@@ -181,42 +219,139 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             (file_env == nullptr || *file_env == '\0' || std::strcmp(file_env, "0") != 0);
 #ifdef _WIN32
         if (use_file_mapping) {
-            // The c4/c8 1m backing would otherwise commit 21-43 GiB of pageable RAM and fail with
-            // bad_alloc when OS free memory is low. An actual disk-file mapping keeps the same
-            // CPU linear pointer while only resident pages consume physical RAM and no commit
-            // charge is taken for the cold tail.
+            // task-37: the c4/c8 1m backing is a file mapping on the unified SSD tier. The
+            // directory, run subdirectory and TOTAL logical admission were planned by
+            // QsaStreamRuntime (plan_kv_stream_host_tier_backing). A standalone construction
+            // (tests, other callers) resolves the directory and admits its single file here
+            // through the same policy.
+            using namespace ninfer::runtime;
             const std::uint64_t bytes = backing_bytes();
-            const BackingDir dir = choose_backing_dir();
-            static std::atomic<bool> stale_scanned{false};
-            if (!stale_scanned.exchange(true, std::memory_order_relaxed))
-                sweep_stale_backing_files(dir);
-            std::uint64_t free_bytes = 0;
-            const bool have_free = directory_free_bytes(dir.wide, free_bytes);
-            if (have_free &&
-                (free_bytes < bytes ||
-                 free_bytes - bytes < kBackingDiskHeadroomBytes)) {
-                throw std::runtime_error(
-                    "kv stream host tier: backing needs " +
-                    std::to_string(bytes / 1048576ULL) + " MiB + " +
-                    std::to_string(kBackingDiskHeadroomBytes / 1048576ULL) +
-                    " MiB disk headroom but only " +
-                    std::to_string(free_bytes / 1048576ULL) + " MiB is free in " + dir.utf8 +
-                    " (set NINFER_QSA_HOST_TIER_DIR to a data SSD with free space)");
-            }
             static std::atomic<unsigned long> serial{0};
             const unsigned long n = serial.fetch_add(1, std::memory_order_relaxed);
-            const std::wstring name = L"ninfer_qsa_tier_" +
-                                      std::to_wstring(GetCurrentProcessId()) + L"_" +
-                                      std::to_wstring(n) + L".bin";
-            const std::wstring path = dir.wide + name;
-            const std::string path_utf8 = dir.utf8 + narrow_utf8(name);
-            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+            logical_capacity_bytes_ = bytes;
+            const bool preplanned = ssd_config != nullptr && ssd_config->preplanned;
+            std::string directory_utf8;
+            std::string root_utf8;
+            std::string path_utf8;
+            SsdDirSource dir_source = SsdDirSource::temp;
+            bool sparse_requested = false;
+            std::uint64_t free_bytes = 0;
+            bool have_free = false;
+            if (preplanned) {
+                directory_utf8 = ssd_config->directory;
+                dir_source = ssd_config->dir_source;
+                sparse_requested = ssd_config->sparse_requested;
+                const SsdSpaceSample sample = ssd_volume_free_bytes(directory_utf8);
+                have_free = sample.known;
+                free_bytes = sample.free_bytes;
+                path_utf8 = ssd_join_path(
+                    directory_utf8, ssd_qsa_backing_file_name(ssd_current_pid(), n));
+            } else {
+                SsdDirRequest request;
+                request.store = SsdStoreKind::qsa_backing;
+                request.pid = ssd_current_pid();
+                request.temp_dir = ssd_temp_dir_utf8();
+                request.qsa_file_serial = n;
+                const SsdStoreDir dir =
+                    resolve_ssd_store_dir(request, &ssd_process_env, nullptr);
+                if (!dir.ok) {
+                    throw std::runtime_error(
+                        dir.detail.empty()
+                            ? "kv stream host tier: backing directory resolution failed"
+                            : dir.detail);
+                }
+                std::error_code dir_error;
+                if (!std::filesystem::is_directory(ssd_path_from_utf8(dir.root), dir_error)) {
+                    throw std::runtime_error(
+                        "kv stream host tier: backing directory does not exist or is not a "
+                        "directory: " +
+                        dir.root +
+                        (dir.explicit_override
+                             ? " (set NINFER_QSA_HOST_TIER_DIR to an existing data SSD directory)"
+                             : " (create the SSD tier root or unset NINFER_TIER_SSD_DIR)"));
+                }
+                if (dir.use_run_subdir) {
+                    dir_error.clear();
+                    std::filesystem::create_directories(ssd_path_from_utf8(dir.directory),
+                                                        dir_error);
+                    if (dir_error) {
+                        throw std::runtime_error(
+                            "kv stream host tier: backing directory create failed at " +
+                            dir.directory + ": " + dir_error.message());
+                    }
+                }
+                const SsdSpaceSample sample = ssd_volume_free_bytes(dir.root);
+                have_free = sample.known;
+                free_bytes = sample.free_bytes;
+                SsdVolumeFacts volume;
+                volume.free_known = have_free;
+                volume.free_bytes = free_bytes;
+                volume.headroom_bytes = kSsdTierHeadroomBytes;
+                SsdTierStoreRequest qsa;
+                qsa.store = SsdStoreKind::qsa_backing;
+                qsa.policy = SsdStorePolicy::required;
+                qsa.requested_bytes = bytes;
+                const SsdTierQuotaPlan plan = plan_ssd_volume_quota(volume, {qsa});
+                const SsdStoreGrant& grant = plan.stores[0];
+                if (!grant.enabled) {
+                    if (!have_free) {
+                        throw std::runtime_error(
+                            "kv stream host tier: backing free space is unknown in " + dir.root +
+                            " (reason=free_unknown; free-space check unavailable)");
+                    }
+                    throw std::runtime_error(
+                        "kv stream host tier: backing needs " +
+                        std::to_string(bytes / 1048576ULL) + " MiB + " +
+                        std::to_string(kSsdTierHeadroomBytes / 1048576ULL) +
+                        " MiB disk headroom but only " +
+                        std::to_string(free_bytes / 1048576ULL) + " MiB is free in " + dir.root +
+                        " (reason=" + ssd_reason_name(grant.reason) +
+                        "; set NINFER_QSA_HOST_TIER_DIR to a data SSD with free space)");
+                }
+                directory_utf8 = dir.directory;
+                root_utf8 = dir.root;
+                dir_source = dir.source;
+                path_utf8 = dir.file_path;
+                sparse_requested = ssd_qsa_sparse_enabled(&ssd_process_env, nullptr);
+            }
+            last_free_known_ = have_free;
+            last_free_bytes_ = free_bytes;
+            const std::wstring path_wide = ssd_rt_detail::wide_from_utf8(path_utf8);
+            HANDLE file = CreateFileW(path_wide.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ,
                                       nullptr, CREATE_ALWAYS,
                                       FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
             if (file == INVALID_HANDLE_VALUE)
                 throw std::runtime_error("kv stream host tier: backing file create failed at " +
                                          path_utf8 + " (Win32 error " +
                                          std::to_string(GetLastError()) + ")");
+            // task-37 sparse opt-in: set the sparse flag on the empty file BEFORE extending the
+            // logical length. On NTFS SetEndOfFile then sets the full logical length without
+            // allocating clusters; allocation happens as the host flush path writes pages. If
+            // the flag cannot be set (non-NTFS volume, EFS/compression conflict, ...) fall back
+            // to the historical fixed-length layout and record the policy reason.
+            bool sparse = false;
+            if (sparse_requested) {
+                DWORD returned = 0;
+                if (DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned,
+                                    nullptr) != 0) {
+                    sparse = true;
+                } else {
+                    const DWORD sparse_error = GetLastError();
+                    std::fprintf(stderr,
+                                 "[qsa-tier] sparse unavailable path=%s (Win32 error %lu); "
+                                 "fallback=fixed\n",
+                                 path_utf8.c_str(),
+                                 static_cast<unsigned long>(sparse_error));
+                    std::fflush(stderr);
+                }
+            }
+            const SsdQsaGrowthPolicy growth =
+                choose_qsa_backing_growth_policy(bytes, sparse, sparse_requested);
+            growth_mode_ = growth.mode;
+            // `refusal` stays none while healthy; the sparse-disabled/unsupported fallback is
+            // reported through growth_mode (fixed) and the sparse-unavailable log line.
+            last_growth_reason_ = SsdReason::none;
             LARGE_INTEGER size{}; size.QuadPart = static_cast<LONGLONG>(bytes);
             if (!SetFilePointerEx(file, size, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
                 const DWORD error = GetLastError();
@@ -250,11 +385,27 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             backing_file_ = file;
             backing_mapped_ = true;
             backing_path_ = path_utf8;
+            file_backed_ = true;
+            backing_sparse_ = sparse;
+            allocated_bytes_ = sparse ? 0 : bytes;
+            ssd_root_ = root_utf8;
+            ssd_dir_ = directory_utf8;
+            ssd_dir_source_ = dir_source;
+            if (sparse) {
+                written_bitmap_.assign(
+                    static_cast<std::size_t>((n_blocks_ + 63ULL) / 64ULL), std::uint64_t(0));
+            }
             if (n == 0) {
                 std::fprintf(stderr,
-                             "[qsa-tier] backing=file path=%s bytes=%.1f MiB free_before=%.1f MiB\n",
+                             "[qsa-tier] backing=file path=%s bytes=%.1f MiB sparse=%d "
+                             "allocated_mib=%.1f free_before=%.1f MiB headroom_mib=2048 "
+                             "dir_source=%s grow=%s\n",
                              path_utf8.c_str(), static_cast<double>(bytes) / 1048576.0,
-                             have_free ? static_cast<double>(free_bytes) / 1048576.0 : -1.0);
+                             sparse ? 1 : 0,
+                             static_cast<double>(allocated_bytes_) / 1048576.0,
+                             have_free ? static_cast<double>(free_bytes) / 1048576.0 : -1.0,
+                             ssd_dir_source_name(dir_source),
+                             ssd_growth_mode_name(growth_mode_));
                 std::fflush(stderr);
             }
         } else
@@ -367,7 +518,17 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       demand_enabled_(other.demand_enabled_),
       pager_batch_blocks_(other.pager_batch_blocks_),
       window_release_(other.window_release_), window_release_pending_(other.window_release_pending_),
-      slot_guard_(std::move(other.slot_guard_)), pin_epoch_(other.pin_epoch_) {
+      slot_guard_(std::move(other.slot_guard_)), pin_epoch_(other.pin_epoch_),
+      file_backed_(other.file_backed_), backing_sparse_(other.backing_sparse_),
+      growth_mode_(other.growth_mode_), ssd_dir_source_(other.ssd_dir_source_),
+      ssd_root_(std::move(other.ssd_root_)), ssd_dir_(std::move(other.ssd_dir_)),
+      logical_capacity_bytes_(other.logical_capacity_bytes_),
+      allocated_bytes_(other.allocated_bytes_), last_free_bytes_(other.last_free_bytes_),
+      last_free_known_(other.last_free_known_), last_growth_reason_(other.last_growth_reason_),
+      growth_refusals_(other.growth_refusals_), backing_reads_(other.backing_reads_),
+      backing_writes_(other.backing_writes_), backing_bytes_read_(other.backing_bytes_read_),
+      backing_bytes_written_(other.backing_bytes_written_),
+      written_bitmap_(std::move(other.written_bitmap_)) {
     other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
     other.backing_ = nullptr;
     other.backing_mapping_ = nullptr;
@@ -384,6 +545,22 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.window_release_ = nullptr;
     other.window_release_pending_ = false;
     other.pin_epoch_ = 0;
+    other.file_backed_ = false;
+    other.backing_sparse_ = false;
+    other.growth_mode_ = ninfer::runtime::SsdGrowthMode::fixed_on_create;
+    other.ssd_dir_source_ = ninfer::runtime::SsdDirSource::temp;
+    other.ssd_root_.clear();
+    other.ssd_dir_.clear();
+    other.logical_capacity_bytes_ = 0;
+    other.allocated_bytes_ = 0;
+    other.last_free_bytes_ = 0;
+    other.last_free_known_ = false;
+    other.last_growth_reason_ = ninfer::runtime::SsdReason::none;
+    other.growth_refusals_ = 0;
+    other.backing_reads_ = 0;
+    other.backing_writes_ = 0;
+    other.backing_bytes_read_ = 0;
+    other.backing_bytes_written_ = 0;
 }
 
 KvStreamHostTier& KvStreamHostTier::operator=(KvStreamHostTier&& other) noexcept {
@@ -401,6 +578,132 @@ void KvStreamHostTier::reset() {
     clock_ = 0;
     pinned_count_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+bool KvStreamHostTier::backing_block_written(std::uint64_t global) const noexcept {
+    if (global >= n_blocks_ || written_bitmap_.empty()) { return false; }
+    return (written_bitmap_[static_cast<std::size_t>(global >> 6)] &
+            (std::uint64_t(1) << (global & 63U))) != 0;
+}
+
+void KvStreamHostTier::mark_backing_block_written(std::uint64_t global) noexcept {
+    if (global >= n_blocks_ || written_bitmap_.empty()) { return; }
+    written_bitmap_[static_cast<std::size_t>(global >> 6)] |=
+        (std::uint64_t(1) << (global & 63U));
+}
+
+void KvStreamHostTier::reserve_backing_growth(const std::uint64_t* globals, std::size_t count,
+                                              const char* what) {
+    if (!backing_sparse_ || count == 0 || globals == nullptr) { return; }
+    std::uint64_t additional = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint64_t global = globals[i];
+        if (global >= n_blocks_ || backing_block_written(global)) { continue; }
+        bool duplicate = false;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (globals[j] == global) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) { additional += block_bytes_; }
+    }
+    if (additional == 0) { return; }
+    const ninfer::runtime::SsdSpaceSample space =
+        ninfer::runtime::ssd_volume_free_bytes(ssd_dir_);
+    last_free_known_ = space.known;
+    last_free_bytes_ = space.free_bytes;
+    ninfer::runtime::SsdGrowthRequest request;
+    request.free_known = space.known;
+    request.free_bytes = space.free_bytes;
+    request.headroom_bytes = ninfer::runtime::kSsdTierHeadroomBytes;
+    request.store_logical_capacity_bytes = logical_capacity_bytes_;
+    request.store_allocated_bytes = allocated_bytes_;
+    request.additional_bytes = additional;
+    request.required = true; // dirty window bytes cannot be silently dropped
+    const ninfer::runtime::SsdGrowthDecision decision =
+        ninfer::runtime::check_ssd_growth(request);
+    if (!decision.allowed) {
+        ++growth_refusals_;
+        last_growth_reason_ = decision.reason;
+        constexpr double kMib = 1024.0 * 1024.0;
+        std::fprintf(stderr,
+                     "[qsa-tier] backing grow refused store=qsa reason=%s need_mib=%.2f "
+                     "free_mib=%.1f free_known=%d headroom_mib=2048 shortfall_mib=%.2f "
+                     "allocated_mib=%.1f logical_mib=%.1f what=%s path=%s\n",
+                     ninfer::runtime::ssd_reason_name(decision.reason),
+                     static_cast<double>(additional) / kMib,
+                     static_cast<double>(space.free_bytes) / kMib, space.known ? 1 : 0,
+                     static_cast<double>(decision.shortfall_bytes) / kMib,
+                     static_cast<double>(allocated_bytes_) / kMib,
+                     static_cast<double>(logical_capacity_bytes_) / kMib,
+                     what != nullptr ? what : "flush", backing_path_.c_str());
+        std::fflush(stderr);
+        throw std::runtime_error(
+            std::string("kv stream host tier: sparse backing grow refused (") +
+            (what != nullptr ? what : "flush") + "): reason=" +
+            ninfer::runtime::ssd_reason_name(decision.reason) + " path=" + backing_path_);
+    }
+}
+
+void KvStreamHostTier::commit_backing_written(const std::uint64_t* globals,
+                                              std::size_t count) noexcept {
+    if (!backing_sparse_ || globals == nullptr) { return; }
+    std::uint64_t additional = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint64_t global = globals[i];
+        if (global >= n_blocks_ || backing_block_written(global)) { continue; }
+        mark_backing_block_written(global);
+        additional += block_bytes_;
+    }
+    allocated_bytes_ += additional;
+}
+
+std::uint64_t KvStreamHostTier::backing_allocated_bytes() const {
+    if (!file_backed_) { return 0; }
+    if (!backing_sparse_) { return logical_capacity_bytes_; }
+#ifdef _WIN32
+    if (backing_file_ != nullptr) {
+        FILE_STANDARD_INFO info{};
+        if (GetFileInformationByHandleEx(static_cast<HANDLE>(backing_file_), FileStandardInfo,
+                                         &info, sizeof(info)) != 0) {
+            return static_cast<std::uint64_t>(info.AllocationSize.QuadPart);
+        }
+    }
+#endif
+    return allocated_bytes_;
+}
+
+ninfer::runtime::SsdStoreStats KvStreamHostTier::ssd_stats() const {
+    ninfer::runtime::SsdStoreStats out;
+    out.store = ninfer::runtime::SsdStoreKind::qsa_backing;
+    out.enabled = file_backed_;
+    out.file_created = file_backed_ && backing_file_ != nullptr;
+    out.sparse = backing_sparse_;
+    out.growth_mode = file_backed_ ? growth_mode_
+                                   : ninfer::runtime::SsdGrowthMode::fixed_on_create;
+    out.dir_source = ssd_dir_source_;
+    out.dir = ssd_dir_;
+    out.path = backing_path_;
+    out.requested_capacity_bytes = logical_capacity_bytes_;
+    out.logical_capacity_bytes = logical_capacity_bytes_;
+    out.allocated_bytes = backing_allocated_bytes();
+    out.written_bytes = backing_bytes_written_;
+    out.free_known = last_free_known_;
+    out.free_bytes = last_free_bytes_;
+    out.refusal = last_growth_reason_;
+    out.refusal_count = growth_refusals_;
+    return out;
+}
+
+ninfer::runtime::SsdCounters KvStreamHostTier::ssd_counters() const {
+    ninfer::runtime::SsdCounters counters;
+    counters.qsa_backing_reads = backing_reads_;
+    counters.qsa_backing_writes = backing_writes_;
+    counters.qsa_backing_bytes_read = backing_bytes_read_;
+    counters.qsa_backing_bytes_written = backing_bytes_written_;
+    counters.qsa_backing_grow_refusals = growth_refusals_;
+    return counters;
 }
 
 std::uint8_t* KvStreamHostTier::backing_block(std::uint64_t global) noexcept {
@@ -444,8 +747,16 @@ void KvStreamHostTier::release_slot(std::uint32_t slot) {
     const std::int32_t old = slot_block_[slot];
     if (old < 0) return;
     if (slot_dirty_[slot] != 0) {
-        std::memcpy(backing_block(static_cast<std::uint64_t>(old)), window_block(slot),
-                    block_bytes_);
+        const std::uint64_t global = static_cast<std::uint64_t>(old);
+        // Sparse backing: reserve growth before writing. A refusal throws before anything is
+        // modified, so the victim stays mapped and dirty (no data loss, no stale backing).
+        reserve_backing_growth(&global, 1, "evict");
+        std::memcpy(backing_block(global), window_block(slot), block_bytes_);
+        commit_backing_written(&global, 1);
+        if (file_backed_) {
+            ++backing_writes_;
+            backing_bytes_written_ += block_bytes_;
+        }
         slot_dirty_[slot] = 0;
     }
     slot_table_host_[old] = -1;
@@ -460,6 +771,10 @@ std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
     const std::uint32_t slot = allocate_slot();
     release_slot(slot);
     std::memcpy(window_block(slot), backing_block(global), block_bytes_);
+    if (file_backed_) {
+        ++backing_reads_;
+        backing_bytes_read_ += block_bytes_;
+    }
     slot_dirty_[slot] = 0;
     slot_block_[slot] = static_cast<std::int32_t>(global);
     slot_table_host_[global] = static_cast<std::int32_t>(slot);
@@ -553,7 +868,14 @@ void KvStreamHostTier::flush_block(std::uint64_t global) {
     if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
     const std::int32_t slot = slot_table_host_[global];
     if (slot < 0) return;
+    // Sparse backing: a refusal throws before the copy; the window keeps the only copy.
+    reserve_backing_growth(&global, 1, "flush_block");
     std::memcpy(backing_block(global), window_block(static_cast<std::uint64_t>(slot)), block_bytes_);
+    commit_backing_written(&global, 1);
+    if (file_backed_) {
+        ++backing_writes_;
+        backing_bytes_written_ += block_bytes_;
+    }
     slot_dirty_[static_cast<std::uint64_t>(slot)] = 0;
 }
 
@@ -561,8 +883,14 @@ void KvStreamHostTier::flush_all() {
     for (std::uint64_t s = 0; s < window_blocks_; ++s) {
         const std::int32_t global = slot_block_[s];
         if (global >= 0) {
-            std::memcpy(backing_block(static_cast<std::uint64_t>(global)), window_block(s),
-                        block_bytes_);
+            const std::uint64_t global_u = static_cast<std::uint64_t>(global);
+            reserve_backing_growth(&global_u, 1, "flush_all");
+            std::memcpy(backing_block(global_u), window_block(s), block_bytes_);
+            commit_backing_written(&global_u, 1);
+            if (file_backed_) {
+                ++backing_writes_;
+                backing_bytes_written_ += block_bytes_;
+            }
             slot_dirty_[s] = 0;
         }
     }
@@ -619,6 +947,24 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
     }
     std::fill_n(new_slot_block, new_window_blocks, std::int32_t(-1));
     const std::uint64_t keep = std::min<std::uint64_t>(window_blocks_, new_window_blocks);
+    // task-37: with a sparse backing every evicted block is a new physical write; reserve all of
+    // them before the loop so a refusal leaves the live window untouched and frees the replacement
+    // objects. (flush_all()/eviction below already writes every mapped block unconditionally.)
+    if (backing_sparse_) {
+        std::vector<std::uint64_t> evicted;
+        for (std::uint64_t s = keep; s < window_blocks_; ++s) {
+            const std::int32_t global = slot_block_[s];
+            if (global >= 0) evicted.push_back(static_cast<std::uint64_t>(global));
+        }
+        try {
+            reserve_backing_growth(evicted.data(), evicted.size(), "resize_window");
+        } catch (...) {
+            std::free(new_slot_block);
+            std::free(new_slot_dirty);
+            (void)cudaFreeHost(new_host);
+            throw;
+        }
+    }
     std::uint64_t retained = 0, flushed = 0;
     for (std::uint64_t s = 0; s < window_blocks_; ++s) {
         const std::int32_t global = slot_block_[s];
@@ -631,9 +977,14 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
         } else {
             // The window may hold the only up-to-date copy (prepare writes through the mapped
             // pointer and the direct branch does not mark every block dirty): always flush.
-            std::memcpy(backing_block(static_cast<std::uint64_t>(global)),
-                        window_host_ + s * block_bytes_, block_bytes_);
-            slot_table_host_[static_cast<std::uint64_t>(global)] = -1;
+            const std::uint64_t global_u = static_cast<std::uint64_t>(global);
+            std::memcpy(backing_block(global_u), window_host_ + s * block_bytes_, block_bytes_);
+            commit_backing_written(&global_u, 1);
+            if (file_backed_) {
+                ++backing_writes_;
+                backing_bytes_written_ += block_bytes_;
+            }
+            slot_table_host_[global_u] = -1;
             ++flushed;
         }
     }
@@ -666,7 +1017,13 @@ void KvStreamHostTier::publish_mapping() {
 
 void KvStreamHostTier::write_backing_block(std::uint64_t global, const std::uint8_t* bytes) {
     if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
+    reserve_backing_growth(&global, 1, "write_backing_block");
     std::memcpy(backing_block(global), bytes, block_bytes_);
+    commit_backing_written(&global, 1);
+    if (file_backed_) {
+        ++backing_writes_;
+        backing_bytes_written_ += block_bytes_;
+    }
     const std::int32_t slot = slot_table_host_[global];
     if (slot >= 0) {
         std::memcpy(window_block(static_cast<std::uint64_t>(slot)), bytes, block_bytes_);

@@ -15,9 +15,12 @@
 //   * volume-key derivation and reason-code naming used by the logs and /control/state.tiers.ssd.
 
 #include "runtime/engine/ssd_tier_policy.h"
+#include "runtime/engine/ssd_tier_runtime.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -783,7 +786,8 @@ void test_sparse_policy() {
     check(disabled.reason == SsdReason::sparse_disabled, "sparse: disabled reason");
 
     FakeEnv unset;
-    check(ssd_qsa_sparse_enabled(&fake_lookup, &unset), "sparse env: unset enables");
+    check(!ssd_qsa_sparse_enabled(&fake_lookup, &unset),
+          "sparse env: unset is OFF (opt-in)");
     FakeEnv off;
     off.values = {{"NINFER_QSA_HOST_TIER_SPARSE", "0"}};
     check(!ssd_qsa_sparse_enabled(&fake_lookup, &off), "sparse env: 0 disables");
@@ -792,7 +796,12 @@ void test_sparse_policy() {
     check(ssd_qsa_sparse_enabled(&fake_lookup, &on), "sparse env: 1 enables");
     FakeEnv other;
     other.values = {{"NINFER_QSA_HOST_TIER_SPARSE", "yes"}};
-    check(ssd_qsa_sparse_enabled(&fake_lookup, &other), "sparse env: non-zero enables");
+    check(!ssd_qsa_sparse_enabled(&fake_lookup, &other),
+          "sparse env: only the exact value 1 enables");
+    FakeEnv two;
+    two.values = {{"NINFER_QSA_HOST_TIER_SPARSE", "10"}};
+    check(!ssd_qsa_sparse_enabled(&fake_lookup, &two),
+          "sparse env: 10 is not the opt-in value");
 
     check(std::string(ssd_growth_mode_name(SsdGrowthMode::sparse_file)) == "sparse",
           "growth mode name: sparse");
@@ -805,6 +814,138 @@ void test_sparse_policy() {
 // ---------------------------------------------------------------------------------------------
 // 5. Startup GC
 // ---------------------------------------------------------------------------------------------
+
+void test_unallocated_reservation_deduction() {
+    check(ssd_unallocated_reservation_bytes(100, 0) == 100,
+          "reservation: sparse store has its whole logical capacity unallocated");
+    check(ssd_unallocated_reservation_bytes(100, 40) == 60,
+          "reservation: partially written sparse store reserves the rest");
+    check(ssd_unallocated_reservation_bytes(100, 100) == 0,
+          "reservation: fixed-length store has nothing unallocated");
+    check(ssd_unallocated_reservation_bytes(100, 200) == 0,
+          "reservation: allocated beyond logical saturates at zero");
+
+    // QSA required 42.5 GiB + explicit spill 10 GiB on a volume with 50 GiB usable. The explicit
+    // capacity is allocated first (policy order explicit > required), so QSA only sees 40 GiB and
+    // is refused with a 2.5 GiB shortfall; the explicit store is never truncated.
+    SsdVolumeFacts volume;
+    volume.free_known = true;
+    volume.free_bytes = 50 * kGiB + kSsdTierHeadroomBytes;
+    const std::vector<SsdTierStoreRequest> requests = {qsa_request(kQsa42GiB),
+                                                       spill_explicit_request(10 * kGiB)};
+    const SsdTierQuotaPlan plan = plan_ssd_volume_quota(volume, requests);
+    check(plan.stores[1].enabled && plan.stores[1].granted_bytes == 10 * kGiB,
+          "reservation: explicit spill keeps its full capacity");
+    check(!plan.stores[0].enabled && plan.stores[0].reason == SsdReason::free_low,
+          "reservation: QSA required is refused when the explicit reservation leaves too little");
+    check(plan.stores[0].shortfall_bytes == kQsa42GiB - 40 * kGiB,
+          "reservation: QSA shortfall is the 2.5 GiB difference");
+    check(plan.volumes[0].committed_bytes == 10 * kGiB,
+          "reservation: only the granted explicit capacity is committed");
+}
+
+void test_gc_executor() {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() /
+                      ("ninfer-ssd-gc-test-" + std::to_string(ssd_current_pid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    ec.clear();
+    fs::create_directories(base, ec);
+    check(!ec, "gc executor: scratch root created");
+    const std::uint32_t current = ssd_current_pid();
+    const std::uint32_t dead = 999999999u; // declared dead by the injected liveness callback
+    const std::uint32_t dead_two = 999999998u;
+    auto write_file = [&](const fs::path& path, std::size_t bytes) {
+        std::error_code dir_error;
+        fs::create_directories(path.parent_path(), dir_error);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        const std::string data(bytes, 'x');
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    };
+    const fs::path run_live = base / ("ninfer-run-" + std::to_string(current)) / "qsa";
+    const fs::path run_dead = base / ("ninfer-run-" + std::to_string(dead));
+    const fs::path run_dead_empty = base / ("ninfer-run-" + std::to_string(dead_two));
+    write_file(run_live / ("ninfer_qsa_tier_" + std::to_string(current) + "_0.bin"), 512);
+    write_file(run_dead / "qsa" / ("ninfer_qsa_tier_" + std::to_string(dead) + "_0.bin"), 700);
+    write_file(run_dead / "legacy-spill" /
+                   ("ninfer-kv-spill-" + std::to_string(dead) + "-1-2.bin"),
+               300);
+    write_file(run_dead / "qsa" / "notes.txt", 10);
+    write_file(run_dead_empty / "qsa" /
+                   ("ninfer_qsa_tier_" + std::to_string(dead_two) + "_0.bin"),
+               50);
+    write_file(base / ("ninfer_qsa_tier_" + std::to_string(dead) + "_3.bin"), 200);
+    write_file(base / ("ninfer_qsa_tier_" + std::to_string(current) + "_3.bin"), 220);
+    write_file(base / "ninfer-kv-spill-123-4.bin", 100);
+    write_file(base / "ninfer-kv-spill.bin", 110);
+    write_file(base / "README.txt", 10);
+
+    SsdTierGcRequest request;
+    request.current_pid = current;
+    request.verbose = false;
+    request.roots.push_back(
+        SsdTierGcRoot{SsdGcRootKind::unified, ssd_rt_detail::u8_text(base)});
+    const SsdTierGcSummary summary = execute_ssd_tier_gc(
+        request, [](void*, std::uint32_t pid) { return pid != 999999999u && pid != 999999998u; });
+    check(summary.executed && summary.roots == 1, "gc executor: root scanned");
+    check(fs::exists(run_live / ("ninfer_qsa_tier_" + std::to_string(current) + "_0.bin")),
+          "gc executor: live run qsa file kept");
+    check(fs::exists(base / ("ninfer_qsa_tier_" + std::to_string(current) + "_3.bin")),
+          "gc executor: live flat qsa file kept");
+    check(!fs::exists(base / ("ninfer_qsa_tier_" + std::to_string(dead) + "_3.bin")),
+          "gc executor: dead flat qsa file deleted");
+    check(!fs::exists(run_dead / "qsa" / ("ninfer_qsa_tier_" + std::to_string(dead) + "_0.bin")),
+          "gc executor: dead run qsa file deleted");
+    check(!fs::exists(run_dead / "legacy-spill" /
+                      ("ninfer-kv-spill-" + std::to_string(dead) + "-1-2.bin")),
+          "gc executor: dead run spill file deleted");
+    check(fs::exists(run_dead / "qsa" / "notes.txt"),
+          "gc executor: unrelated file in dead run dir kept");
+    check(fs::exists(run_dead),
+          "gc executor: non-empty dead run dir is kept");
+    check(!fs::exists(run_dead_empty),
+          "gc executor: empty dead run dir removed");
+    check(fs::exists(base / "ninfer-kv-spill-123-4.bin"),
+          "gc executor: owner-unknown legacy spill is never auto-deleted");
+    check(fs::exists(base / "ninfer-kv-spill.bin"),
+          "gc executor: fixed spill name is never auto-deleted");
+    check(fs::exists(base / "README.txt"), "gc executor: unrelated root file kept");
+    check(summary.stale_files == 4 && summary.removed_files == 4,
+          "gc executor: four stale tool-owned files removed");
+    check(summary.owner_unknown_files == 1, "gc executor: one owner-unknown suggestion");
+    check(summary.fixed_name_files == 1, "gc executor: one fixed name kept");
+    check(summary.unrelated_files == 2, "gc executor: two unrelated files kept");
+    check(summary.live_files == 2, "gc executor: two live files kept");
+    check(summary.stale_bytes >= 700 + 300 + 50 + 200,
+          "gc executor: stale bytes at least the logical sizes");
+
+    // Quarantine mode: stale and owner-unknown files are moved under ninfer-quarantine/.
+    const fs::path qbase = base / "quarantine-root";
+    write_file(qbase / ("ninfer_qsa_tier_" + std::to_string(dead) + "_0.bin"), 64);
+    write_file(qbase / "ninfer-kv-spill-55-6.bin", 64);
+    write_file(qbase / "keep.txt", 4);
+    SsdTierGcRequest qrequest;
+    qrequest.current_pid = current;
+    qrequest.verbose = false;
+    qrequest.quarantine_enabled = true;
+    qrequest.roots.push_back(
+        SsdTierGcRoot{SsdGcRootKind::unified, ssd_rt_detail::u8_text(qbase)});
+    const SsdTierGcSummary qsummary = execute_ssd_tier_gc(
+        qrequest, [](void*, std::uint32_t pid) { return pid != 999999999u && pid != 999999998u; });
+    check(qsummary.quarantined_files == 2 && qsummary.removed_files == 0,
+          "gc executor quarantine: two files moved, none deleted");
+    check(!fs::exists(qbase / ("ninfer_qsa_tier_" + std::to_string(dead) + "_0.bin")),
+          "gc executor quarantine: stale file moved away");
+    check(fs::exists(qbase / "ninfer-quarantine" /
+                     ("ninfer_qsa_tier_" + std::to_string(dead) + "_0.bin")),
+          "gc executor quarantine: stale file under ninfer-quarantine");
+    check(fs::exists(qbase / "ninfer-quarantine" / "ninfer-kv-spill-55-6.bin"),
+          "gc executor quarantine: owner-unknown file moved under ninfer-quarantine");
+    check(fs::exists(qbase / "keep.txt"), "gc executor quarantine: unrelated file kept");
+
+    fs::remove_all(base, ec);
+}
 
 SsdGcFileEntry file_entry(const char* path, std::uint64_t size) {
     SsdGcFileEntry entry;
@@ -1158,9 +1299,11 @@ int main() {
     test_growth_sparse_sequence();
     test_growth_free_unknown_optional_vs_required();
     test_sparse_policy();
+    test_unallocated_reservation_deduction();
     test_gc_unified_root();
     test_gc_explicit_legacy_dirs();
     test_gc_liveness_conservative();
+    test_gc_executor();
     test_reason_names_and_stats_schema();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;

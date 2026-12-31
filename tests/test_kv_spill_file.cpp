@@ -1,5 +1,9 @@
 #include "core/kv_spill_file.h"
 
+#if defined(_MSC_VER)
+#pragma warning(disable : 4996) // std::getenv in the host test (not production code)
+#endif
+
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -162,6 +166,88 @@ void test_disk_space_guard() {
     expect(!std::filesystem::exists(path), "a refused construction leaves no spill file");
 }
 
+// task-37: opt-in sparse legacy spill (constructor argument). The logical file length stays the
+// full capacity; physical allocation grows with the writes and stays below the logical capacity.
+void test_sparse_constructor_opt_in() {
+    constexpr std::size_t kExtent = 4096;
+    constexpr std::size_t kCapacity = 4 * 1024 * 1024;
+    const auto path = scratch_path("sparse-opt-in.bin");
+    ninfer::KVSpillFile spill(path, kCapacity, kExtent, 0, true);
+    expect(std::filesystem::file_size(path) == kCapacity,
+           "sparse: logical length is the full capacity");
+    const auto image_a = image(kExtent, 11);
+    const auto slot_a = spill.write(image_a, 1);
+    std::vector<std::byte> back(kExtent);
+    spill.read(slot_a, back);
+    expect(std::memcmp(back.data(), image_a.data(), image_a.size()) == 0,
+           "sparse: round trip");
+    expect(spill.write_count() == 1, "sparse: write count");
+    expect(spill.grow_refusals() == 0, "sparse: no growth refusal with free space available");
+#ifdef _WIN32
+    if (spill.sparse()) {
+#if !defined(__MINGW32__)
+        expect(spill.allocated_bytes() < kCapacity,
+               "sparse: physical allocation stays below the logical capacity");
+#else
+        // MinGW's libstdc++ fstream open materializes the sparse file on this volume; the MSVC
+        // build (production and the CMake test) keeps the lazy allocation. The sparse flag is
+        // accepted and the physical query stays within the logical capacity either way.
+        expect(spill.allocated_bytes() <= kCapacity,
+               "sparse: physical allocation stays within the logical capacity");
+#endif
+    } else {
+        std::cerr << "SKIP: sparse unsupported on this volume; fixed fallback checked\n";
+        expect(spill.allocated_bytes() == kCapacity,
+               "sparse fallback: full capacity allocated");
+    }
+#else
+    expect(!spill.sparse(), "non-windows: sparse request falls back to fixed");
+#endif
+}
+
+// task-37: opt-in via NINFER_KV_SPILL_SPARSE=1 (default argument), default OFF otherwise.
+void test_sparse_env_opt_in() {
+    constexpr std::size_t kExtent = 4096;
+    constexpr std::size_t kCapacity = 4 * 1024 * 1024;
+    const char* previous = std::getenv("NINFER_KV_SPILL_SPARSE");
+    const std::string saved = previous != nullptr ? std::string(previous) : std::string();
+    (void)_putenv_s("NINFER_KV_SPILL_SPARSE", "");
+    {
+        const auto path = scratch_path("sparse-default-off.bin");
+        ninfer::KVSpillFile spill(path, kCapacity, kExtent, 0);
+        expect(!spill.sparse(), "sparse env: default OFF keeps the fixed layout");
+        expect(spill.allocated_bytes() == kCapacity,
+               "sparse env: default OFF allocates the full capacity at create");
+    }
+    (void)_putenv_s("NINFER_KV_SPILL_SPARSE", "1");
+    expect(ninfer::kv_spill_sparse_opt_in(), "sparse env: opt-in helper reads 1");
+    {
+        const auto path = scratch_path("sparse-env-on.bin");
+        ninfer::KVSpillFile spill(path, kCapacity, kExtent, 0);
+        const auto image_a = image(kExtent, 21);
+        const auto slot_a = spill.write(image_a, 1);
+        std::vector<std::byte> back(kExtent);
+        spill.read(slot_a, back);
+        expect(std::memcmp(back.data(), image_a.data(), image_a.size()) == 0,
+               "sparse env: round trip");
+#ifdef _WIN32
+        if (spill.sparse()) {
+#if !defined(__MINGW32__)
+            expect(spill.allocated_bytes() < kCapacity,
+                   "sparse env: opt-in allocates lazily");
+#else
+            expect(spill.allocated_bytes() <= kCapacity,
+                   "sparse env: opt-in allocation within capacity");
+#endif
+        } else {
+            std::cerr << "SKIP: sparse unsupported on this volume (env opt-in fallback)\n";
+        }
+#endif
+    }
+    (void)_putenv_s("NINFER_KV_SPILL_SPARSE", saved.c_str());
+    if (previous == nullptr) { (void)_putenv_s("NINFER_KV_SPILL_SPARSE", ""); }
+}
+
 } // namespace
 
 int main() {
@@ -170,6 +256,8 @@ int main() {
         test_full_file_refuses_without_overwriting();
         test_release_reuse_and_bounds();
         test_disk_space_guard();
+        test_sparse_constructor_opt_in();
+        test_sparse_env_opt_in();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

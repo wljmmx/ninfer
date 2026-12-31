@@ -122,3 +122,9 @@ ninfer_add_test(ninfer_ssd_tier_policy_test
 # estimation for spilled pages, and state replica classification.
 ninfer_add_test(ninfer_checkpoint_accounting_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_checkpoint_accounting.cpp")
+
+# task-38: NINFER_REPEATABLE normalize wiring: default OFF untouched; =1 applies the 20 env
+# overrides + draft clamp + spill-pct conflict report on the real normalize_engine_options().
+ninfer_add_test(ninfer_normalize_repeatable_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_normalize_repeatable.cpp"
+  LIBRARIES ninfer_engine ninfer_runtime_support ninfer_core)

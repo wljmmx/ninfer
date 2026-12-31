@@ -1,6 +1,7 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/storage/checkpoint_tier_adapter.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "runtime/engine/ssd_tier_runtime.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/storage/ple_state.h"
 #include "ops/loop/loop_adapter.hpp"
@@ -573,64 +574,148 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             // first gives back redundant copies (Device still holds the bytes) and retries.
             if (spill_capacity_bytes >= spill_extent_bytes && spill_extent_bytes != 0) {
                 try {
-                    const char* dir = std::getenv("NINFER_KV_SPILL_DIR");
-                    const std::filesystem::path root =
-                        (dir != nullptr && *dir != '\0')
-                            ? std::filesystem::path(dir)
-                            : std::filesystem::temp_directory_path();
+                    using namespace ninfer::runtime;
+                    // task-37: unified SSD-tier startup GC before planning/creating any spill file.
+                    (void)run_ssd_tier_startup_gc();
                     static std::atomic<std::uint64_t> spill_path_sequence{0};
                     const auto stamp = static_cast<unsigned long long>(
                         std::chrono::steady_clock::now().time_since_epoch().count());
-                    // Explicit capacity keeps the historic fixed file name (existing harnesses
-                    // point NINFER_KV_SPILL_DIR at a private directory and look for it). The
-                    // automatic tier shares the system temp directory, so its name is unique per
-                    // program instance and never collides with another engine's file.
-                    const auto path =
-                        auto_spill
-                            ? root / ("ninfer-kv-spill-" + std::to_string(stamp) + "-" +
-                                      std::to_string(spill_path_sequence.fetch_add(1)) + ".bin")
-                            : root / "ninfer-kv-spill.bin";
-                    if (auto_spill) {
-                        // Best-effort free-space report for the first-spill check. Walk up to the
-                        // nearest existing ancestor because NINFER_KV_SPILL_DIR may not exist yet;
-                        // KVSpillFile itself creates the directory and performs the enforcing
-                        // check when the file is actually opened.
-                        constexpr double kMib = 1024.0 * 1024.0;
-                        double free_mib = -1.0;
-                        {
-                            std::filesystem::path probe = root;
-                            for (;;) {
-                                std::error_code exists_error;
-                                if (std::filesystem::exists(probe, exists_error)) { break; }
-                                const auto parent = probe.parent_path();
-                                if (parent.empty() || parent == probe) { break; }
-                                probe = parent;
-                            }
-                            std::error_code space_error;
-                            const auto space = std::filesystem::space(probe, space_error);
-                            if (!space_error) {
-                                free_mib = static_cast<double>(space.available) / kMib;
+                    // task-37: unified directory policy: legacy NINFER_KV_SPILL_DIR (flat, fixed
+                    // name for explicit capacity) > NINFER_TIER_SSD_DIR > temp, with the per-engine
+                    // ninfer-run-<pid>/legacy-spill run subdirectory for the unified/temp roots.
+                    SsdDirRequest dir_request;
+                    dir_request.store = SsdStoreKind::legacy_kv_spill;
+                    dir_request.pid = ssd_current_pid();
+                    dir_request.temp_dir = ssd_temp_dir_utf8();
+                    dir_request.legacy_explicit_capacity = !auto_spill;
+                    dir_request.spill_stamp = stamp;
+                    dir_request.spill_sequence = spill_path_sequence.fetch_add(1);
+                    const SsdStoreDir resolved =
+                        resolve_ssd_store_dir(dir_request, &ssd_process_env, nullptr);
+                    if (!resolved.ok) {
+                        throw std::runtime_error(
+                            resolved.detail.empty()
+                                ? std::string("SSD tier: legacy KV spill directory is unavailable")
+                                : resolved.detail);
+                    }
+                    if (resolved.use_run_subdir) {
+                        std::error_code dir_error;
+                        std::filesystem::create_directories(
+                            ssd_path_from_utf8(resolved.directory), dir_error);
+                        if (dir_error) {
+                            throw std::runtime_error(
+                                "SSD tier: legacy KV spill directory create failed at " +
+                                resolved.directory + ": " + dir_error.message());
+                        }
+                    }
+                    // Same-volume coordination with the QSA backing tier. QSA logical capacity was
+                    // admitted first (with an explicit NINFER_KV_SPILL_MB reservation when set).
+                    // Its already physically allocated bytes are already subtracted from the
+                    // current free space; the unallocated part of its logical reservation (sparse
+                    // backing) is subtracted here so the shared 2 GiB headroom invariant holds for
+                    // both stores on this volume.
+                    const SsdSpaceSample space = ssd_volume_free_bytes(resolved.root);
+                    std::uint64_t prior_unallocated = 0;
+                    bool qsa_same_volume = false;
+                    if (decoder != nullptr) {
+                        if (auto* qsa = decoder->text_kv.qsa_stream_runtime();
+                            qsa != nullptr && qsa->enabled()) {
+                            const SsdStoreStats qsa_stats = qsa->ssd_stats();
+                            if (qsa_stats.logical_capacity_bytes != 0 && !qsa_stats.dir.empty() &&
+                                ssd_volume_key_from_dir(qsa_stats.dir) ==
+                                    ssd_volume_key_from_dir(resolved.root)) {
+                                qsa_same_volume = true;
+                                prior_unallocated = ssd_unallocated_reservation_bytes(
+                                    qsa_stats.logical_capacity_bytes, qsa_stats.allocated_bytes);
                             }
                         }
-                        host_kv_extents->enable_auto_spill(path, spill_capacity_bytes,
+                    }
+                    SsdVolumeFacts facts;
+                    facts.free_known = space.known;
+                    facts.free_bytes =
+                        space.known ? (space.free_bytes > prior_unallocated
+                                            ? space.free_bytes - prior_unallocated
+                                            : 0)
+                                    : 0;
+                    facts.headroom_bytes = kSsdTierHeadroomBytes;
+                    SsdTierStoreRequest store_request;
+                    store_request.store = SsdStoreKind::legacy_kv_spill;
+                    store_request.policy = auto_spill ? SsdStorePolicy::automatic
+                                                      : SsdStorePolicy::explicit_capacity;
+                    store_request.requested_bytes = spill_capacity_bytes;
+                    store_request.minimum_grant_bytes = auto_spill ? spill_extent_bytes : 0;
+                    const SsdTierQuotaPlan quota =
+                        plan_ssd_volume_quota(facts, {store_request});
+                    const SsdStoreGrant grant = quota.stores.at(0);
+                    ssd_spill_plan_info_ = SsdStoreStats{};
+                    ssd_spill_plan_info_.store = SsdStoreKind::legacy_kv_spill;
+                    ssd_spill_plan_info_.dir_source = resolved.source;
+                    ssd_spill_plan_info_.dir = resolved.directory;
+                    ssd_spill_plan_info_.path = resolved.file_path;
+                    ssd_spill_plan_info_.requested_capacity_bytes = spill_capacity_bytes;
+                    ssd_spill_plan_info_.logical_capacity_bytes = grant.granted_bytes;
+                    ssd_spill_plan_info_.free_known = space.known;
+                    ssd_spill_plan_info_.free_bytes = space.free_bytes;
+                    ssd_spill_plan_info_.refusal = grant.reason;
+                    ssd_spill_plan_info_.enabled = grant.enabled;
+                    ssd_spill_plan_info_.growth_mode =
+                        auto_spill ? SsdGrowthMode::lazy_fixed : SsdGrowthMode::fixed_on_create;
+                    constexpr double kMib = 1024.0 * 1024.0;
+                    if (!grant.enabled) {
+                        // Auto: caught below and reported as "auto spill unavailable" (the tier is
+                        // a fallback). Explicit: rethrown (existing startup-throw contract).
+                        throw std::runtime_error(
+                            "legacy KV spill capacity refused at " + resolved.directory +
+                            " (reason=" + ssd_reason_name(grant.reason) +
+                            (grant.reason == SsdReason::explicit_capacity_refused
+                                 ? "; explicit NINFER_KV_SPILL_MB is not truncated"
+                                 : "") +
+                            (qsa_same_volume ? "; QSA backing reservation on the same volume" : "") +
+                            ")");
+                    }
+                    const std::size_t granted_capacity =
+                        static_cast<std::size_t>(grant.granted_bytes);
+                    // Explicit capacity keeps the historic fixed file name (existing harnesses
+                    // point NINFER_KV_SPILL_DIR at a private directory and look for it). The
+                    // automatic tier uses the pid-attributed unique name and stays lazy.
+                    const std::filesystem::path path = ssd_path_from_utf8(resolved.file_path);
+                    if (auto_spill) {
+                        host_kv_extents->enable_auto_spill(path, granted_capacity,
                                                            spill_extent_bytes);
-                        if (free_mib >= 0.0) {
+                        if (space.known) {
                             std::fprintf(stderr,
                                          "[spill] auto capacity=%.0f MiB extent=%zu file=%s "
-                                         "free=%.0f MiB (lazy: created on first spill)\n",
+                                         "free=%.0f MiB dir_source=%s headroom_mib=2048 "
+                                         "req=%.0f MiB reason=%s (lazy: created on first spill)\n",
+                                         static_cast<double>(granted_capacity) / kMib,
+                                         spill_extent_bytes, path.string().c_str(),
+                                         static_cast<double>(space.free_bytes) / kMib,
+                                         ssd_dir_source_name(resolved.source),
                                          static_cast<double>(spill_capacity_bytes) / kMib,
-                                         spill_extent_bytes, path.string().c_str(), free_mib);
+                                         ssd_reason_name(grant.reason));
                         } else {
                             std::fprintf(stderr,
                                          "[spill] auto capacity=%.0f MiB extent=%zu file=%s "
-                                         "free=unknown (lazy: created on first spill)\n",
+                                         "free=unknown dir_source=%s headroom_mib=2048 "
+                                         "req=%.0f MiB reason=%s (lazy: created on first spill)\n",
+                                         static_cast<double>(granted_capacity) / kMib,
+                                         spill_extent_bytes, path.string().c_str(),
+                                         ssd_dir_source_name(resolved.source),
                                          static_cast<double>(spill_capacity_bytes) / kMib,
-                                         spill_extent_bytes, path.string().c_str());
+                                         ssd_reason_name(grant.reason));
                         }
                         std::fflush(stderr);
                     } else {
                         host_kv_extents->attach_spill_file(std::make_unique<KVSpillFile>(
-                            path, spill_capacity_bytes, spill_extent_bytes));
+                            path, granted_capacity, spill_extent_bytes));
+                        const SsdStoreStats spill_now = ssd_spill_stats();
+                        std::fprintf(stderr,
+                                     "[spill] explicit capacity=%.0f MiB extent=%zu file=%s "
+                                     "dir_source=%s headroom_mib=2048 sparse=%d\n",
+                                     static_cast<double>(granted_capacity) / kMib,
+                                     spill_extent_bytes, path.string().c_str(),
+                                     ssd_dir_source_name(resolved.source),
+                                     spill_now.sparse ? 1 : 0);
                         if (std::getenv("NINFER_KV_SPILL_DEBUG") != nullptr) {
                             std::fprintf(stderr, "[spill] file=%s slots=%u extent=%zu\n",
                                          path.string().c_str(),
@@ -643,6 +728,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                     // An automatic tier is a fallback, not a startup requirement: a bad temp dir
                     // must not turn a run that fits in RAM into a failed launch.
                     if (auto_spill) {
+                        ssd_spill_plan_info_.enabled = false;
                         std::fprintf(stderr, "[spill] auto spill unavailable: %s\n", error.what());
                         std::fflush(stderr);
                     } else { throw; }
@@ -2043,6 +2129,96 @@ bool ProgramImpl::state_image_active_resize_preserves_decode_graphs() const noex
     // the idle-only path until them.
     const auto& adapter = ninfer::loop::loop_adapter();
     return !adapter.loaded() || ninfer::loop::loop_adapter_bypass();
+}
+
+ninfer::runtime::SsdStoreStats ProgramImpl::ssd_spill_stats() const {
+    ninfer::runtime::SsdStoreStats out = ssd_spill_plan_info_;
+    if (!host_kv_extents) {
+        out.enabled = false;
+        out.file_created = false;
+        out.logical_capacity_bytes = 0;
+        out.allocated_bytes = 0;
+        out.written_bytes = 0;
+        return out;
+    }
+    if (KVSpillFile* file = host_kv_extents->spill_file()) {
+        out.enabled = true;
+        out.file_created = true;
+        out.sparse = file->sparse();
+        out.growth_mode = file->sparse()
+                              ? ninfer::runtime::SsdGrowthMode::sparse_file
+                              : (out.growth_mode == ninfer::runtime::SsdGrowthMode::lazy_fixed
+                                     ? ninfer::runtime::SsdGrowthMode::lazy_fixed
+                                     : ninfer::runtime::SsdGrowthMode::fixed_on_create);
+        out.logical_capacity_bytes = static_cast<std::uint64_t>(file->capacity_extents()) *
+                                     static_cast<std::uint64_t>(file->extent_bytes());
+        out.allocated_bytes = file->allocated_bytes();
+        out.written_bytes = static_cast<std::uint64_t>(file->spilled_bytes());
+        out.refusal_count = file->grow_refusals();
+        if (file->last_growth_reason() != ninfer::runtime::SsdReason::none) {
+            out.refusal = file->last_growth_reason();
+        }
+        if (out.path.empty()) { out.path = file->path().string(); }
+    } else {
+        out.enabled = host_kv_extents->spill_configured();
+        out.file_created = false;
+        if (host_kv_extents->auto_spill_failed()) {
+            out.refusal = ninfer::runtime::SsdReason::free_low;
+        }
+        out.logical_capacity_bytes =
+            out.enabled ? static_cast<std::uint64_t>(host_kv_extents->auto_spill_capacity_bytes())
+                        : 0;
+        out.allocated_bytes = 0;
+        out.written_bytes = 0;
+    }
+    return out;
+}
+
+ninfer::runtime::SsdTierStats ProgramImpl::ssd_tier_stats() const {
+    ninfer::runtime::SsdTierStats out;
+    out.headroom_bytes = ninfer::runtime::kSsdTierHeadroomBytes;
+    out.spill = ssd_spill_stats();
+    if (decoder != nullptr) {
+        if (auto* qsa = decoder->text_kv.qsa_stream_runtime();
+            qsa != nullptr && qsa->enabled()) {
+            out.qsa = qsa->ssd_stats();
+            out.counters = qsa->ssd_counters();
+        }
+    }
+    if (!out.qsa.dir.empty() &&
+        (out.qsa.enabled || out.qsa.logical_capacity_bytes != 0)) {
+        out.dir = out.qsa.dir;
+        out.dir_source = out.qsa.dir_source;
+        out.free_known = out.qsa.free_known;
+        out.free_bytes = out.qsa.free_bytes;
+    } else if (!out.spill.dir.empty()) {
+        out.dir = out.spill.dir;
+        out.dir_source = out.spill.dir_source;
+        out.free_known = out.spill.free_known;
+        out.free_bytes = out.spill.free_bytes;
+    }
+    out.usable_bytes = out.free_known && out.free_bytes > out.headroom_bytes
+                           ? out.free_bytes - out.headroom_bytes
+                           : 0;
+    if (host_kv_extents) {
+        if (KVSpillFile* file = host_kv_extents->spill_file()) {
+            out.counters.spill_writes = file->write_count();
+            out.counters.kv_restored = static_cast<std::uint64_t>(file->restored_bytes());
+            out.counters.spill_grow_refusals = file->grow_refusals();
+        }
+    }
+    const ninfer::runtime::SsdTierGcSummary& gc = ninfer::runtime::ssd_tier_gc_last_summary();
+    if (gc.executed) {
+        out.stale_files = gc.stale_files;
+        out.stale_bytes = gc.stale_bytes;
+        out.owner_unknown_files = gc.owner_unknown_files;
+        out.gc_live_files = gc.live_files;
+    }
+    out.counters.gc_removed_files = gc.removed_files;
+    out.counters.gc_removed_bytes = gc.removed_bytes;
+    out.counters.gc_quarantined_files = gc.quarantined_files;
+    out.counters.gc_quarantined_bytes = gc.quarantined_bytes;
+    return out;
 }
 
 } // namespace ninfer::models::text_arch::detail
