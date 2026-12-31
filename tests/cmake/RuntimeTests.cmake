@@ -85,3 +85,9 @@ ninfer_add_test(ninfer_host_arena_budget_test
 ninfer_add_test(ninfer_draft_window_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_window.cpp"
   LIBRARIES ninfer_core ninfer_artifact)
+
+# Strata v0.2.47 STRATA_SPEC_COST (D2): the cost-aware adaptive MTP draft window
+# (program/speculative/mtp_cost_window.h, after strata DraftPolicy::keep_draft/cost_ms/observe).
+# Pure host policy, so the acceptance/cost/context-bucket table is asserted without a Device.
+ninfer_add_test(ninfer_mtp_cost_window_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_mtp_cost_window.cpp")

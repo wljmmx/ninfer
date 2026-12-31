@@ -127,4 +127,22 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
 
+/// Calibrated multi-CTA probability lattice + exact best-first Tree-16 selector (ninfer port of
+/// Strata v0.2.47 b2f155e9c; implemented in dflash2_tree16.cu instead of the vendored
+/// dflash2_kernels.cu). rank must be 256 and rows in [1, 14]; `prob_lattice` is device scratch of at
+/// least rows * 256 floats. `hp/unary/tok` are the selector inputs (rows x 256 / rows x 16 /
+/// rows x 16, row-major), `pred_cb/succ_cb` the selector codebooks (bf16 rows, or ggml Q4_0 rows
+/// when cb_q4), `anchor_tok` device I32 [1]. Writes up to max_nodes (<= 16) nodes in best-first
+/// order: tok/parent/depth/anc_mask/reach; node 0 is the anchor. `log_z_tail` (device FP32 [rows],
+/// optional) scales each row's mass by P(top-16) exactly as upstream. Host reference and tie-break:
+/// `select_tree16_calibrated_host` in dflash2_tree16.h. No caller yet: Tree-16 verification is not
+/// wired in ninfer; see docs/maintainer/dflash2-tree16-v0247-port.md.
+void df2_select_tree16_calibrated(const float* hp, const float* unary, const int32_t* tok,
+                                  const uint16_t* pred_cb, const uint16_t* succ_cb, int rank,
+                                  int rows, int max_nodes, const int32_t* anchor_tok, float tau,
+                                  float beta0, float beta_deep, float gamma, float* prob_lattice,
+                                  int32_t* out_tok, int32_t* out_parent, int32_t* out_depth,
+                                  uint32_t* out_anc, float* out_reach, void* stream, bool q4_cb = false,
+                                  const float* log_z_tail = nullptr);
+
 }  // namespace strata::kernels

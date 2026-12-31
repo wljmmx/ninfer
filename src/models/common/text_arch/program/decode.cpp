@@ -11,6 +11,7 @@
 #include "models/common/text_arch/program/graph_execution.h"
 #include "models/common/text_arch/program/planning/graph_profiles.h"
 #include "models/common/text_arch/program/loop_cd_flags.h"
+#include "models/common/text_arch/program/speculative/mtp_cost_window.h"
 #include "core/nvtx.h"
 #include "core/device.h"
 #include "ops/common/host/kernel_census.h"
@@ -383,6 +384,15 @@ bool pre_pin_qsa_verify(StreamRuntime* runtime, const std::int32_t* table_rows,
     return true;
 }
 
+// NINFER_MTP_SPEC_COST=1: Strata's cost-aware MTP window (STRATA_SPEC_COST=1, DraftPolicy's
+// keep_draft/cost_ms/observe, speculative/mtp_cost_window.h) chooses between the planned wide and
+// low frames. Read once; off leaves the prototype adaptive policy and the fixed wide window
+// bit-identical.
+bool mtp_spec_cost_enabled() {
+    static const bool enabled = mtp_spec_cost_env_enabled();
+    return enabled;
+}
+
 // P0 adaptive MTP window: keep both frames resident and periodically compare expected licensed
 // tokens per second. The first few rounds on each window are an exploration phase; afterwards the
 // policy uses a 5% hysteresis and re-probes the non-selected window every 32 decisions so a change
@@ -409,6 +419,13 @@ void mtp_adaptive_init(RequestControl& request, std::uint32_t wide, std::uint32_
     request.mtp_window_wide_rounds     = 0;
     request.mtp_window_low_rounds      = 0;
     request.mtp_adaptive_decisions     = 0;
+    if (mtp_spec_cost_enabled()) {
+        // Rows 1..wide+1: the widest planned frame is `wide` drafts plus the anchor. Strata calls
+        // policy.set_robust(spec_cost) so a width's first round does not price it out and row
+        // costs switch by context length.
+        request.mtp_spec_cost.reset(static_cast<int>(wide) + 1);
+        request.mtp_spec_cost.set_robust(true);
+    }
 }
 
 double mtp_adaptive_expected_tokens(const RequestControl& request, std::uint32_t window) {
@@ -429,7 +446,8 @@ double mtp_adaptive_expected_tokens(const RequestControl& request, std::uint32_t
 
 void mtp_adaptive_observe(RequestControl& request, std::uint32_t lane, std::uint32_t wide,
                           std::uint32_t low, std::uint32_t chosen, double seconds,
-                          std::uint32_t offered, std::uint32_t accepted_count) {
+                          std::uint32_t offered, std::uint32_t accepted_count,
+                          long long round_context_position) {
     if (low == 0) { return; }
     if (execution::loop_extra_pass_rows() > 0 &&
         std::getenv("NINFER_MTP_ADAPTIVE_LOOP") == nullptr) {
@@ -464,6 +482,40 @@ void mtp_adaptive_observe(RequestControl& request, std::uint32_t lane, std::uint
         ++request.mtp_window_wide_rounds;
     }
     ++request.mtp_adaptive_decisions;
+
+    // NINFER_MTP_SPEC_COST=1 (Strata STRATA_SPEC_COST): the cost-aware rule replaces the prototype
+    // two-width comparison below. The per-position counters above stay updated for diagnostics and
+    // are mirrored into the policy; the round time is the same measured `seconds`. The cost sample
+    // belongs to the frame that ran (rows = frame drafts + 1), and `round_context_position` is the
+    // round's context position (Strata set_context before its round's observe).
+    if (mtp_spec_cost_enabled()) {
+        request.mtp_spec_cost.set_context(round_context_position);
+        request.mtp_spec_cost.observe_round(
+            static_cast<int>(offered), static_cast<int>(accepted_count),
+            static_cast<int>(chosen) + 1, seconds * 1000.0);
+        const int rows_wide     = static_cast<int>(wide) + 1;
+        const int rows_low      = static_cast<int>(low) + 1;
+        const int candidates[2] = {rows_low, rows_wide};
+        const int rows          = request.mtp_spec_cost.choose_rows(candidates, 2);
+        std::uint32_t next      = rows == rows_low ? low : wide;
+        if (std::getenv("NINFER_MTP_ADAPTIVE_LOW_ONLY") != nullptr) { next = low; }
+        request.mtp_adaptive_window = next;
+        if (std::getenv("NINFER_MTP_SPEC_COST_LOG") != nullptr) {
+            std::fprintf(stderr,
+                         "[draft-cost] lane=%u chosen=%u next=%u offered=%u accepted=%u bucket=%d "
+                         "low=%.3fms/%.1f wide=%.3fms/%.1f e_low=%.3f e_wide=%.3f\n",
+                         lane, chosen, next, offered, accepted_count,
+                         request.mtp_spec_cost.context_bucket(),
+                         request.mtp_spec_cost.cost_ms(rows_low),
+                         request.mtp_spec_cost.cost_samples(rows_low),
+                         request.mtp_spec_cost.cost_ms(rows_wide),
+                         request.mtp_spec_cost.cost_samples(rows_wide),
+                         request.mtp_spec_cost.expected_tokens(rows_low),
+                         request.mtp_spec_cost.expected_tokens(rows_wide));
+            std::fflush(stderr);
+        }
+        return;
+    }
 
     const bool enough_wide = request.mtp_window_wide_rounds >= 4;
     const bool enough_low  = request.mtp_window_low_rounds >= 4;
@@ -2545,7 +2597,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             }
             mtp_adaptive_observe(request, lanes[row], draft_window, adaptive_draft_window,
                                  chosen_window, seconds, pcur,
-                                 accepted_i > 0 ? static_cast<std::uint32_t>(accepted_i) : 0U);
+                                 accepted_i > 0 ? static_cast<std::uint32_t>(accepted_i) : 0U,
+                                 static_cast<long long>(base_E));
             request.pending = PendingCandidate{
                 .kind          = PendingKind::Speculative,
                 .base_E        = base_E,

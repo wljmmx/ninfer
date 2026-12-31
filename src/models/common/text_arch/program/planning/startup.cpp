@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "core/draft_window.h"
+#include "models/common/text_arch/program/speculative/mtp_cost_window.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/context_kv_materialize.h"
@@ -1632,10 +1633,28 @@ std::uint32_t cost_aware_draft_window(std::uint32_t requested) {
 // P0: keep a second, narrower MTP decode frame so the runner can trade draft rows for verify rows
 // from round to round without re-planning or re-capturing. The frame is built once at startup; the
 // default is opt-in so existing fixed-window measurements are untouched unless the switch is set.
+// NINFER_MTP_SPEC_COST=1 (Strata STRATA_SPEC_COST=1, speculative/mtp_cost_window.h) chooses between
+// the planned frames, so it plans the narrow frame too and decode.cpp selects with the cost-aware
+// rule; NINFER_MTP_ADAPTIVE=1 without it keeps the prototype two-width policy.
 std::uint32_t adaptive_mtp_draft_window(const EngineOptions& options, std::uint32_t wide) {
-    if (options.speculative.backend != SpeculativeBackend::Mtp || wide <= 1) { return 0; }
+    const bool spec_cost = mtp_spec_cost_env_enabled();
+    if (options.speculative.backend != SpeculativeBackend::Mtp || wide <= 1) {
+        if (spec_cost) {
+            static const bool told = [] {
+                std::fprintf(stderr,
+                             "[draft] NINFER_MTP_SPEC_COST=1 has no effect: it needs the MTP "
+                             "backend with at least two draft tokens\n");
+                std::fflush(stderr);
+                return true;
+            }();
+            (void)told;
+        }
+        return 0;
+    }
     const char* enabled = std::getenv("NINFER_MTP_ADAPTIVE");
-    if (enabled == nullptr || *enabled == '\0' || std::string_view(enabled) == "0") { return 0; }
+    const bool adaptive_on =
+        enabled != nullptr && *enabled != '\0' && std::string_view(enabled) != "0";
+    if (!adaptive_on && !spec_cost) { return 0; }
     std::uint32_t low = wide / 2;
     if (const char* text = std::getenv("NINFER_MTP_ADAPTIVE_LOW");
         text != nullptr && *text != '\0') {
@@ -1649,12 +1668,22 @@ std::uint32_t adaptive_mtp_draft_window(const EngineOptions& options, std::uint3
         low = static_cast<std::uint32_t>(value);
     }
     if (low == 0 || low >= wide) { return 0; }
-    static const bool told = [=] {
-        std::fprintf(stderr, "[draft] adaptive MTP window wide=%u low=%u\n", wide, low);
-        std::fflush(stderr);
-        return true;
-    }();
-    (void)told;
+    if (spec_cost) {
+        static const bool told = [=] {
+            std::fprintf(stderr, "[draft] cost-aware adaptive MTP window wide=%u low=%u\n", wide,
+                         low);
+            std::fflush(stderr);
+            return true;
+        }();
+        (void)told;
+    } else {
+        static const bool told = [=] {
+            std::fprintf(stderr, "[draft] adaptive MTP window wide=%u low=%u\n", wide, low);
+            std::fflush(stderr);
+            return true;
+        }();
+        (void)told;
+    }
     return low;
 }
 

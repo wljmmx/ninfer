@@ -125,6 +125,10 @@ struct HostArenaBlock {
     // `pinned_bytes` was registered as one range; otherwise it is a run of equal pieces that has to
     // be released piece by piece (cudaHostUnregister names one registered range, not a span).
     std::uint64_t pinned_slice_bytes = 0;
+    // Strata 67c2a95ce: the caller may cap this prefix at the WDDM shared-segment / RAM-commit
+    // allowance when the whole arena would not fit. `bytes` stays the whole arena and the bytes
+    // past the prefix stay ordinary host RAM, committed per slot by HostExpertResidency::commit()
+    // and staged through the uploader's pinned slab; nothing here changes.
     bool pageable = false;
 };
 

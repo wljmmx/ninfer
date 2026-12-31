@@ -124,30 +124,39 @@ __launch_bounds__(256, CH >= 64 ? 1 : 2) void prepare_kernel(
     // original shape) and (4,2) at CH=32.
     constexpr int NT = CH / 8;
     constexpr int MT = CH / 16;
-    if (tid < 64) {
-        const auto* a = tid < 32 ? sm.qk.k : sm.qk.q;
-        float acc[NT][MT][4]{};
+    // Parallel over (matrix, n-tile): warps 0..3 accumulate the K rows (lower), warps 4..7 the Q
+    // rows (mqk). The old form ran both matrices on a single warp each (tid < 64), leaving six
+    // warps idle and paying the whole Gram latency twice. Every output tile keeps the exact k
+    // accumulation order of the single-warp form (fixed n-tile, same offset/mt loop nest, same
+    // mma_bf16 sequence per fragment), so the values are bit-identical - only independent output
+    // tiles now run on different warps. Per-warp acc also shrinks from NT*MT to MT fragments.
+    {
+        const int warp        = tid >> 5;
+        const bool query      = warp >= 4;
+        const int n_first     = warp & 3;
+        const auto* a         = query ? sm.qk.q : sm.qk.k;
+        constexpr int kNTiles = NT > 4 ? NT / 4 : 1;
 #pragma unroll
-        for (int offset = 0; offset < kStateDim; offset += 16) {
+        for (int ni = 0; ni < kNTiles; ++ni) {
+            const int n = n_first + ni * 4;
+            if (n >= NT) continue;   // CH=16: warps 2/3 (and 6/7) hold no 8-column tile
+            float acc[MT][4]{};
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                unsigned af[4];
-                ldmatrix_x4(af[0], af[1], af[2], af[3],
-                            smem_addr(a + vector_index(mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
-                                                       offset + (lane >> 4) * 8)));
+            for (int offset = 0; offset < kStateDim; offset += 16) {
 #pragma unroll
-                for (int n = 0; n < NT; ++n) {
+                for (int mt = 0; mt < MT; ++mt) {
+                    unsigned af[4];
+                    ldmatrix_x4(af[0], af[1], af[2], af[3],
+                                smem_addr(a + vector_index(mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
+                                                           offset + (lane >> 4) * 8)));
                     unsigned bf[2];
                     ldmatrix_x2(bf[0], bf[1],
                                 smem_addr(sm.qk.k + vector_index(n * 8 + (lane & 7),
                                                                  offset + ((lane >> 3) & 1) * 8)));
-                    mma_bf16(acc[n][mt][0], acc[n][mt][1], acc[n][mt][2], acc[n][mt][3], af[0],
-                             af[1], af[2], af[3], bf[0], bf[1]);
+                    mma_bf16(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3], af[0], af[1], af[2],
+                             af[3], bf[0], bf[1]);
                 }
             }
-        }
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
@@ -156,12 +165,12 @@ __launch_bounds__(256, CH >= 64 ? 1 : 2) void prepare_kernel(
                     const int c = n * 8 + (lane & 3) * 2 + (i & 1);
                     // Do not evaluate upper-triangle exponentials: g can be strongly negative.
                     const float value =
-                        r >= c ? acc[n][mt][i] * exp2_approx((sm.prefix[r] - sm.prefix[c]) * kLog2E)
+                        r >= c ? acc[mt][i] * exp2_approx((sm.prefix[r] - sm.prefix[c]) * kLog2E)
                                : 0.0F;
-                    if (tid < 32)
-                        sm.lower[r * CH + c] = r > c ? sm.beta[r] * value : 0.0F;
-                    else
+                    if (query)
                         sm.control.mqk[square_index<CH>(r, c)] = value;
+                    else
+                        sm.lower[r * CH + c] = r > c ? sm.beta[r] * value : 0.0F;
                 }
             }
         }

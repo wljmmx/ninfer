@@ -21,6 +21,7 @@
 #include "models/common/text_arch/program/storage/tier_source.h"
 #include "models/common/text_arch/state/state_image_slot_layout.h"
 #include "models/common/text_arch/program/prefix_identity.h"
+#include "models/common/text_arch/program/speculative/mtp_cost_window.h"
 #include "core/host_context_arena.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/text.h"
@@ -232,6 +233,10 @@ struct RequestControl {
     std::uint32_t mtp_window_wide_rounds = 0;
     std::uint32_t mtp_window_low_rounds  = 0;
     std::uint32_t mtp_adaptive_decisions = 0;
+    // NINFER_MTP_SPEC_COST=1: cost-aware adaptive MTP window state (speculative/mtp_cost_window.h,
+    // after Strata's STRATA_SPEC_COST). Reset per request by mtp_adaptive_init; never read when
+    // the switch is off.
+    MtpCostWindowPolicy mtp_spec_cost;
     // P1 two-tier proposal vocabulary: while nonzero the next Draft round runs the full head.
     std::uint32_t mtp_tier0_hold = 0;
     std::shared_ptr<const RequestBasePlanImpl> base;

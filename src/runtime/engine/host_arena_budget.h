@@ -28,9 +28,11 @@
 // smaller arena and then be compared against a real one. A refusal there is the caller's error.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 
 namespace ninfer::runtime {
 
@@ -243,6 +245,135 @@ inline std::uint64_t host_pin_guarded(std::uint64_t bytes, const HostMemoryFacts
 // true: keep the ask, and never turn an unreadable snapshot into a refusal.
 inline bool host_pin_admitted(std::uint64_t bytes, const HostMemoryFacts& facts) {
     return !host_pin_measurable(facts) || bytes <= host_pin_allowance(facts);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// WDDM shared-segment pin cap (port of Strata 67c2a95ce "cap only CUDA-pinned complement prefix
+// under WDDM", with the Windows auto pin ceiling and 2 GiB refusal backoff from e24c03943).
+//
+// On Windows, CUDA-pinned host pages (cudaHostAlloc or cudaHostRegister) are charged to the GPU's
+// non-local WDDM segment as well as to the process's commit. That segment is about half of the
+// box's RAM and does not show up in GlobalMemoryStatusEx, so the guard above (free RAM + commit
+// headroom) cannot see it. Strata's v0.2.47 fix is that this limit caps ONLY the CUDA-pinned
+// prefix of the host complement: the rest of the block stays ordinary host RAM (pageable,
+// committed per slot), so the expert budget is not cut and a 32 GB class box does not fail the
+// whole tier over a pin it cannot hold.
+//
+//   * `wddm_auto_pin_cap` is the largest automatic pinned prefix: the WDDM segment left after
+//     `reserve` is kept for the engine's later mapped buffers. A segment the host cannot report
+//     falls back to Strata's 29 GiB default pin budget on PCs under 96 GB of RAM. UINT64_MAX =
+//     uncapped. Zero = lock nothing (the whole arena stays pageable host RAM).
+//   * `kWddmPinRefusalReleaseBytes` is Strata's Q4-06 driver-refusal backoff: when the driver
+//     refuses the next slice, the trailing ~2 GiB of already-registered slices are released so
+//     the streams and buffers that come later still have headroom.
+struct WddmSharedSegmentFacts {
+    bool          measured     = false; // false = the host cannot report a DXGI budget: do not clamp
+    std::uint64_t budget_bytes = 0;
+    std::uint64_t usage_bytes  = 0;
+};
+
+inline constexpr std::uint64_t kWddmSharedReserveDefaultBytes = 1536ull << 20;
+inline constexpr std::uint64_t kWddmAutoPinCapBytes            = 29ull << 30;
+inline constexpr std::uint64_t kWddmAutoPinThresholdBytes      = 90ull << 30;
+inline constexpr std::uint64_t kWddmPinRefusalReleaseBytes     = 2ull << 30;
+
+inline std::uint64_t wddm_auto_pin_cap(const WddmSharedSegmentFacts& facts,
+                                       std::uint64_t reserve_bytes,
+                                       std::uint64_t total_phys_bytes) {
+    std::uint64_t cap = std::numeric_limits<std::uint64_t>::max();
+    if (facts.measured) {
+        // Only the segment's own room caps a measured host: an ask that fits inside the WDDM
+        // shared budget and the RAM/commit guard keeps the existing whole-pin behaviour.
+        const std::uint64_t left =
+            facts.budget_bytes > facts.usage_bytes ? facts.budget_bytes - facts.usage_bytes : 0;
+        cap = left > reserve_bytes ? left - reserve_bytes : 0;
+    } else if (total_phys_bytes > 0 && total_phys_bytes < kWddmAutoPinThresholdBytes) {
+        // Strata resolve_by_need_cap / sliced_pin_limit fallback: with no readable WDDM segment
+        // on a PC below 96 GB of RAM, the automatic pin prefix is the 29 GiB Windows default.
+        cap = kWddmAutoPinCapBytes;
+    }
+    return cap;
+}
+
+// The automatic CUDA-pinned prefix for a host arena of `arena_bytes`: the minimum of the arena,
+// the RAM/commit guard (`host_pin_allowance`) and the WDDM allowance above. Never grows the ask.
+inline std::uint64_t host_pin_prefix_target(std::uint64_t arena_bytes,
+                                            std::uint64_t host_pin_limit,
+                                            std::uint64_t wddm_allowance) {
+    return std::min(arena_bytes, std::min(host_pin_limit, wddm_allowance));
+}
+
+// Slices to unregister after a driver refusal: trailing slices (lowest priority, registered last)
+// until `target_release_bytes` is reached. `slice_bytes` is in registration order, sizes as given.
+inline std::size_t pin_slices_to_release_on_refusal(
+    std::span<const std::uint64_t> slice_bytes,
+    std::uint64_t target_release_bytes = kWddmPinRefusalReleaseBytes) noexcept {
+    std::uint64_t released = 0;
+    std::size_t count      = 0;
+    for (std::size_t i = slice_bytes.size(); i-- > 0 && released < target_release_bytes;) {
+        released += slice_bytes[i];
+        ++count;
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Windows commit + WDDM ceiling for the DEFAULT host KV budget (port of the host KV pin ceiling
+// from Strata e24c03943, kv_auto_spill.hpp: compute_host_kv_pin_ceiling).
+//
+// Strata's rule has three parts: an OS reserve, a Windows commit limit, and the WDDM shared-memory
+// budget minus a 3 GiB headroom; it also subtracts the full expert arena before handing the rest
+// to KV. ninfer derives its default Host KV budget in normalize_engine_options(), BEFORE the host
+// expert tier has been sized (attach_expert_cache runs later in construct_model_once), so only the
+// commit and WDDM ceilings are mapped here; the full-expert-arena subtraction has no input at this
+// point and is deliberately not invented. Callers apply this to the derived default only - an
+// explicit --host-context-mib / ContextCacheOptions::host_capacity_bytes always wins.
+struct HostKvBudgetFacts {
+    std::uint64_t avail_host_ram_bytes     = 0; // ullAvailPhys
+    std::uint64_t total_phys_ram_bytes     = 0; // ullTotalPhys
+    std::uint64_t commit_avail_bytes       = 0; // ullAvailPageFile (0 = unknown / not Windows)
+    std::uint64_t wddm_shared_budget_bytes = 0; // DXGI non-local budget (0 = unknown)
+    std::uint64_t wddm_shared_usage_bytes  = 0; // DXGI non-local current usage
+    bool          is_windows               = false;
+};
+
+inline constexpr std::uint64_t kHostKvWddmHeadroomBytes = 3ull << 30;
+
+inline std::uint64_t host_kv_budget_ceiling(const HostKvBudgetFacts& facts) {
+    constexpr std::uint64_t kGiB = 1ull << 30;
+    if (facts.avail_host_ram_bytes == 0) { return 0; }
+    const std::uint64_t os_reserve =
+        (facts.total_phys_ram_bytes > 0 && facts.total_phys_ram_bytes <= 34ull * kGiB)
+            ? 4ull * kGiB
+            : 6ull * kGiB;
+    std::uint64_t cap =
+        facts.avail_host_ram_bytes > os_reserve ? facts.avail_host_ram_bytes - os_reserve : 0;
+    if (facts.is_windows && facts.commit_avail_bytes > 0 &&
+        facts.commit_avail_bytes != ~std::uint64_t{0}) {
+        const std::uint64_t commit_cap =
+            facts.commit_avail_bytes > os_reserve ? facts.commit_avail_bytes - os_reserve : 0;
+        cap = std::min(cap, commit_cap);
+    }
+    if (facts.is_windows) {
+        std::uint64_t wddm_cap = std::numeric_limits<std::uint64_t>::max();
+        if (facts.wddm_shared_budget_bytes > 0) {
+            const std::uint64_t head =
+                facts.wddm_shared_usage_bytes >
+                        std::numeric_limits<std::uint64_t>::max() - kHostKvWddmHeadroomBytes
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : facts.wddm_shared_usage_bytes + kHostKvWddmHeadroomBytes;
+            wddm_cap = facts.wddm_shared_budget_bytes > head
+                           ? facts.wddm_shared_budget_bytes - head
+                           : 0;
+        } else if (facts.total_phys_ram_bytes > 0) {
+            // Strata's fallback when DXGI is unavailable: WDDM's shared-memory ceiling is about
+            // half the box's RAM; keep the same 3 GiB headroom inside it.
+            const std::uint64_t half = facts.total_phys_ram_bytes / 2;
+            wddm_cap = half > kHostKvWddmHeadroomBytes ? half - kHostKvWddmHeadroomBytes : 0;
+        }
+        cap = std::min(cap, wddm_cap);
+    }
+    return cap;
 }
 
 } // namespace ninfer::runtime

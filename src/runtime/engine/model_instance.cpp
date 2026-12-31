@@ -52,7 +52,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <dxgi1_4.h>
 #endif
 
 namespace ninfer::runtime {
@@ -60,6 +64,10 @@ namespace {
 
 std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes, bool residency);
 std::uint64_t current_free_host_bytes();
+std::uint64_t current_total_physical_bytes();
+std::uint64_t current_commit_available_bytes();
+WddmSharedSegmentFacts current_wddm_shared_segment_preferred();
+WddmSharedSegmentFacts current_wddm_shared_segment_for_cuda_device();
 models::text_arch::execution::HostArenaBlock allocate_host_arena(std::uint64_t want_bytes,
                                                                bool          exact);
 // port (sm_89): the pageable arm of the same decision. Declared here because the construction site
@@ -1298,8 +1306,12 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             // names another) and leaves the tail pageable. Two measured facts decide this: the Device
             // alias a mapped block publishes is worth 397.6 tok/s against 968.6 for the same bytes
             // uploaded, and a refused 31.6 GiB registration on a 64 GiB box is the reason Strata
-            // registers layer slices at all. `NINFER_HOST_FULL_PIN=1` keeps the whole-block arm.
-            const bool full_pin = std::getenv("NINFER_HOST_FULL_PIN") != nullptr;
+            // registers layer slices at all. `NINFER_HOST_FULL_PIN=1` keeps the whole-block arm
+            // when the block fits the WDDM shared segment and the memory guard; an explicit
+            // NINFER_HOST_FULL_PIN=0 opts out (it used to read as present whatever its value).
+            const char* full_pin_env = std::getenv("NINFER_HOST_FULL_PIN");
+            const bool  full_pin     = full_pin_env != nullptr && full_pin_env[0] != '\0' &&
+                                   full_pin_env[0] != '0';
             // The pin guard below admits at most `host_pin_limit` (free RAM and commit headroom less
             // the 12+4 GiB reserves). The optional read-ahead band is most of a tight plan (10.6 of
             // 26.9 GiB measured here), and it does not have to be resident for the static-seat plan
@@ -1350,6 +1362,71 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                          host_guard_allowance.c_str(),
                          static_cast<unsigned long long>(host_ask >> 20));
             std::fflush(stderr);
+            // WDDM shared-segment pin cap (Strata 67c2a95ce "cap only CUDA-pinned complement
+            // prefix under WDDM", with the automatic Windows pin ceiling / 2 GiB refusal backoff
+            // from e24c03943). A CUDA-pinned host page is charged to the GPU's non-local WDDM
+            // segment as well as to the process commit; GlobalMemoryStatusEx does not show that
+            // segment. The limit caps ONLY the CUDA-pinned prefix: the rest of the arena stays in
+            // host RAM as the pageable tail, so the expert budget is neither cut nor failed. A
+            // mapped alias or a freeze placement needs the whole block registered and keeps the
+            // existing whole-pin semantics. NINFER_WDDM_PIN_CAP=0 restores the pre-port choices;
+            // NINFER_WDDM_SHARED_RESERVE_MIB names the reserve kept for later mapped buffers
+            // (Strata's Windows default: 1536 MiB on one GPU).
+            const bool whole_pin_required = mapped_alias || freeze_mode;
+            const char* wddm_cap_env = std::getenv("NINFER_WDDM_PIN_CAP");
+            const bool  wddm_pin_cap_enabled =
+                wddm_cap_env == nullptr || wddm_cap_env[0] == '\0' ||
+                wddm_cap_env[0] != '0';
+            const std::uint64_t host_pin_cap = host_guard_measurable
+                                                   ? host_pin_limit
+                                                   : std::numeric_limits<std::uint64_t>::max();
+            std::uint64_t wddm_pin_allowance_bytes =
+                std::numeric_limits<std::uint64_t>::max();
+            if (wddm_pin_cap_enabled) {
+                const WddmSharedSegmentFacts shared = current_wddm_shared_segment_for_cuda_device();
+                std::uint64_t reserve_mib =
+                    static_cast<std::uint64_t>(kWddmSharedReserveDefaultBytes >> 20);
+                if (const char* r = std::getenv("NINFER_WDDM_SHARED_RESERVE_MIB");
+                    r != nullptr && *r != '\0') {
+                    char* end = nullptr;
+                    const unsigned long long parsed = std::strtoull(r, &end, 10);
+                    if (end != r && end != nullptr && *end == '\0' &&
+                        parsed <= (std::numeric_limits<std::uint64_t>::max() >> 20)) {
+                        reserve_mib = parsed;
+                    }
+                }
+                const std::uint64_t reserve = reserve_mib << 20;
+                wddm_pin_allowance_bytes =
+                    wddm_auto_pin_cap(shared, reserve, current_total_physical_bytes());
+                if (shared.measured) {
+                    std::fprintf(stderr,
+                                 "[ctl] WDDM shared segment: %.2f GiB budget, %.2f GiB in use, "
+                                 "%.2f GiB kept for later mapped buffers -> automatic CUDA-pinned "
+                                 "prefix allowance=%llu MiB%s\n",
+                                 static_cast<double>(shared.budget_bytes) / 1073741824.0,
+                                 static_cast<double>(shared.usage_bytes) / 1073741824.0,
+                                 static_cast<double>(reserve) / 1073741824.0,
+                                 static_cast<unsigned long long>(wddm_pin_allowance_bytes >> 20),
+                                 whole_pin_required ? " (mapped alias/freeze keeps its whole pin)" : "");
+                } else if (wddm_pin_allowance_bytes !=
+                           std::numeric_limits<std::uint64_t>::max()) {
+                    std::fprintf(stderr,
+                                 "[ctl] WDDM shared segment unmeasured; the Windows automatic pin "
+                                 "ceiling limits the CUDA-pinned prefix to %llu MiB%s\n",
+                                 static_cast<unsigned long long>(wddm_pin_allowance_bytes >> 20),
+                                 whole_pin_required ? " (mapped alias/freeze keeps its whole pin)" : "");
+                }
+                std::fflush(stderr);
+                if (whole_pin_required && host_ask > wddm_pin_allowance_bytes) {
+                    std::fprintf(stderr,
+                                 "[ctl] WARNING: the mapped-alias/freeze host pin of %llu MiB exceeds "
+                                 "the WDDM shared-segment allowance of %llu MiB; the whole-block pin "
+                                 "is kept as requested (the driver may refuse it)\n",
+                                 static_cast<unsigned long long>(host_ask >> 20),
+                                 static_cast<unsigned long long>(wddm_pin_allowance_bytes >> 20));
+                    std::fflush(stderr);
+                }
+            }
             // The one place a pin is admitted. A pin is the largest single allocation the process makes
             // and it is committed page-file-backed memory; when this snapshot cannot back it the only
             // safe outcomes are a pageable block (address space only, no Device alias) or a refusal.
@@ -1391,28 +1468,70 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 return false;
             };
             std::uint64_t pin_bytes = host_ask;
-            if (!full_pin) {
-                if (const char* pin_gib = std::getenv("NINFER_HOST_PIN_GIB");
-                    pin_gib != nullptr && *pin_gib != '\0') {
-                    // 0 is a real answer here: "lock nothing", i.e. the pageable arm at this same
-                    // grant size. It is how the prefix's own contribution is measured without also
-                    // changing how many slots the tier has.
-                    pin_bytes = std::min<std::uint64_t>(std::strtoull(pin_gib, nullptr, 10) << 30,
-                                                        host_ask);
+            const char* pin_gib_env = std::getenv("NINFER_HOST_PIN_GIB");
+            const bool  pin_named   = pin_gib_env != nullptr && *pin_gib_env != '\0';
+            if (!full_pin && pin_named) {
+                // 0 is a real answer here: "lock nothing", i.e. the pageable arm at this same
+                // grant size. It is how the prefix's own contribution is measured without also
+                // changing how many slots the tier has. An explicit pin budget wins over the
+                // automatic WDDM/guard cap below and still passes through admit_pin() as before.
+                pin_bytes =
+                    std::min<std::uint64_t>(std::strtoull(pin_gib_env, nullptr, 10) << 30,
+                                            host_ask);
+            } else if (wddm_pin_cap_enabled && !whole_pin_required) {
+                // Strata 67c2a95ce: cap only the CUDA-pinned prefix. The arena size is untouched -
+                // the rest stays in host RAM as the pageable tail (committed slot by slot).
+                const std::uint64_t target =
+                    host_pin_prefix_target(host_ask, host_pin_cap, wddm_pin_allowance_bytes);
+                if (target < host_ask) {
+                    const bool wddm_governed = wddm_pin_allowance_bytes < host_pin_cap;
+                    std::fprintf(stderr,
+                                 "[ctl] host tier pin: the %s caps the CUDA-pinned prefix at %llu MiB "
+                                 "(for a %llu MiB arena); the rest stays in host RAM "
+                                 "(NINFER_HOST_PIN_GIB names a prefix, NINFER_WDDM_SHARED_RESERVE_MIB "
+                                 "the WDDM reserve, NINFER_WDDM_PIN_CAP=0 disables)\n",
+                                 wddm_governed ? "WDDM shared segment / automatic pin ceiling"
+                                               : "host memory guard",
+                                 static_cast<unsigned long long>(target >> 20),
+                                 static_cast<unsigned long long>(host_ask >> 20));
+                    std::fflush(stderr);
                 }
+                pin_bytes = target;
             }
-            if (!admit_pin(pin_bytes, full_pin ? "whole-block" : "tier")) {
+            // Whole-block arm only while the whole arena fits both the WDDM segment and the guard.
+            // When it does not (or when the explicit pin budget named a prefix), the pinned-prefix
+            // allocator keeps the same arena with the rest pageable in host RAM.
+            const bool whole_block_arm = full_pin && pin_bytes >= host_ask;
+            if (!admit_pin(pin_bytes, whole_block_arm ? "whole-block" : "tier")) {
                 // host_block is pageable now; the pin line below reports pinned=0.
-            } else if (full_pin) {
+            } else if (whole_block_arm) {
                 try {
                     host_block = allocate_host_arena(host_ask, exact_size);
                 } catch (const std::exception& refused) {
-                    std::fprintf(stderr,
-                                 "[host] pinned arena refused (%s) - falling back to a pageable block "
-                                 "of the same size\n",
-                                 refused.what());
-                    std::fflush(stderr);
-                    host_block = allocate_pageable_host_arena(host_ask);
+                    if (wddm_pin_cap_enabled && !whole_pin_required) {
+                        // Strata 67c2a95ce: a refused whole-block pin must not cost the arena or
+                        // every pinned byte. Keep the arena in host RAM and pin the prefix that fits.
+                        const std::uint64_t fallback_pin =
+                            host_pin_prefix_target(host_ask, host_pin_cap, wddm_pin_allowance_bytes);
+                        std::fprintf(stderr,
+                                     "[host] whole-block pinned arena refused (%s) - keeping the %llu "
+                                     "MiB arena in host RAM with a %llu MiB CUDA-pinned prefix instead\n",
+                                     refused.what(), static_cast<unsigned long long>(host_ask >> 20),
+                                     static_cast<unsigned long long>(fallback_pin >> 20));
+                        std::fflush(stderr);
+                        host_block =
+                            allocate_pinned_prefix_host_arena(host_ask, fallback_pin, layer_slice);
+                        if (host_block.bytes == 0) {
+                            host_block = allocate_pageable_host_arena(host_ask);
+                        }
+                    } else {
+                        std::fprintf(stderr,
+                                     "[host] pinned arena refused (%s) - falling back to a pageable block "
+                                     "of the same size\n",
+                                     refused.what());
+                        std::fflush(stderr);
+                        host_block = allocate_pageable_host_arena(host_ask);
+                    }
                 }
             } else {
                 host_block =
@@ -1421,7 +1540,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     host_block = allocate_pageable_host_arena(host_ask);
                 }
             }
-            if (!full_pin) {
+            if (!whole_block_arm) {
                 std::fprintf(stderr,
                              "[ctl] host tier pin: pinned=%llu MiB (%.1f of %llu layers) / "
                              "pageable=%llu MiB of %llu MiB granted\n",
@@ -2224,6 +2343,119 @@ std::optional<std::uint64_t> current_commit_headroom_bytes() {
     return std::nullopt;
 }
 
+std::uint64_t current_total_physical_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) { return status.ullTotalPhys; }
+#endif
+    return 0;
+}
+
+std::uint64_t current_commit_available_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) { return status.ullAvailPageFile; }
+#endif
+    return 0;
+}
+
+#if defined(_WIN32)
+namespace {
+
+// Strata 67c2a95ce / e24c03943: the WDDM shared-segment (DXGI non-local) budget a CUDA-pinned host
+// page is charged to. `luid` names the adapter of the CUDA device; null selects the discrete
+// adapter with the most dedicated VRAM, which is the only answer available in
+// normalize_engine_options() before a CUDA context exists. dxgi.dll is loaded on demand so a
+// process that never pins keeps its imports (the shape Strata's platform/memory.cpp uses).
+WddmSharedSegmentFacts query_wddm_shared_segment(const void* luid) {
+    WddmSharedSegmentFacts out;
+    HMODULE dxgi = LoadLibraryA("dxgi.dll");
+    if (dxgi == nullptr) { return out; }
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = reinterpret_cast<CreateFactoryFn>(
+        GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    IDXGIFactory1* factory = nullptr;
+    if (create == nullptr ||
+        FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+        factory == nullptr) {
+        if (factory != nullptr) { factory->Release(); }
+        FreeLibrary(dxgi);
+        return out;
+    }
+    IDXGIAdapter1* chosen           = nullptr;
+    SIZE_T         chosen_dedicated = 0;
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || adapter == nullptr) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+            const bool software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            const bool match =
+                luid != nullptr
+                    ? std::memcmp(&desc.AdapterLuid, luid, sizeof desc.AdapterLuid) == 0
+                    : (!software && (chosen == nullptr || desc.DedicatedVideoMemory > chosen_dedicated));
+            if (match) {
+                if (chosen != nullptr) { chosen->Release(); }
+                chosen           = adapter;
+                chosen_dedicated = desc.DedicatedVideoMemory;
+                if (luid != nullptr) { break; }
+                continue;
+            }
+        }
+        adapter->Release();
+    }
+    if (chosen != nullptr) {
+        IDXGIAdapter3*               adapter3 = nullptr;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(chosen->QueryInterface(__uuidof(IDXGIAdapter3),
+                                             reinterpret_cast<void**>(&adapter3))) &&
+            adapter3 != nullptr &&
+            SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                                                     &info)) &&
+            info.Budget > 0) {
+            out.measured     = true;
+            out.budget_bytes = info.Budget;
+            out.usage_bytes  = info.CurrentUsage;
+        }
+        if (adapter3 != nullptr) { adapter3->Release(); }
+        chosen->Release();
+    }
+    factory->Release();
+    FreeLibrary(dxgi);
+    return out;
+}
+
+} // namespace
+#endif
+
+WddmSharedSegmentFacts current_wddm_shared_segment_preferred() {
+#if defined(_WIN32)
+    return query_wddm_shared_segment(nullptr);
+#else
+    return {};
+#endif
+}
+
+WddmSharedSegmentFacts current_wddm_shared_segment_for_cuda_device() {
+#if defined(_WIN32)
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+            return query_wddm_shared_segment(static_cast<const void*>(prop.luid));
+        }
+    }
+    (void)cudaGetLastError();
+    return query_wddm_shared_segment(nullptr);
+#else
+    return {};
+#endif
+}
+
 // port (sm_89): R3's bytes, asked for before the arena exists so the ledger is told the truth
 // rather than discovering the pool afterwards. Zero unless the read-ahead is on - an off switch
 // must not move the arena size, or "prefetch off" stops being the baseline it is compared against.
@@ -2460,11 +2692,15 @@ allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_by
         std::fflush(stderr);
         return allocate_host_arena(want_bytes, /*exact=*/true);
     }
+    bool        last_commit_failed  = false;
+    cudaError_t last_register_error = cudaSuccess;
     const auto commit_and_register = [&](std::uint64_t offset, std::uint64_t bytes, bool mapped) {
         if (VirtualAlloc(static_cast<std::byte*>(reserved) + offset, static_cast<SIZE_T>(bytes),
                          MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            last_commit_failed = true;
             return false;
         }
+        last_commit_failed = false;
         // Portable: the pages stay locked for every context in the process, which is what makes the
         // uploader's copy engine able to read them. Mapped only when the caller asked for a Device
         // alias of the WHOLE block (P4.6a's activation knob): a partial mapping has no single Device
@@ -2473,6 +2709,7 @@ allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_by
         const cudaError_t status = cudaHostRegister(
             static_cast<std::byte*>(reserved) + offset, static_cast<std::size_t>(bytes),
             cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0));
+        last_register_error = status;
         if (status != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
@@ -2521,17 +2758,60 @@ allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_by
             pinned = pin;
             whole  = true;
         } else {
-            // The ladder: one piece at a time, stopping at the first refusal. Nothing has to be
-            // released - cudaHostRegister leaves nothing locked when it fails - and the pages stay
-            // committed, which the reservation owns either way.
+            // The ladder: one piece at a time, stopping at the first refusal. cudaHostRegister
+            // leaves nothing locked when it fails and the pages stay committed, which the
+            // reservation owns either way. A refusal after some pieces is followed by Strata's
+            // Q4-06 backoff (e24c03943): the trailing ~2 GiB of registered slices are released so
+            // the streams and buffers that come later still have headroom under the WDDM budget.
             const std::uint64_t slice =
                 std::max<std::uint64_t>(granule, (slice_bytes / granule) * granule);
             used_slice = slice;
+            std::vector<std::uint64_t> slice_lens;
+            bool                       refused = false;
             for (std::uint64_t offset = 0; offset < pin; offset += slice) {
                 const std::uint64_t piece = std::min(slice, pin - offset);
-                if (!commit_and_register(offset, piece, /*mapped=*/false)) { break; }
+                if (!commit_and_register(offset, piece, /*mapped=*/false)) {
+                    refused = true;
+                    break;
+                }
                 pinned = offset + piece;
+                slice_lens.push_back(piece);
                 ++slices;
+            }
+            const char* refusal = last_commit_failed
+                                      ? "VirtualAlloc(MEM_COMMIT) refused"
+                                      : (last_register_error != cudaSuccess
+                                             ? cudaGetErrorString(last_register_error)
+                                             : "driver refused");
+            if (refused && !slice_lens.empty()) {
+                const std::uint64_t peak_locked = pinned;
+                const std::size_t   drop = pin_slices_to_release_on_refusal(slice_lens);
+                std::uint64_t       released = 0;
+                for (std::size_t k = 0; k < drop && !slice_lens.empty(); ++k) {
+                    const std::uint64_t piece = slice_lens.back();
+                    const std::uint64_t off   = pinned - piece;
+                    (void)cudaHostUnregister(static_cast<std::byte*>(reserved) + off);
+                    (void)cudaGetLastError();
+                    pinned = off;
+                    released += piece;
+                    slice_lens.pop_back();
+                    --slices;
+                }
+                std::fprintf(stderr,
+                             "[host] pinned prefix: driver refused further pinning at %.2f GiB "
+                             "locked (%s); released %.2f GiB headroom -> %.2f GiB kept; the rest "
+                             "stays in host RAM (NINFER_HOST_PIN_GIB / "
+                             "NINFER_WDDM_SHARED_RESERVE_MIB tune the prefix)\n",
+                             static_cast<double>(peak_locked) / 1073741824.0, refusal,
+                             static_cast<double>(released) / 1073741824.0,
+                             static_cast<double>(pinned) / 1073741824.0);
+                std::fflush(stderr);
+            } else if (refused) {
+                std::fprintf(stderr,
+                             "[host] pinned prefix: driver refused the CUDA-pinned prefix (%s); "
+                             "the whole %llu MiB arena stays in host RAM\n",
+                             refusal, static_cast<unsigned long long>(len >> 20));
+                std::fflush(stderr);
             }
         }
     }
@@ -3186,9 +3466,39 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         if (free_host != 0) {
             constexpr std::size_t kFloor   = 4ULL << 30;
             constexpr std::size_t kDivisor = 2;
-            const std::size_t budget       = std::max(kFloor, free_host / kDivisor);
-            cache.host_capacity_bytes      = budget;
-            constexpr double kMib          = 1024.0 * 1024.0;
+            std::size_t           budget   = std::max(kFloor, free_host / kDivisor);
+            constexpr double      kMib     = 1024.0 * 1024.0;
+            // e24c03943 host KV pin ceiling: the derived default is capped by the host RAM left
+            // after the OS reserve, the Windows commit limit and the WDDM shared-memory budget
+            // with 3 GiB headroom. Strata's rule also subtracts the full expert arena; that size
+            // does not exist yet here (attach_expert_cache sizes it later in construct_model_once)
+            // and is deliberately not invented. An explicit --host-context-mib never reaches
+            // this branch.
+            HostKvBudgetFacts kv_facts;
+            kv_facts.avail_host_ram_bytes = free_host;
+            kv_facts.total_phys_ram_bytes = current_total_physical_bytes();
+            kv_facts.commit_avail_bytes   = current_commit_available_bytes();
+#if defined(_WIN32)
+            kv_facts.is_windows = true;
+            const WddmSharedSegmentFacts shared = current_wddm_shared_segment_preferred();
+            if (shared.measured) {
+                kv_facts.wddm_shared_budget_bytes = shared.budget_bytes;
+                kv_facts.wddm_shared_usage_bytes  = shared.usage_bytes;
+            }
+#endif
+            const std::uint64_t ceiling = host_kv_budget_ceiling(kv_facts);
+            if (ceiling < budget) {
+                const std::size_t before = budget;
+                budget                   = static_cast<std::size_t>(ceiling);
+                std::fprintf(stderr,
+                             "[host-context] budget capped: %.0f -> %.0f MiB (host RAM reserve / "
+                             "Windows commit / WDDM shared-memory ceiling; --host-context-mib "
+                             "overrides)\n",
+                             static_cast<double>(before) / kMib,
+                             static_cast<double>(budget) / kMib);
+                std::fflush(stderr);
+            }
+            cache.host_capacity_bytes = budget;
             std::fprintf(stderr,
                          "[host-context] budget: %.0f MiB (derived: 1/%zu of %.0f MiB free physical "
                          "RAM, floor %.0f MiB; --host-context-mib overrides it)\n",
@@ -6635,6 +6945,24 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         options.pending_timeout_ms = default_pending_timeout_ms(options.max_context);
     }
     validate_options(options);
+    // Strata v0.2.47 009bb3212: Ada sm_89 (>=64 SM: RTX 4080/4090/L40S) enables the cost-aware
+    // adaptive MTP draft window by default. Ninfer V1 chooses between the planned wide/low frames
+    // and leaves loop T>=2 on its existing NINFER_MTP_ADAPTIVE_LOOP guard; an explicit
+    // NINFER_MTP_SPEC_COST=0/1 still wins. Measured on the RTX 4090 262K/C8 MTP k7 scene:
+    // decode 54.2 -> 76.5 tok/s on the same 1030/64 request.
+    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        const char* spec_cost_env = std::getenv("NINFER_MTP_SPEC_COST");
+        if (spec_cost_env == nullptr || *spec_cost_env == '\0') {
+            if (device.props.major == 8 && device.props.minor == 9 &&
+                device.multiprocessor_count() >= 64) {
+                set_env_default("NINFER_MTP_SPEC_COST", "1");
+                std::fprintf(stderr,
+                             "[draft] Ada sm_89 (>=64 SM) MTP: NINFER_MTP_SPEC_COST=1 default "
+                             "(explicit env wins)\n");
+                std::fflush(stderr);
+            }
+        }
+    }
     // port (sm_89): the pool layout decides whether a captured decode graph is valid, so the
     // caller's intent is kept here and applied after attach_expert_cache().
     // Speculative decoding (MTP tail / pack-native DFlash2) runs its draft and verify steps eagerly:
