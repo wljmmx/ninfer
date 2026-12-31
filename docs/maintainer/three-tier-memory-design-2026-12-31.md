@@ -755,4 +755,50 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 
 ### 13.7 HC 262K/C4 重跑与发布
 
-（见下节追加记录）
+- **重跑结果**（`tools/gates/hc_wide_three_tier_gates.py serve`，abliterated q4native，262144/C4/MTP k7
+  verify 32 列，recipe + vision + profile env + wddm-evictable-budget，repeats 0）：
+  - `unfused`：主批 4/4 HTTP 200，needle hits `[True, True, True, True]`；8/8 请求完成
+    （4 warmup + 4 main，TTFT 38.1/77.4/116.8/156.2s，prompt 140172/148506）。
+  - `wide`：主批 4/4 HTTP 200，needle hits 全 True；8/8 请求完成（TTFT 约 49–172s）。
+  - `wide_fuse_red`：首次运行在启动阶段以 `exit 3221225477 (0xC0000005)` 崩溃一次（日志停在
+    `[rope] scaling=...` 之后）；手工同参数重试 25s 内正常启动；单臂重跑 3/3 检查 PASS
+    （主批 4/4 HTTP 200，needle hits 全 True，8/8 请求完成）。属**间歇性启动崩溃**，两次重试
+    均未复现，已记录为残余风险待后续跟踪。
+  - 修复 stale checkpoint handle 后，262K/C4 三臂均不再出现 `checkpoint handle is stale` /
+    `publish skipped` / `NInfer worker failed`。
+- **提交与发布**：提交 `8f727f4e7bafe538af93877f6ea5f03689375224`
+  （`feat(tier): closeout 4 - telemetry completion, commit-phase SSD refusal, A7 validation,
+  stale-checkpoint fix`）；发布 `R:\infer-a3b-release-20261224-final7`（manifest **task213**，
+  SHA256SUMS 四项核对一致）：
+  - `ninfer-serve.exe 3c608a179620eeef2d343abf7a3ffbfa59bd308b987edc193f80293e50d42ec7`
+  - `ninfer.exe ef89a532658541eaaf099ea0932eb106747f537c3a865f740367501b0884be37`
+  - `ninfer-perplexity.exe 15acd24106531ef0122acb5a88f8777ec729d34b26b8a5244ca2e29aafe9cc14`
+  - `ninfer_bench.exe 0f7e70e4d2ec9e5aad8d1a589b4e9ca79804ca17477f938bdac56fe9d6e46c57`
+- **live**：console pid 63828（`http://127.0.0.1:8099/` HTTP 200）；live 经 `/api/launch` 重启
+  pid **75568**，port 11438，`/health ok`，默认 T1 `graph=True loaded=True bypass=True active=1
+  max=2 default=1 wddm=False`，`[tier-plan] rejected=0 free_after=3116`。
+  - `/control/state.tiers`：**`unobserved: []`**；`vram.used_mib=23241.7`、`reserve_mib=3116.73`、
+    `target_free_mib=1300`、`free_mib=1321.8`；`ram.expert_arena_mib=19000`、
+    `expert_pinned_mib=18999.19`、`expert_pageable_mib=0`、`qsa_index_host_mib=1650`、
+    `qsa_slot_table_mib=40`；`counters.kv_spill_need=0`、`kv_spill_freed=0`，
+    `qsa_slot_misses=0`、`qsa_window_hits=0`、`qsa_backing_reads=183360`；
+    `ssd` 字段正常（qsa_capacity/allocated 21760、spill_capacity 2853.17、stale_files 0）。
+  - 同一 1003/64 请求连发 3 次 HTTP 200（2.14/0.78/0.77s），2/3 次 `cache 997 (99.4%,
+    checkpoint)`，decode 97.3/99.9 tok/s，mtp accepted 40/75（53.3%）。
+  - T=2：`graph=True active=2 max=2 bypass=False wddm=False`；切回 off：`active=1 bypass=True`；
+    两次短请求 200（0.56s/0.38s）。
+
+### 13.8 本轮之后仍剩余的项
+
+1. **Tree-16 端到端**：GDN per-node（conv/recurrent DFS 调度 + accept 后 path fold）、PLE per-node
+   （tree-aware n-gram/commit_path）、QSA tree-aware；当前所有 pack 均被 gate 挡住；TierBudgetPlan
+   headroom 尚未把 `tree16_tier_request` 纳入启动规划；默认 OFF。
+2. **SSD 拒绝残余**：admission/try_admit_one/start_capture/prepare_capture/start_pause 入口与
+   poll_context 之后 adopt 阶段未包 typed catch（仍回退 fail-all）；serve 级 sparse
+   grow-refusal hook 端到端未跑（tier-ssd 给出命令与期望 503）。
+3. **HC wide**：`wide_fuse_red` 262K/C4 偶发启动 0xC0000005（重试两次未复现）；flashnext 的
+   MTP fp8/2560-wide HC_FUSED 几何不支持、host pin allowance 环境限制；32K/128K 未与本轮 262K
+   配方一起复测。
+4. **MTP vs `spec none`**：96-token greedy 前 24 一致、约第 29 起分叉（verify 多列数值差异）；
+   未做对齐。
+5. **repeatable**：8K bench decode −2.0%（139.23→136.41 tok/s），长跑性能/多场景未测。
