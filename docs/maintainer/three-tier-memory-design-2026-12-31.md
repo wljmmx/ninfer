@@ -1228,3 +1228,37 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 - GPU 测试：`ninfer_qsa_stream_host_tier_test` PASS、`ninfer_hc_fused_wide_test` PASS
   （fused wide parity OK）、captured Tree-16 gate PASS、Tree-16 质量/边界 CLI、HC 32K/C4
   default wide serve gate 6/6 PASS、wide_fuse_red 262K/C4 启动压力（见 16.2/16.5）。
+
+### 16.5 启动压力、C2 并发、提交、发布与 live（round 7）
+
+- **启动压力**：`crash_watch.exe`（Debug API + MiniDumpWriteDump，非 first-chance AV 写 dump，
+  目录 `.temp/round7-gpu/wer-dumps`）下 262K/C4 MTP k7 wide 配方：显式
+  `NINFER_HC_BF16TC/_NG4/_FUSE_RED=1` 12/12 `healthy=True`；随后默认 env（不设 HC 变量）
+  12/12 `healthy=True`（每次 40–44s），无 dump、无 AV。WER LocalDumps 需管理员权限，当前
+  会话无法注册；`hc-wide-task62-default-on-and-crash-review-2026-12-31.md` §2 保留命令。
+  结论：0xC0000005 未复现/未定根因；默认已按用户要求启用，保留 `NINFER_HC_BF16TC=0` 回退。
+- **C2 并发 DFlash2 serve**（8192 context、C2、BF16、`--no-cuda-graph`、DFlash2 d7、默认 ON）：
+  `tree16 scratch requested=70 MiB granted=70 MiB (free_after=13768, band intact)`；
+  两个并发 HTTP 请求均 200（completion_tokens=32、prompt 30/29、超时内完成，日志含
+  `[qsa-tree16] layer=0 ... batch=1`），无 FATAL/worker failed。引擎把两个请求排成两个
+  batch=1 轮次（未合并 batch>1），因此 batch>1 树轮的 QSA gather/GDN 多行 GPU 实测仍未覆盖
+  （host 测试与代码核对通过）。
+- **构建**：四程序 + 全部测试目标 exit 0（最终 ninja no-op）。
+- **提交**：`190151e504ba6f5f38aa8f59995c630d9cbc2e52`
+  （`feat(tier): closeout 7 - Tree-16 default ON (GDN fold/gate fixes, rk4v4), wide default ON,
+  SSD resize and captured-tree gates`）。
+- **发布** `R:\infer-a3b-release-20261224-final7`（manifest **task216**，先备份
+  `manifest.task215.bak.json`；四程序哈希与 `SHA256SUMS.txt` 核对一致）：
+  - `ninfer-serve.exe b4dfaa26f9c52f7f21fa5116f8686610c8ae837f5fadd0aaa6d70b2d18fed6fc`
+  - `ninfer.exe 4c459eccae7ccc528e55b3b41b536b61c0b3720339e5ad314979a291deb8db7e`
+  - `ninfer-perplexity.exe 968168760ef0a576a797d81efa5a19931fd556be0171e125cb1033fb77774fa8`
+  - `ninfer_bench.exe f2e581270fceafa38661a339251ca1ffc1867fb7d3f9238d8a913f4834d2680e`
+- **live**：console pid 63828；经 `/api/launch` 启动 **pid 79468**（原 q4native 262K/C8 MTP k7
+  rk4v4 recipe），`/health ok`；`/control/state.tiers` `unobserved=[]`、`policy.fallbacks=[]`；
+  `vram`：used=23159.9 MiB、reserve=3116.73 MiB、free=1403.7 MiB、target_free=1300 MiB、
+  expert_pool=12109.5 MiB、qsa_slots=16384。两次 1028-prompt/60-output greedy 请求 HTTP 200
+  （wall 2.39s / 0.83s，finish=stop，输出一致）；live 默认使用 MTP（不触发 Tree-16 / 无 tree
+  scratch 请求），wide 默认 ON 生效于其 9..32 宽验证窗口；显存/主机标准未改。
+- **仍保留的边界**：0xC0000005 未定根因；Tree-16 与 chain 非逐位一致（已记录多提示词首差；
+  `NINFER_DF2_TREE16_CAL=0` 可回退）；streamed QSA tree 未实现（35B 默认 streamed 仍 chain）；
+  captured 树轮保持 chain；batch>1 树轮未 GPU 覆盖；质量样本为 8 条提示词。
