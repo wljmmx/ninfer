@@ -328,3 +328,26 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
      `program_impl.cpp`/启动 GC；sparse 在接线前不得默认启用（需先做总逻辑容量准入）。
   7) checkpoint spilled 记账/restore 估算已改并有测试；legacy spill 的 `reclaim.cpp` 配额
      口径仍可能低估 imported 记录（仅报价，非正确性）。
+
+### 9.1 最终提交、发布与 live（2026-12-31 晚）
+
+- 提交：`53b86d8f19edb0a4fe31862ee8a03967681c8ea1`
+  （`feat(tier): unified VRAM/RAM/SSD budget, policy and telemetry round`）。
+- 发布 `R:\infer-a3b-release-20261224-final7`（manifest task210，SHA256SUMS 已同步）：
+  - `ninfer-serve.exe d1bbb87a08e624a9b578f27aad34968e66cf5da0cc606adfc3b9da43550d6789`
+  - `ninfer.exe f142103353841868501f9d894f5ca4ad173dcb45524beb1b3b543044ac9c0917`
+  - `ninfer-perplexity.exe a6d0608c67ccfddb2020003e3e67df0eca388bc27f9250f6d77b139a86dcf333`
+  - `ninfer_bench.exe 6eae73aa81196da78426ec7341c2cd522cd50278e09c1455c77df89c8e90c75a`
+- console 已重启（pid 63828），`http://127.0.0.1:8099/` 返回更新后的页面（含
+  `const defaultVal = ...` 回退）；`--temperature`/`--top-p` 显示 0.6/0.95，未启用时不再出现
+  `undefined`；`test_console_control_state.mjs` 通过。浏览器需刷新一次加载新 HTML。
+- live 已通过 console `/api/launch` 重启：pid **69328**，port 11438，`/health ok`；
+  默认 T1 `graph=True loop.loaded=True bypass=True active=1 default=1 max=2 free≈1361 MiB
+  pool=12109.5 MiB wddm=False`，`/control/state.tiers` 已发布（policy auto/controller，
+  vram.free_mib 1360.6、qsa slots 16384、qsa_slot_mib 340、window 680、state 491.4 MiB；
+  `tiers.ssd` 字段为 null 且列入 unobserved）。
+  `[host-context] tier-plan host pre-reservation kept`：arena 19000 MiB 先占，
+  host KV 22816→19089 MiB，resolved 2396800 tokens；`[qsa-tier-plan] slots=16384 explicit
+  window=32768 demand_expected=1`。
+  T=2：`graphs=recaptured graph=True active=2 free≈1280.4 MiB wddm=False`；切回 `off`：
+  `active=1 bypass=True`；两次相同短请求均 HTTP 200（0.32s/0.42s，completion 8）。
