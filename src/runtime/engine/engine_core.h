@@ -1547,6 +1547,24 @@ private:
             worker_phase_            = "finish";
             auto finished             = instance_.program->finish(*request->sequence);
             if (finished.status != ConsumeStatus::Consumed) {
+                // task-47: finish() is noexcept and now reports a swallowed failure through
+                // `error`. A typed SSD refusal from the finish-time checkpoint detach/flush fails
+                // only this request; ProgramImpl::finish() already cleared its lane.
+                bool handled_refusal = false;
+                if (finished.error) {
+                    try {
+                        std::rethrow_exception(finished.error);
+                    } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                        if (!handle_ssd_backing_refusal(request, refusal)) {
+                            throw SsdRefusalCleanupFailed{};
+                        }
+                        handled_refusal = true;
+                    } catch (...) {}
+                }
+                if (handled_refusal) {
+                    changed = true;
+                    continue;
+                }
                 throw std::logic_error("terminal native sequence could not finish");
             }
                 report_boundary_work(
@@ -2173,7 +2191,19 @@ private:
             request->capture_pending = false;
             return;
         }
-        bool started = instance_.program->start_capture(*request->sequence);
+        bool started = false;
+        try {
+            started = instance_.program->start_capture(*request->sequence);
+        } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+            // task-47: start_capture() opens the Capture context transaction; a typed refusal
+            // (host-tier growth during capture staging) unwinds that transaction and fails only
+            // this request. Any cleanup failure escalates to the worker's fail-all catch.
+            request->capture_pending = false;
+            if (!handle_ssd_backing_refusal(request, refusal)) {
+                throw SsdRefusalCleanupFailed{};
+            }
+            return;
+        }
         if (!started) {
             if (std::getenv("NINFER_CAPTURE_SKIP_PROBE") != nullptr) {
                 std::fprintf(stderr,
@@ -6041,15 +6071,31 @@ private:
                     }
                 }
             }
-            request->continuation_owner =
-                resources_.adopt(*instance_.program, control.source, *request->base_plan,
-                                 request->publication_order, monotonic_ms(), carried,
-                                 progress.retired_checkpoints);
-            resources_.release_source(*instance_.program, request->id);
+            // task-47: adopt the lane/sequence handles BEFORE resources_.adopt() so a typed SSD
+            // refusal there is attributable to this request (abort(sequence) + complete_error).
+            // The binding itself completed in poll_context(), so the handles are final here.
             request->lane     = control.destination;
             request->sequence = progress.sequence;
             if (!request->sequence) {
                 throw std::logic_error("binding completed without a native sequence");
+            }
+            try {
+                request->continuation_owner =
+                    resources_.adopt(*instance_.program, control.source, *request->base_plan,
+                                     request->publication_order, monotonic_ms(), carried,
+                                     progress.retired_checkpoints);
+                resources_.release_source(*instance_.program, request->id);
+            } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                // task-47: poll_context() already cleared the Program context transaction, and
+                // materializing_ was moved from above, so reset it before failing the request.
+                // resources_.adopt() only prunes/releases checkpoints today and does not flush QSA
+                // rows; this catch keeps a future export there from taking the worker down.
+                materializing_.reset();
+                materializing_since_ms_ = 0;
+                if (!handle_ssd_backing_refusal(request, refusal)) {
+                    throw SsdRefusalCleanupFailed{};
+                }
+                return true;
             }
             request->model_state = progress.recovery.route == GenerationRecoveryRoute::Replay
                                    ? EngineRequestState::Replay
@@ -6130,15 +6176,28 @@ private:
                 }
                 request->capture_pending = false;
                 request->model_state     = request->post_capture_state;
-                for (const auto point : progress.captured_checkpoints) {
-                    resources_.publish(*instance_.program, request->continuation_owner, point,
-                                       monotonic_ms());
-                    // Only after the record exists and is owned: publishing an unowned checkpoint
-                    // would hand the cache bytes that a later prune() is about to release.
-                    if (request->base_plan) {
-                        resources_.publish_to_cache(*instance_.program, *request->base_plan, point,
-                                                   request->continuation_owner);
+                try {
+                    for (const auto point : progress.captured_checkpoints) {
+                        resources_.publish(*instance_.program, request->continuation_owner, point,
+                                           monotonic_ms());
+                        // Only after the record exists and is owned: publishing an unowned checkpoint
+                        // would hand the cache bytes that a later prune() is about to release.
+                        if (request->base_plan) {
+                            resources_.publish_to_cache(*instance_.program, *request->base_plan,
+                                                       point, request->continuation_owner);
+                        }
                     }
+                } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                    // task-47: publish_to_cache() exports the checkpoint and, for streamed QSA,
+                    // flushes the row's blocks to the host tier -- the sparse SSD backing can
+                    // refuse that growth after poll_context() completed. The capture transaction
+                    // is already closed, so fail this request only; the published checkpoint stays
+                    // owned by the resource manager and is pruned normally.
+                    context_owner_.reset();
+                    if (!handle_ssd_backing_refusal(request, refusal)) {
+                        throw SsdRefusalCleanupFailed{};
+                    }
+                    return true;
                 }
             }
             context_owner_.reset();
@@ -6260,6 +6319,17 @@ private:
                     " page(s) (a retained prefix and a request this size do not both fit: lower "
                     "max_context, or serve one long prefix at a time)")));
     }
+
+    // task-47: request-level SSD-refusal cleanup that cannot restore Program/Engine consistency
+    // (e.g. a context transaction that refuses to unwind). It is deliberately NOT a
+    // KvStreamHostSsdRefused, so no enclosing request-level typed catch can attribute it to
+    // another request: it reaches the worker's fail-all catch and stops the worker, preserving the
+    // "cleanup failure falls back to fail-all" contract.
+    struct SsdRefusalCleanupFailed final : std::exception {
+        [[nodiscard]] const char* what() const noexcept override {
+            return "SSD backing growth refusal could not be cleaned up at request level";
+        }
+    };
 
     // task-40/44: an SSD backing-growth refusal is a capacity failure of the request(s) whose QSA
     // host tier could not be pinned/flushed, not a reason to stop serving. The typed refusal
@@ -6387,8 +6457,22 @@ private:
         }
         ProgramCallScope call(*this);
         const auto pause_started = Clock::now();
-        if (!instance_.program->start_pause(*request->sequence, save_snapshot,
-                                            &call.failed_timing())) {
+        bool pause_started_ok = false;
+        try {
+            pause_started_ok = instance_.program->start_pause(*request->sequence, save_snapshot,
+                                                              &call.failed_timing());
+        } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+            // task-47: the snapshot detach flushed sparse QSA rows and the SSD backing refused the
+            // growth. ProgramImpl::detach_checkpoint() builds the QSA sidecar before mutating the
+            // lane/state store, so start_pause() left the sequence intact: abort() clears it and
+            // only this request fails. Returning true reports that the victim left the lane.
+            call.finish(call.failed_timing());
+            if (!handle_ssd_backing_refusal(request, refusal)) {
+                throw SsdRefusalCleanupFailed{};
+            }
+            return true;
+        }
+        if (!pause_started_ok) {
             return false;
         }
         call.finish(call.failed_timing());
@@ -6465,6 +6549,10 @@ private:
             candidates = scheduler_.fresh_candidates(pending_, max_concurrency_);
         }
         for (const auto& request : candidates) {
+            // task-47: a typed SSD refusal anywhere in this candidate's admission (start_binding
+            // restore, checkpoint export during source preparation, reclaim/pause) fails only
+            // this request; cleanup failures escalate to the worker's fail-all catch.
+            try {
             const ReclaimRights rights{restoring ? ReclaimPurpose::Execution
                                                  : ReclaimPurpose::FreshAdmission,
                                        request->id};
@@ -6704,6 +6792,14 @@ private:
                     // A transaction means start_binding got past initialize_prefill; that is not
                     // the request-level vision upload refusal this path handles, so preserve the
                     // existing worker-failure semantics for it.
+                    try {
+                        std::rethrow_exception(error);
+                    } catch (const ops::detail::qsa::KvStreamHostSsdRefused&) {
+                        // task-47: the sparse SSD backing refused growth inside start_binding().
+                        // Propagate to the admission catch below, which unwinds any Bind context
+                        // transaction and fails only this request with the standard message.
+                        throw;
+                    } catch (...) {}
                     if (instance_.program->has_context_transaction()) {
                         std::rethrow_exception(error);
                     }
@@ -6887,6 +6983,36 @@ private:
             }
             if (restoring) {
                 return false;
+            }
+            } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                // Entry requires no context transaction, and the only one that can be open here is
+                // the Bind transaction start_binding() itself opened on this admission's lane
+                // (reclaim()-opened transactions return true before any further throwing step).
+                // Unwind that transaction; anything else cannot be attributed safely -> fail-all.
+                if (instance_.program->has_context_transaction()) {
+                    std::uint32_t context_lane = 0;
+                    if (!lane || !instance_.program->context_transaction_lane(&context_lane) ||
+                        context_lane != *lane ||
+                        !instance_.program->abort_context_transaction()) {
+                        throw SsdRefusalCleanupFailed{};
+                    }
+                }
+                if (materializing_ && materializing_->request == request) {
+                    materializing_.reset();
+                    materializing_since_ms_ = 0;
+                }
+                {
+                    std::lock_guard lock(queue_mutex_);
+                    std::erase(pending_, request);
+                    std::erase(paused_, request);
+                }
+                complete_error(request, std::make_exception_ptr(RequestError(
+                    RequestErrorKind::Unavailable,
+                    std::string("SSD backing growth refused: ") + refusal.what())));
+                admission_decision_.reset();
+                admission_deferred_ = true;
+                request_admission_check();
+                return true;
             }
         }
         return false;
@@ -7236,13 +7362,26 @@ private:
             }
         }
         if (prefill && runnable_units_[*prefill]) {
+            // task-47: prepare_capture()/reclaim() inside the capture staging can hit a typed SSD
+            // refusal (host-tier growth while staging or reclaiming). Fail only the capture's
+            // request and keep the worker serving; keep its shared_ptr alive across the failure
+            // because complete_error() clears slots_[lane].
+            const auto capture_request = slots_[*prefill];
             const auto capture_started = Clock::now();
-            const bool capture_ready   = prepare_semantic_capture(slots_[*prefill]);
+            bool capture_ready         = false;
+            try {
+                capture_ready = prepare_semantic_capture(capture_request);
+            } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                if (!handle_ssd_backing_refusal(capture_request, refusal)) {
+                    throw SsdRefusalCleanupFailed{};
+                }
+                capture_ready = false;
+            }
             report_boundary_work(
-                "capture stage", slots_[*prefill]->id,
+                "capture stage", capture_request->id,
                 std::chrono::duration<double>(Clock::now() - capture_started).count(),
-                slots_[*prefill]->base_plan ? slots_[*prefill]->base_plan->summary().prompt_tokens
-                                            : 0U);
+                capture_request->base_plan ? capture_request->base_plan->summary().prompt_tokens
+                                           : 0U);
             if (!capture_ready) { runnable_units_[*prefill] = false; }
         }
         // A pause may have selected an already licensed younger row. Its permit belongs
@@ -8654,10 +8793,10 @@ private:
                         for (std::size_t row = 0; row < controls.size; ++row) {
                             auto req = slots_[controls.lanes[row]];
                             if (!req) { continue; }
-                            if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                            if (!handle_ssd_backing_refusal(req, refusal)) { throw SsdRefusalCleanupFailed{}; }
                             handled = true;
                         }
-                        if (!handled) { throw; }
+                        if (!handled) { throw SsdRefusalCleanupFailed{}; }
                     }
                     executed = true;
                 }
@@ -8715,10 +8854,10 @@ private:
                         for (std::size_t row = 0; row < decode.size; ++row) {
                             auto req = slots_[decode.lanes[row]];
                             if (!req) { continue; }
-                            if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                            if (!handle_ssd_backing_refusal(req, refusal)) { throw SsdRefusalCleanupFailed{}; }
                             handled = true;
                         }
-                        if (!handled) { throw; }
+                        if (!handled) { throw SsdRefusalCleanupFailed{}; }
                     }
                     observe_decode_round_wall(
                         std::chrono::duration<double>(Clock::now() - decode_round_started).count());
@@ -9082,10 +9221,10 @@ private:
                                 !(req->is_prefilling() || req->is_replaying())) {
                                 continue;
                             }
-                            if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                            if (!handle_ssd_backing_refusal(req, refusal)) { throw SsdRefusalCleanupFailed{}; }
                             handled = true;
                         }
-                        if (!handled) { throw; }
+                        if (!handled) { throw SsdRefusalCleanupFailed{}; }
                         return std::nullopt;
                     }
                 };
@@ -9123,10 +9262,10 @@ private:
                             for (std::size_t row = 0; row < merged->count; ++row) {
                                 auto req = slots_[merged->lanes[row]];
                                 if (!req) { continue; }
-                                if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                                if (!handle_ssd_backing_refusal(req, refusal)) { throw SsdRefusalCleanupFailed{}; }
                                 handled = true;
                             }
-                            if (!handled) { throw; }
+                            if (!handled) { throw SsdRefusalCleanupFailed{}; }
                             merged_commit_refused = true;
                         }
                     }
@@ -9190,7 +9329,7 @@ private:
                             run_prefill_step(*lane, snapshot_cancellations());
                         }
                     } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
-                        if (!handle_ssd_backing_refusal(request, refusal)) { throw; }
+                        if (!handle_ssd_backing_refusal(request, refusal)) { throw SsdRefusalCleanupFailed{}; }
                         prefill_request_refused = true;
                     }
                     if (!prefill_request_refused) {

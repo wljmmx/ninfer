@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -539,6 +540,12 @@ struct FinishResult {
     GenerationTimings timings;
     SpeculativeStats speculative;
     std::optional<CheckpointHandle> checkpoint;
+    // task-47: finish() is noexcept and used to swallow a failure from the finish-time
+    // detach_checkpoint() (a typed KvStreamHostSsdRefused from flushing sparse QSA rows) into
+    // status=InvariantMismatch, which the Engine reports as "terminal native sequence could not
+    // finish" and fails every request. Keep the exception so the Engine can fail only the owning
+    // request; unset when the failure was not an exception or finish succeeded.
+    std::exception_ptr error;
 };
 
 struct AbortResult {
@@ -973,10 +980,14 @@ public:
     [[nodiscard]] StateReplicaCounts state_replica_counts() const noexcept;
     [[nodiscard]] QsaStreamResizeReport qsa_stream_capacity() const noexcept;
     [[nodiscard]] QsaHostTierBytes qsa_host_tier_bytes() const noexcept;
+    // task-48: startup TierBudgetPlan grant for Tree-16 VRAM scratch (bytes; 0 = not granted,
+    // tree verify stays on the chain verifier). The exact dense-only plan must fit this headroom.
+    [[nodiscard]] std::uint64_t tree16_scratch_headroom_bytes() const noexcept;
 private:
     [[nodiscard]] bool recapture_decode_graphs_impl(const char* owner_tag) noexcept;
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;
     std::unique_ptr<detail::ProgramImpl> impl_;
+    std::uint64_t tree16_scratch_headroom_bytes_ = 0;
     friend std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                    DeviceContext&, const StartupObserver&);
 };
@@ -998,4 +1009,8 @@ void install_kv_eviction_window(std::uint32_t sink_pages, std::uint32_t window_p
 
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                       DeviceContext&, const StartupObserver&);
+// task-48: thread-local hand-off of the startup TierBudgetPlan's Tree-16 scratch grant to the
+// Program created next on the same thread. The Program constructor consumes and clears it; default
+// 0 keeps every other create_program caller (tests, tools) on the chain verifier.
+void set_pending_tree16_scratch_headroom_bytes(std::uint64_t bytes) noexcept;
 } // namespace ninfer::models::text_arch

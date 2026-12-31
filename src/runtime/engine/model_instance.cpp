@@ -30,6 +30,7 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/host_expert_reader.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
+#include "models/common/text_arch/execution/tree16_state.h"
 #include "models/common/text_arch/load.h"
 #include "models/common/text_arch/measurement.h"
 #include "models/common/text_arch/program/planning/startup.h"
@@ -101,6 +102,22 @@ DeviceFreeReading read_device_free_sample(std::size_t low_threshold_bytes);
 // operator/CLI. Only the derived default may take the construct-time Q4-74 later_host_bytes cap.
 // Engine::Impl runs both calls on one thread, and each normalize resets it.
 thread_local bool host_context_budget_was_derived = false;
+
+// task-48: per-construction policy fallback events. construct_model() clears this buffer, the
+// startup path records only events that actually happened (tier gate decisions, QSA Layer-3
+// replan, F14/F19, SSD refusals, Tree-16 scratch denial, graph capture skip) and the successful
+// engine copies the deduplicated ordered list into ModelInstance::tier_policy_fallbacks_. The
+// control plane publishes it as /control/state.tiers.policy.fallbacks; no event -> empty array.
+thread_local std::vector<std::string> tier_policy_fallback_buffer;
+
+void record_tier_policy_fallback(const char* token) {
+    if (token == nullptr || *token == '\0') { return; }
+    auto& values = tier_policy_fallback_buffer;
+    for (const auto& existing : values) {
+        if (existing == token) { return; }
+    }
+    values.emplace_back(token);
+}
 
 // P0 soak (2026-12-28): the automatic prediction-region trial is off by default. On live-like
 // q4native the first activation measured a 0.70% hit rate with coverage falling 0.7794 -> 0.6954,
@@ -608,6 +625,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                          static_cast<unsigned long long>(gate.reserve_bytes >> 20),
                          gate.reason, gate.fallback);
             std::fflush(stderr);
+            record_tier_policy_fallback("ec_reduced");
         }
     }
     if (requested_out != nullptr) { *requested_out = requested; }
@@ -8145,7 +8163,32 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         tiered_mode && options.kv_capacity.mode == KvCapacityMode::Automatic &&
         strides.payload_bytes_per_resident_page_group != 0;
     bool kv_device_locked = false;
-    auto build_vram_facts = [&]() -> VramTierFacts {
+    // task-48: Tree-16 scratch headroom request. The dense-only runtime plan is always bounded by
+    // the Qwen4-35B geometry cap (C8 x 16 columns = 74,096,640 B = 70.66 MiB; C1 8.83 MiB, C4
+    // 35.33 MiB). host_ram_bytes / ssd_bytes are zero: tree intermediates have no Host/SSD
+    // authority. The request is added to VramTierFacts::workspace_bytes (fixed, before KV/EC) for
+    // the candidate solve; if that would break the [1200, 1300] MiB band the baseline plan is kept
+    // and the runtime tree path stays on the chain verifier.
+    std::uint64_t tree16_scratch_request_bytes = 0;
+    if (strata::spec::df2_tree16_cal_enabled()) {
+        using namespace models::text_arch::execution;
+        // The runtime drafter always plans for PackDrafter::kMaxSequences (= 8) lanes and up to
+        // kTree16VerifyColumns (16) columns, independent of the request concurrency, so the
+        // startup reservation covers that largest dense-only plan (C8 x 16 = 74,096,640 B =
+        // 70.66 MiB; the Qwen4-35B geometry is the only pack with the Tree-16 kernels). Default
+        // OFF is zero: no field or allocation is added and chain/T1/T2 stay byte-identical.
+        constexpr int kTree16StartupLanes = 8;
+        const Tree16StateGeometry tree16_geometry =
+            tree16_qwen4_35b_state_geometry(kTree16StartupLanes, kTree16VerifyColumns);
+        const Tree16StatePlan tree16_state_plan = plan_tree16_state(
+            tree16_geometry);
+        const Tree16TierRequest tree16_request = tree16_tier_request(tree16_state_plan);
+        if (tree16_request.valid && tree16_request.vram_workspace_bytes != 0 &&
+            tree16_request.host_ram_bytes == 0 && tree16_request.ssd_bytes == 0) {
+            tree16_scratch_request_bytes = tree16_request.vram_workspace_bytes;
+        }
+    }
+    auto build_vram_facts = [&](bool include_tree16_scratch = false) -> VramTierFacts {
         VramTierFacts vf;
         const std::uint64_t anchor_payload =
             static_cast<std::uint64_t>(capacity_curve.minimum_main_page_groups) *
@@ -8163,7 +8206,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         vf.total_bytes = 0;
         vf.free_bytes = conservative;
         vf.weights_bytes = weights_bytes;
-        vf.workspace_bytes = anchor_fixed - state_in_anchor;
+        vf.workspace_bytes = (anchor_fixed - state_in_anchor) +
+                             (include_tree16_scratch ? tree16_scratch_request_bytes : 0);
         vf.state_bytes = state_in_anchor;
         vf.graphs_bytes = 0;
         vf.other_fixed_bytes =
@@ -8243,6 +8287,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         g.rejected = false;
         g.reason = tiny_fixed_overage ? "vram_fixed_tight_baseline" : "vram_tight_baseline";
         g.fallback = "accept_tight_baseline";
+        record_tier_policy_fallback(tiny_fixed_overage ? "vram_fixed_tight_baseline"
+                                                       : "vram_tight_baseline");
         return true;
     };
     const std::uint64_t saved_available_after_startup = resolution.available_after_startup_bytes;
@@ -8317,6 +8363,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                                          resolution.main_page_groups,
                                          static_cast<unsigned long long>(host_kv_budget >> 20));
                             std::fflush(stderr);
+                            record_tier_policy_fallback("kv_device_lowered");
                             replanned_ok = true;
                         }
                     } catch (const std::invalid_argument& error) {
@@ -8379,6 +8426,47 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                      static_cast<unsigned long long>(vram_gate.free_after_bytes >> 20),
                      vram_gate.reason, vram_gate.fallback);
         std::fflush(stderr);
+        record_tier_policy_fallback("ec_reduced");
+    }
+    if (vram_gate.ec_reduced) { record_tier_policy_fallback("ec_reduced"); }
+    if (vram_gate.reserve_lowered) { record_tier_policy_fallback("vram_reserve_lowered"); }
+    if (vram_gate.below_band) { record_tier_policy_fallback("vram_below_band"); }
+    // task-48: try to grant the Tree-16 scratch headroom on top of the settled baseline plan. The
+    // candidate solve adds the scratch to VramTierFacts::workspace_bytes (fixed, before KV/EC) and
+    // locks KV at the settled request; the pure decide_tree16_headroom() accepts only when the
+    // [1200, 1300] MiB band stays intact and explicit EC is not reduced. On denial the baseline
+    // plan/facts stay untouched (chain verifier; never lower the band for optional scratch).
+    if (tree16_scratch_request_bytes != 0) {
+        const VramTierGrant baseline_gate = vram_gate;
+        VramTierFacts tree_facts = build_vram_facts(true);
+        tree_facts.kv_min_bytes = tree_facts.kv_request_bytes;
+        tree_facts.kv_explicit = true;
+        const VramTierGrant tree_gate = solve_vram_tier(tree_facts);
+        const Tree16HeadroomDecision tree_decision =
+            decide_tree16_headroom(baseline_gate, tree_gate, tree16_scratch_request_bytes);
+        if (tree_decision.granted) {
+            vram_facts_final = tree_facts;
+            vram_gate = tree_gate;
+            instance->tree16_scratch_headroom_bytes_ = tree16_scratch_request_bytes;
+            std::fprintf(stderr,
+                         "[tier-plan] tree16 scratch requested=%llu MiB granted=%llu MiB "
+                         "(fixed workspace includes it; free_after=%llu MiB, band intact)\n",
+                         static_cast<unsigned long long>(tree16_scratch_request_bytes >> 20),
+                         static_cast<unsigned long long>(tree_decision.granted_bytes >> 20),
+                         static_cast<unsigned long long>(tree_gate.free_after_bytes >> 20));
+        } else {
+            instance->tree16_scratch_headroom_bytes_ = 0;
+            std::fprintf(stderr,
+                         "[tier-plan] tree16 scratch requested=%llu MiB granted=0 MiB reason=%s "
+                         "(free_after=%llu MiB); chain verifier, band kept\n",
+                         static_cast<unsigned long long>(tree16_scratch_request_bytes >> 20),
+                         tree_decision.reason,
+                         static_cast<unsigned long long>(baseline_gate.free_after_bytes >> 20));
+            if (strata::spec::df2_tree16_cal_enabled()) {
+                record_tier_policy_fallback("tree16_scratch_blocked_chain");
+            }
+        }
+        std::fflush(stderr);
     }
     tier_input.vram = vram_facts_final;
     {
@@ -8433,6 +8521,12 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // task-43: persist the plan's VRAM reserve for /control/state.tiers.vram.reserve_mib. This is
     // the authoritative final solve; telemetry only, no decision reads it.
     instance->tier_vram_reserve_bytes_ = tier_plan.vram.reserve_bytes;
+    if (tier_plan.ssd.qsa_reduced || tier_plan.ssd.spill_reduced) {
+        record_tier_policy_fallback("ssd_store_capped");
+    }
+    if (tier_plan.ssd.qsa_refused || tier_plan.ssd.spill_refused || tier_plan.ssd.rejected) {
+        record_tier_policy_fallback("ssd_store_refused");
+    }
     const TierVramAdmission admission = tier_vram_admission(conservative, tier_windows_host);
     const auto mib = [](std::uint64_t bytes) {
         return static_cast<unsigned long long>(bytes >> 20);
@@ -8563,6 +8657,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                          static_cast<unsigned int>(kWddmOomShrinkMaxAttempts),
                          static_cast<unsigned long long>(floor >> 20));
             std::fflush(stderr);
+            record_tier_policy_fallback("f14_expert_cache_shrink");
             // Drop any partially built pool before re-attaching (the streams are re-attached on
             // the next call); the host arena is allocated later in attach, after the pool exists.
             instance->expert_cache.reset();
@@ -8662,6 +8757,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                                          static_cast<unsigned long long>(
                                              original_oom_request >> 20));
                             std::fflush(stderr);
+                            record_tier_policy_fallback("f19_expert_cache_regrow");
                         }
                     } catch (const std::exception& error) {
                         std::fprintf(stderr,
@@ -8821,6 +8917,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                          static_cast<double>(resolution.runtime_reservation_bytes) / kMib);
             std::fflush(stderr);
         }
+    }
+    if (graph_requested && !options.use_cuda_graph) {
+        record_tier_policy_fallback("graph_capture_skipped");
     }
     // port (sm_89): a captured decode graph cannot contain a Host fetch - the copy is followed by a
     // cudaStreamSynchronize, which a capture forbids - so a tiered plan must not freeze one.
@@ -9020,6 +9119,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // as one recoverable sizing miss instead of a dead startup.
     const auto before_program = device_memory_snapshot(device.device);
     try {
+        models::text_arch::set_pending_tree16_scratch_headroom_bytes(
+            instance->tree16_scratch_headroom_bytes());
         instance->program = models::text_arch::create_program(instance->parameters,
                                                            std::move(sequence), device,
                                                            options.startup_observer);
@@ -9058,12 +9159,29 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         auto recovered_plan = std::move(recovery_planner).finalize(recovered.main_page_groups);
         options.context_cache.host_capacity_bytes = recovered_plan.host_capacity_bytes();
         instance->kv_capacity_resolution          = recovered;
+        record_tier_policy_fallback("program_kv_min_capacity_recovery");
+        models::text_arch::set_pending_tree16_scratch_headroom_bytes(
+            instance->tree16_scratch_headroom_bytes());
         instance->program = models::text_arch::create_program(instance->parameters,
                                                             std::move(recovered_plan), device,
                                                             options.startup_observer);
     }
     device.synchronize();
     program.complete();
+    if (instance->program) {
+        const auto ssd_stats = instance->program->ssd_tier_stats();
+        if (ssd_stats.qsa.refusal_count > 0 || ssd_reason_is_refusal(ssd_stats.qsa.refusal) ||
+            ssd_stats.spill.refusal_count > 0 ||
+            ssd_reason_is_refusal(ssd_stats.spill.refusal)) {
+            record_tier_policy_fallback("ssd_store_refused");
+        }
+        if (ssd_stats.counters.qsa_backing_grow_refusals > 0) {
+            record_tier_policy_fallback("ssd_qsa_backing_grow_refused");
+        }
+        if (ssd_stats.counters.spill_grow_refusals > 0) {
+            record_tier_policy_fallback("ssd_spill_grow_refused");
+        }
+    }
     // T156 (V10-01): the sizing decision, reported where it was taken. The three ledgers are the
     // ones the automatic path priced against one budget: page groups, the StateImages the anchor
     // holds, and the workspace inside that anchor. It replaces a line that quoted a plan after the
@@ -9303,8 +9421,17 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
 } // namespace
 
 ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) {
+    tier_policy_fallback_buffer.clear();
+    // Attach the actual startup fallback tokens to every successful construction, including the
+    // retry paths below (the failed attempt's events are kept in the same per-thread buffer).
+    const auto finish_with_fallbacks = [](ConstructedModel constructed) {
+        if (constructed.instance) {
+            constructed.instance->set_tier_policy_fallbacks(tier_policy_fallback_buffer);
+        }
+        return constructed;
+    };
     try {
-        return construct_model_once(options, device);
+        return finish_with_fallbacks(construct_model_once(options, device));
     } catch (const models::text_arch::QsaStreamTierUnavailable& error) {
         // task-42 (A7 Layer 3): streamed QSA host tier exhausted its in-runtime fallbacks
         // (pinned shrink ladder -> pageable window -> device-resident fit gate). Replan the same
@@ -9341,6 +9468,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
             std::string saved_;
         } non_streamed_qsa;
         EngineOptions replanned = options;
+        record_tier_policy_fallback("qsa_non_streamed_paged_kv");
         std::fprintf(stderr,
                      "[tier-plan] fallbacks=[ram_pin_refused->non_streamed_paged_kv] "
                      "reason=\"%s\" max_context=%u concurrency=%u; retrying with non-streamed "
@@ -9350,7 +9478,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         try {
             auto constructed = construct_model_once(replanned, device);
             options          = replanned;
-            return constructed;
+            return finish_with_fallbacks(std::move(constructed));
         } catch (const std::exception& retry_error) {
             std::fprintf(stderr,
                          "[tier-plan] fallback_failed=[ram_pin_refused->non_streamed_paged_kv] "
@@ -9368,13 +9496,14 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
             std::getenv("NINFER_NO_EXPERT_FALLBACK") == nullptr) {
             EngineOptions streamed      = options;
             streamed.expert_cache_bytes = kExpertCacheAuto;
+            record_tier_policy_fallback("routed_experts_streamed");
             std::fprintf(stderr,
                          "[fallback] %s; retrying with the routed experts streamed from the "
                          "artifact\n", error.what());
             std::fflush(stderr);
             auto constructed = construct_model_once(streamed, device);
             options          = streamed;
-            return constructed;
+            return finish_with_fallbacks(std::move(constructed));
         }
         if (options.expert_cache_bytes != 0 || options.expert_host_copy ||
             (!kv_capacity_shortage(error) && !vision_headroom_shortage(error)) ||
@@ -9408,11 +9537,13 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
                      "(%s); retrying with the routed experts in %s - decode will be slower\n",
                      error.what(), ram_fits ? "host RAM" : "the artifact, no RAM replica fits");
         std::fflush(stderr);
+        record_tier_policy_fallback(ram_fits ? "routed_experts_host_ram"
+                                             : "routed_experts_artifact");
         auto constructed = construct_model_once(fallback, device);
         // The engine reads the flags back when it runs, so it has to see the mode that is
         // actually in force.
         options = fallback;
-        return constructed;
+        return finish_with_fallbacks(std::move(constructed));
     }
 }
 

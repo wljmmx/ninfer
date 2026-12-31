@@ -190,16 +190,31 @@ struct PleSlotSnapshot {
     bool valid   = false;
 };
 
+// Tree-16 verify descriptor for a PLE window (task-51, optional). The window's columns are tree
+// nodes: `parents` is the per-row parent array, row-major [batch][tokens], where a live node
+// u > 0 has parent[u] in [0, u), the anchor (column 0) has -1, and inert tail columns
+// (u >= valid_columns[b]) have -1. With a tree window each column's n-gram hash uses the two
+// tokens preceding it on its ancestor path and the convolution reads ancestor records instead of
+// the contiguous column prefix; only the accepted path (Stage::commit_path) advances the
+// persistent history and hash tail. The tree path is eager-only: a captured body cannot read the
+// accepted path back to the Host.
+struct PleTreeWindow {
+    std::span<const std::int32_t> parents;
+    std::int32_t columns = 0;
+};
+
 // One column window of a text pass, as the PLE stage consumes it. `ids` is token-fastest
 // ([tokens*batch]) and `slots` names the history slot of every row: a row's slot must identify
 // its sequence, because the nine-column convolution history and the two-token hash tail live
 // there. The stage remembers each slot's tail from the window it last saw, so a caller only
-// states where a sequence starts.
+// states where a sequence starts. `tree` is null for every chain window (decode, prefill, chain
+// verify); a non-null descriptor opens a tree verify window (see PleTreeWindow).
 struct PleStepWindow {
     std::span<const std::int32_t> ids;
     std::span<const std::int32_t> slots;
     std::span<const std::uint32_t> valid_columns;
     std::int32_t tokens = 0;
+    const PleTreeWindow* tree = nullptr;
 };
 
 // One text model's PLE as the engine drives it:
@@ -248,6 +263,12 @@ public:
     virtual void commit(std::uint32_t layer, CudaExecutionView execution)                            = 0;
     virtual void commit(std::uint32_t layer, const Tensor& accepted,
                         CudaExecutionView execution)                                                 = 0;
+    // Tree-16 accept: commits every PLE block of an open deferred tree window along the accepted
+    // path and retires the window. `path` is Device I32 [columns, batch] and `counts` Device I32
+    // [batch] = licensed_count (a + 1), both as produced by df2_tree16_accept_greedy; the host
+    // readback of the path/counts for the hash tail makes this eager-only (no capture).
+    virtual void commit_path(const Tensor& path, const Tensor& counts,
+                             CudaExecutionView execution) = 0;
     // Forgets one sequence's nine-column history and its two-token hash tail.
     virtual void reset_slot(std::int32_t slot, CudaExecutionView execution) = 0;
     // Advances each slot's two-token hash tail by the prefix the pool just advanced by. `accepted`

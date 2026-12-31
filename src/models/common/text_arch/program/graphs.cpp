@@ -746,7 +746,8 @@ void ProgramImpl::prepare_graphs() {
                                         prefill_chunk,
                                         proposal_head,
                                         ple.get(),
-                                        draft_conf};
+                                        draft_conf,
+                                        tree16_scratch_headroom_bytes};
     };
 
     // appendix FS: the ordinary family is built for the ordinary backend, and ALSO when the masked

@@ -93,6 +93,31 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
                      static_cast<int>(policy));
         std::fflush(stderr);
     }
+    // NINFER_VERIFY_DECODE_ARITH=1 (task-54 diagnostic numeric-contract arm, default OFF): run
+    // every column of a narrow (T<=8) dense projection through the same T=1 dispatch a single-row
+    // decode uses, so the verify rectangle's dense projections and output head match the
+    // single-row decode arithmetic per column. This does NOT make speculative greedy output
+    // bit-identical to --spec none on its own: the GDN input-projection record path
+    // (compose_record, BF16 materialised) vs decode (fused FP32 epilogue), the MoE routed/shared
+    // token kernels and the QSA indexer/prepare are outside ops::linear. When enabled it costs
+    // T launches and re-reads the weights per column (diagnostic only; never a default).
+    static const bool verify_decode_arith = [] {
+        const char* value = std::getenv("NINFER_VERIFY_DECODE_ARITH");
+        return value != nullptr && value[0] == '1';
+    }();
+    const bool dense_quant =
+        w.qtype == QType::Q4_G64_FP16 || w.qtype == QType::Q5_G64_FP16 ||
+        w.qtype == QType::Q6_G64_FP16 || w.qtype == QType::Q8_G32_FP16 || w.qtype == QType::BF16;
+    if (verify_decode_arith && dense_quant && x.ne[1] > 1 && x.ne[1] <= 8 &&
+        x.nb[1] % 16 == 0 && out.nb[1] % 16 == 0) {
+        const std::int32_t tokens = x.ne[1];
+        for (std::int32_t column = 0; column < tokens; ++column) {
+            const Tensor x_col   = x.slice(1, column, 1);
+            Tensor       out_col = out.slice(1, column, 1);
+            dispatch_linear(x_col, w, out_col, policy, workspace, stream);
+        }
+        return;
+    }
     switch (w.qtype) {
     case QType::Q4_G64_FP16:
         detail::q4_dispatch(x, w, out, policy, stream);

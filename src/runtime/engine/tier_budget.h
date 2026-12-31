@@ -324,6 +324,78 @@ inline VramTierGrant solve_vram_tier(const VramTierFacts& facts) {
 }
 
 // ---------------------------------------------------------------------------------------------------
+// task-48 / Tree-16 T16-D: scratch headroom grant on top of the solved VRAM plan.
+//
+// `tree16_state.h::tree16_tier_request(plan).vram_workspace_bytes` (C8 x 16 columns upper bound:
+// 74,096,640 B = 70.66 MiB) is added to VramTierFacts::workspace_bytes before the solve, so it is
+// paid by the fixed part and by the KV/EC solve, never by lowering the [1200, 1300] MiB band.
+// The caller solves the baseline plan (no scratch) and the with-scratch candidate, then uses this
+// pure decision:
+//   * the baseline must already be inside/above the band (not below_band);
+//   * the candidate must not be rejected, must not lower the reserve, must not reduce KV device,
+//     and must keep free_after >= the band lower bound (1200 MiB default);
+//   * explicit EC is protected: the scratch cannot take bytes from an explicitly requested cache
+//     (the candidate must keep at least the baseline ec_bytes). Automatic EC is sized after the
+//     fixed scratch (the design's "before the KV/EC solve" contract), so its bytes may shrink by
+//     the scratch request while the band stays intact.
+// When the decision denies the grant the caller keeps the baseline plan, records no scratch
+// headroom, and the runtime tree path stays on the chain verifier.
+struct Tree16HeadroomDecision {
+    bool          granted         = false;
+    std::uint64_t requested_bytes = 0;
+    std::uint64_t granted_bytes   = 0;
+    std::uint64_t free_after_bytes = 0; // candidate's free_after (baseline when denied)
+    const char*   reason          = "no_request";
+};
+
+inline Tree16HeadroomDecision decide_tree16_headroom(const VramTierGrant& baseline,
+                                                     const VramTierGrant& with_tree,
+                                                     std::uint64_t request_bytes) noexcept {
+    Tree16HeadroomDecision out;
+    out.requested_bytes = request_bytes;
+    out.free_after_bytes = with_tree.free_after_bytes;
+    if (request_bytes == 0) {
+        out.reason = "no_request";
+        return out;
+    }
+    if (baseline.rejected) {
+        out.reason = "baseline_rejected";
+        return out;
+    }
+    if (baseline.below_band || baseline.free_after_bytes < kTierVramBandLowBytes) {
+        out.reason = "baseline_below_band";
+        return out;
+    }
+    if (with_tree.rejected) {
+        out.reason = "tree_budget_rejected";
+        return out;
+    }
+    // The optional scratch must never lower the free band: the candidate's own reserve must be
+    // untouched (a solver reserve_lowered here means the scratch was paid by lowering the band) and
+    // free_after must remain at/above the band lower bound.
+    if (with_tree.reserve_lowered) {
+        out.reason = "reserve_lowered";
+        return out;
+    }
+    if (with_tree.below_band || with_tree.free_after_bytes < kTierVramBandLowBytes) {
+        out.reason = "band_would_break";
+        return out;
+    }
+    if (with_tree.kv_device_bytes < baseline.kv_device_bytes) {
+        out.reason = "kv_device_reduced";
+        return out;
+    }
+    if (baseline.ec_explicit && with_tree.ec_bytes < baseline.ec_bytes) {
+        out.reason = "ec_reduced";
+        return out;
+    }
+    out.granted       = true;
+    out.granted_bytes = request_bytes;
+    out.reason        = "granted";
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------------
 // RAM (Host) tier.
 struct RamTierFacts {
     // Facts. avail_host_ram_bytes == 0 means "could not be measured" (not an empty box); an

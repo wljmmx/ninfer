@@ -123,7 +123,9 @@ template <int Width>
 __global__ __launch_bounds__(256) void gr_up_kernel(UpArgs a) {
     constexpr int kThreads = 256;
     constexpr int kStreams = hc::kStreams;
-    __shared__ __align__(16) __nv_bfloat16 lo[256];
+    // The low-rank activation holds the live geometry's rank (256 for the 2048-wide pair, 320 for
+    // the 2560-wide pair); the compiled cap is the widest supported rank.
+    __shared__ __align__(16) __nv_bfloat16 lo[hc::kMaxRank];
     const int t    = threadIdx.x;
     const int lane = t & 31;
     const int warp = t >> 5;

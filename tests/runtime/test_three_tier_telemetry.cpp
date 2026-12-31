@@ -68,6 +68,8 @@ void test_tier_state_shape_and_nulls() {
               tiers.at("policy").at("fallbacks").is_array() &&
               tiers.at("policy").at("explicit").is_array(),
           "tiers policy defaults");
+    check(tiers.at("policy").at("fallbacks").empty(),
+          "no observed fallback event publishes an empty policy.fallbacks array");
 }
 
 void test_tier_state_populated() {
@@ -97,6 +99,7 @@ void test_tier_state_populated() {
     observation.policy_source      = "repeatable";
     observation.policy_repeatable  = true;
     observation.policy_explicit    = {"NINFER_HEAT_POLICY", "NINFER_PREFETCH"};
+    observation.policy_fallbacks   = {"ec_reduced", "kv_device_lowered"};
     observation.kv_restored        = 3;
     observation.kv_fetched_pages   = 3;
     observation.kv_spilled_pages   = 2;
@@ -140,6 +143,10 @@ void test_tier_state_populated() {
               tiers.at("policy").at("explicit").size() == 2 &&
               tiers.at("policy").at("explicit").at(0) == "NINFER_HEAT_POLICY",
           "policy section");
+    check(tiers.at("policy").at("fallbacks").size() == 2 &&
+              tiers.at("policy").at("fallbacks").at(0) == "ec_reduced" &&
+              tiers.at("policy").at("fallbacks").at(1) == "kv_device_lowered",
+          "policy.fallbacks publishes the offered fallback tokens in order");
     check(tiers.at("counters").at("kv_restored").get<std::int64_t>() == 3 &&
               tiers.at("counters").at("kv_fetched_pages").get<std::int64_t>() == 3 &&
               tiers.at("counters").at("kv_spilled_pages").get<std::int64_t>() == 2 &&

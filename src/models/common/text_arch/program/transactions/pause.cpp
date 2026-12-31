@@ -26,14 +26,20 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
         }
         return std::nullopt;
     }
-    auto backing     = std::make_shared<PreparedCaptureBacking>();
-    backing->digests = state.prefix_digests;
-    backing->digests.truncate(frontier);
-    backing->ledger.assign(state.ledger.begin(), state.ledger.begin() + frontier);
-    backing->prefix_identity = state.prefix_identity;
-    backing->prefix_identity.truncate(frontier);
-    auto handle = reserve_checkpoint();
-    if (!handle) {
+    // task-47: the streamed-QSA sidecar is the only step here that can grow the sparse SSD
+    // backing (flush_block) and throw KvStreamHostSsdRefused. Build it BEFORE
+    // reserve_checkpoint()/freeze()/retain_checkpoint_reference()/fork cleanup/deactivation so a
+    // refusal leaves the lane, the state store and the checkpoint directory untouched; the Engine
+    // then fails this one request and keeps serving. A full directory still declines without
+    // touching the stream (no free slot -> no sidecar flush).
+    bool has_free_slot = false;
+    for (const auto& slot : checkpoints) {
+        if (!slot.value && !slot.reserved) {
+            has_free_slot = true;
+            break;
+        }
+    }
+    if (!has_free_slot) {
         if (std::getenv("NINFER_PUBLISH_PROBE") != nullptr) {
             // The directory is finite and a prompt-frontier capture already holds a slot for this
             // request, so "no checkpoint to publish" can simply mean "no free slot".
@@ -46,20 +52,6 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
             std::fflush(stderr);
         }
         return std::nullopt;
-    }
-    if (state_store->role(state.state.read) == StateImageRole::ActiveMutable) {
-        state_store->freeze(state.state.read);
-    }
-    // Acquire the new content owner before dropping this request's read lease. That lease may
-    // be the only remaining owner after the original cache checkpoint has been evicted.
-    state_store->retain_checkpoint_reference(state.state.read);
-    if (state.state.fork_pending) {
-        const auto source = state.state.read;
-        state_store->abort_fork(source, state.state.write);
-        if (!state_store->release(state.state.write)) {
-            throw std::logic_error("unused fork could not be released");
-        }
-        state.state = {.read = source, .write = source};
     }
     std::shared_ptr<const LocalQsaStreamSidecar> local_qsa_stream;
     if (decoder != nullptr) {
@@ -88,6 +80,39 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
                 }
             }
         }
+    }
+    auto backing     = std::make_shared<PreparedCaptureBacking>();
+    backing->digests = state.prefix_digests;
+    backing->digests.truncate(frontier);
+    backing->ledger.assign(state.ledger.begin(), state.ledger.begin() + frontier);
+    backing->prefix_identity = state.prefix_identity;
+    backing->prefix_identity.truncate(frontier);
+    auto handle = reserve_checkpoint();
+    if (!handle) {
+        if (std::getenv("NINFER_PUBLISH_PROBE") != nullptr) {
+            std::uint32_t live = 0;
+            for (const auto& slot : checkpoints) {
+                if (slot.value) { ++live; }
+            }
+            std::fprintf(stderr, "[publish] detach refused: no slot (live %u of %zu), frontier=%u\n",
+                         live, checkpoints.size(), frontier);
+            std::fflush(stderr);
+        }
+        return std::nullopt;
+    }
+    if (state_store->role(state.state.read) == StateImageRole::ActiveMutable) {
+        state_store->freeze(state.state.read);
+    }
+    // Acquire the new content owner before dropping this request's read lease. That lease may
+    // be the only remaining owner after the original cache checkpoint has been evicted.
+    state_store->retain_checkpoint_reference(state.state.read);
+    if (state.state.fork_pending) {
+        const auto source = state.state.read;
+        state_store->abort_fork(source, state.state.write);
+        if (!state_store->release(state.state.write)) {
+            throw std::logic_error("unused fork could not be released");
+        }
+        state.state = {.read = source, .write = source};
     }
     std::shared_ptr<const LocalLoopStateSidecar> local_loop_state;
     const auto& loop_now = ninfer::loop::loop_adapter();

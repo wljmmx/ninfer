@@ -641,6 +641,7 @@ void HttpServer::register_control_routes() {
             tiers.policy_mode = control.mode;
             tiers.policy_source = repeatable.active ? "repeatable" : "controller";
             tiers.policy_repeatable = repeatable.active;
+            tiers.policy_fallbacks = service_->tier_policy_fallbacks();
             if (repeatable.active) {
                 for (const auto& item : repeatable.overrides) {
                     tiers.policy_explicit.emplace_back(item.name);

@@ -309,6 +309,15 @@ public:
     [[nodiscard]] SsdTierObservation ssd_tier_observation() const;
     // task-39: the remaining RAM/VRAM/counter observations for /control/state.tiers.
     [[nodiscard]] TierMemoryObservation tier_memory_observation() const;
+    // task-48: Tree-16 VRAM scratch headroom granted by the startup TierBudgetPlan (bytes; 0 =
+    // not granted, tree verify stays on the chain verifier). The exact dense-only per-round plan
+    // must fit this grant before draft.cpp enables the Tree-16 verify path.
+    [[nodiscard]] std::uint64_t tree16_scratch_headroom_bytes() const;
+    // task-48: actual policy fallback events observed for this engine, deduplicated in order of
+    // occurrence. Empty when no fallback happened. Published as
+    // /control/state.tiers.policy.fallbacks; includes startup fallbacks recorded on the
+    // ModelInstance plus live Program/QSA signals that actually occurred.
+    [[nodiscard]] std::vector<std::string> tier_policy_fallbacks() const;
     // Synchronous idle-contract resize (throws when the engine is not idle). Returns observed
     // before/after; a no-op with enabled=false when the model has no enabled streamed QSA runtime.
     QsaStreamResizeState resize_qsa_stream_capacity(std::int32_t target_slots,

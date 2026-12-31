@@ -5,6 +5,7 @@
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/qsa_tier_policy.h"
 #include "ops/softmax_attention/qsa/qsa_tier_stats.h"
+#include "ops/softmax_attention/qsa/qsa_tree16.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "core/controller_mode.h"
 #include <algorithm>
@@ -203,7 +204,7 @@ ops::QsaTailStateView TextContext::qsa_tail_view(int index, const Tensor& slots)
     return {layer.raw_keys, layer.first_rope, slots};
 }
 
-void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, const Tensor* normalized,
+void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase ph, const Tensor* normalized,
                           bool state_only) {
     const auto& p = std::get<AttentionParameters>(w.mixer);
     if (!p.indexer) { throw std::logic_error("indexed mixer has no indexer weights"); }
@@ -232,6 +233,35 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     const std::int32_t width = active_sequence_batch_ != 0 ? active_sequence_width_ : T;
     if (width <= 0 || width * batch != T) {
         throw std::logic_error("QSA sequence batch binding does not match aggregate columns");
+    }
+    if (ph == Phase::Verify && tree16_attention_ != nullptr && active_sequence_batch_ != 0) {
+        // task-52 (Tree-16 QSA tree-aware verify): a tree verify binding from
+        // TextContext::set_tree16_attention() (target_verification.cpp) is set for this pass.
+        // The host contract for the tree-aware QSA path (column-addressed staging cells, logical
+        // indexer selection -> ancestor staging cells, appended ancestors, masked GQA, accept
+        // path commit) is in ops/softmax_attention/qsa/qsa_tree16.h. The device tree-masked
+        // indexer-selection/GQA ops are not implemented yet (qsa_tree16_device_ready == false),
+        // so a bound QSA tree rectangle must fail loudly instead of falling through to the
+        // position-causal chain path: the chain path would write intermediate nodes into the
+        // persistent KV/index/tail authority and let same-depth siblings read each other. The
+        // Tree-16 gate keeps indexed-attention models on the chain verifier
+        // (Tree16VerifyGate::IndexedAttention), so this branch is unreachable while the gate is
+        // correct; it is the wiring point for the future QSA tree-aware path.
+        const Tree16AttentionBinding& tb = *tree16_attention_;
+        if (tb.rows == nullptr || tb.batch != active_sequence_batch_ ||
+            tb.columns != active_sequence_width_ ||
+            static_cast<std::int64_t>(tb.columns) * tb.batch != T || tb.columns <= 0 ||
+            tb.columns > ops::detail::qsa::kQsaTree16MaxColumns) {
+            throw std::logic_error("qsa_mix: tree verify binding does not match the verify rectangle");
+        }
+        static_assert(!ops::detail::qsa::qsa_tree16_device_ready,
+                      "wire the QSA tree-aware verify path before enabling tree16 device readiness");
+        throw std::logic_error(
+            "qsa_mix: Tree-16 QSA tree-aware verify is not implemented on device yet (tree binding "
+            "is set). Keep indexed-attention models on the chain verifier "
+            "(Tree16VerifyGate::IndexedAttention); the host planner/reference and remaining device "
+            "interfaces are in ops/softmax_attention/qsa/qsa_tree16.h and "
+            "docs/maintainer/qsa-tree16-verify-2026-12-31.md");
     }
     // The prefill/decode host metadata mirrors are not bound for a verify rectangle
     // (target_verify_batch binds only the device tensors). The tier-event diagnostics must not

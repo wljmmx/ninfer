@@ -65,6 +65,10 @@ struct PleSequenceIdentity {
 struct PleInputRow {
     PleSequenceIdentity identity;
     std::span<const std::int32_t> ids;
+    // Tree-16 windows: the 16 hash rows of every prefix position, [ids.size() * kPleHeads], in
+    // head order. Empty means the worker hashes `ids` from the identity's raw_tail (every chain
+    // window). All rows passed to one prepare() call must supply it or none.
+    std::span<const std::uint32_t> hashes;
 };
 
 struct PleAppend {

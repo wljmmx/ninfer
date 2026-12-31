@@ -3,6 +3,7 @@
 
 #include "ops/linear_attention/gated_delta_net/common.h"
 #include "ops/linear_attention/gated_delta_net/launch.h"
+#include "ops/linear_attention/gated_delta_net/tree16_gdn.h"
 
 #include <algorithm>
 #include <array>
@@ -386,6 +387,43 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
     return packed;
 }
 
+detail::gated_delta_net::GdnReplayPathFoldKernelRows
+validate_path_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
+                        std::span<const GdnReplayPathFoldRow> rows) {
+    constexpr const char* kOp = "gdn_replay_fold_path";
+    if (rows.empty() || rows.size() > static_cast<std::size_t>(records.spec.record_capacity) ||
+        rows.size() > static_cast<std::size_t>(kMaximumRows)) {
+        throw std::invalid_argument(std::string(kOp) + ": active row count is out of range");
+    }
+    detail::gated_delta_net::GdnReplayPathFoldKernelRows packed{};
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        if (rows[row].source_state_slot < 0 ||
+            rows[row].source_state_slot >= states.spec.slot_count ||
+            rows[row].destination_state_slot < 0 ||
+            rows[row].destination_state_slot >= states.spec.slot_count) {
+            throw std::invalid_argument(std::string(kOp) + ": linear state slot is out of range");
+        }
+        if (rows[row].commit_columns < 0 || rows[row].commit_columns > records.spec.width) {
+            throw std::invalid_argument(std::string(kOp) + ": commit extent is out of range");
+        }
+        if (rows[row].commit_columns > 0 && rows[row].path == nullptr) {
+            throw std::invalid_argument(std::string(kOp) +
+                                        ": a positive commit needs a device path array");
+        }
+        for (std::size_t previous = 0; previous < row; ++previous) {
+            if (rows[previous].destination_state_slot == rows[row].destination_state_slot ||
+                rows[previous].destination_state_slot == rows[row].source_state_slot ||
+                rows[row].destination_state_slot == rows[previous].source_state_slot) {
+                throw std::invalid_argument(
+                    std::string(kOp) + ": active state source/destination bindings overlap");
+            }
+        }
+        packed.row[row] = {rows[row].source_state_slot, rows[row].destination_state_slot,
+                           rows[row].commit_columns, 0, rows[row].path};
+    }
+    return packed;
+}
+
 } // namespace
 
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -435,6 +473,88 @@ void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows, std::int
         return;
     detail::gated_delta_net::launch_replay_fold(records_, states_, packed,
                                                 active_batch, active_passes, stream);
+}
+
+void gated_delta_net_replay_fold_path(const GdnReplayRecords& records,
+                                      LinearAttentionStateAllLayersView states,
+                                      std::span<const GdnReplayPathFoldRow> rows,
+                                      cudaStream_t stream) {
+    validate_fold_records(records);
+    validate_fold_states(records, states);
+    require_records_disjoint_from_states(records, states);
+    const detail::gated_delta_net::GdnReplayPathFoldKernelRows packed =
+        validate_path_fold_rows(records, states, rows);
+    if (std::none_of(rows.begin(), rows.end(), [](const GdnReplayPathFoldRow& row) {
+            return row.commit_columns != 0;
+        })) {
+        return;
+    }
+    detail::gated_delta_net::launch_replay_fold_path(
+        records, states, packed, static_cast<std::int32_t>(rows.size()), stream);
+}
+
+void gated_delta_net_tree_capture_records(const Tensor& qkv, const Tensor& key, const Tensor& value,
+                                          const Tensor& g, const Tensor& beta,
+                                          const GdnReplayRecordLayer& records,
+                                          std::int32_t width, std::int32_t batch,
+                                          const std::int32_t* live, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_tree_capture_records";
+    if (live == nullptr || width < 2 || width > 16 || batch < 1 || batch > kMaximumRows) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid rectangle");
+    }
+    const std::int32_t columns = width * batch;
+    if (qkv.ne[0] <= 0 || qkv.ne[1] != columns || qkv.dtype != DType::BF16 ||
+        key.ne[0] <= 0 || key.ne[1] != columns || key.dtype != DType::BF16 ||
+        value.ne[0] <= 0 || value.ne[1] != columns || value.dtype != DType::BF16 ||
+        g.ne[0] <= 0 || g.ne[1] != columns || g.dtype != DType::FP32 ||
+        beta.ne[0] != g.ne[0] || beta.ne[1] != columns || beta.dtype != DType::FP32) {
+        throw std::invalid_argument(std::string(kOp) + ": verify rectangle shapes do not match");
+    }
+    const std::int32_t conv_channels = qkv.ne[0];
+    const std::int32_t key_width     = key.ne[0];
+    const std::int32_t value_width   = value.ne[0];
+    const std::int32_t value_heads   = g.ne[0];
+    if (records.conv.ne[0] != conv_channels || records.conv.ne[1] != width ||
+        records.conv.ne[2] != batch || records.conv.dtype != DType::BF16 ||
+        records.key.ne[2] != width || records.key.ne[3] != batch ||
+        records.key.dtype != DType::BF16 || records.value.ne[2] != width ||
+        records.value.ne[3] != batch || records.value.dtype != DType::BF16 ||
+        records.gate.ne[1] != value_heads || records.gate.ne[2] != width ||
+        records.gate.ne[3] != batch || records.gate.dtype != DType::FP32) {
+        throw std::invalid_argument(std::string(kOp) + ": record plane shapes do not match");
+    }
+    const std::int32_t key_dim  = records.key.ne[0];
+    const std::int32_t qk_heads = records.key.ne[1];
+    const std::int32_t value_dim = records.value.ne[0];
+    if (key_dim * qk_heads != key_width ||
+        records.value.ne[1] != value_heads || value_dim * value_heads != value_width) {
+        throw std::invalid_argument(std::string(kOp) + ": record head geometry does not match");
+    }
+    detail::gated_delta_net::GdnTreeRecordColumnsArgs args{};
+    args.qkv            = static_cast<const __nv_bfloat16*>(qkv.data);
+    args.key            = static_cast<const __nv_bfloat16*>(key.data);
+    args.value          = static_cast<const __nv_bfloat16*>(value.data);
+    args.g              = static_cast<const float*>(g.data);
+    args.beta           = static_cast<const float*>(beta.data);
+    args.conv_record    = static_cast<__nv_bfloat16*>(records.conv.data);
+    args.key_record     = static_cast<__nv_bfloat16*>(records.key.data);
+    args.value_record   = static_cast<__nv_bfloat16*>(records.value.data);
+    args.gate_record    = static_cast<float*>(records.gate.data);
+    args.conv_channels  = conv_channels;
+    args.key_dim        = key_dim;
+    args.qk_heads       = qk_heads;
+    args.value_dim      = value_dim;
+    args.value_heads    = value_heads;
+    args.width          = width;
+    args.rows           = batch;
+    args.total_columns  = columns;
+    for (std::int32_t row = 0; row < batch; ++row) {
+        if (live[row] < 1 || live[row] > width) {
+            throw std::invalid_argument(std::string(kOp) + ": live node count is out of range");
+        }
+        args.live[row] = live[row];
+    }
+    detail::gated_delta_net::launch_tree_record_columns(args, stream);
 }
 
 } // namespace ninfer::ops

@@ -66,6 +66,11 @@ struct PlePrepareService::Impl {
     struct Window {
         MemorySpan output;
         std::vector<std::int32_t> ids;
+        // Tree-16 windows supply the hash rows directly (computed on the Host from each node's
+        // ancestor path by ple_tree16_hash_rows); chain windows leave both empty and the worker
+        // calls ple_hash over `ids` with the identity tail.
+        std::vector<std::uint32_t> hashes;
+        bool supplied_hashes = false;
         std::array<PleSequenceIdentity, 8> identities{};
         std::array<std::uint32_t, 8> known{}, planned{}, valid{};
         std::uint64_t generation = 0;
@@ -204,6 +209,16 @@ struct PlePrepareService::Impl {
                     const auto start = w.planned[b];
                     if (start >= end) continue;
                     const auto count = std::min<std::size_t>(budget, end - start);
+                    if (w.supplied_hashes) {
+                        const auto* hash =
+                            w.hashes.data() + std::size_t(b * w.tokens + start) * kPleHeads;
+                        for (std::size_t r = 0; r < count * kPleHeads; ++r) {
+                            reader.request(i, (b * w.tokens + start) * kPleHeads + r, hash[r]);
+                        }
+                        w.planned[b] += count;
+                        budget -= count;
+                        continue;
+                    }
                     const auto* ids  = w.ids.data() + b * w.tokens;
                     const std::array tail{start >= 2 ? ids[start - 2]
                                                      : (start == 1 ? w.identities[b].raw_tail[1]
@@ -299,6 +314,15 @@ PlePrepareService::prepare(std::uint32_t tokens, std::span<const PleInputRow> ro
         if (row.ids.size() > tokens || row.identity.raw_tail[0] < 0 || row.identity.raw_tail[1] < 0)
             throw std::invalid_argument("invalid PLE input prefix");
         check_ids(row.ids);
+        if (!row.hashes.empty() && row.hashes.size() != row.ids.size() * kPleHeads)
+            throw std::invalid_argument("invalid PLE precomputed hash prefix");
+    }
+    const bool supplied_hashes = !rows[0].hashes.empty();
+    if (supplied_hashes) {
+        for (const auto& row : rows) {
+            if (row.hashes.empty())
+                throw std::invalid_argument("PLE precomputed hashes must cover every row or none");
+        }
     }
     std::size_t free  = 0;
     bool has_required = false;
@@ -322,10 +346,19 @@ PlePrepareService::prepare(std::uint32_t tokens, std::span<const PleInputRow> ro
         w.error                        = {};
         w.known = w.planned = w.valid = {};
         w.identities                  = {};
+        w.supplied_hashes             = supplied_hashes;
+        w.hashes.clear();
+        if (supplied_hashes) {
+            w.hashes.assign(std::size_t(tokens) * rows.size() * kPleHeads, 0u);
+        }
         for (std::size_t b = 0; b < rows.size(); ++b) {
             w.identities[b] = rows[b].identity;
             w.known[b]      = rows[b].ids.size();
             std::copy(rows[b].ids.begin(), rows[b].ids.end(), w.ids.begin() + b * tokens);
+            if (supplied_hashes) {
+                std::copy(rows[b].hashes.begin(), rows[b].hashes.end(),
+                          w.hashes.begin() + std::size_t(b) * tokens * kPleHeads);
+            }
         }
         p.reader.wake();
         return PleTicket{slot, w.generation};
@@ -349,6 +382,8 @@ void PlePrepareService::append(PleTicket ticket, std::span<const PleAppend> rows
     auto& w = p.get(ticket);
     if (w.sealed || w.cancelled || w.status != PlePrepareStatus::Preparing)
         throw std::invalid_argument("PLE window is closed to append");
+    if (w.supplied_hashes && !rows.empty())
+        throw std::invalid_argument("PLE window with precomputed hashes cannot be appended");
     std::array<bool, 8> seen{};
     for (const auto& row : rows) {
         if (row.batch_row >= w.batch || seen[row.batch_row] ||
@@ -442,5 +477,3 @@ std::size_t PlePrepareService::memory_bytes() const noexcept {
 }
 
 } // namespace ninfer::models::text_arch
-
-

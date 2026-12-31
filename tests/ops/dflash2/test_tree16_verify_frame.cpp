@@ -381,6 +381,16 @@ void test_gate() {
     check(tree16_verify_gate(true, true, false, true, false, true, true, true) ==
               G::GdnStateUnsupported,
           "gate: GDN precedes PLE");
+    // Capability flags: with the per-node kernels wired, a real pack passes the same gates.
+    check(tree16_verify_gate(true, true, false, true, true, true, true, true, true, true, true) ==
+              G::Ready,
+          "gate: indexed + GDN + PLE ready when all per-node kernels are wired");
+    check(tree16_verify_gate(true, true, false, true, false, true, true, true, false, false,
+                             false) == G::GdnStateUnsupported,
+          "gate: GDN still chain without its per-node kernel");
+    check(tree16_verify_gate(true, true, false, true, true, true, false, false, false, false,
+                             false) == G::IndexedAttention,
+          "gate: QSA still chain without its tree-aware path");
     check(tree16_verify_gate(false, true, false, true, true, false) == G::EnvOff,
           "gate: env off precedes capability gates");
     check(tree16_verify_gate(true, true, false, true, true, false) == G::IndexedAttention,

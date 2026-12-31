@@ -10,6 +10,9 @@ target_sources(ninfer_ops PRIVATE
   # dflash2_kernels.cu stays verbatim. Unused until a tree verification pass is wired; see
   # docs/maintainer/dflash2-tree16-v0247-port.md.
   "${CMAKE_CURRENT_LIST_DIR}/dflash2_tree16.cu"
+  # Tree-16 PLE per-node convolution + norm (task-51): its own TU so the tree PLE work does not
+  # widen the merge surface of the tree accept/selector file.
+  "${CMAKE_CURRENT_LIST_DIR}/tree16_ple.cu"
   "${CMAKE_CURRENT_LIST_DIR}/pdl_host.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/pack_drafter.cu"
 )

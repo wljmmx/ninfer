@@ -748,6 +748,15 @@ void test_readiness() {
     grammar.any_grammar_masked = true;
     check(tree16_round_readiness(grammar, c8, kEnough).policy == Tree16VerifyGate::GrammarMasked,
           "readiness: grammar stays chain");
+    Tree16VerifyModelFacts full = gdn;
+    full.indexed_attention_present = true;
+    full.has_ple = true;
+    full.indexed_tree_supported = true;
+    full.gdn_tree_supported = true;
+    full.ple_tree_supported = true;
+    const Tree16RoundReadiness full_ready = tree16_round_readiness(full, c8, kEnough);
+    check(full_ready.active && full_ready.policy == Tree16VerifyGate::Ready,
+          "readiness: QSA + GDN + PLE pack is active once per-node kernels are wired");
 
     const Tree16RoundReadiness tight = tree16_round_readiness(facts, c8, c8.total_scratch_bytes - 1);
     check(!tight.active && tight.policy == Tree16VerifyGate::Ready &&

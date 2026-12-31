@@ -126,13 +126,13 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Geometry>
+template <class Geometry, class RowSet, bool PathMode>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
-                              const GdnReplayFoldKernelRows& rows, std::int32_t active_batch,
+                              const RowSet& rows, std::int32_t active_batch,
                               std::int32_t active_passes,
                               cudaStream_t stream) {
-    const FoldAccess<Geometry> access{
+    const FoldAccess<Geometry, RowSet, PathMode> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
         static_cast<const __nv_bfloat16*>(records.value.data),
         reinterpret_cast<const uint2*>(records.gate.data),
@@ -164,7 +164,7 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
                     static_cast<unsigned>(active_entries),
                     static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_fold_kernel<Geometry><<<grid, block, 0, stream>>>(access);
+    recurrent_fold_kernel<Geometry, RowSet, PathMode><<<grid, block, 0, stream>>>(access);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -241,35 +241,120 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
         records.spec.qk_heads == FoldGeometry48x48::kQkHeads &&
         records.spec.value_heads == FoldGeometry48x48::kValueHeads &&
         records.spec.conv_channels == FoldGeometry48x48::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry48x48>(records, states, rows, active_batch,
-                                                    active_passes, stream);
+        launch_replay_fold_fixed<FoldGeometry48x48, GdnReplayFoldKernelRows, false>(
+            records, states, rows, active_batch, active_passes, stream);
         return;
     }
     if (records.spec.layers == FoldGeometry30x32::kLayers &&
         records.spec.qk_heads == FoldGeometry30x32::kQkHeads &&
         records.spec.value_heads == FoldGeometry30x32::kValueHeads &&
         records.spec.conv_channels == FoldGeometry30x32::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry30x32>(records, states, rows, active_batch,
-                                                    active_passes, stream);
+        launch_replay_fold_fixed<FoldGeometry30x32, GdnReplayFoldKernelRows, false>(
+            records, states, rows, active_batch, active_passes, stream);
         return;
     }
     if (records.spec.layers == FoldGeometry36x24::kLayers &&
         records.spec.qk_heads == FoldGeometry36x24::kQkHeads &&
         records.spec.value_heads == FoldGeometry36x24::kValueHeads &&
         records.spec.conv_channels == FoldGeometry36x24::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry36x24>(records, states, rows, active_batch,
-                                                    active_passes, stream);
+        launch_replay_fold_fixed<FoldGeometry36x24, GdnReplayFoldKernelRows, false>(
+            records, states, rows, active_batch, active_passes, stream);
         return;
     }
     if (records.spec.layers == FoldGeometry36x48::kLayers &&
         records.spec.qk_heads == FoldGeometry36x48::kQkHeads &&
         records.spec.value_heads == FoldGeometry36x48::kValueHeads &&
         records.spec.conv_channels == FoldGeometry36x48::kConvChannels) {
-        launch_replay_fold_fixed<FoldGeometry36x48>(records, states, rows, active_batch,
-                                                    active_passes, stream);
+        launch_replay_fold_fixed<FoldGeometry36x48, GdnReplayFoldKernelRows, false>(
+            records, states, rows, active_batch, active_passes, stream);
         return;
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
+}
+
+void launch_replay_fold_path(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
+                             const GdnReplayPathFoldKernelRows& rows, std::int32_t active_batch,
+                             cudaStream_t stream) {
+    if (records.spec.layers == FoldGeometry48x48::kLayers &&
+        records.spec.qk_heads == FoldGeometry48x48::kQkHeads &&
+        records.spec.value_heads == FoldGeometry48x48::kValueHeads &&
+        records.spec.conv_channels == FoldGeometry48x48::kConvChannels) {
+        launch_replay_fold_fixed<FoldGeometry48x48, GdnReplayPathFoldKernelRows, true>(
+            records, states, rows, active_batch, 1, stream);
+        return;
+    }
+    if (records.spec.layers == FoldGeometry30x32::kLayers &&
+        records.spec.qk_heads == FoldGeometry30x32::kQkHeads &&
+        records.spec.value_heads == FoldGeometry30x32::kValueHeads &&
+        records.spec.conv_channels == FoldGeometry30x32::kConvChannels) {
+        launch_replay_fold_fixed<FoldGeometry30x32, GdnReplayPathFoldKernelRows, true>(
+            records, states, rows, active_batch, 1, stream);
+        return;
+    }
+    if (records.spec.layers == FoldGeometry36x24::kLayers &&
+        records.spec.qk_heads == FoldGeometry36x24::kQkHeads &&
+        records.spec.value_heads == FoldGeometry36x24::kValueHeads &&
+        records.spec.conv_channels == FoldGeometry36x24::kConvChannels) {
+        launch_replay_fold_fixed<FoldGeometry36x24, GdnReplayPathFoldKernelRows, true>(
+            records, states, rows, active_batch, 1, stream);
+        return;
+    }
+    if (records.spec.layers == FoldGeometry36x48::kLayers &&
+        records.spec.qk_heads == FoldGeometry36x48::kQkHeads &&
+        records.spec.value_heads == FoldGeometry36x48::kValueHeads &&
+        records.spec.conv_channels == FoldGeometry36x48::kConvChannels) {
+        launch_replay_fold_fixed<FoldGeometry36x48, GdnReplayPathFoldKernelRows, true>(
+            records, states, rows, active_batch, 1, stream);
+        return;
+    }
+    throw std::invalid_argument("GDN replay fold path launcher received an unregistered geometry");
+}
+
+namespace {
+
+// Tree-16 verify record capture: one block per (row, tree column), 256 threads copying that column's
+// conv (pre-conv projection), key/value (post-conv) and {g,beta} record slices. Columns at or past
+// the row's live node count stay untouched: the path fold only reads accepted path columns, which
+// are live nodes.
+__global__ void __launch_bounds__(256) tree_record_columns_kernel(GdnTreeRecordColumnsArgs a) {
+    const int flat = static_cast<int>(blockIdx.x);
+    const int row  = flat / a.width;
+    const int col  = flat - row * a.width;
+    if (row >= a.rows || col >= a.live[row]) { return; }
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::int64_t record_col = flat; // row * width + col, this layer's record plane
+    for (int i = tid; i < a.conv_channels; i += 256) {
+        a.conv_record[record_col * a.conv_channels + i] =
+            a.qkv[record_col * a.conv_channels + i];
+    }
+    const int key_width   = a.key_dim * a.qk_heads;
+    const int value_width = a.value_dim * a.value_heads;
+    for (int i = tid; i < key_width; i += 256) {
+        a.key_record[record_col * key_width + i] = a.key[record_col * key_width + i];
+    }
+    for (int i = tid; i < value_width; i += 256) {
+        a.value_record[record_col * value_width + i] = a.value[record_col * value_width + i];
+    }
+    for (int h = tid; h < a.value_heads; h += 256) {
+        a.gate_record[record_col * 2 * a.value_heads + h] =
+            a.g[record_col * a.value_heads + h];
+        a.gate_record[record_col * 2 * a.value_heads + a.value_heads + h] =
+            a.beta[record_col * a.value_heads + h];
+    }
+}
+
+} // namespace
+
+void launch_tree_record_columns(const GdnTreeRecordColumnsArgs& args, cudaStream_t stream) {
+    if (args.rows <= 0 || args.rows > 8 || args.width <= 0 ||
+        args.total_columns != args.width * args.rows || args.conv_channels <= 0 ||
+        args.key_dim <= 0 || args.qk_heads <= 0 || args.value_dim <= 0 ||
+        args.value_heads <= 0) {
+        throw std::invalid_argument("GDN tree record capture: invalid rectangle");
+    }
+    tree_record_columns_kernel<<<dim3(static_cast<unsigned>(args.rows * args.width)), 256, 0,
+                                 stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net

@@ -77,6 +77,18 @@ bool PleProgramState::commit_verify_capture(const Tensor& accepted, std::size_t 
     return true;
 }
 
+bool PleProgramState::commit_verify_path(const Tensor& path, const Tensor& counts,
+                                         CudaExecutionView execution) {
+    if (!stage_ || !open_ || !deferred_) { return false; }
+    if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+        std::fprintf(stderr, "[ple-state] commit_verify_path capture=%d\n",
+                     int(::window_capture()));
+    }
+    stage_->commit_path(path, counts, execution);
+    window_closed();
+    return true;
+}
+
 bool PleProgramState::finish_verify_after_graph(std::span<const std::uint32_t> accepted,
                                                 CudaExecutionView execution) {
     if (!stage_ || !open_ || !deferred_) { return false; }

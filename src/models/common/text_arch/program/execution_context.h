@@ -48,6 +48,11 @@ struct ExecutionCore {
     // Per-column draft confidence floor; 0 keeps every column (see SpeculativeOptions::draft_conf).
     // Last member so the aggregate initializers that stop at `ple` keep compiling.
     float draft_conf = 0.0F;
+    // T16 (task-48/53): startup TierBudgetPlan grant for the Tree-16 verify scratch, published by
+    // Program::tree16_scratch_headroom_bytes() (0 = not granted). The draft readiness gate consumes
+    // it as headroom_above_band_bytes; 0 keeps the tree verifier on the chain path (BudgetBlocked).
+    // Aggregate initializers that stop at draft_conf leave it at 0.
+    std::uint64_t tree16_scratch_headroom_bytes = 0;
 };
 
 // Q67/S1: one lane's place in a merged prefill pass (see prefill_row.h).
@@ -224,6 +229,15 @@ struct TargetVerifyFrameView {
     // T16 next increment: per-row tree forward frames (empty = chain verify rectangle).
     std::span<const Tree16VerifyRow> tree_forward;
     std::size_t tree_kv_layer_stride_bytes = 0;
+    // T16 PLE: host copy of the tree parent arrays [batch * columns] (row-major), read back from
+    // each row's frame.parent. Required by the PLE tree window when the model has PLE.
+    const std::int32_t* tree_parents_host = nullptr;
+    // T16 GDN per-node: host live T, persistent state slots and per-row GDN scratch base pointers.
+    const std::int32_t* tree_live_nodes_host = nullptr;
+    const std::int32_t* tree_state_source_slots_host = nullptr;
+    const std::int32_t* tree_state_destination_slots_host = nullptr;
+    void* const* tree_gdn_scratch = nullptr;
+    std::int32_t tree_gdn_state_copies = 0;
 };
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,

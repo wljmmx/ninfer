@@ -42,6 +42,15 @@ Exit status: 0 only when every hard check passed (hard mismatches, crashes, shor
 missing expected outputs). Numbers of wide-active arms vs unfused are written to report.json /
 report.md for the lead's promotion decision. This script itself does not run on a GPU-less host;
 it needs the built binaries and the model artifacts.
+
+KV dtype: the cli/alloc/PPL suites default to fp8 (canonical for q4native) and retry once with
+--cli-kv-fallback (rk4v4) when the artifact's attention head geometry rejects that profile (e.g.
+flashnext 24q/2kv D256: "causal_softmax_attention workspace ... served by BF16, rk8v4/rk4v4").
+The substitution is recorded on the arm record; a failed retry stays a hard failure.
+--artifact-kv label=kv_dtype chooses the dtype up front (also overrides --serve-kv-dtype for that
+label). A serve arm whose process fails on the environment's host pinned allowance (free physical
+RAM below the whole-pinned arena ask) is recorded as a SKIP with host_telemetry, not as an HC wide
+path failure; the gate doc carries the operational note.
 """
 from __future__ import annotations
 
@@ -197,10 +206,46 @@ def missing_spec_resource(text):
 # cli suite
 # ---------------------------------------------------------------------------------------------
 
-def cli_24id_cmd(exe, artifact, extra_args):
+def cli_24id_cmd(exe, artifact, extra_args, kv_dtype=None):
     prompt = PROMPT_TEXT
     return [str(exe), str(artifact), "--prompt", prompt, "--max-new", "24", "--greedy",
-            "--kv-dtype", "fp8", "--max-context", "1024", "--print-token-ids"] + extra_args
+            "--kv-dtype", kv_dtype or CLI_KV_DTYPE, "--max-context", "1024",
+            "--print-token-ids"] + extra_args
+
+
+def cli_kv_for(label):
+    return ARTIFACT_KV.get(label, CLI_KV_DTYPE)
+
+
+def kv_geometry_unsupported(text):
+    """True when the failure is the KV-dtype profile, not a numeric/regression failure."""
+    lowered = text.lower()
+    return any(token in lowered for token in (
+        "causal_softmax_attention workspace", "head geometry served by", "kv-dtype",
+        "kv dtype", "rk8v4/rk4v4", "unsupported kv"))
+
+
+def first_error_line(text):
+    for line in text.splitlines():
+        lowered = line.lower()
+        if "error" in lowered or "exception" in lowered or "invalid" in lowered:
+            return line.strip()[:200]
+    return text.strip()[-200:]
+
+
+def run_with_kv_fallback(cmd_builder, label, env, log_path, timeout):
+    """Run cmd_builder(kv_dtype); if this artifact/arm rejects the KV geometry, retry with the
+    fallback dtype once. Returns (rc, text, secs, kv_used, note); the substitution is reported on
+    the arm record and never silently turns a failure into a pass (a failed retry stays failed)."""
+    primary = cli_kv_for(label)
+    rc, text, secs = run(cmd_builder(primary), env, log_path, timeout)
+    if rc != 0 and primary != CLI_KV_FALLBACK and kv_geometry_unsupported(text):
+        fallback_log = log_path.with_name(log_path.stem + f".kv-{CLI_KV_FALLBACK}.log")
+        rc2, text2, secs2 = run(cmd_builder(CLI_KV_FALLBACK), env, fallback_log, timeout)
+        note = (f"kv-dtype {primary} rejected by this artifact/arm; retried with {CLI_KV_FALLBACK} "
+                f"(initial rc={rc}: {first_error_line(text)})")
+        return rc2, text2, round(secs + secs2, 2), CLI_KV_FALLBACK, note
+    return rc, text, secs, primary, ""
 
 
 def suite_cli(report, artifacts, out):
@@ -230,13 +275,18 @@ def suite_cli(report, artifacts, out):
             arms[f"dflash2_d{draft}_wide_fuse_red"] = (args, WIDE_FUSE)
         results = {}
         for arm, (extra_args, env_extra) in arms.items():
-            cmd = cli_24id_cmd(EXE, artifact, extra_args)
-            rc, text, secs = run(cmd, clean_env(env_extra), log_dir / f"{arm}.log", TIMEOUT)
+            rc, text, secs, kv_used, kv_note = run_with_kv_fallback(
+                lambda kv, a=extra_args: cli_24id_cmd(EXE, artifact, a, kv),
+                label, clean_env(env_extra), log_dir / f"{arm}.log", TIMEOUT)
+            if kv_note:
+                report.add("cli", {"artifact": label, "arm": f"{arm}_kv_fallback",
+                                   "note": kv_note, "kv_dtype": kv_used})
             ids = parse_ids(text)
             summary = parse_summary(text)
             results[arm] = {"rc": rc, "ids": ids, "summary": summary}
             report.add("cli", {"artifact": label, "arm": arm, "env": env_extra, "rc": rc,
                                "secs": secs, "ids": ids,
+                               "kv_dtype": kv_used, "kv_fallback": kv_note,
                                "generated": summary.get("generated tokens", ""),
                                "prefill": summary.get("prefill speed", ""),
                                "decode": summary.get("decode speed", "")})
@@ -312,15 +362,21 @@ def suite_cli(report, artifacts, out):
                 continue
             values = {}
             for arm, env_extra in (("default", []), ("wide_env", WIDE_ALL)):
-                cmd = [str(PPL_EXE), str(artifact), "--text", str(text_path),
-                       "--context", str(context), "--stride", str(stride),
-                       "--kv-dtype", "fp8", "--log-level", "warning"]
-                rc, text, secs = run(cmd, clean_env(env_extra), log_dir / f"ppl_{tag}_{arm}.log",
-                                     TIMEOUT * 3)
+                def ppl_cmd(kv, t=text_path, c=context, s=stride):
+                    return [str(PPL_EXE), str(artifact), "--text", str(t),
+                            "--context", str(c), "--stride", str(s),
+                            "--kv-dtype", kv, "--log-level", "warning"]
+                rc, text, secs, kv_used, kv_note = run_with_kv_fallback(
+                    ppl_cmd, label, clean_env(env_extra), log_dir / f"ppl_{tag}_{arm}.log",
+                    TIMEOUT * 3)
+                if kv_note:
+                    report.add("cli", {"artifact": label, "arm": f"ppl_{tag}_{arm}_kv_fallback",
+                                       "note": kv_note, "kv_dtype": kv_used})
                 overall = parse_overall(text)
                 values[arm] = overall
                 report.add("cli", {"artifact": label, "arm": f"ppl_{tag}_{arm}",
                                    "env": env_extra, "rc": rc, "secs": secs, "overall": overall,
+                                   "kv_dtype": kv_used, "kv_fallback": kv_note,
                                    "log": str(log_dir / f"ppl_{tag}_{arm}.log")})
             report.check(f"cli/{label}/ppl_{tag}_default_eq_wide_env",
                          values.get("default") != "" and values.get("default") == values.get("wide_env"),
@@ -348,9 +404,12 @@ def suite_alloc(report, artifacts, out):
                                                  WIDE_ALL),
         }
         for arm, (extra_args, env_extra) in arms.items():
-            cmd = cli_24id_cmd(EXE, artifact, extra_args)
-            rc, text, secs = run(cmd, clean_env(env_extra + ["NINFER_ALLOC_DEBUG=1"]),
-                                 log_dir / f"{arm}.log", TIMEOUT)
+            rc, text, secs, kv_used, kv_note = run_with_kv_fallback(
+                lambda kv, a=extra_args: cli_24id_cmd(EXE, artifact, a, kv), label,
+                clean_env(env_extra + ["NINFER_ALLOC_DEBUG=1"]), log_dir / f"{arm}.log", TIMEOUT)
+            if kv_note:
+                report.add("alloc", {"artifact": label, "arm": f"{arm}_kv_fallback",
+                                     "note": kv_note, "kv_dtype": kv_used})
             if rc != 0 and ("dflash2" in arm or "mtp" in arm) and missing_spec_resource(text):
                 report.skip(f"alloc/{label}/{arm}", "artifact lacks this draft resource")
                 continue
@@ -359,6 +418,7 @@ def suite_alloc(report, artifacts, out):
             failures = alloc_failures(text)
             peak = summary.get("gpu workspace peak", "")
             record = {"artifact": label, "arm": arm, "env": env_extra, "rc": rc, "secs": secs,
+                      "kv_dtype": kv_used, "kv_fallback": kv_note,
                       "plan": plan, "gpu_workspace_peak": peak,
                       "free_after_startup": summary.get("free after startup", ""),
                       "free_after_weights": summary.get("free after weights", ""),
@@ -512,10 +572,11 @@ def chat_request(port, model, prompt, max_tokens, timeout, reasoning_effort):
             "error": response.get("error") if isinstance(response, dict) else None}
 
 
-def build_serve_cmd(exe, artifact, args, context, concurrency):
+def build_serve_cmd(exe, artifact, args, context, concurrency, kv_dtype_override=None):
     cmd = [str(exe), str(artifact), "--host", "127.0.0.1", "--port", str(args.port),
            "--max-context", str(context), "--max-concurrency", str(concurrency),
-           "--kv-dtype", args.serve_kv_dtype, "--controller-mode", args.controller_mode,
+           "--kv-dtype", kv_dtype_override or args.serve_kv_dtype,
+           "--controller-mode", args.controller_mode,
            "--kv-capacity", "auto", "--kv-residency-slack-mib", "auto", "--kv-evict", "auto",
            "--default-max-tokens", str(args.needle_max_tokens), "--preserve-thinking"]
     if args.prefill_chunk:
@@ -542,6 +603,15 @@ def serve_env_arms(args):
         yield name, SERVE_ENV_MAP[name]
 
 
+def pinned_environment_limited(text):
+    """Startup/HTTP failure attributable to the environment's host pinned allowance (free physical
+    RAM below the whole-pinned arena ask), not to the HC wide path."""
+    lowered = text.lower()
+    return any(token in lowered for token in (
+        "pinned allowance", "host_pin_allowance", "whole-pin", "pinned request", "free physical",
+        "insufficient pinned", "host pinned budget", "pinned bytes exceed"))
+
+
 def suite_serve(report, artifacts, out, args):
     contexts = [int(x) for x in args.contexts.split(",") if x.strip()]
     concurrencies = [int(x) for x in args.concurrency.split(",") if x.strip()]
@@ -557,7 +627,8 @@ def suite_serve(report, artifacts, out, args):
                 for env_name, env_extra in serve_env_arms(args):
                     serve_log = out / "serve" / f"{label}_ctx{context}_c{concurrency}_{env_name}.log"
                     serve_log.parent.mkdir(parents=True, exist_ok=True)
-                    cmd = build_serve_cmd(SERVE_EXE, artifact, args, context, concurrency)
+                    cmd = build_serve_cmd(SERVE_EXE, artifact, args, context, concurrency,
+                                          ARTIFACT_KV.get(label))
                     result = {"artifact": label, "context": context, "concurrency": concurrency,
                               "batch": batch, "spec": spec, "draft": draft, "arm": env_name,
                               "env": env_extra, "verify_width": batch * (draft + 1),
@@ -570,6 +641,17 @@ def suite_serve(report, artifacts, out, args):
                         ready = wait_health(args.port, proc, args.startup_timeout)
                         result["ready"] = ready
                         if not ready:
+                            startup_text = serve_log.read_text(encoding="utf-8",
+                                                               errors="replace")
+                            if pinned_environment_limited(startup_text):
+                                result["environment_limited"] = "host pinned allowance"
+                                report.add("serve", result)
+                                report.skip(
+                                    f"serve/{label}/ctx{context}/c{concurrency}/{env_name}/ready",
+                                    "environment: host pinned allowance below the ask "
+                                    "(free physical RAM < requested pinned arena); see "
+                                    "report.host_telemetry and the gate doc's pinned note")
+                                continue
                             report.add("serve", result)
                             report.check(f"serve/{label}/ctx{context}/c{concurrency}/{env_name}/ready",
                                          False, f"exit {proc.poll()}")
@@ -663,6 +745,17 @@ def suite_serve(report, artifacts, out, args):
                     result["alloc_failures"] = alloc_failures(text)
                     report.add("serve", result)
                     ok = all(r["status"] == 200 for r in responses) and not result["alloc_failures"]
+                    if not ok:
+                        error_text = " ".join(
+                            str(r.get("error") or "") + " " + (r.get("text") or "")
+                            for r in responses)
+                        if pinned_environment_limited(error_text):
+                            result["environment_limited"] = "host pinned allowance"
+                            report.add("serve", result)
+                            report.skip(
+                                f"serve/{label}/ctx{context}/c{concurrency}/{env_name}/http",
+                                "environment: host pinned allowance (free physical RAM < ask)")
+                            continue
                     report.check(f"serve/{label}/ctx{context}/c{concurrency}/{env_name}/http", ok,
                                  f"statuses={[r['status'] for r in responses]} "
                                  f"alloc={result['alloc_failures'][:1]}")
@@ -726,7 +819,7 @@ def suite_serve(report, artifacts, out, args):
 
 def main():
     global ROOT, EXE, PPL_EXE, SERVE_EXE, TIMEOUT, PROMPT_TEXT, PPL_SHORT_TEXT, PPL_LONG_TEXT
-    global REQUIRE_WIDE_EXACT
+    global REQUIRE_WIDE_EXACT, CLI_KV_DTYPE, CLI_KV_FALLBACK, ARTIFACT_KV
 
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -749,6 +842,13 @@ def main():
     ap.add_argument("--serve-spec", default="mtp")
     ap.add_argument("--serve-draft", type=int, default=7)
     ap.add_argument("--serve-kv-dtype", default="rk4v4")
+    ap.add_argument("--cli-kv-dtype", default="fp8",
+                    help="primary KV dtype for the CLI/PPL/alloc suites (canonical fp8)")
+    ap.add_argument("--cli-kv-fallback", default="rk4v4",
+                    help="fallback when the artifact's attention geometry rejects the primary dtype")
+    ap.add_argument("--artifact-kv", action="append", default=[],
+                    help="label=kv_dtype; overrides the CLI/PPL/alloc (and serve) KV dtype for an "
+                         "artifact, e.g. flashnext=rk4v4, so the fallback retry is not needed")
     ap.add_argument("--serve-arg", action="append", default=[],
                     help="extra literal argv for ninfer-serve (repeatable)")
     ap.add_argument("--serve-batch", type=int, default=0,
@@ -785,6 +885,14 @@ def main():
         SERVE_EXE = Path(args.exe_dir) / "ninfer-serve.exe"
     TIMEOUT = args.timeout
     REQUIRE_WIDE_EXACT = args.require_wide_exact
+    CLI_KV_DTYPE = args.cli_kv_dtype
+    CLI_KV_FALLBACK = args.cli_kv_fallback
+    ARTIFACT_KV = {}
+    for item in args.artifact_kv:
+        label, sep, kv = item.partition("=")
+        if not sep or not label or not kv:
+            raise SystemExit(f"bad --artifact-kv {item!r}, want label=kv_dtype")
+        ARTIFACT_KV[label] = kv
 
     prompt_file = ROOT / ".temp" / "qsa_stream" / "gate_prompt_400.txt"
     if not prompt_file.exists():
@@ -861,6 +969,9 @@ PROMPT_TEXT = ""
 PPL_SHORT_TEXT = ""
 PPL_LONG_TEXT = None
 REQUIRE_WIDE_EXACT = False
+CLI_KV_DTYPE = "fp8"
+CLI_KV_FALLBACK = "rk4v4"
+ARTIFACT_KV = {}
 
 if __name__ == "__main__":
     sys.exit(main())

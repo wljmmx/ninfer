@@ -16,6 +16,7 @@
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/workspace.h"
 #include "ops/dflash2/strata/kernels/dflash2.hpp"
+#include "models/common/text_arch/execution/tree16_gdn.h"
 
 #include "core/nvtx.h"
 #include "core/transfer.h"
@@ -57,6 +58,7 @@
 #include "ops/softmax_attention/dense/causal_cache/int8/plan_probe.h"
 #include "models/common/text_arch/execution/span_clock.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 
 #include <cuda_runtime.h>
 
@@ -2677,11 +2679,25 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                 }
                 live[b] = static_cast<std::uint32_t>(host_valid[b]);
             }
+            // T16 PLE per-node (task-51): under a tree binding the PLE window is a tree window;
+            // every node hashes/reads along its ancestor path and only the accepted path commits.
+            const bool tree_ple = tree16_attention_ != nullptr &&
+                                  tree16_attention_->parents_host != nullptr &&
+                                  tree16_attention_->batch == batch &&
+                                  tree16_attention_->columns == width;
+            const ple::PleTreeWindow tree_window{
+                tree_ple ? std::span<const std::int32_t>(
+                               tree16_attention_->parents_host,
+                               static_cast<std::size_t>(batch) *
+                                   static_cast<std::size_t>(width))
+                         : std::span<const std::int32_t>{},
+                width};
             const ple::PleStepWindow window{
                 .ids           = std::span<const std::int32_t>(host_ids, id_count),
                 .slots         = ple_slots,
                 .valid_columns = std::span<const std::uint32_t>(live),
-                .tokens        = width};
+                .tokens        = width,
+                .tree          = tree_ple ? &tree_window : nullptr};
             ple_->stage().begin(window, ctx_.execution_view());
             ple_window.opened(width, true);
             }
@@ -3776,7 +3792,16 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor qc = projection.query;
     Tensor kc = projection.key;
     Tensor vc = projection.value;
-    if (ph == Phase::Verify) {
+    // T16 GDN per-node (task-50): active only when the tree binding carries the GDN scratch and
+    // host schedule mirrors. Outputs are produced in the recurrence section below (which also runs
+    // the full-rectangle projection); the chain conv/recurrence branches are skipped.
+    const bool tree_gdn_active = ph == Phase::Verify && tree16_attention_ != nullptr &&
+                                 tree16_attention_->gdn_scratch != nullptr &&
+                                 tree16_attention_->live_nodes_host != nullptr &&
+                                 tree16_attention_->parents_host != nullptr &&
+                                 tree16_attention_->batch == active_sequence_batch_ &&
+                                 tree16_attention_->columns == active_sequence_width_;
+    if (ph == Phase::Verify && !tree_gdn_active) {
         if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
             throw std::logic_error(
                 "Verify GDN requires an explicit sequence batch and state slots");
@@ -3901,6 +3926,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                                         conv_state_stride);
             }
         }
+    } else if (tree_gdn_active) {
+        // Tree GDN: projection, per-node conv/recurrent and records are produced by
+        // tree16_gdn_verify in the recurrence section below.
     } else {
         Tensor qkv    = workspace::gdn_prefill_conv(work_, config_, T);
         Tensor z_flat = z.view({dimension(config_.gdn->value_width()), T});
@@ -3955,7 +3983,47 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor o  = workspace::gdn_recurrent_output(work_, config_, T)
                    .view({dimension(config_.gdn->linear_value_head_dim),
                           dimension(config_.gdn->linear_num_value_heads), T});
-    if (ph == Phase::Verify) {
+    if (tree_gdn_active) {
+        // T16 GDN per-node verify: DFS schedule per row (host parent array), working + saved state
+        // copies in the lane's VRAM GDN scratch, persistent StateImage read-only. Records for the
+        // accepted-path fold are written into the existing ReplaySSM plane.
+        const Tree16AttentionBinding& tb = *tree16_attention_;
+        const std::int32_t width = active_sequence_width_;
+        if (replay_records_ == nullptr) {
+            throw std::logic_error("Tree verify GDN needs the ReplaySSM record planes");
+        }
+        if (tb.state_source_slots_host == nullptr || tb.gdn_scratch == nullptr ||
+            active_sequence_batch_ > 8) {
+            throw std::logic_error("Tree verify GDN binding is incomplete");
+        }
+        std::array<Tree16GdnRowPlan, 8> plans{};
+        std::array<Tree16GdnRow, 8> rows{};
+        for (std::int32_t row = 0; row < active_sequence_batch_; ++row) {
+            const std::int32_t* parent =
+                tb.parents_host + static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
+            if (!tree16_gdn_plan_row(parent, tb.live_nodes_host[row], width,
+                                     plans[static_cast<std::size_t>(row)])) {
+                throw std::logic_error("Tree verify GDN parent plan is invalid");
+            }
+            rows[static_cast<std::size_t>(row)] = {
+                &plans[static_cast<std::size_t>(row)],
+                tb.state_source_slots_host[row],
+                tb.state_destination_slots_host != nullptr ? tb.state_destination_slots_host[row]
+                                                           : tb.state_source_slots_host[row],
+                tb.gdn_scratch[row]};
+        }
+        const Tree16GdnVerifyBinding binding{
+            rows.data(), active_sequence_batch_, width, tb.gdn_state_copies,
+            const_cast<GdnReplayRecords*>(replay_records_), gidx};
+        const Tensor conv_layer = state_.layer_view(static_cast<std::uint32_t>(gidx)).conv;
+        const Tensor rec_layer = state_.layer_view(static_cast<std::uint32_t>(gidx)).recurrent;
+        Tensor z_flat_tree = z.view({dimension(config_.gdn->value_width()), T});
+        Tensor o_flat_tree = o.view({dimension(config_.gdn->value_width()), T});
+        tree16_gdn_verify(h, p, *config_.gdn, g, beta, conv_layer, rec_layer,
+                          state_.conv_slot_stride_bytes(), state_.recurrent_slot_stride_bytes(),
+                          binding, work_, ctx_.execution_view(), qc, kc, vc, z_flat_tree,
+                          o_flat_tree);
+    } else if (ph == Phase::Verify) {
         Tensor recurrent_states  = state_.layer_view(static_cast<std::uint32_t>(gidx)).recurrent;
         const std::int64_t recurrent_state_stride =
             state_.recurrent_slot_stride_bytes() / static_cast<std::int64_t>(sizeof(float));
@@ -4795,6 +4863,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     tap.capture_layer(static_cast<int>(layer), hc ? hc_.input : x, ctx_.stream);
                 }
             }
+        } catch (const ops::detail::qsa::KvStreamHostSsdRefused&) {
+            // Preserve the typed SSD backing refusal so the Engine can fail only the affected
+            // request(s) instead of converting it into a generic worker failure.
+            throw;
         } catch (const std::exception& error) {
             // The arena state at the failure is the only thing that says whether the plan sized the
             // workspace for this width or whether the request outgrew it. Printed before the rethrow

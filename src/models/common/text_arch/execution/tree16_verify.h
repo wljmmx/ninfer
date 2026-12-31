@@ -152,15 +152,22 @@ enum class Tree16VerifyGate : std::uint8_t {
                                                                   bool indexed_attention_present = false,
                                                                   bool dense_kv_bf16_supported = true,
                                                                   bool has_linear_attention_layers = false,
-                                                                  bool has_ple = false) noexcept {
+                                                                  bool has_ple = false,
+                                                                  bool indexed_tree_supported = false,
+                                                                  bool gdn_tree_supported = false,
+                                                                  bool ple_tree_supported = false) noexcept {
     if (!env_on) { return Tree16VerifyGate::EnvOff; }
     if (!all_rows_greedy) { return Tree16VerifyGate::NonGreedy; }
     if (any_grammar_masked) { return Tree16VerifyGate::GrammarMasked; }
     if (!plan_fits) { return Tree16VerifyGate::TooWide; }
-    if (indexed_attention_present) { return Tree16VerifyGate::IndexedAttention; }
+    if (indexed_attention_present && !indexed_tree_supported) {
+        return Tree16VerifyGate::IndexedAttention;
+    }
     if (!dense_kv_bf16_supported) { return Tree16VerifyGate::KvStorageUnsupported; }
-    if (has_linear_attention_layers) { return Tree16VerifyGate::GdnStateUnsupported; }
-    if (has_ple) { return Tree16VerifyGate::PleUnsupported; }
+    if (has_linear_attention_layers && !gdn_tree_supported) {
+        return Tree16VerifyGate::GdnStateUnsupported;
+    }
+    if (has_ple && !ple_tree_supported) { return Tree16VerifyGate::PleUnsupported; }
     return Tree16VerifyGate::Ready;
 }
 
@@ -207,6 +214,16 @@ struct Tree16AttentionBinding {
     int batch = 0;
     int columns = 0;
     std::size_t kv_layer_stride_bytes = 0;
+    // T16 PLE (task-51): host copy of the per-row tree parent arrays, row-major [batch][columns]
+    // (parent[u] < u for live nodes, -1 for the anchor and inert tail). Null when the model has no
+    // PLE stage; PLE models use it to open a tree window (ancestor n-gram hash + conv).
+    const std::int32_t* parents_host = nullptr;
+    // T16 GDN per-node (task-50): host mirrors needed to build the per-row DFS binding.
+    const std::int32_t* live_nodes_host = nullptr;              // [batch] live T per row
+    const std::int32_t* state_source_slots_host = nullptr;      // [batch] persistent source slot
+    const std::int32_t* state_destination_slots_host = nullptr; // [batch] commit destination slot
+    void* const* gdn_scratch = nullptr;                         // per row lane GDN scratch base
+    std::int32_t gdn_state_copies = 0;                          // plan.state_copies
 };
 
 } // namespace ninfer::models::text_arch::execution

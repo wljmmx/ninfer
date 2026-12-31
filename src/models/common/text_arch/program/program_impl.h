@@ -706,6 +706,10 @@ public:
     // were released to free Device memory; decode takes the eager path for the rest of the
     // process. Set only under the idle contract, so no graph is destroyed under a live launch.
     bool decode_graphs_released = false;
+    // task-48: startup TierBudgetPlan Tree-16 scratch headroom grant (bytes; 0 = not granted, tree
+    // verify stays on the chain verifier). Filled from Program's constructor (thread-local
+    // hand-off) and copied into ExecutionCore at the decode/graph construction sites.
+    std::uint64_t tree16_scratch_headroom_bytes = 0;
     // A vision pool shrink replans the static host-seat table while decode graphs are released.
     // Recapturing whole-step families against that replanned partition has been observed to fault
     // during capture; keep the released graphs eager for the rest of this process.

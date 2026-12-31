@@ -69,11 +69,28 @@ public:
     void apply(const Tensor& embedding, Tensor& residual, Tensor& normalized,
                const Tensor& next_norm_weight, float next_epsilon, const Tensor& valid_columns,
                const Tensor& slots, CudaExecutionView execution);
+    // Tree-16 verify (task-51): the same gate/linear, but the four-tap convolution reads the
+    // records of each node's ancestor chain (df2_tree16_ple_conv_add_norm) instead of the
+    // contiguous column prefix. `tree_parents` is Device I32 [tokens*batch] row-major
+    // [batch][tokens]: parent[u] in [0,u) for a live node, -1 for the anchor (column 0) and inert
+    // tail columns; `valid_columns` is the live node count T per row. Sibling nodes never read
+    // each other's records and the persistent history is not touched.
+    void apply_tree(const Tensor& embedding, Tensor& residual, Tensor& normalized,
+                    const Tensor& next_norm_weight, float next_epsilon,
+                    const Tensor& valid_columns, const Tensor& slots, const Tensor& tree_parents,
+                    CudaExecutionView execution);
 
     // Advances each row's nine-column history by its accepted prefix of this step's records.
     // `accepted_columns` is I32 [batch]; `valid_columns` bounds it.
     void commit(const Tensor& accepted_columns, const Tensor& valid_columns, const Tensor& slots,
                 CudaExecutionView execution);
+    // Tree-16 accept: rewrites each row's nine-column history along the accepted path
+    // (df2_tree16_ple_commit_path). `path` is Device I32 [columns, batch] (row-major per row:
+    // row*columns + k), `counts` Device I32 [batch] = licensed_count (a + 1), `slots` Device I32
+    // [batch]. Only the accepted path's records enter the pool; rejected nodes leave no trace.
+    // Must follow the apply of the same tree window (its records and column count are used).
+    void commit_path(const Tensor& path, const Tensor& counts, const Tensor& slots,
+                     CudaExecutionView execution);
 
     // Forgets one sequence's history: its nine columns become exact +0. A slot is the identity a
     // resident sequence borrows, so a pool that outlives the sequence that filled it has to be
@@ -98,6 +115,10 @@ public:
 
 private:
     void ensure_step(std::uint32_t tokens, std::uint32_t batch);
+    void apply_impl(const Tensor& embedding, Tensor& residual, Tensor& normalized,
+                    const Tensor& next_norm_weight, float next_epsilon,
+                    const Tensor& valid_columns, const Tensor& slots, const Tensor* tree_parents,
+                    CudaExecutionView execution);
     void require_inputs(const Tensor& embedding, const Tensor& residual, const Tensor& normalized,
                         const Tensor& valid_columns, const Tensor& slots, std::uint32_t tokens,
                         std::uint32_t batch) const;
@@ -183,6 +204,12 @@ public:
     // accepted prefix explicitly so unaccepted columns never enter the pool.
     void commit(std::uint32_t layer, CudaExecutionView execution);
     void commit(std::uint32_t layer, const Tensor& accepted, CudaExecutionView execution);
+    // Tree-16 accept (eager): commits every PLE block along the accepted path
+    // (`path` Device I32 [columns, batch], `counts` Device I32 [batch] = licensed_count a+1, both
+    // from df2_tree16_accept_greedy), advances each slot's two-token hash tail along the path,
+    // and retires the open tree window. Reads path/counts back to the Host, so it is not
+    // capture-safe; a captured tree round stays on the chain verifier.
+    void commit_path(const Tensor& path, const Tensor& counts, CudaExecutionView execution) override;
     // Forgets one sequence's nine-column history and its two-token hash tail, so the slot can be
     // handed to a different sequence. No window may be open: the caller resets a slot when the
     // identity that filled it is gone, not while a pass is reading it.
@@ -250,6 +277,7 @@ private:
     [[nodiscard]] Tensor live_columns() const;
     [[nodiscard]] Tensor slot_rows() const;
     [[nodiscard]] Tensor accepted_columns() const;
+    [[nodiscard]] Tensor tree_parent_rows() const;
 
     std::int32_t eos_;
     std::uint32_t max_tokens_;
@@ -287,8 +315,16 @@ private:
     std::vector<std::uint32_t> uploaded_accept_;
     std::vector<std::int32_t> uploaded_slots_;
     bool masks_uploaded_ = false;
+    bool masks_uploaded_tree_ = false;
     std::vector<std::uint32_t> window_live_;
     std::vector<std::int32_t> window_slots_;
+    // Tree-16 verify window state (empty/false for every chain window). The parent array is the
+    // Host copy the hash uses; the Device copy feeds the tree-aware convolution.
+    ple::PleHashControls hash_controls_;
+    bool tree_active_ = false;
+    std::vector<std::int32_t> window_tree_parents_;
+    std::vector<std::int32_t> uploaded_tree_parents_;
+    DeviceBuffer tree_parent_;
     // The reader counters as of the last window, so one window's share of them can be printed.
     PleReadStats stats_seen_;
     std::int32_t tokens_ = 0, batch_ = 0;

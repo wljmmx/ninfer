@@ -470,7 +470,7 @@ using FoldGeometry30x32 = FoldGeometry<30, 16, 32, 8192>;
 using FoldGeometry36x24 = FoldGeometry<36, 8, 24, 5120>;
 using FoldGeometry36x48 = FoldGeometry<36, 16, 48, 10240>;
 
-template <class Geometry>
+template <class Geometry, class RowSet, bool PathMode>
 struct FoldAccess {
     const __nv_bfloat16* key_record;
     const __nv_bfloat16* value_record;
@@ -489,7 +489,7 @@ struct FoldAccess {
     std::int32_t active_passes;
     std::uint64_t extra_layer_mask;
     std::int32_t extra_capacity;
-    GdnReplayFoldKernelRows rows;
+    RowSet rows;
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
         std::int32_t pass             = 0;
@@ -526,14 +526,26 @@ struct FoldAccess {
                 static_cast<std::uint32_t>(lane * kQkPerLane), pass};
     }
 
-    __device__ __forceinline__ const GdnReplayFoldKernelRow&
-    row(const RecurrentCoordinates& coord) const {
+    __device__ __forceinline__ const auto& row(const RecurrentCoordinates& coord) const {
         return rows.row[coord.pass * active_batch + coord.batch];
     }
 
     __device__ __forceinline__ std::int32_t
     active_columns(const RecurrentCoordinates& coord) const {
         return row(coord).commit_columns;
+    }
+
+    // Record column replayed for token position `token`: identity for the chain prefix fold, and
+    // the accepted path's tree column for the Tree-16 path fold (`path[token]` is a device I32
+    // array on the row descriptor, [0,width)).
+    __device__ __forceinline__ std::int64_t column_of(const RecurrentCoordinates& coord,
+                                                      std::int32_t token) const {
+        if constexpr (PathMode) {
+            return static_cast<std::int64_t>(row(coord).path[token]);
+        } else {
+            (void)coord;
+            return static_cast<std::int64_t>(token);
+        }
     }
 
     __device__ __forceinline__ std::int32_t
@@ -569,19 +581,19 @@ struct FoldAccess {
 
     __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
                                                             std::int32_t token) const {
-        const std::int64_t column = record_outer(coord) * width + token;
+        const std::int64_t column = record_outer(coord) * width + column_of(coord, token);
         return key_record + (column * Geometry::kQkHeads + coord.qk_head) * kStateDim;
     }
 
     __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
                                                               std::int32_t token) const {
-        const std::int64_t column = record_outer(coord) * width + token;
+        const std::int64_t column = record_outer(coord) * width + column_of(coord, token);
         return value_record + (column * Geometry::kValueHeads + coord.value_head) * kStateDim;
     }
 
     __device__ __forceinline__ RawGatePair load_gate(const RecurrentCoordinates& coord,
                                                      std::int32_t token) const {
-        const std::int64_t column = record_outer(coord) * width + token;
+        const std::int64_t column = record_outer(coord) * width + column_of(coord, token);
         return load_record_gate(gate_record, column * Geometry::kValueHeads + coord.value_head);
     }
 
@@ -615,8 +627,14 @@ struct FoldAccess {
             static_cast<std::int64_t>(row(coord).destination_state_slot) *
                 conv_slot_stride +
             channel;
-        const __nv_bfloat16* record =
-            conv_record + record_outer(coord) * width * Geometry::kConvChannels + channel;
+        // One record column per committed token, gathered by `column_of`: the chain fold reads
+        // columns 0..commit-1; the tree path fold reads the accepted path's tree columns.
+        const auto record_at = [&](std::int32_t token) {
+            return conv_record +
+                   (record_outer(coord) * width + column_of(coord, token)) *
+                       Geometry::kConvChannels +
+                   channel;
+        };
 
         __nv_bfloat16 h0;
         __nv_bfloat16 h1;
@@ -624,15 +642,15 @@ struct FoldAccess {
         if (commit == 1) {
             h0 = source_history[Geometry::kConvChannels];
             h1 = source_history[2LL * Geometry::kConvChannels];
-            h2 = record[0];
+            h2 = record_at(0)[0];
         } else if (commit == 2) {
             h0 = source_history[2LL * Geometry::kConvChannels];
-            h1 = record[0];
-            h2 = record[Geometry::kConvChannels];
+            h1 = record_at(0)[0];
+            h2 = record_at(1)[0];
         } else {
-            h0 = record[static_cast<std::int64_t>(commit - 3) * Geometry::kConvChannels];
-            h1 = record[static_cast<std::int64_t>(commit - 2) * Geometry::kConvChannels];
-            h2 = record[static_cast<std::int64_t>(commit - 1) * Geometry::kConvChannels];
+            h0 = record_at(commit - 3)[0];
+            h1 = record_at(commit - 2)[0];
+            h2 = record_at(commit - 1)[0];
         }
         destination_history[0]                             = h0;
         destination_history[Geometry::kConvChannels]       = h1;
@@ -740,9 +758,9 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     zero_output_suffix(access, coord, valid, access.width);
 }
 
-template <class Geometry>
+template <class Geometry, class RowSet, bool PathMode>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
-    recurrent_fold_kernel(const __grid_constant__ FoldAccess<Geometry> access) {
+    recurrent_fold_kernel(const __grid_constant__ FoldAccess<Geometry, RowSet, PathMode> access) {
     const RecurrentCoordinates coord = access.coordinates();
     const std::int32_t valid         = access.active_columns(coord);
     if (valid == 0) { return; }

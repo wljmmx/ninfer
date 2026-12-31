@@ -554,7 +554,14 @@ FinishResult ProgramImpl::finish(SequenceHandle handle) noexcept {
         if (request.publish_continuation) { out.checkpoint = detach_checkpoint(sequences[lane]); }
         clear_lane(sequences[lane], request);
         out.status = runtime::ConsumeStatus::Consumed;
-    } catch (...) { clear_lane(sequences[lane], request); }
+    } catch (...) {
+        // task-47: report the failure to the Engine instead of collapsing it into
+        // InvariantMismatch. A typed KvStreamHostSsdRefused from the finish-time
+        // detach_checkpoint() flush must fail only this request; the Engine checks `error` and
+        // keeps serving. Other exceptions keep the historical "could not finish" fail-all.
+        out.error = std::current_exception();
+        clear_lane(sequences[lane], request);
+    }
     return out;
 }
 

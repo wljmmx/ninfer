@@ -2,6 +2,9 @@
 
 #include "ninfer/ops/ple.h"
 #include "core/transfer.h"
+#include "models/common/text_arch/ple/tree.h"
+#include "ops/dflash2/strata/kernels/dflash2.hpp"
+#include "ops/dflash2/tree16_ple.h"
 
 #include <algorithm>
 #include <atomic>
@@ -212,6 +215,22 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
                             const Tensor& next_norm_weight, float next_epsilon,
                             const Tensor& valid_columns, const Tensor& slots,
                             CudaExecutionView execution) {
+    apply_impl(embedding, residual, normalized, next_norm_weight, next_epsilon, valid_columns,
+               slots, nullptr, execution);
+}
+
+void PleLayerRuntime::apply_tree(const Tensor& embedding, Tensor& residual, Tensor& normalized,
+                                 const Tensor& next_norm_weight, float next_epsilon,
+                                 const Tensor& valid_columns, const Tensor& slots,
+                                 const Tensor& tree_parents, CudaExecutionView execution) {
+    apply_impl(embedding, residual, normalized, next_norm_weight, next_epsilon, valid_columns,
+               slots, &tree_parents, execution);
+}
+
+void PleLayerRuntime::apply_impl(const Tensor& embedding, Tensor& residual, Tensor& normalized,
+                                 const Tensor& next_norm_weight, float next_epsilon,
+                                 const Tensor& valid_columns, const Tensor& slots,
+                                 const Tensor* tree_parents, CudaExecutionView execution) {
     bf16_tensor(next_norm_weight, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams)},
                 "next_norm_weight must be BF16 [2560,4]");
     require(std::isfinite(next_epsilon) && next_epsilon > 0,
@@ -229,6 +248,12 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
             "token count exceeds the constructor's capacity");
     require_inputs(embedding, residual, normalized, valid_columns, slots, std::uint32_t(tokens),
                    std::uint32_t(batch));
+    if (tree_parents != nullptr) {
+        require(tree_parents->data != nullptr && tree_parents->dtype == DType::I32 &&
+                    tree_parents->is_contiguous() &&
+                    tree_parents->numel() == std::int64_t(tokens) * batch,
+                "tree_parents must be a contiguous I32 [batch * tokens]");
+    }
     ensure_step(std::uint32_t(tokens), std::uint32_t(batch));
 
     const std::int32_t width   = std::int32_t(ple_shape().width);
@@ -269,9 +294,21 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
     ops::ple_gate({key, value}, residual4, gate_parameters, batch_view,
                   {records_, record_offsets}, gated_, execution);
     ple_dump_plane("gated", gated_, std::int32_t(ple_shape().channels), columns, execution.stream);
-    ops::ple_conv_add_norm(residual4, gated_, weights_.convolution, batch_view, {history_, slots},
-                           {records_, record_offsets}, next_norm_weight, next_epsilon, residual4,
-                           normalized4, execution);
+    if (tree_parents != nullptr) {
+        // Tree-16 verify: every node's four taps resolve through its ancestor chain
+        // (df2_tree16_ple_conv_add_norm), never through the preceding rectangle columns.
+        strata::kernels::df2_tree16_ple_conv_add_norm(
+            residual4.data, gated_.data, weights_.convolution.data, history_.data, records_.data,
+            next_norm_weight.data, static_cast<const std::int32_t*>(tree_parents->data),
+            static_cast<const std::int32_t*>(valid_columns.data),
+            static_cast<const std::int32_t*>(slots.data), residual4.data, normalized4.data,
+            width, std::int32_t(ple_shape().channels), std::int32_t(tokens), std::int32_t(batch),
+            std::int32_t(slots_), next_epsilon, execution.stream);
+    } else {
+        ops::ple_conv_add_norm(residual4, gated_, weights_.convolution, batch_view,
+                               {history_, slots}, {records_, record_offsets}, next_norm_weight,
+                               next_epsilon, residual4, normalized4, execution);
+    }
     ple_dump_plane("residual-out", residual4, std::int32_t(ple_shape().channels), columns,
                    execution.stream);
     ple_dump_plane("normalized", normalized4, std::int32_t(ple_shape().channels), columns,
@@ -289,6 +326,23 @@ void PleLayerRuntime::commit(const Tensor& accepted_columns, const Tensor& valid
             "commit must follow the apply of the same batch");
     ops::ple_state_extract({history_, slots}, {records_, valid_columns}, accepted_columns,
                            {history_, slots}, execution);
+}
+
+void PleLayerRuntime::commit_path(const Tensor& path, const Tensor& counts, const Tensor& slots,
+                                  CudaExecutionView execution) {
+    require(step_ != nullptr, "commit_path needs the apply of the same tree window");
+    require(path.data != nullptr && path.dtype == DType::I32 && path.is_contiguous() &&
+                path.numel() == std::int64_t(tokens_) * batch_,
+            "path must be a contiguous I32 [columns, batch]");
+    i32_batch(counts, "counts must be a contiguous I32 [B]");
+    i32_batch(slots, "slots must be a contiguous I32 [B]");
+    require(counts.ne[0] == batch_ && slots.ne[0] == batch_,
+            "commit_path needs one count and one slot per row");
+    strata::kernels::df2_tree16_ple_commit_path(
+        history_.data, records_.data, static_cast<const std::int32_t*>(path.data),
+        static_cast<const std::int32_t*>(counts.data),
+        static_cast<const std::int32_t*>(slots.data), history_.data,
+        std::int32_t(ple_shape().channels), tokens_, batch_, execution.stream);
 }
 
 ::ninfer::models::ple::PleSlotSnapshot PleTextStage::export_slot(std::int32_t slot, CudaExecutionView execution) {
@@ -476,6 +530,9 @@ PleTextStage::PleTextStage(const ple::TableSource& table, std::int32_t eos,
         layers_.push_back(std::make_unique<PleLayerRuntime>(*layer, max_tokens, max_batch, slots));
     }
     device_                    = Device::cuda(context.device);
+    // The tree-aware hash rows (PleTextStage::begin with a PleTreeWindow) are a Host computation;
+    // keep the table's hash controls here rather than reaching into the preparation service.
+    hash_controls_             = table.controls();
     gpu_                       = std::make_unique<PleGpuPreparation>(table, eos, context, options);
     const std::size_t metadata = std::size_t(max_batch) * sizeof(std::int32_t);
     live_mask_                 = DeviceBuffer(metadata);
@@ -506,6 +563,10 @@ Tensor PleTextStage::slot_rows() const {
 
 Tensor PleTextStage::accepted_columns() const {
     return Tensor(accept_mask_.p, device_, DType::I32, {batch_});
+}
+
+Tensor PleTextStage::tree_parent_rows() const {
+    return Tensor(tree_parent_.p, device_, DType::I32, {tokens_ * batch_});
 }
 
 const Tensor& PleTextStage::gated(std::uint32_t layer) const {
@@ -551,6 +612,8 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
                          bool defer_ready) {
     require(!ticket_.has_value(), "a PLE window is already open");
     require_window(window);
+    tree_active_ = false;
+    window_tree_parents_.clear();
     static const bool timing = std::getenv("NINFER_PLE_TIMING") != nullptr;
     const auto super_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     retire();
@@ -579,6 +642,29 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
     window_live_.assign(window.valid_columns.begin(), window.valid_columns.end());
     window_slots_.assign(window.slots.begin(), window.slots.end());
     ple_dump_i32("ids", window_ids_.data(), window_ids_.size());
+    // Tree-16 verify (task-51): the columns are tree nodes. Their n-gram hash rows are computed
+    // here on the Host from each node's ancestor path (the two tokens preceding it on the path,
+    // or the slot's persistent tail at the anchor) and handed to the preparation worker, which
+    // reads the same table rows a chain window would for that token context. Chain windows keep
+    // the worker's own ple_hash over `ids` (hashes empty) bit for bit unchanged.
+    const bool tree = window.tree != nullptr;
+    std::vector<std::uint32_t> tree_hashes;
+    if (tree) {
+        require(window.tree->columns == window.tokens &&
+                    window.tree->parents.size() ==
+                        std::size_t(window.tokens) * std::size_t(batch),
+                "the tree window's parent array must be [batch * tokens] int32");
+        std::vector<std::array<std::int32_t, 2>> base_tails(batch);
+        for (std::uint32_t b = 0; b < batch; ++b) {
+            const auto slot = std::uint32_t(window.slots[b]);
+            base_tails[b] =
+                started_[slot] ? tail_[slot] : std::array<std::int32_t, 2>{eos_, eos_};
+        }
+        window_tree_parents_.assign(window.tree->parents.begin(), window.tree->parents.end());
+        tree_hashes.resize(std::size_t(window.tokens) * std::size_t(batch) * kPleHeads);
+        ple_tree16_hash_rows(window.ids, window_tree_parents_, window.valid_columns, base_tails,
+                             eos_, hash_controls_, tree_hashes);
+    }
     for (std::uint32_t b = 0; b < batch; ++b) {
         const auto slot  = std::uint32_t(window.slots[b]);
         const auto& tail = started_[slot] ? tail_[slot] : std::array<std::int32_t, 2>{eos_, eos_};
@@ -587,7 +673,13 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
                                                            .frontier = std::uint64_t(window.tokens),
                                                            .raw_tail = {tail[0], tail[1]}},
                                        window.ids.subspan(std::size_t(b) * window.tokens,
-                                                          std::size_t(window.valid_columns[b]))};
+                                                          std::size_t(window.valid_columns[b])),
+                                        {}};
+        if (tree) {
+            rows[b].hashes = std::span<const std::uint32_t>(
+                tree_hashes.data() + std::size_t(b) * std::size_t(window.tokens) * kPleHeads,
+                std::size_t(window.valid_columns[b]) * kPleHeads);
+        }
     }
     auto ticket = gpu_->host().prepare(std::uint32_t(window.tokens), rows);
     if (!ticket) {
@@ -603,6 +695,7 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
     ticket_ = ticket;
     tokens_ = window.tokens;
     batch_  = static_cast<std::int32_t>(batch);
+    tree_active_ = tree;
     gpu_->host().seal(*ticket_, window.valid_columns);
     prepared_ms_ = mark();
     ready_       = false;
@@ -644,15 +737,19 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
         if (state.status == PlePrepareStatus::Failed) {
             const auto error = state.error;
             ticket_.reset();
+            tree_active_ = false;
             if (error) { std::rethrow_exception(error); }
             throw std::runtime_error("PLE stage: the window failed without a reason");
         }
         if (state.status == PlePrepareStatus::HostReady) break;
-        if (state.status == PlePrepareStatus::Cancelled)
+        if (state.status == PlePrepareStatus::Cancelled) {
+            tree_active_ = false;
             throw std::runtime_error("PLE stage: the window was cancelled");
+        }
         if (std::chrono::steady_clock::now() >= deadline) {
             gpu_->host().cancel(*ticket_);
             ticket_.reset();
+            tree_active_ = false;
             throw std::runtime_error("PLE stage: the window did not reach the Host in time");
         }
     }
@@ -679,6 +776,17 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
         uploaded_slots_ = window_slots_;
     }
     masks_uploaded_ = true;
+    if (tree_active_) {
+        // Tree-16 verify: the parent array feeds df2_tree16_ple_conv_add_norm. A repeated window
+        // (same tree frame, same batch) skips the upload exactly like the three metadata masks.
+        const std::size_t bytes = window_tree_parents_.size() * sizeof(std::int32_t);
+        if (tree_parent_.bytes < bytes) { tree_parent_ = DeviceBuffer(bytes); }
+        if (!masks_uploaded_tree_ || !same(uploaded_tree_parents_, window_tree_parents_)) {
+            tree_parent_.copy_from_host(window_tree_parents_.data(), bytes);
+            uploaded_tree_parents_ = window_tree_parents_;
+            masks_uploaded_tree_   = true;
+        }
+    }
 
     gpu_->upload(*ticket_, execution);
     embedding_ = gpu_->embedding(*ticket_, execution);
@@ -758,6 +866,9 @@ bool PleTextStage::capture_embedding() const noexcept { return capture_embedding
 
 void PleTextStage::advance_tail(std::span<const std::uint32_t> accepted) {
     if (!ticket_.has_value()) { throw std::logic_error("advance_tail has no open window"); }
+    if (tree_active_) {
+        throw std::logic_error("advance_tail cannot commit a tree verify window; use commit_path");
+    }
     const auto batch = std::uint32_t(batch_);
     if (accepted.empty()) { accepted = window_live(); }
     require(accepted.size() == batch, "advance_tail needs one accepted count per row");
@@ -785,8 +896,13 @@ void PleTextStage::apply(std::uint32_t layer, Tensor& residual, Tensor& normaliz
     require(has_layer(layer), "this block has no PLE layer");
     require(residual.ne[2] == tokens_ && residual.ne[3] == batch_,
             "the residual does not carry the open window's shape");
-    layers_[layer]->apply(embedding_, residual, normalized, next_norm, epsilon, live_columns(),
-                          slot_rows(), execution);
+    if (tree_active_) {
+        layers_[layer]->apply_tree(embedding_, residual, normalized, next_norm, epsilon,
+                                   live_columns(), slot_rows(), tree_parent_rows(), execution);
+    } else {
+        layers_[layer]->apply(embedding_, residual, normalized, next_norm, epsilon, live_columns(),
+                              slot_rows(), execution);
+    }
 }
 
 void PleTextStage::commit(std::uint32_t layer, CudaExecutionView execution) {
@@ -797,7 +913,61 @@ void PleTextStage::commit(std::uint32_t layer, const Tensor& accepted,
                           CudaExecutionView execution) {
     require(ticket_.has_value(), "commit has no open window");
     require(has_layer(layer), "this block has no PLE layer");
+    require(!tree_active_, "a tree verify window commits with commit_path, not commit");
     layers_[layer]->commit(accepted, live_columns(), slot_rows(), execution);
+}
+
+void PleTextStage::commit_path(const Tensor& path, const Tensor& counts,
+                               CudaExecutionView execution) {
+    require(ticket_.has_value(), "commit_path has no open window");
+    require(tree_active_, "commit_path needs an open tree verify window");
+    require(path.data != nullptr && path.dtype == DType::I32 && path.is_contiguous() &&
+                path.numel() == std::int64_t(tokens_) * batch_,
+            "path must be a contiguous I32 [columns, batch]");
+    i32_batch(counts, "counts must be a contiguous I32 [B]");
+    require(counts.ne[0] == batch_, "commit_path needs one count per row");
+    const std::size_t columns = static_cast<std::size_t>(tokens_);
+    const std::size_t batch   = static_cast<std::size_t>(batch_);
+    // The accepted path is a Host value for the hash tail and for validating the counts before any
+    // persistent history word is rewritten. The round is eager (a captured tree round stays on
+    // the chain verifier), so one readback behind the accept stream is acceptable here.
+    std::vector<std::int32_t> host_path(columns * batch);
+    std::vector<std::int32_t> host_counts(batch);
+    core::copy_bytes(host_path.data(), path.data, host_path.size() * sizeof(std::int32_t),
+                     core::TransferDirection::DeviceToHost, execution.stream);
+    core::copy_bytes(host_counts.data(), counts.data, host_counts.size() * sizeof(std::int32_t),
+                     core::TransferDirection::DeviceToHost, execution.stream);
+    CUDA_CHECK(cudaStreamSynchronize(execution.stream));
+    for (std::size_t b = 0; b < batch; ++b) {
+        const std::int32_t count = host_counts[b];
+        require(count >= 0 && std::uint32_t(count) <= window_live_[b],
+                "commit_path count exceeds the row's live tree nodes");
+        for (std::int32_t k = 0; k < count; ++k) {
+            const std::int32_t column = host_path[b * columns + static_cast<std::size_t>(k)];
+            require(column >= 0 && column < tokens_ &&
+                        std::uint32_t(column) < window_live_[b],
+                    "commit_path names a column outside the row's live tree nodes");
+        }
+    }
+    for (std::uint32_t layer = 0; layer < layers_.size(); ++layer) {
+        if (has_layer(layer)) {
+            layers_[layer]->commit_path(path, counts, slot_rows(), execution);
+        }
+    }
+    // Host hash tail follows the accepted path: the last two committed token ids (the anchor
+    // column 0 plus the accepted draft columns), or the previous tail's newest id plus the single
+    // committed id for a one-token acceptance - the same rule as advance_tail for the chain.
+    for (std::size_t b = 0; b < batch; ++b) {
+        const std::uint32_t count = static_cast<std::uint32_t>(host_counts[b]);
+        if (count == 0) { continue; }
+        const std::uint32_t slot = std::uint32_t(window_slots_[b]);
+        const std::span<const std::int32_t> path_row(host_path.data() + b * columns, columns);
+        tail_[slot] = ple_tree16_commit_tail(window_ids_, tokens_, static_cast<int>(b), path_row,
+                                             count, tail_[slot]);
+        started_[slot] = true;
+    }
+    end(execution);
+    tree_active_ = false;
 }
 
 void PleTextStage::reset_slot(std::int32_t slot, CudaExecutionView execution) {
@@ -811,7 +981,10 @@ void PleTextStage::reset_slot(std::int32_t slot, CudaExecutionView execution) {
 }
 
 void PleTextStage::end(CudaExecutionView execution) {
-    if (!ticket_) return;
+    if (!ticket_) {
+        tree_active_ = false;
+        return;
+    }
     // A window nobody applied still owns its upload: a deferred window that never reached a PLE
     // block (a pass that ended early) has to be prepared here before it can be recorded as consumed.
     ensure_ready(execution);
@@ -819,6 +992,7 @@ void PleTextStage::end(CudaExecutionView execution) {
     retired_ = ticket_;
     ticket_.reset();
     ready_ = false;
+    tree_active_ = false;
 }
 
 void PleTextStage::retire() {
@@ -827,7 +1001,8 @@ void PleTextStage::retire() {
 }
 
 std::size_t PleTextStage::device_bytes() const noexcept {
-    std::size_t bytes = live_mask_.bytes + slot_index_.bytes + accept_mask_.bytes;
+    std::size_t bytes =
+        live_mask_.bytes + slot_index_.bytes + accept_mask_.bytes + tree_parent_.bytes;
     for (const auto& layer : layers_) bytes += layer ? layer->device_bytes() : 0;
     if (gpu_) {
         const auto memory = gpu_->memory();

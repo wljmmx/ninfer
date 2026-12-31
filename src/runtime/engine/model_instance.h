@@ -13,6 +13,8 @@
 
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -119,6 +121,23 @@ struct ModelInstance {
     std::uint64_t tier_vram_reserve_bytes_ = 0;
     [[nodiscard]] std::uint64_t tier_vram_reserve_bytes() const noexcept {
         return tier_vram_reserve_bytes_;
+    }
+    // task-48: Tree-16 VRAM scratch headroom granted by the startup TierBudgetPlan (bytes; 0 means
+    // the optional scratch was not granted and tree verify stays on the chain verifier). Draft.cpp's
+    // tree16_round_readiness() must compare its exact dense-only plan against this value instead of
+    // self-granting.
+    std::uint64_t tree16_scratch_headroom_bytes_ = 0;
+    [[nodiscard]] std::uint64_t tree16_scratch_headroom_bytes() const noexcept {
+        return tree16_scratch_headroom_bytes_;
+    }
+    // task-48: actual policy fallback events recorded during construction (deduplicated, order of
+    // occurrence). Empty when no fallback happened; never populated speculatively.
+    std::vector<std::string> tier_policy_fallbacks_;
+    [[nodiscard]] const std::vector<std::string>& tier_policy_fallbacks() const noexcept {
+        return tier_policy_fallbacks_;
+    }
+    void set_tier_policy_fallbacks(std::vector<std::string> values) {
+        tier_policy_fallbacks_ = std::move(values);
     }
 
     ModelInstance(std::unique_ptr<models::text_arch::Model> model, const EngineOptions& options,

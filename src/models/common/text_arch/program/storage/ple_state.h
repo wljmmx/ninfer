@@ -67,6 +67,14 @@ public:
     // window. Returns false when no deferred window was waiting.
     bool commit_verify(const Tensor& accepted, std::size_t layers, CudaExecutionView execution);
 
+    // Tree-16 accept (task-51): commits every PLE block along the accepted path and closes the
+    // deferred window. `path` is Device I32 [columns, batch] (row-major per row: row*columns + k)
+    // and `counts` Device I32 [batch] = licensed_count (a + 1), the outputs of
+    // df2_tree16_accept_greedy. Eager only: the stage reads path/counts back to the Host for the
+    // hash tail, so a captured tree round stays on the chain verifier. Returns false when no
+    // deferred window was waiting.
+    bool commit_verify_path(const Tensor& path, const Tensor& counts, CudaExecutionView execution);
+
     // Capture-safe halves of commit_verify(). A captured accept body can only queue the per-layer
     // device commits; the host read of the accepted counts, the Host hash-tail advance and the
     // stage end cannot be recorded, so the engine finishes them after the graph has completed

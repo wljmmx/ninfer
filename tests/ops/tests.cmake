@@ -224,6 +224,12 @@ ninfer_add_op_test(ninfer_gdn_replay_fold_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_replay_fold.cpp"
   LIBRARIES ninfer_ops)
 
+# task-50: Tree-16 GDN per-node verify / accepted-path fold host reference (geometry, DFS
+# working/saved copies vs chain on every root-to-node path, path-gathered fold). Host-only.
+ninfer_add_op_test(ninfer_tree16_gdn_host_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_gdn.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_ops)
+
 include("${CMAKE_CURRENT_LIST_DIR}/linear/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_add/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_pair/tests.cmake")

@@ -2927,7 +2927,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, ple.get(), draft_conf},
+             proposal_head, ple.get(), draft_conf, tree16_scratch_headroom_bytes},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

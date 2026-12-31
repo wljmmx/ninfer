@@ -7,6 +7,7 @@
 //   * SSD per-store headroom 2 GiB, C8+1M QSA backing 42.5 GiB.
 
 #include "runtime/engine/tier_budget.h"
+#include "models/common/text_arch/execution/tree16_state.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -562,6 +563,234 @@ void test_vram_admission_thresholds() {
           "non-Windows hosts are never gated by the WDDM thresholds");
 }
 
+// task-48: Tree-16 T16-D startup scratch request and headroom decision.
+void test_tree16_scratch_request_sizes() {
+    using namespace ninfer::models::text_arch::execution;
+    const auto c8 = tree16_tier_request(
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(8, kTree16VerifyColumns)));
+    check(c8.valid, "Tree-16 C8 x 16 plan is valid");
+    check(c8.vram_workspace_bytes == 74096640ULL,
+          "Tree-16 C8 x 16 request is 74,096,640 B (70.66 MiB)");
+    check(c8.host_ram_bytes == 0 && c8.ssd_bytes == 0,
+          "Tree-16 scratch is VRAM-only (host/SSD authority is zero)");
+    check(c8.requires_explicit_grant && c8.preserves_existing_band,
+          "Tree-16 request requires an explicit grant and preserves the band");
+    const auto c1 = tree16_tier_request(
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(1, kTree16VerifyColumns)));
+    const auto c4 = tree16_tier_request(
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(4, kTree16VerifyColumns)));
+    check(c1.valid && c1.vram_workspace_bytes == 9262080ULL,
+          "Tree-16 C1 x 16 request is 9,262,080 B (8.83 MiB)");
+    check(c4.valid && c4.vram_workspace_bytes == 37048320ULL,
+          "Tree-16 C4 x 16 request is 37,048,320 B (35.33 MiB)");
+}
+
+void test_tree16_headroom_decision_branches() {
+    constexpr std::uint64_t kScratch = 74096640ULL;
+    VramTierGrant baseline;
+    baseline.capacity_bytes = mib(24576);
+    baseline.capacity_known = true;
+    baseline.fixed_bytes = mib(23245);
+    baseline.ec_bytes = mib(200);
+    baseline.kv_device_bytes = 0;
+    baseline.reserve_bytes = mib(1300);
+    baseline.free_after_bytes = mib(1300);
+    baseline.ec_explicit = false;
+    VramTierGrant with_tree = baseline;
+    with_tree.fixed_bytes += kScratch;
+    with_tree.ec_bytes -= kScratch;
+    // fixed +70.66 MiB, automatic EC -70.66 MiB: free_after stays at the 1300 MiB band.
+    with_tree.free_after_bytes = baseline.free_after_bytes;
+
+    auto zero = decide_tree16_headroom(baseline, baseline, 0);
+    check(!zero.granted && same(zero.reason, "no_request"),
+          "no tree request never grants headroom");
+
+    auto granted = decide_tree16_headroom(baseline, with_tree, kScratch);
+    check(granted.granted && granted.granted_bytes == kScratch &&
+              granted.requested_bytes == kScratch && same(granted.reason, "granted"),
+          "auto EC may shrink by the fixed scratch while the band stays intact");
+    check(granted.free_after_bytes == mib(1300),
+          "granted free_after is the candidate's free memory (still at 1300 MiB)");
+
+    VramTierGrant rejected = baseline;
+    rejected.rejected = true;
+    check(!decide_tree16_headroom(rejected, with_tree, kScratch).granted &&
+              same(decide_tree16_headroom(rejected, with_tree, kScratch).reason,
+                   "baseline_rejected"),
+          "a rejected baseline never grants tree scratch");
+
+    VramTierGrant below = baseline;
+    below.below_band = true;
+    below.free_after_bytes = mib(1150);
+    check(!decide_tree16_headroom(below, with_tree, kScratch).granted &&
+              same(decide_tree16_headroom(below, with_tree, kScratch).reason,
+                   "baseline_below_band"),
+          "a baseline already below 1200 MiB never grants tree scratch");
+
+    VramTierGrant tree_rejected = with_tree;
+    tree_rejected.rejected = true;
+    check(!decide_tree16_headroom(baseline, tree_rejected, kScratch).granted &&
+              same(decide_tree16_headroom(baseline, tree_rejected, kScratch).reason,
+                   "tree_budget_rejected"),
+          "a rejected candidate does not grant tree scratch");
+
+    VramTierGrant lowered = with_tree;
+    lowered.reserve_lowered = true;
+    check(!decide_tree16_headroom(baseline, lowered, kScratch).granted &&
+              same(decide_tree16_headroom(baseline, lowered, kScratch).reason,
+                   "reserve_lowered"),
+          "a lowered reserve rejects the tree scratch");
+
+    VramTierGrant broken = baseline;
+    broken.ec_explicit = true;
+    broken.free_after_bytes = mib(1220);
+    VramTierGrant broken_tree = with_tree;
+    broken_tree.ec_explicit = true;
+    broken_tree.free_after_bytes = mib(1220) - kScratch;
+    broken_tree.below_band = true;
+    check(!decide_tree16_headroom(broken, broken_tree, kScratch).granted &&
+              same(decide_tree16_headroom(broken, broken_tree, kScratch).reason,
+                   "band_would_break"),
+          "a candidate below 1200 MiB is denied as band_would_break");
+
+    VramTierGrant explicit_ec = baseline;
+    explicit_ec.ec_explicit = true;
+    explicit_ec.ec_bytes = mib(1000);
+    VramTierGrant explicit_tree = with_tree;
+    explicit_tree.ec_explicit = true;
+    explicit_tree.ec_bytes = mib(1000) - kScratch;
+    check(!decide_tree16_headroom(explicit_ec, explicit_tree, kScratch).granted &&
+              same(decide_tree16_headroom(explicit_ec, explicit_tree, kScratch).reason,
+                   "ec_reduced"),
+          "explicit EC is protected from the tree scratch");
+
+    VramTierGrant kv_base = baseline;
+    kv_base.kv_device_bytes = mib(1024);
+    VramTierGrant kv_tree = with_tree;
+    kv_tree.kv_device_bytes = mib(1024) - kScratch;
+    check(!decide_tree16_headroom(kv_base, kv_tree, kScratch).granted &&
+              same(decide_tree16_headroom(kv_base, kv_tree, kScratch).reason,
+                   "kv_device_reduced"),
+          "KV device reduction is not allowed to pay for the tree scratch");
+}
+
+void test_tree16_headroom_solver_band() {
+    // Mirror the startup gate: the baseline solve is the settled plan, the candidate adds the
+    // C8 x 16 scratch (70.66 MiB) to the fixed workspace and locks KV at the settled request.
+    constexpr std::uint64_t kScratch = 74096640ULL;
+    const auto solve_pair = [&](VramTierFacts base, VramTierGrant& baseline,
+                                VramTierGrant& candidate) {
+        base.target_free_low_bytes = 0;
+        baseline = solve_vram_tier(base);
+        VramTierFacts tree = base;
+        tree.workspace_bytes += kScratch;
+        tree.kv_min_bytes = tree.kv_request_bytes;
+        tree.kv_explicit = true;
+        candidate = solve_vram_tier(tree);
+    };
+
+    // 1) Explicit EC with ample free memory above the band: granted, EC/KV unchanged.
+    VramTierFacts roomy;
+    roomy.total_bytes = mib(32768);
+    roomy.free_bytes = mib(11264); // free + weights = 32768
+    roomy.weights_bytes = mib(21504);
+    roomy.workspace_bytes = mib(1024);
+    roomy.state_bytes = mib(512);
+    roomy.graphs_bytes = mib(205);
+    roomy.kv_request_bytes = mib(1024);
+    roomy.ec_request_bytes = mib(6000);
+    roomy.ec_explicit = true;
+    roomy.kv_explicit = true;
+    VramTierGrant roomy_base, roomy_tree;
+    solve_pair(roomy, roomy_base, roomy_tree);
+    auto roomy_decision = decide_tree16_headroom(roomy_base, roomy_tree, kScratch);
+    check(roomy_base.free_after_bytes == mib(2499) && !roomy_base.below_band,
+          "roomy baseline leaves 2499 MiB after fixed/KV/EC");
+    check(roomy_tree.ec_bytes == roomy_base.ec_bytes &&
+              roomy_tree.kv_device_bytes == roomy_base.kv_device_bytes,
+          "roomy candidate keeps explicit EC and KV");
+    check(roomy_decision.granted && roomy_decision.granted_bytes == kScratch,
+          "headroom above the band grants the C8 scratch");
+    check(roomy_tree.free_after_bytes == roomy_base.free_after_bytes - kScratch,
+          "granted scratch is paid by free_after, not by EC/KV");
+
+    // 2) Explicit EC with only the 1300 MiB band left: the candidate must reduce EC or dip below
+    // 1200 MiB, so it is denied and the baseline stays authoritative.
+    VramTierFacts tight_ec = roomy;
+    tight_ec.ec_request_bytes = mib(8223); // baseline free_after = 1300 MiB exactly
+    VramTierGrant tight_ec_base, tight_ec_tree;
+    solve_pair(tight_ec, tight_ec_base, tight_ec_tree);
+    auto tight_ec_decision = decide_tree16_headroom(tight_ec_base, tight_ec_tree, kScratch);
+    check(tight_ec_base.free_after_bytes == mib(1300) && !tight_ec_base.below_band,
+          "tight explicit EC baseline sits at the 1300 MiB band top");
+    check(tight_ec_tree.ec_bytes < tight_ec_base.ec_bytes,
+          "candidate would have to shrink explicit EC");
+    check(!tight_ec_decision.granted && same(tight_ec_decision.reason, "ec_reduced"),
+          "explicit EC reduction rejects the tree scratch");
+
+    // 3) Explicit EC at its floor with free_after 1273 MiB: the candidate has to lower the reserve
+    // by the scratch, so the grant is denied (the baseline stays authoritative).
+    VramTierFacts edge_ec = roomy;
+    edge_ec.ec_request_bytes = mib(7226);
+    edge_ec.ec_min_bytes = mib(7226);
+    VramTierGrant edge_base, edge_tree;
+    solve_pair(edge_ec, edge_base, edge_tree);
+    auto edge_decision = decide_tree16_headroom(edge_base, edge_tree, kScratch);
+    check(edge_base.free_after_bytes == mib(1273) && edge_base.reserve_lowered &&
+              !edge_base.below_band,
+          "explicit EC floor baseline sits at 1273 MiB with a lowered reserve");
+    check(edge_tree.reserve_lowered && edge_tree.free_after_bytes == mib(1273) - kScratch &&
+              edge_tree.free_after_bytes >= mib(1200),
+          "candidate stays above 1200 MiB but only by lowering the reserve");
+    check(!edge_decision.granted && same(edge_decision.reason, "reserve_lowered"),
+          "reserve lowering rejects the tree scratch even above 1200 MiB");
+
+    // 4) Auto EC fills to the 1300 band top; the scratch is paid by the automatic cache while
+    // free_after stays above 1200 MiB (no band/reserve/KV reduction).
+    VramTierFacts auto_facts;
+    auto_facts.total_bytes = mib(24576);
+    auto_facts.free_bytes = mib(3072);
+    auto_facts.weights_bytes = mib(21504);
+    auto_facts.workspace_bytes = mib(1024);
+    auto_facts.state_bytes = mib(512);
+    auto_facts.graphs_bytes = mib(205);
+    VramTierGrant auto_base, auto_tree;
+    solve_pair(auto_facts, auto_base, auto_tree);
+    auto auto_decision = decide_tree16_headroom(auto_base, auto_tree, kScratch);
+    check(auto_base.free_after_bytes == mib(1300) && auto_base.ec_bytes == mib(31),
+          "auto EC baseline fills to 1300 MiB");
+    check(auto_tree.ec_bytes == 0 && auto_tree.free_after_bytes == mib(1331) - kScratch,
+          "auto EC absorbs the fixed scratch and free_after stays above 1200 MiB");
+    check(auto_decision.granted && auto_decision.granted_bytes == kScratch,
+          "auto EC reduction keeps the band and grants the scratch");
+
+    // 5) Auto EC at its floor: the solver lowers the reserve, which must deny the scratch.
+    VramTierFacts floor_facts = auto_facts;
+    floor_facts.ec_min_bytes = mib(20);
+    VramTierGrant floor_base, floor_tree;
+    solve_pair(floor_facts, floor_base, floor_tree);
+    auto floor_decision = decide_tree16_headroom(floor_base, floor_tree, kScratch);
+    check(floor_base.free_after_bytes == mib(1300) && floor_base.ec_bytes == mib(31),
+          "auto EC floor baseline still sits at 1300 MiB");
+    check(floor_tree.reserve_lowered && floor_tree.free_after_bytes < mib(1300),
+          "floor candidate lowers the reserve for the scratch");
+    check(!floor_decision.granted && same(floor_decision.reason, "reserve_lowered"),
+          "reserve lowering rejects the tree scratch");
+
+    // 6) Baseline already below the band (reserve lowered into the [850,1200) WDDM zone).
+    VramTierFacts below_facts = auto_facts;
+    below_facts.ec_min_bytes = mib(231); // 200 MiB above the 31 MiB budget
+    below_facts.ec_explicit = false;
+    VramTierGrant below_base, below_tree;
+    solve_pair(below_facts, below_base, below_tree);
+    check(below_base.below_band && below_base.free_after_bytes == mib(1100),
+          "baseline below the 1200 MiB band is reported, not hidden");
+    auto below_decision = decide_tree16_headroom(below_base, below_tree, kScratch);
+    check(!below_decision.granted && same(below_decision.reason, "baseline_below_band"),
+          "below-band baseline never grants optional tree scratch");
+}
+
 } // namespace
 
 int main() {
@@ -590,6 +819,9 @@ int main() {
     test_ssd_unknown_volume();
     test_master_plan_and_reasons();
     test_vram_admission_thresholds();
+    test_tree16_scratch_request_sizes();
+    test_tree16_headroom_decision_branches();
+    test_tree16_headroom_solver_band();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

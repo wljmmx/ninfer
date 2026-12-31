@@ -45,8 +45,16 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
             tree_rows[row] = {source.cache_positions, source.visible, source.valid_nodes,
                               source.kv_k, source.kv_v};
         }
-        tree_binding = {tree_rows.data(), static_cast<int>(tree_rows.size()),
-                        frame.tree_forward[0].columns, frame.tree_kv_layer_stride_bytes};
+        tree_binding = {tree_rows.data(),
+                        static_cast<int>(tree_rows.size()),
+                        frame.tree_forward[0].columns,
+                        frame.tree_kv_layer_stride_bytes,
+                        frame.tree_parents_host,
+                        frame.tree_live_nodes_host,
+                        frame.tree_state_source_slots_host,
+                        frame.tree_state_destination_slots_host,
+                        frame.tree_gdn_scratch,
+                        frame.tree_gdn_state_copies};
         card.set_tree16_attention(&tree_binding);
     }
     if (frame.feature_sink != nullptr) {
@@ -74,6 +82,7 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                    TargetVerifyFrameView frame,
                    std::int64_t continuation_hidden_slot_stride_bytes) {
     accept_trace("enter");
+    Tensor tree_path;
     if (!frame.tree_rows.empty()) {
         // T16-E: dense greedy tree accept. Callers fill tree_rows only when target_verify_forward
         // ran the tree-shaped verifier (never on a chain-verified rectangle).
@@ -84,7 +93,8 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
             frame.target_hidden.ne[1] != columns || frame.target_hidden.ne[2] != rows) {
             throw std::invalid_argument("tree target accept: frame shape does not match tree rows");
         }
-        Tensor path = execution.work.alloc(DType::I32, {columns, rows});
+        tree_path = execution.work.alloc(DType::I32, {columns, rows});
+        Tensor& path = tree_path;
         Tensor emitted = execution.work.alloc(DType::I32, {columns, rows});
         auto* const path_data = static_cast<std::int32_t*>(path.data);
         auto* const emitted_data = static_cast<std::int32_t*>(emitted.data);
@@ -110,12 +120,14 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
             execution.device.stream);
         accept_trace("tree-selected-hidden");
         if (execution.ple != nullptr && execution.ple->window_deferred()) {
-            // The prefix commit_verify(licensed_counts) below would advance by columns 0..a instead
-            // of the accepted path. The PLE path commit op (df2_tree16_ple_commit_path) exists but
-            // the PleTextStage path-commit API is not wired yet, so refuse instead of corrupting
-            // the nine-column history.
-            throw std::logic_error(
-                "tree target accept: PLE path commit is not wired (licensed_counts is prefix-shaped)");
+            // T16 PLE per-node (task-51): commit the nine-column history along the accepted path
+            // (path columns, not the rectangle prefix) and retire the tree window. Eager-only: the
+            // stage reads path/counts back to advance its hash tail.
+            if (!execution.ple->commit_verify_path(path, frame.licensed_counts,
+                                                   execution.device.execution_view())) {
+                throw std::logic_error("tree target accept found no PLE window to commit");
+            }
+            accept_trace("ple-path-done");
         }
     } else {
         if (frame.proposal_q.data != nullptr) {

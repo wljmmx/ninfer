@@ -184,6 +184,13 @@ public:
     [[nodiscard]] ninfer::TierMemoryObservation tier_memory_observation() const {
         return engine_->tier_memory_observation();
     }
+    // task-48: actual fallback events and Tree-16 scratch headroom for /control/state.tiers.
+    [[nodiscard]] std::vector<std::string> tier_policy_fallbacks() const {
+        return engine_->tier_policy_fallbacks();
+    }
+    [[nodiscard]] std::uint64_t tree16_scratch_headroom_bytes() const {
+        return engine_->tree16_scratch_headroom_bytes();
+    }
 
     // The engine's per-request projection, for the monitor. See RequestSnapshot: state, identity,
     // restoration route/frontiers and last progress, copied under the engine lock.

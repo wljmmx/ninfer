@@ -1111,6 +1111,71 @@ SsdTierObservation Engine::ssd_tier_observation() const {
         impl_->core);
 }
 
+std::uint64_t Engine::tree16_scratch_headroom_bytes() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> std::uint64_t {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else {
+                return core->instance().tree16_scratch_headroom_bytes();
+            }
+        },
+        impl_->core);
+}
+
+std::vector<std::string> Engine::tier_policy_fallbacks() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> std::vector<std::string> {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else {
+                const auto& instance = core->instance();
+                std::vector<std::string> out = instance.tier_policy_fallbacks();
+                const auto add = [&out](const char* token) {
+                    if (token == nullptr || *token == '\0') { return; }
+                    for (const auto& existing : out) {
+                        if (existing == token) { return; }
+                    }
+                    out.emplace_back(token);
+                };
+                // Dynamic fallbacks are read from live signals only: a token is published only
+                // when the corresponding event actually happened (never a predicted/possible one).
+                if (instance.program) {
+                    const auto& program = *instance.program;
+                    if (program.decode_graphs_released()) {
+                        add("graph_released_for_memory");
+                    }
+                    if (program.decode_graphs_enabled() && !program.has_captured_decode_graphs()) {
+                        add("graph_eager_fallback");
+                    }
+                    const auto ssd = program.ssd_tier_stats();
+                    if (ssd.qsa.refusal_count > 0 || runtime::ssd_reason_is_refusal(ssd.qsa.refusal) ||
+                        ssd.spill.refusal_count > 0 ||
+                        runtime::ssd_reason_is_refusal(ssd.spill.refusal)) {
+                        add("ssd_store_refused");
+                    }
+                    if (ssd.counters.spill_grow_refusals > 0) {
+                        add("ssd_spill_grow_refused");
+                    }
+                    if (ssd.counters.qsa_backing_grow_refusals > 0) {
+                        add("ssd_qsa_backing_grow_refused");
+                    }
+                }
+                // Process-wide QSA tier atomic: real zero until a pageable fallback runs.
+                const auto& counters = ninfer::ops::detail::qsa::qsa_tier_counters();
+                if (counters.pageable_fallbacks.load(std::memory_order_relaxed) > 0) {
+                    add("qsa_pageable_tier_fallback");
+                }
+                return out;
+            }
+        },
+        impl_->core);
+}
+
 TierMemoryObservation Engine::tier_memory_observation() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     const int device = impl_->options.device;

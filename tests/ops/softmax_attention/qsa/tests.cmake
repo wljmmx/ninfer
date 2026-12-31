@@ -101,3 +101,11 @@ ninfer_add_op_test(ninfer_qsa_kv_stream_pin_fallback_test
 ninfer_add_op_test(ninfer_qsa_tier_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_tier_policy.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: Tree-16 QSA tree-aware verify planner/reference (task-52) - frame validation,
+# chain/staging plan, logical selection -> physical ancestor cells remap, single-path vs chain
+# dense/sparse reference consistency, sibling isolation, accept commit plan (in place), and the
+# qsa_tree16_device_ready == false gating marker.
+ninfer_add_op_test(ninfer_qsa_tree16_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_tree16.cpp"
+  LIBRARIES ninfer_ops)

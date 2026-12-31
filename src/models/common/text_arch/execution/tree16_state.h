@@ -503,6 +503,11 @@ struct Tree16VerifyModelFacts {
     bool dense_kv_bf16_supported = true;
     bool has_linear_attention_layers = false;
     bool has_ple = false;
+    // Per-node tree kernels wired for the model's indexed attention / GDN / PLE (default false:
+    // those layers keep the chain fallback until the corresponding integration lands).
+    bool indexed_tree_supported = false;
+    bool gdn_tree_supported = false;
+    bool ple_tree_supported = false;
 };
 
 struct Tree16RoundReadiness {
@@ -519,7 +524,8 @@ struct Tree16RoundReadiness {
     out.policy = tree16_verify_gate(
         facts.env_on, facts.all_rows_greedy, facts.any_grammar_masked, facts.plan_fits,
         facts.indexed_attention_present, facts.dense_kv_bf16_supported,
-        facts.has_linear_attention_layers, facts.has_ple);
+        facts.has_linear_attention_layers, facts.has_ple, facts.indexed_tree_supported,
+        facts.gdn_tree_supported, facts.ple_tree_supported);
     out.state = tree16_state_gate(out.policy, plan, headroom_above_band_bytes);
     out.active = out.policy == Tree16VerifyGate::Ready && out.state == Tree16StateGate::Ready;
     if (out.policy != Tree16VerifyGate::Ready) {

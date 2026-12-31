@@ -1,0 +1,513 @@
+#pragma once
+
+// task-52 (Tree-16 QSA tree-aware verify): host planner, reference attention and accept commit
+// plan for indexed (QSA) verify rectangles.
+//
+// STATUS: host-only / NOT device-ready. `qsa_tree16_device_ready == false`: the tree-masked QSA
+// indexer selection (per-node ancestor-chain candidate set + logical->physical remap) and the
+// tree-masked sparse GQA over QSA KV (paged BF16/rk4v4 + streamed host tier) need device ops that
+// do not exist in ninfer yet. QSA models therefore stay on the chain verifier
+// (Tree16VerifyGate::IndexedAttention). qsa_mix (Phase::Verify) checks a bound
+// Tree16AttentionBinding and throws a guarded std::logic_error until the device path is wired.
+//
+// Contract (mirrors execution/tree16_verify.h):
+//   * column u is a live tree node (0 = anchor root); parent[u] < u (best-first selector order);
+//     depth[u] = popcount(visible[u]) - 1; cache_position[u] = base_position + depth[u];
+//     rope_position[u] = base_rope + depth[u]; visible[u] bits = strict ancestors | u.
+//   * committed context is tokens [0, base_position) in the persistent QSA authority.
+//   * tree nodes are staged at PHYSICAL cells base_position + u (column-addressed scratch), so
+//     same-depth siblings never collide and no intermediate node touches the persistent
+//     KV/index/tail authority. The logical chain position of node u is base_position + depth[u];
+//     the indexer sees the logical prefix [0, logical_position] exactly like a chain step, and
+//     the selection is remapped to physical cells through the ancestor chain (logical token
+//     base+k -> physical cell base + chain_columns[k]). All inclusive ancestors are appended to
+//     the attention cell list so every node attends its full chain.
+//   * after accept: only the accepted path columns are copied in place (ascending) from
+//     base+path[k] to base+k, k = 0..accepted_tokens-1; rejected columns never enter the
+//     committed prefix.
+//
+// The cell ids used here are token-granular "logical QSA cells": a committed token id (< base) or
+// a tree staging cell (base + column). The device tree ops must map those cells onto the QSA KV
+// block layout (4-token blocks, index leaf/coarse planes, raw tail records); the accept commit
+// plan is expressed in the same cell units.
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace ninfer::ops::detail::qsa {
+
+// Compile-time availability marker for the gating layer (dflash-tree's Tree-16 gate can include
+// this header and keep `indexed_attention_present -> Tree16VerifyGate::IndexedAttention` while it
+// is false). Flip to true only together with the device ops listed in
+// docs/maintainer/qsa-tree16-verify-2026-12-31.md.
+inline constexpr bool qsa_tree16_device_ready = false;
+inline constexpr int kQsaTree16MaxColumns = 16;
+
+[[nodiscard]] inline int qsa_tree16_popcount(std::uint32_t v) noexcept {
+    int count = 0;
+    while (v != 0u) {
+        v &= v - 1u;
+        ++count;
+    }
+    return count;
+}
+
+// Host-side frame for one verify row. Same field contract as Tree16VerifyFrame in
+// execution/tree16_verify.h; duplicated here so this header has no dependency on execution/.
+struct QsaTree16Frame {
+    int columns = 0; // verify width (1..16)
+    int T = 1;       // live nodes [0, T); [T, columns) are inert tail columns
+    std::int32_t cache_positions[kQsaTree16MaxColumns] = {};
+    std::int32_t rope_positions[kQsaTree16MaxColumns] = {};
+    std::uint32_t visible[kQsaTree16MaxColumns] = {}; // bit c = column c is ancestor of u or u
+};
+
+enum class QsaTree16FrameError : std::uint8_t {
+    None = 0,
+    BadColumns,
+    BadLiveNodes,
+    BadBasePosition,
+    CapacityExceeded,
+    BadVisibleMask,
+    NonTransitiveVisible,
+    BadCachePosition,
+    BadRopePosition,
+};
+
+[[nodiscard]] inline const char* qsa_tree16_frame_error_name(QsaTree16FrameError e) noexcept {
+    switch (e) {
+    case QsaTree16FrameError::None: return "ok";
+    case QsaTree16FrameError::BadColumns: return "columns must be in [1,16]";
+    case QsaTree16FrameError::BadLiveNodes: return "live node count T must be in [1,columns]";
+    case QsaTree16FrameError::BadBasePosition: return "base_position must be non-negative";
+    case QsaTree16FrameError::CapacityExceeded:
+        return "base_position + T exceeds the QSA cache capacity";
+    case QsaTree16FrameError::BadVisibleMask:
+        return "visible[u] must be the inclusive ancestor bitmask (bit u set, ancestors < u, tree)";
+    case QsaTree16FrameError::NonTransitiveVisible:
+        return "visible masks are not transitive ancestor chains";
+    case QsaTree16FrameError::BadCachePosition:
+        return "cache_position[u] must equal base_position + popcount(visible[u]) - 1";
+    case QsaTree16FrameError::BadRopePosition:
+        return "rope_position[u] must equal rope_position[0] + popcount(visible[u]) - 1";
+    }
+    return "unknown";
+}
+
+// Validates a host tree frame against the base (anchor) position. `max_cache_tokens` > 0 also
+// checks that the width physical staging cells base..base+T-1 fit in the QSA cache capacity.
+[[nodiscard]] inline QsaTree16FrameError
+qsa_tree16_validate_frame(const QsaTree16Frame& frame, int base_position,
+                          int max_cache_tokens = 0) noexcept {
+    if (frame.columns < 1 || frame.columns > kQsaTree16MaxColumns)
+        return QsaTree16FrameError::BadColumns;
+    if (frame.T < 1 || frame.T > frame.columns) return QsaTree16FrameError::BadLiveNodes;
+    if (base_position < 0) return QsaTree16FrameError::BadBasePosition;
+    if (max_cache_tokens > 0 &&
+        static_cast<std::int64_t>(base_position) + frame.T > max_cache_tokens)
+        return QsaTree16FrameError::CapacityExceeded;
+    const std::uint32_t live =
+        frame.T >= 32 ? 0xffffffffu : ((1u << static_cast<unsigned>(frame.T)) - 1u);
+    for (int u = 0; u < frame.T; ++u) {
+        const std::uint32_t vis = frame.visible[u];
+        if (vis == 0u || (vis & ~live) != 0u || (vis & (1u << static_cast<unsigned>(u))) == 0u)
+            return QsaTree16FrameError::BadVisibleMask;
+        // Best-first selector order: every ancestor column is strictly smaller than u.
+        if (u + 1 < 32 && (vis >> static_cast<unsigned>(u + 1)) != 0u)
+            return QsaTree16FrameError::BadVisibleMask;
+        const int depth = qsa_tree16_popcount(vis) - 1;
+        if (frame.cache_positions[u] != base_position + depth)
+            return QsaTree16FrameError::BadCachePosition;
+        if (frame.rope_positions[u] != frame.rope_positions[0] + depth)
+            return QsaTree16FrameError::BadRopePosition;
+        if (u == 0) {
+            if (vis != 1u) return QsaTree16FrameError::BadVisibleMask;
+            continue;
+        }
+        bool found_parent = false;
+        for (int a = 0; a < u; ++a) {
+            if (((vis >> static_cast<unsigned>(a)) & 1u) == 0u) continue;
+            if ((frame.visible[a] & vis) != frame.visible[a])
+                return QsaTree16FrameError::NonTransitiveVisible;
+            const int adepth = qsa_tree16_popcount(frame.visible[a]) - 1;
+            if (adepth == depth - 1 && frame.visible[a] == (vis & ~(1u << static_cast<unsigned>(u))))
+                found_parent = true;
+        }
+        if (!found_parent) return QsaTree16FrameError::BadVisibleMask;
+    }
+    return QsaTree16FrameError::None;
+}
+
+struct QsaTree16QueryPlan {
+    int node = 0;
+    int depth = 0;             // 0 = anchor/root
+    int logical_position = 0;  // base_position + depth (the chain position this node would have)
+    int chain_length = 0;      // depth + 1
+    int chain_columns[kQsaTree16MaxColumns] = {}; // depth index -> column (root .. node)
+    int candidate_blocks = 0;  // floor((logical_position + 1) / 4): indexer candidate blocks
+    int tail_first_logical = 0; // 4 * candidate_blocks
+    int tail_logical_tokens = 0; // logical_position + 1 - tail_first_logical
+    int staging_cell = -1;     // base_position + node (physical scratch cell of this node)
+    std::uint32_t visible_mask = 0; // inclusive ancestor columns | node
+};
+
+struct QsaTree16Plan {
+    int base_position = 0;
+    int columns = 0;
+    int T = 0;
+    QsaTree16QueryPlan node[kQsaTree16MaxColumns] = {};
+};
+
+// Builds the per-node chain/staging plan. Returns false (and leaves `out` empty) when the frame
+// fails validation. `max_cache_tokens` is forwarded to qsa_tree16_validate_frame.
+[[nodiscard]] inline bool qsa_tree16_build_plan(const QsaTree16Frame& frame, int base_position,
+                                                QsaTree16Plan& out,
+                                                int max_cache_tokens = 0) noexcept {
+    out = QsaTree16Plan{};
+    const QsaTree16FrameError err =
+        qsa_tree16_validate_frame(frame, base_position, max_cache_tokens);
+    if (err != QsaTree16FrameError::None) return false;
+    out.base_position = base_position;
+    out.columns = frame.columns;
+    out.T = frame.T;
+    for (int u = 0; u < frame.T; ++u) {
+        QsaTree16QueryPlan& qp = out.node[u];
+        qp.node = u;
+        qp.visible_mask = frame.visible[u];
+        qp.depth = qsa_tree16_popcount(qp.visible_mask) - 1;
+        qp.chain_length = qp.depth + 1;
+        qp.logical_position = base_position + qp.depth;
+        qp.candidate_blocks = (qp.logical_position + 1) / 4;
+        qp.tail_first_logical = 4 * qp.candidate_blocks;
+        qp.tail_logical_tokens = qp.logical_position + 1 - qp.tail_first_logical;
+        qp.staging_cell = base_position + u;
+        for (int a = 0; a < frame.T; ++a) {
+            if (((qp.visible_mask >> static_cast<unsigned>(a)) & 1u) == 0u) continue;
+            const int adepth = qsa_tree16_popcount(frame.visible[a]) - 1;
+            if (adepth >= 0 && adepth < qp.chain_length) qp.chain_columns[adepth] = a;
+        }
+    }
+    return true;
+}
+
+// Physical cell of logical token `logical_token` for `node`: committed token id (< base) or a
+// tree staging cell (base + ancestor column). Returns -1 when the token is outside the node's
+// visible chain prefix [0, logical_position].
+[[nodiscard]] inline int qsa_tree16_physical_cell(const QsaTree16Plan& plan, int node,
+                                                   int logical_token) noexcept {
+    if (node < 0 || node >= plan.T) return -1;
+    const QsaTree16QueryPlan& qp = plan.node[node];
+    if (logical_token < 0 || logical_token > qp.logical_position) return -1;
+    if (logical_token < plan.base_position) return logical_token;
+    const int k = logical_token - plan.base_position;
+    if (k < 0 || k >= qp.chain_length) return -1;
+    return plan.base_position + qp.chain_columns[k];
+}
+
+// Result of remapping a chain/logical indexer selection onto the tree staging layout.
+struct QsaTree16SelectionPlan {
+    // Whole committed 4-token blocks [4g, 4g+3] entirely below base_position (block ids in
+    // [0, base_position/4)).
+    std::vector<int> committed_block_ids;
+    // Individual committed tokens < base_position (from straddling blocks and the tail).
+    std::vector<int> committed_token_ids;
+    // Tree staging cells (base_position + column) the node attends: ancestor cells from the
+    // selected logical blocks, the tail, and every inclusive ancestor (appended).
+    std::vector<int> staging_cells;
+    int logical_tail_first = 0;
+    int logical_tail_tokens = 0;
+};
+
+// Remaps `logical_block_ids[0..count)` (selected logical 4-token blocks among the node's
+// candidate blocks floor((logical_position+1)/4), the qsa_indexer output for a chain step) to the
+// physical cells of `node` under the tree staging layout. Out-of-range/duplicate ids are ignored.
+// Whole blocks below base stay committed blocks; blocks that straddle base (or lie in the tree
+// region) contribute individual committed tokens / ancestor staging cells; the incomplete
+// logical tail [4*C, logical_position] is always included (qsa_sparse_gqa semantics) and mapped
+// the same way; finally every inclusive ancestor staging cell is appended so the node always
+// attends its full chain. Vectors are sorted and deduplicated.
+[[nodiscard]] inline QsaTree16SelectionPlan
+qsa_tree16_remap_selection(const QsaTree16Plan& plan, int node, const int* logical_block_ids,
+                           int count) {
+    QsaTree16SelectionPlan out;
+    if (node < 0 || node >= plan.T) return out;
+    const QsaTree16QueryPlan& qp = plan.node[node];
+    const int base = plan.base_position;
+    out.logical_tail_first = qp.tail_first_logical;
+    out.logical_tail_tokens = qp.tail_logical_tokens;
+    if (logical_block_ids != nullptr && count > 0) {
+        for (int i = 0; i < count; ++i) {
+            const int g = logical_block_ids[i];
+            if (g < 0 || g >= qp.candidate_blocks) continue;
+            const int first = 4 * g;
+            if (first + 3 < base) {
+                out.committed_block_ids.push_back(g);
+                continue;
+            }
+            for (int j = first; j <= first + 3; ++j) {
+                if (j < base) {
+                    out.committed_token_ids.push_back(j);
+                } else {
+                    const int k = j - base;
+                    if (k >= 0 && k < qp.chain_length)
+                        out.staging_cells.push_back(base + qp.chain_columns[k]);
+                }
+            }
+        }
+    }
+    for (int j = qp.tail_first_logical; j <= qp.logical_position; ++j) {
+        if (j < base) {
+            out.committed_token_ids.push_back(j);
+        } else {
+            const int k = j - base;
+            if (k >= 0 && k < qp.chain_length)
+                out.staging_cells.push_back(base + qp.chain_columns[k]);
+        }
+    }
+    // qsa_tree_append_ancestors: every inclusive ancestor column (including the node) is attended.
+    for (int a = 0; a < plan.T; ++a) {
+        if (((qp.visible_mask >> static_cast<unsigned>(a)) & 1u) != 0u)
+            out.staging_cells.push_back(base + a);
+    }
+    const auto normalize = [](std::vector<int>& v) {
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    };
+    normalize(out.committed_block_ids);
+    normalize(out.committed_token_ids);
+    normalize(out.staging_cells);
+    return out;
+}
+
+// Canonical ordered physical cells for a selection: committed tokens ascending (whole blocks in
+// block order, then individual tokens), then staging cells ascending (which is the root..node
+// chain order because best-first order keeps ancestor columns increasing).
+[[nodiscard]] inline std::vector<int> qsa_tree16_selection_cells(
+    const QsaTree16SelectionPlan& selection) {
+    std::vector<int> committed;
+    committed.reserve(4 * selection.committed_block_ids.size() +
+                      selection.committed_token_ids.size());
+    for (const int g : selection.committed_block_ids) {
+        for (int j = 0; j < 4; ++j) committed.push_back(4 * g + j);
+    }
+    for (const int t : selection.committed_token_ids) committed.push_back(t);
+    std::sort(committed.begin(), committed.end());
+    committed.erase(std::unique(committed.begin(), committed.end()), committed.end());
+    std::vector<int> staging = selection.staging_cells;
+    std::sort(staging.begin(), staging.end());
+    staging.erase(std::unique(staging.begin(), staging.end()), staging.end());
+    committed.insert(committed.end(), staging.begin(), staging.end());
+    return committed;
+}
+
+// Dense visible cell list for `node`: every committed token [0, base) then its ancestor staging
+// cells in root..node chain order (ascending cells).
+[[nodiscard]] inline std::vector<int> qsa_tree16_dense_cells(const QsaTree16Plan& plan, int node,
+                                                             int committed_tokens = -1) {
+    std::vector<int> cells;
+    if (node < 0 || node >= plan.T) return cells;
+    const QsaTree16QueryPlan& qp = plan.node[node];
+    const int base = plan.base_position;
+    int committed = committed_tokens < 0 ? base : committed_tokens;
+    if (committed > base) committed = base;
+    cells.reserve(static_cast<std::size_t>(committed) +
+                  static_cast<std::size_t>(qp.chain_length));
+    for (int t = 0; t < committed; ++t) cells.push_back(t);
+    for (int k = 0; k < qp.chain_length; ++k) cells.push_back(base + qp.chain_columns[k]);
+    return cells;
+}
+
+// Host FP32 reference attention for one tree node (not the device BF16 path).
+// Layouts (contiguous, head-major):
+//   query / gate / out : [q_heads][head_dim]
+//   committed_k/v      : [base_position][kv_heads][head_dim]  (token id = cell < base_position)
+//   staging_k/v        : [columns][kv_heads][head_dim]        (column = cell - base_position)
+// score_scale <= 0 selects 1/sqrt(head_dim). `gate` may be null (no output gate).
+struct QsaTree16ReferenceInputs {
+    const QsaTree16Plan* plan = nullptr;
+    int node = 0;
+    const float* query = nullptr;
+    const float* gate = nullptr;
+    const float* committed_k = nullptr;
+    const float* committed_v = nullptr;
+    const float* staging_k = nullptr;
+    const float* staging_v = nullptr;
+    int head_dim = 0;
+    int q_heads = 0;
+    int kv_heads = 0;
+    float score_scale = 0.0f;
+};
+
+[[nodiscard]] inline bool qsa_tree16_reference_attention_cells(
+    const QsaTree16ReferenceInputs& in, const std::vector<int>& cells, std::vector<float>& out) {
+    if (in.plan == nullptr || in.node < 0 || in.node >= in.plan->T || in.query == nullptr ||
+        in.head_dim <= 0 || in.q_heads <= 0 || in.kv_heads <= 0 ||
+        in.q_heads % in.kv_heads != 0)
+        return false;
+    out.assign(static_cast<std::size_t>(in.q_heads) * static_cast<std::size_t>(in.head_dim), 0.0f);
+    const int base = in.plan->base_position;
+    if (cells.empty()) return true;
+    if (base > 0 && (in.committed_k == nullptr || in.committed_v == nullptr)) return false;
+    if ((in.staging_k == nullptr || in.staging_v == nullptr) && !cells.empty()) {
+        bool needs_staging = false;
+        for (const int cell : cells)
+            if (cell >= base) needs_staging = true;
+        if (needs_staging) return false;
+    }
+    const float scale = in.score_scale > 0.0f
+                            ? in.score_scale
+                            : 1.0f / std::sqrt(static_cast<float>(in.head_dim));
+    const int group = in.q_heads / in.kv_heads;
+    const std::size_t hd = static_cast<std::size_t>(in.head_dim);
+    const std::size_t kvh_stride = static_cast<std::size_t>(in.kv_heads) * hd;
+    std::vector<float> scores(cells.size());
+    for (int h = 0; h < in.q_heads; ++h) {
+        const int kvh = h / group;
+        const float* q = in.query + static_cast<std::size_t>(h) * hd;
+        for (std::size_t ci = 0; ci < cells.size(); ++ci) {
+            const int cell = cells[ci];
+            const float* k = nullptr;
+            if (cell < base) {
+                k = in.committed_k + static_cast<std::size_t>(cell) * kvh_stride +
+                    static_cast<std::size_t>(kvh) * hd;
+            } else {
+                const int column = cell - base;
+                if (column < 0 || column >= in.plan->columns) return false;
+                k = in.staging_k + static_cast<std::size_t>(column) * kvh_stride +
+                    static_cast<std::size_t>(kvh) * hd;
+            }
+            float dot = 0.0f;
+            for (std::size_t d = 0; d < hd; ++d) dot += q[d] * k[d];
+            scores[ci] = dot * scale;
+        }
+        float max_score = scores[0];
+        for (const float s : scores) max_score = std::max(max_score, s);
+        float sum = 0.0f;
+        for (std::size_t ci = 0; ci < cells.size(); ++ci) {
+            scores[ci] = std::exp(scores[ci] - max_score);
+            sum += scores[ci];
+        }
+        float* o = out.data() + static_cast<std::size_t>(h) * hd;
+        if (sum <= 0.0f) continue;
+        const float inv = 1.0f / sum;
+        for (std::size_t ci = 0; ci < cells.size(); ++ci) {
+            const int cell = cells[ci];
+            const float* v = nullptr;
+            if (cell < base) {
+                v = in.committed_v + static_cast<std::size_t>(cell) * kvh_stride +
+                    static_cast<std::size_t>(kvh) * hd;
+            } else {
+                const int column = cell - base;
+                v = in.staging_v + static_cast<std::size_t>(column) * kvh_stride +
+                    static_cast<std::size_t>(kvh) * hd;
+            }
+            const float w = scores[ci] * inv;
+            for (std::size_t d = 0; d < hd; ++d) o[d] += w * v[d];
+        }
+        if (in.gate != nullptr) {
+            const float* g = in.gate + static_cast<std::size_t>(h) * hd;
+            for (std::size_t d = 0; d < hd; ++d) {
+                const float x = g[d];
+                const float sig = x >= 0.0f ? 1.0f / (1.0f + std::exp(-x))
+                                            : std::exp(x) / (1.0f + std::exp(x));
+                o[d] *= sig;
+            }
+        }
+    }
+    return true;
+}
+
+// Dense reference over [0, base) + the node's full ancestor chain.
+[[nodiscard]] inline bool qsa_tree16_reference_attention_dense(
+    const QsaTree16ReferenceInputs& in, std::vector<float>& out) {
+    if (in.plan == nullptr || in.node < 0 || in.node >= in.plan->T) return false;
+    return qsa_tree16_reference_attention_cells(in, qsa_tree16_dense_cells(*in.plan, in.node),
+                                                out);
+}
+
+// Sparse reference over the remapped selection cells (committed selected blocks + committed
+// tokens + ancestor staging cells, in canonical order).
+[[nodiscard]] inline bool qsa_tree16_reference_attention_sparse(
+    const QsaTree16ReferenceInputs& in, const QsaTree16SelectionPlan& selection,
+    std::vector<float>& out) {
+    return qsa_tree16_reference_attention_cells(in, qsa_tree16_selection_cells(selection), out);
+}
+
+// Chain reference: a plain chain with `chain_tokens` tokens after the committed prefix, physical
+// cells base..base+chain_tokens-1 in order. Equivalent to a single-path tree's dense reference.
+[[nodiscard]] inline bool qsa_tree16_reference_attention_chain(
+    const QsaTree16ReferenceInputs& in, int chain_tokens, std::vector<float>& out) {
+    if (in.plan == nullptr || chain_tokens < 1 || chain_tokens > kQsaTree16MaxColumns) return false;
+    std::vector<int> cells;
+    const int base = in.plan->base_position;
+    cells.reserve(static_cast<std::size_t>(base) + static_cast<std::size_t>(chain_tokens));
+    for (int t = 0; t < base; ++t) cells.push_back(t);
+    for (int k = 0; k < chain_tokens; ++k) cells.push_back(base + k);
+    return qsa_tree16_reference_attention_cells(in, cells, out);
+}
+
+// Accept commit plan: accepted path columns (root .. leaf, `accepted_tokens` nodes) -> in-place
+// copy of physical staging cells base+path[k] onto committed positions base+k. Rejected columns
+// are absent. Best-first order guarantees path[k] >= k, so ascending apply is safe in place.
+struct QsaTree16CommitPlan {
+    int base_position = 0;
+    int accepted_tokens = 0;
+    int path_columns[kQsaTree16MaxColumns] = {};
+    int source_cells[kQsaTree16MaxColumns] = {};
+    int destination_cells[kQsaTree16MaxColumns] = {};
+    std::uint32_t accepted_path_mask = 0;
+};
+
+[[nodiscard]] inline bool qsa_tree16_build_commit_plan(const QsaTree16Plan& plan,
+                                                       const int* path_columns,
+                                                       int accepted_tokens,
+                                                       QsaTree16CommitPlan& out) noexcept {
+    out = QsaTree16CommitPlan{};
+    out.base_position = plan.base_position;
+    out.accepted_tokens = accepted_tokens;
+    if (accepted_tokens < 1 || accepted_tokens > plan.T || path_columns == nullptr) {
+        out.accepted_tokens = 0;
+        return accepted_tokens == 0;
+    }
+    for (int k = 0; k < accepted_tokens; ++k) {
+        const int col = path_columns[k];
+        if (col < 0 || col >= plan.T) return false;
+        const QsaTree16QueryPlan& qp = plan.node[col];
+        if (qp.depth != k) return false;
+        if ((out.accepted_path_mask >> static_cast<unsigned>(col)) & 1u) return false;
+        if (k == 0) {
+            if (col != 0) return false; // accepted path starts at the anchor root
+        } else if (qp.chain_columns[k - 1] != path_columns[k - 1]) {
+            return false; // each node's parent must be the previously accepted node
+        }
+        if (col < k) return false; // in-place safety (path[k] >= k)
+        out.path_columns[k] = col;
+        out.source_cells[k] = plan.base_position + col;
+        out.destination_cells[k] = plan.base_position + k;
+        out.accepted_path_mask |= 1u << static_cast<unsigned>(col);
+    }
+    return true;
+}
+
+// Host emulation of the accepted-path KV/index/tail compaction on a flat cell buffer
+// ([cells][cell_bytes]). Only destination cells base..base+accepted-1 are written; rejected
+// columns' bytes outside the accepted destination range are untouched.
+[[nodiscard]] inline bool qsa_tree16_apply_commit(const QsaTree16CommitPlan& plan,
+                                                  std::uint8_t* cells,
+                                                  std::size_t cell_bytes) noexcept {
+    if (plan.accepted_tokens < 0) return false;
+    if (plan.accepted_tokens == 0) return true;
+    if (cells == nullptr || cell_bytes == 0) return false;
+    for (int k = 0; k < plan.accepted_tokens; ++k) {
+        const std::size_t src = static_cast<std::size_t>(plan.source_cells[k]) * cell_bytes;
+        const std::size_t dst = static_cast<std::size_t>(plan.destination_cells[k]) * cell_bytes;
+        if (src != dst) std::memmove(cells + dst, cells + src, cell_bytes);
+    }
+    return true;
+}
+
+} // namespace ninfer::ops::detail::qsa

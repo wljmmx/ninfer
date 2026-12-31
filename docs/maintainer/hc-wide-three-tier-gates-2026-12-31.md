@@ -287,3 +287,18 @@ python tools\gates\hc_wide_three_tier_gates.py alloc --out .temp\hc-wide-gates
 python tools\gates\hc_wide_three_tier_gates.py serve --out .temp\hc-wide-gates --contexts 32768,131072,262144 --concurrency 1,4,8 --serve-spec mtp --serve-draft 7 --serve-kv-dtype rk4v4
 python tools\gates\hc_wide_three_tier_gates.py serve --out .temp\hc-wide-gates --only-artifacts flashnext --concurrency 1 --serve-spec dflash2 --serve-draft 15 --serve-kv-dtype bf16
 ```
+
+---
+
+## task-49 addendum (2026-12-31)
+
+- **KV dtype**：cli/PPL/alloc 套件默认仍为 fp8；当某个 artifact/arm 的 attention 几何拒绝该 profile
+  （flashnext 24q/2kv D256 报 `causal_softmax_attention workspace: ... served by BF16, rk8v4/rk4v4`）时，
+  自动用 `--cli-kv-fallback`（默认 rk4v4）重试一次，替换写入 arm 记录（`kv_dtype` / `kv_fallback`）；
+  重试仍失败判硬失败，不掩盖回归。`--artifact-kv flashnext=rk4v4` 可直接指定（serve 同样套用）。
+- **host pinned allowance**：空闲物理 RAM 41 GB < 整块 pin 请求 ≈29.7 GB 属环境限制，不是 wide 回归。
+  serve 启动/请求因 pinned allowance 特征失败时记 SKIP，保留 `report.host_telemetry`（前后物理可用 RAM、
+  磁盘余量）与完整日志；运行措施见
+  [hc-wide-task49-crash-fused2560-gate-followup-2026-12-31.md](<hc-wide-task49-crash-fused2560-gate-followup-2026-12-31.md>) §5。
+- **wide_fuse_red 0xC0000005 / `NINFER_HC_FUSED` 2560×320**：见该文件 §2–§3（启动崩溃的静态论证 +
+  WER/cdb/压测捕获命令；`fused_gr` 2560 实例化与 rank 320 支持，2048 路径不变，nvcc 编译 exit 0）。

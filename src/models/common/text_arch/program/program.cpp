@@ -21,6 +21,8 @@ namespace ninfer::models::text_arch {
 
 namespace {
 
+thread_local std::uint64_t pending_tree16_scratch_headroom_bytes = 0;
+
 // task-70: CUDA keeps freed blocks from graph capture in a graph memory pool. Repeated
 // StateImage shrink/grow recaptures in the first C8 cycle left ~87 MiB of unused pooled graph
 // memory, making the second grow4->8 miss its free-memory budget. Trim only blocks not in use by
@@ -212,7 +214,22 @@ std::optional<CheckpointHandle> ResumeState::snapshot_handle() const noexcept {
 
 std::uint32_t ResumeState::frontier() const noexcept { return impl_ ? impl_->frontier : 0; }
 
-Program::Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept : impl_(std::move(impl)) {}
+void set_pending_tree16_scratch_headroom_bytes(std::uint64_t bytes) noexcept {
+    pending_tree16_scratch_headroom_bytes = bytes;
+}
+
+Program::Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept
+    : impl_(std::move(impl)),
+      tree16_scratch_headroom_bytes_(pending_tree16_scratch_headroom_bytes) {
+    if (impl_ != nullptr) {
+        impl_->tree16_scratch_headroom_bytes = tree16_scratch_headroom_bytes_;
+    }
+    pending_tree16_scratch_headroom_bytes = 0;
+}
+
+std::uint64_t Program::tree16_scratch_headroom_bytes() const noexcept {
+    return tree16_scratch_headroom_bytes_;
+}
 
 Program::~Program() noexcept = default;
 
@@ -1069,6 +1086,11 @@ SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer) {
+    // task-48: the pending Tree-16 scratch grant is consumed by Program's constructor below; clear
+    // it on every exit so a failed construction cannot leak the grant into a later Program.
+    struct PendingTree16HeadroomReset {
+        ~PendingTree16HeadroomReset() { pending_tree16_scratch_headroom_bytes = 0; }
+    } pending_tree16_headroom_reset;
     if (plan.impl_ == nullptr) { throw std::invalid_argument("sequence plan is empty"); }
     if (plan.impl_->parameters != &parameters) {
         throw std::invalid_argument("sequence plan belongs to another model instance");
