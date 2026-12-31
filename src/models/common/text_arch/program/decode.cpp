@@ -35,6 +35,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <intrin.h>
+#endif
+
 // P4.4g route-residency probe (defined in ops/moe/ggml/ggml_experts.cu): counts per MoE call how many
 // routed experts the host tier serves, so the decode warm-up ramp can be attributed to seat-plan
 // coverage instead of guessed. Armed with NINFER_HOST_ROUTE_PROBE.
@@ -229,6 +233,7 @@ struct UploadServerRound {
 // that queue moving. Poll the stream instead, with a short sleep so the upload thread's calls and
 // the WDDM worker are not starved by a tight query loop.
 void wait_decode_stream(cudaStream_t stream) {
+    unsigned spins = 0;
     for (;;) {
         const cudaError_t status = cudaStreamQuery(stream);
         if (status == cudaSuccess) { return; }
@@ -236,7 +241,19 @@ void wait_decode_stream(cudaStream_t stream) {
             throw std::runtime_error(std::string("cudaStreamQuery failed: ") +
                                      cudaGetErrorString(status));
         }
+        // Strata 0.2.41 (28e603d6e): on Windows a sleep_for(1ms) polls at the ~10-15.6 ms system
+        // timer tick, stalling a completed decode graph behind the host seat-upload thread. Spin
+        // briefly then yield so the upload/WDDM worker keeps running without an OS timer sleep.
+#if defined(_WIN32)
+        if (++spins < 4096) {
+            _mm_pause();
+        } else {
+            std::this_thread::yield();
+        }
+#else
+        (void) spins;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
     }
 }
 

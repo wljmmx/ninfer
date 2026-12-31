@@ -27,6 +27,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <intrin.h>
+#endif
+
 namespace ninfer::models::text_arch::detail {
 
 namespace {
@@ -67,6 +71,7 @@ struct ScopedWarmDryRun {
 // waiting on the host seat-upload service. Poll the stream so the upload thread and WDDM worker
 // keep running.
 void wait_warm_stream(cudaStream_t stream) {
+    unsigned spins = 0;
     for (;;) {
         const cudaError_t status = cudaStreamQuery(stream);
         if (status == cudaSuccess) { return; }
@@ -74,7 +79,17 @@ void wait_warm_stream(cudaStream_t stream) {
             throw std::runtime_error(std::string("warm graph cudaStreamQuery failed: ") +
                                      cudaGetErrorString(status));
         }
+        // Same Windows timer-tick hazard as wait_decode_stream (Strata 0.2.41 28e603d6e).
+#if defined(_WIN32)
+        if (++spins < 4096) {
+            _mm_pause();
+        } else {
+            std::this_thread::yield();
+        }
+#else
+        (void) spins;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
     }
 }
 
