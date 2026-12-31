@@ -76,9 +76,17 @@ DEFAULT_ARTIFACTS = {
     # 2560x320 HC geometry (hidden 2560, hc_lowrank 320).
     "flashnext": r"R:\model\qwen3_8_flash_next_iq3xxs_full\qwen3_8_flash_next_iq3xxs_v7_full.ninfer",
 }
-WIDE_BASE = ["NINFER_HC_BF16TC=1"]
-WIDE_FUSE = ["NINFER_HC_BF16TC=1", "NINFER_HC_BF16TC_FUSE_RED=1"]
-WIDE_ALL = ["NINFER_HC_BF16TC=1", "NINFER_HC_BF16TC_NG4=1", "NINFER_HC_BF16TC_FUSE_RED=1"]
+WIDE_BASE = ["NINFER_HC_BF16TC=1", "NINFER_HC_BF16TC_NG4=1", "NINFER_HC_BF16TC_FUSE_RED=0",
+             "NINFER_DF2_TREE16_CAL=0"]
+WIDE_FUSE = ["NINFER_HC_BF16TC=1", "NINFER_HC_BF16TC_NG4=1", "NINFER_HC_BF16TC_FUSE_RED=1",
+             "NINFER_DF2_TREE16_CAL=0"]
+WIDE_ALL = ["NINFER_HC_BF16TC=1", "NINFER_HC_BF16TC_NG4=1", "NINFER_HC_BF16TC_FUSE_RED=1",
+            "NINFER_DF2_TREE16_CAL=0"]
+# task-62 made wide/NG4/FUSE_RED default ON; the gate's unfused/default arms must now name the
+# explicit opt-out, otherwise clean_env() (which strips inherited NINFER_*) would run them on the
+# new default instead of the baseline they exist to compare against.
+WIDE_OFF = ["NINFER_HC_BF16TC=0", "NINFER_HC_BF16TC_NG4=0", "NINFER_HC_BF16TC_FUSE_RED=0",
+            "NINFER_DF2_TREE16_CAL=0"]
 
 ALLOC_FAIL_RE = re.compile(
     r"bad_alloc|bad allocation|\[alloc\] device arena wants|\[alloc\] layer \d+|"
@@ -257,20 +265,20 @@ def suite_cli(report, artifacts, out):
         arms = {
             # T=1 decode (no speculation): default, wide switches on, existing SIMT fused pair,
             # fused + wide switches on.
-            "t1_default": ([], []),
+            "t1_default": ([], WIDE_OFF),
             "t1_wide_env": ([], WIDE_ALL),
             "t1_fused": ([], ["NINFER_HC_FUSED=1"]),
             "t1_fused_wide_env": ([], ["NINFER_HC_FUSED=1"] + WIDE_ALL),
             # T=2..8: MTP k7 at C1 has verify width 8; DFlash2 draft 6 has width 7.
-            "mtp_k7_default": (["--spec", "mtp", "--draft-tokens", "7"], []),
+            "mtp_k7_default": (["--spec", "mtp", "--draft-tokens", "7"], WIDE_OFF),
             "mtp_k7_wide_env": (["--spec", "mtp", "--draft-tokens", "7"], WIDE_ALL),
-            "dflash2_d6_default": (["--spec", "dflash2", "--draft-tokens", "6"], []),
+            "dflash2_d6_default": (["--spec", "dflash2", "--draft-tokens", "6"], WIDE_OFF),
             "dflash2_d6_wide_env": (["--spec", "dflash2", "--draft-tokens", "6"], WIDE_ALL),
         }
         # Wide-active verify widths T=9, 13, 16 (DFlash2 draft 8/12/15 at C1).
         for draft in (8, 12, 15):
             args = ["--spec", "dflash2", "--draft-tokens", str(draft)]
-            arms[f"dflash2_d{draft}_unfused"] = (args, [])
+            arms[f"dflash2_d{draft}_unfused"] = (args, WIDE_OFF)
             arms[f"dflash2_d{draft}_wide"] = (args, WIDE_BASE)
             arms[f"dflash2_d{draft}_wide_fuse_red"] = (args, WIDE_FUSE)
         results = {}
@@ -361,7 +369,7 @@ def suite_cli(report, artifacts, out):
                 report.check(f"cli/{label}/ppl_{tag}_text", False, f"missing {text_path}")
                 continue
             values = {}
-            for arm, env_extra in (("default", []), ("wide_env", WIDE_ALL)):
+            for arm, env_extra in (("default", WIDE_OFF), ("wide_env", WIDE_ALL)):
                 def ppl_cmd(kv, t=text_path, c=context, s=stride):
                     return [str(PPL_EXE), str(artifact), "--text", str(t),
                             "--context", str(c), "--stride", str(s),
@@ -394,11 +402,11 @@ def suite_alloc(report, artifacts, out):
             continue
         log_dir = out / "alloc" / label
         arms = {
-            "t1_default_debug": ([], []),
+            "t1_default_debug": ([], WIDE_OFF),
             "t1_wide_debug": ([], WIDE_ALL),
             "mtp_k7_wide_debug": (["--spec", "mtp", "--draft-tokens", "7"], WIDE_ALL),
             "dflash2_d8_wide_debug": (["--spec", "dflash2", "--draft-tokens", "8"], WIDE_ALL),
-            "dflash2_d15_unfused_debug": (["--spec", "dflash2", "--draft-tokens", "15"], []),
+            "dflash2_d15_unfused_debug": (["--spec", "dflash2", "--draft-tokens", "15"], WIDE_OFF),
             "dflash2_d15_wide_debug": (["--spec", "dflash2", "--draft-tokens", "15"], WIDE_BASE),
             "dflash2_d15_wide_ng4_fuse_debug": (["--spec", "dflash2", "--draft-tokens", "15"],
                                                  WIDE_ALL),
@@ -589,8 +597,10 @@ def build_serve_cmd(exe, artifact, args, context, concurrency, kv_dtype_override
 
 
 SERVE_ENV_MAP = {
-    "unfused": [],
-    "wide": WIDE_BASE + ["NINFER_HC_BF16TC_NG4=1"],
+    # No HC_* overrides: exercises the task-62 default (wide/NG4/FUSE_RED all ON).
+    "default": [],
+    "unfused": WIDE_OFF,
+    "wide": WIDE_BASE,
     "wide_fuse_red": WIDE_ALL,
 }
 

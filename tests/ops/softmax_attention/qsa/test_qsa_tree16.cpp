@@ -9,7 +9,9 @@
 //     order), sibling isolation, output gate, empty selection;
 //   * accept commit plan (accepted path only, in-place ascending, rejected columns excluded);
 //   * the dense-equivalent visible limit helpers and the device_ready marker (task-55: the BF16
-//     non-streamed paged dense-equivalent subset is implemented, so device_ready is true).
+//     non-streamed paged dense-equivalent subset is implemented, so device_ready is true);
+//   * task-64: rk4v4 non-streamed paged support markers and the staged rk4v4 cell layout
+//     constants (272 bytes = K data 128 + K scale 8 + V data 128 + V scale 8).
 
 #include "ops/softmax_attention/qsa/qsa_tree16.h"
 
@@ -470,6 +472,22 @@ void commit_cases() {
 int main() {
     static_assert(qsa_tree16_device_ready,
                   "task-55: the BF16 non-streamed paged dense-equivalent device subset is ready");
+    static_assert(qsa_tree16_rk4v4_device_ready,
+                  "task-64: the rk4v4 non-streamed paged dense-equivalent device subset is ready");
+    static_assert(qsa_tree16_paged_storage_supported(ninfer::KvCacheStorage::BFloat16),
+                  "BF16 paged storage supported");
+    static_assert(qsa_tree16_paged_storage_supported(
+                      ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueGroup64),
+                  "rk4v4 paged storage supported");
+    static_assert(!qsa_tree16_paged_storage_supported(ninfer::KvCacheStorage::Int8Group64),
+                  "non-admitted storage rejected");
+    static_assert(kQsaTree16Rk4v4KDataBytes == 128 && kQsaTree16Rk4v4KScaleBytes == 8 &&
+                      kQsaTree16Rk4v4VScaleBytes == 8,
+                  "rk4v4 cell sub-fields");
+    static_assert(kQsaTree16Rk4v4KScaleOffset == 128 && kQsaTree16Rk4v4VDataOffset == 136 &&
+                      kQsaTree16Rk4v4VScaleOffset == 264 &&
+                      kQsaTree16Rk4v4CellBytes == 272,
+                  "rk4v4 staged cell layout offsets");
     frame_validation();
     plan_cases();
     selection_remap();
@@ -482,6 +500,6 @@ int main() {
     std::printf(
         "OK qsa_tree16 (frame validation; chain/staging plan; selection remap + ancestor append; "
         "dense/sparse chain-consistency + sibling isolation; accept commit plan in place; "
-        "dense-subset visible limit; device_ready=true)\n");
+        "dense-subset visible limit; device_ready=true; rk4v4 ready + cell layout)\n");
     return 0;
 }

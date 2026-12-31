@@ -336,10 +336,16 @@ __global__ void __launch_bounds__(256) tree_record_columns_kernel(GdnTreeRecordC
         a.value_record[record_col * value_width + i] = a.value[record_col * value_width + i];
     }
     for (int h = tid; h < a.value_heads; h += 256) {
-        a.gate_record[record_col * 2 * a.value_heads + h] =
-            a.g[record_col * a.value_heads + h];
-        a.gate_record[record_col * 2 * a.value_heads + a.value_heads + h] =
-            a.beta[record_col * a.value_heads + h];
+        // GdnReplayRecordLayer::gate is [2, value_heads, width, rows] with the two values
+        // contiguous (ne0=2), and the replay fold reads it as uint2 pairs per (column, head):
+        // gate[2 * (record_col * value_heads + h)] = g, [+1] = beta. Writing g then beta as two
+        // separate head blocks (the old layout) only happened to work for value_heads == 1; on
+        // Qwen4-35B (32 value heads) the fold read g values as beta and exploded the recurrent
+        // state after the first tree round.
+        const std::int64_t pair =
+            (static_cast<std::int64_t>(record_col) * a.value_heads + h) * 2;
+        a.gate_record[pair]     = a.g[record_col * a.value_heads + h];
+        a.gate_record[pair + 1] = a.beta[record_col * a.value_heads + h];
     }
 }
 

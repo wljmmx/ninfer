@@ -44,16 +44,31 @@ inline bool df2_tree16_cal_env_truthy(const char* v) {
 
 /// The operator-facing switch, read once. Upstream reads `STRATA_DF2_TREE16_CAL` only; ninfer keeps
 /// that name as an alias so a ported environment keeps working, with `NINFER_DF2_TREE16_CAL` as the
-/// primary name (all ninfer-owned knobs use the NINFER_ prefix). Default is off: the calibrated
-/// tree must be enabled explicitly, and the engine only honors it once a tree verify exists.
+/// primary name (all ninfer-owned knobs use the NINFER_ prefix). Default is ON (task-63): an unset
+/// or empty variable enables the calibrated tree; an explicit falsy value (0/false/no/...) turns it
+/// off. Repeatable mode pins NINFER_DF2_TREE16_CAL=0. The readiness gate still limits activation to
+/// supported rounds (greedy, non-captured, BF16 non-streamed attention KV, QSA dense subset,
+/// GDN/PLE per-node, granted headroom); everything else stays on the chain verifier.
 inline const char* df2_tree16_cal_env_value() {
     const char* value = std::getenv("NINFER_DF2_TREE16_CAL");
     return value != nullptr ? value : std::getenv("STRATA_DF2_TREE16_CAL");
 }
 
+inline bool df2_tree16_cal_value_enabled(const char* value) {
+    return (value == nullptr || value[0] == '\0') ? true : df2_tree16_cal_env_truthy(value);
+}
+
 inline bool df2_tree16_cal_enabled() {
-    static const bool on = df2_tree16_cal_env_truthy(df2_tree16_cal_env_value());
+    static const bool on = df2_tree16_cal_value_enabled(df2_tree16_cal_env_value());
     return on;
+}
+
+/// True only when the calibrated Tree-16 switch is on and the engine runs the DFlash2 speculative
+/// backend (the only path that runs the pack-native Tree-16 drafter). MTP / DFlash / no-draft and
+/// other live startups therefore never reserve the tree scratch in TierBudgetPlan, so the default-ON
+/// switch does not change their EC/KV/[1200,1300] MiB band plan.
+inline constexpr bool df2_tree16_scratch_requested(bool env_on, bool dflash2_backend) noexcept {
+    return env_on && dflash2_backend;
 }
 
 /// Temperature-scaled softmax over one row of 16 candidates. A candidate is real when its token id

@@ -3217,6 +3217,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                  .base_S        = base_S,
                                  .prompt_tokens = 0,
                                  .produced      = static_cast<std::uint32_t>(count_i),
+                                 .tree_gdn_committed =
+                                     dflash_host_egress->tree_gdn_committed[row] != 0,
             };
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;

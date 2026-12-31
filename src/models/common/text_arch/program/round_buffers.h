@@ -155,6 +155,14 @@ struct DFlashDecodeEgress {
     std::array<TokenId, kMaximumConcurrency * kDFlashDecodeMaximumWidth> licensed_tokens{};
     std::array<std::int32_t, kMaximumConcurrency> licensed_counts{};
     std::array<std::int32_t, kMaximumConcurrency> accepted_drafts{};
+    // Host-only flag, filled by the DFlash2 draft/accept pass after the device egress copy. A
+    // Tree-16 round has already folded its GDN replay records along the accepted tree path into
+    // the destination state slot (draft.cpp's tree16_gdn_commit_path); the pending-batch resolver
+    // in prefill.cpp must not fold the same records again as a sequential chain rectangle (its
+    // columns are tree nodes, not positions, and the second fold overwrote the committed state
+    // after the first round, producing repeated token 0 from round two onward). Never transferred
+    // from device; the draft pass sets it on the host after the egress copy.
+    std::array<std::int32_t, kMaximumConcurrency> tree_gdn_committed{};
 };
 
 struct OrdinaryDecodeStateLayout {

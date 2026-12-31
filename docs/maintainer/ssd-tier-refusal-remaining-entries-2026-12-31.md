@@ -258,3 +258,44 @@ slot 已 reserved、state 已 freeze 且多持有一个 checkpoint reference，�
 3) graph recapture 拒绝观察：失败/成功 resize 后的 recapture 在 server.err 打出
    `[<tag>] decode graph recapture deferred: QSA host-tier flush refused ...` 或
    `[qsa-stream] drop_host_tier_window_mappings refused layer=`；不应出现 `NInfer worker failed:`。
+
+## 8. task-61：idle resize 拒绝的纯逻辑 host 测试（round 7，基线 fec02c583）
+
+本轮把 task-57 的 idle QSA resize 拒绝决策抽成 `engine_core.h` 顶部的纯 inline 命名空间
+`ninfer::runtime::qsa_resize_ssd`（不依赖 Device/CUDA 调用），Engine 的真实路径改为调用这些
+helper，确定性 host 单测直接覆盖同一代码：
+
+- `kFallbackToken = "qsa_resize_ssd_refused"`、`append_policy_fallback(out, refusal_count)`：
+  仅 `refusal_count > 0` 时追加、对已有 token 去重、保留既有顺序。`engine.cpp`
+  `Engine::tier_policy_fallbacks()` 改用该 helper（`core->qsa_resize_ssd_refusal_snapshot()` 为
+  live 计数；0 不发布）。
+- `refused_report(current)`：以 `Program::qsa_stream_capacity()` 的当前几何构造拒绝报告——强制
+  所有 before/after 成对相等（slots、window min/max、slot bytes），`refused_ssd = enabled`（disabled
+  runtime 不报告拒绝）。Engine catch 改为 `report = qsa_resize_ssd::refused_report(...)`。
+- `refusal_recovery_plan()`：`keep_current_geometry=true`、`update_settled_baseline=false`、
+  `recapture_decode_graphs=true`、`note_recapture_pending_if_released=true`、
+  `refresh_device_free_sample=true`、`report_as_refused=true`、`escalate_to_fail_all=false`。
+  Engine catch 按该 plan 在旧几何下 recapture、把失败交给 pending retry、刷新 free sample，并在
+  `escalate_to_fail_all`（恒 false）时才会抛异常；正常路径绝不进 worker fail-all。
+- `refusal_backoff_until_ms(now, sample_ms) = now + max(5000, sample_ms*25)`：`apply_pending_qsa_resize`
+  的 refused 分支和既有 `catch(std::exception)` 分支统一调用。
+- `next_state_profile_failures(n)`：state-profile refused 分支的失败计数 +1，继续走既有
+  `qsa_state_profile_retry_delay_ms` 指数退避。
+
+新增 host 测试 `tests/runtime/test_qsa_resize_refusal.cpp`（经 `tests/cmake/RuntimeTests.cmake`
+注册为 `ninfer_qsa_resize_refusal_test`；`tests/cmake` 不在任务写范围，但 ctest 注册必须，仅尾部
+追加两段）：覆盖 refused report 保持旧 geometry（含不一致 before/after 被强制归一）、disabled
+runtime 不置 refused_ssd、recovery plan 的“保持旧几何/不动 baseline/recapture/不进 fail-all”、
+退避（floor 5000 ms、25×sample 更大时取后者）、state-profile 计数 +1、fallback token 仅真实拒绝
+后出现且去重。编译/运行结果：
+
+```
+g++ -std=c++20 -Wall -Wextra -I src -I include -I third_party -isystem <CUDA 13.5 include> \
+    tests/runtime/test_qsa_resize_refusal.cpp -o test_qsa_resize_refusal.exe
+-> qsa_resize_refusal: ALL PASS
+# MSVC /std:c++20 /utf-8 /W4 /EHsc /Zs: engine.cpp 与该测试无 error（项目未全局 -Werror；
+# g++ 下 engine_core.h/既有头文件有既有警告，故该测试以 -I cuda -isystem 方式编译）
+```
+
+Engine-level 的 GPU 复验仍按 §7.5（serve sparse hook 回归 + resized 观察日志/fallback token）；
+确定性部分由上述 host 测试保证，无需 GPU。

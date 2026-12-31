@@ -1,4 +1,5 @@
-// Opt-in wide BF16 Tensor-Core fused hyper-connection pair (T = 9..24, NG=4 T = 25..32).
+// Wide BF16 Tensor-Core fused hyper-connection pair (default ON since task-62; explicit
+// NINFER_HC_BF16TC*=0|false opts out; T = 9..24, NG=4 T = 25..32).
 //
 // Ported from Strata v0.2.47 engine/src/kernels/cuda/fused_gr.cu:
 //   - f85220444: single-pass wide BF16TC HC (GrMultiWide, down / part-reduce / up, NG=2/3)
@@ -20,7 +21,7 @@
 //     Strata's separate w_down / w_inject and FP32 w_norm, so no per-stream rs rescaling is
 //     needed in the reduction.
 //   * The down/up accumulation order is the BF16 tensor-core order of the wide tiles; it is
-//     a private numeric ordering of this opt-in variant, gated by PPL / greedy ids like the
+//     a private numeric ordering of this wide variant, gated by PPL / greedy ids like the
 //     existing one-column fused pair.
 
 #include "ops/gated_residual/kernel/fused_gr_wide.cuh"

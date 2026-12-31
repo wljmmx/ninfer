@@ -1,6 +1,11 @@
 # Strata v0.2.47 HC BF16 Tensor-Core wide windows (T=9..24 / NG4 T=25..32) — sm_89 port
 
 - Task: `task-21` (follow-up to `task-2` GDN/prefill). Date: 2026-12-31.
+- **task-62 更新（2026-12-31）**：operator 要求默认启用 HC wide/NG4/FUSE_RED；三个
+  `NINFER_HC_BF16TC*` 开关现为默认 ON，显式 `0/false/off/no` 关闭（NG4/FUSE_RED 仍需 base）。
+  下文 §1/§4 的“opt-in, default-OFF”描述为 task-21 历史；默认值变更、启动崩溃静态复核与
+  GPU 门禁见
+  [hc-wide-task62-default-on-and-crash-review-2026-12-31.md](<hc-wide-task62-default-on-and-crash-review-2026-12-31.md>)。
 - ninfer tree: `H:\TeleAgentWorks\ninfer-4090-port\ninfer`, base HEAD `a91bb9083`.
 - Strata reference: `H:\TeleAgentWorks\.temp\strata-official`, tag `v0.2.47` = `03bfd7fa6`.
 - Commits audited and mapped:
@@ -14,7 +19,8 @@
 
 ## 1. Result in one paragraph
 
-Strata's wide BF16 Tensor-Core HC path is now available as an **opt-in, default-OFF**
+Strata's wide BF16 Tensor-Core HC path is now available as a **default-ON (task-62; explicit
+`NINFER_HC_BF16TC*=0|false` opts out)**
 fused pair inside `gated_residual`:
 
 - `hc_fused_pair_wide(...)` in [wide_pair.cu](<H:/TeleAgentWorks/ninfer-4090-port/infer/src/ops/gated_residual/wide_pair.cu>)
@@ -22,9 +28,9 @@ fused pair inside `gated_residual`:
   full Block-form HC read per column (`R'` fold, grouped offset norm, down + inject,
   SiLU low-rank activation, up + sigmoid mean) in three GPU launches (prep →
   down → reduce → up, or prep → down-with-fused-reduce → up with `_FUSE_RED=1`).
-- Env switches (default all OFF): `NINFER_HC_BF16TC=1` (T=9..24),
-  `NINFER_HC_BF16TC_NG4=1` (T=25..32, requires the base switch),
-  `NINFER_HC_BF16TC_FUSE_RED=1` (requires the base switch).
+- Env switches (task-62: default all ON; explicit `0/false/off/no` disables):
+  `NINFER_HC_BF16TC` (T=9..24), `NINFER_HC_BF16TC_NG4` (T=25..32, requires the base switch),
+  `NINFER_HC_BF16TC_FUSE_RED` (requires the base switch).
 - **Not wired into the engine yet.** `hc.cpp` (`src/models/qwen3_8_flash/execution/hc.cpp`)
   is outside this task's write scope; §5 gives the exact ~25-line change. `text.cpp`
   needs no change. Until that lands, every existing route is byte-for-byte unchanged

@@ -10,8 +10,9 @@
 // It also checks that FUSE_RED is 0-ULP identical to the separate reduce kernel and that
 // an in-place injection_out == injection call is identical to the disjoint call.
 //
-// The test is opt-in only for the code under test: it sets NINFER_HC_BF16TC (and
-// _NG4/_FUSE_RED) itself and restores the environment at the end.
+// task-62: the wide pair is default ON; this test sets the three switches explicitly ("1"/"0")
+// per variant so it covers both the fused and separate-reduce routes, then restores the
+// environment at the end.
 
 #include "ninfer/ops/gated_residual.h"
 #include "ops/gated_residual/wide_pair.h"
@@ -194,8 +195,8 @@ int run_case(int width, int rank, int tokens, bool fuse_red) {
 
     auto run_wide = [&](const Tensor& injection_in, Tensor& injection_out, bool with_fuse_red) {
         set_env("NINFER_HC_BF16TC", "1");
-        set_env("NINFER_HC_BF16TC_NG4", T > wp::kBaseMaxTokens ? "1" : nullptr);
-        set_env("NINFER_HC_BF16TC_FUSE_RED", with_fuse_red ? "1" : nullptr);
+        set_env("NINFER_HC_BF16TC_NG4", T > wp::kBaseMaxTokens ? "1" : "0");
+        set_env("NINFER_HC_BF16TC_FUSE_RED", with_fuse_red ? "1" : "0");
         res_w_buf.copy_from_host(res_host.data(), res_bytes);
         const bool ran = hc_detail::hc_fused_pair_wide(
             res_w, block_t, injection_in, norm_t, eps, mix_weights, arena, res_w, normed_w, bi_w,

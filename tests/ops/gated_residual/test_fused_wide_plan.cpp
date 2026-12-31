@@ -177,12 +177,22 @@ int main() {
     set_env("NINFER_HC_BF16TC", nullptr);
     set_env("NINFER_HC_BF16TC_NG4", nullptr);
     set_env("NINFER_HC_BF16TC_FUSE_RED", nullptr);
-    CHECK(!wp::enabled());
-    CHECK(wp::max_tokens() == 0);
-
-    // Base switch: T=9..24 only.
-    set_env("NINFER_HC_BF16TC", "1");
+    // task-62: defaults are ON (wide + NG4 + FUSE_RED), max_tokens = 32. The planner's
+    // hc_wide_planned snapshot reads enabled() at startup and prices the wide scratch.
     CHECK(wp::enabled());
+    CHECK(wp::ng4_enabled());
+    CHECK(wp::fuse_red_enabled());
+    CHECK(wp::max_tokens() == 32);
+    for (const auto& geometry : {std::pair{512, 64}, std::pair{2048, 256}, std::pair{2560, 320}}) {
+        check_geometry(geometry.first, geometry.second, true);
+    }
+
+    // Base switch with NG4 explicitly off: T=9..24 only.
+    set_env("NINFER_HC_BF16TC", "1");
+    set_env("NINFER_HC_BF16TC_NG4", "0");
+    CHECK(wp::enabled());
+    CHECK(!wp::ng4_enabled());
+    CHECK(wp::max_tokens() == 24);
     for (const auto& geometry : {std::pair{512, 64}, std::pair{2048, 256}, std::pair{2560, 320}}) {
         check_geometry(geometry.first, geometry.second, false);
     }
@@ -194,9 +204,19 @@ int main() {
         check_geometry(geometry.first, geometry.second, true);
     }
 
+    // Explicit base off (0/false): no wide reservation and no eligibility.
+    set_env("NINFER_HC_BF16TC", "0");
+    CHECK(!wp::enabled());
+    CHECK(!wp::ng4_enabled());
+    CHECK(!wp::fuse_red_enabled());
+    CHECK(wp::max_tokens() == 0);
+    CHECK(!wp::eligible(16, 2048, 256));
+
     // A geometry outside the tiled domain (width not a multiple of 512) is rejected by the
     // policy and prices no wide scratch. Tokens below the wide domain likewise price zero.
+    set_env("NINFER_HC_BF16TC", "1");
     set_env("NINFER_HC_BF16TC_NG4", nullptr);
+    CHECK(wp::ng4_enabled()); // unset = default ON (NG4)
     CHECK(!wp::geometry_ok(1000, 256));
     CHECK(wp::workspace_bytes(16, 1000, 256) == 0);
     CHECK(!wp::eligible(16, 1000, 256));
@@ -206,6 +226,8 @@ int main() {
 
     ninfer::ops::set_hc_geometry(2560, 320);
     set_env("NINFER_HC_BF16TC", nullptr);
+    set_env("NINFER_HC_BF16TC_NG4", "0");
+    set_env("NINFER_HC_BF16TC_FUSE_RED", nullptr);
 
     if (failures == 0) { std::printf("fused wide plan: ok\n"); }
     return failures == 0 ? 0 : 1;

@@ -406,10 +406,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
             if (streamed)
                 throw std::logic_error(
                     "qsa_mix: QSA tree-aware verify does not support streamed QSA; keep chain");
-            if (main_cache.storage != KvCacheStorage::BFloat16)
+            const bool rk4v4 = main_cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+            if (main_cache.storage != KvCacheStorage::BFloat16 &&
+                !(rk4v4 && qd::qsa_tree16_rk4v4_device_ready))
                 throw std::logic_error(
-                    "qsa_mix: QSA tree-aware verify supports only BF16 non-streamed paged KV; "
-                    "keep chain");
+                    "qsa_mix: QSA tree-aware verify supports only BF16 or rk4v4 non-streamed paged "
+                    "KV; keep chain");
             if (state_only)
                 throw std::logic_error("qsa_mix: QSA tree-aware verify cannot run state_only");
             const int head_dim_v = static_cast<int>(head_dim);
@@ -465,7 +467,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
             std::string scratch_error;
             const auto scratch = qd::qsa_tree16_acquire_scratch(
                 layers_cap, static_cast<int>(width), static_cast<int>(batch), head_dim_v,
-                kv_heads_v, max_logical_pages, max_table_row + 1, &scratch_error);
+                kv_heads_v, max_logical_pages, max_table_row + 1, main_cache.storage,
+                &scratch_error);
             if (scratch.raw_records == nullptr)
                 throw std::runtime_error("qsa_mix tree verify: QSA tree scratch unavailable: " +
                                          scratch_error);
@@ -512,10 +515,20 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                 cudaSuccess)
                 throw std::runtime_error("qsa_mix tree verify: scratch offsets clear failed");
             const int pages = scratch.pages;
-            Tensor scratch_k(scratch.k_pages, DType::BF16,
-                             {head_dim_v, 64, kv_heads_v, pages});
-            Tensor scratch_v(scratch.v_pages, DType::FP16,
-                             {head_dim_v, 64, kv_heads_v, pages});
+            Tensor scratch_k = rk4v4
+                                   ? Tensor(scratch.k_pages, DType::U8, {128, 64, kv_heads_v, pages})
+                                   : Tensor(scratch.k_pages, DType::BF16,
+                                            {head_dim_v, 64, kv_heads_v, pages});
+            Tensor scratch_v = rk4v4
+                                   ? Tensor(scratch.v_pages, DType::U8, {128, 64, kv_heads_v, pages})
+                                   : Tensor(scratch.v_pages, DType::FP16,
+                                            {head_dim_v, 64, kv_heads_v, pages});
+            Tensor scratch_k_scale =
+                rk4v4 ? Tensor(scratch.k_scales, DType::FP16, {4, 64, kv_heads_v, pages})
+                      : Tensor();
+            Tensor scratch_v_scale =
+                rk4v4 ? Tensor(scratch.v_scales, DType::FP16, {4, 64, kv_heads_v, pages})
+                      : Tensor();
             Tensor scratch_index(scratch.index_keys, DType::BF16, {128, 16, 1, pages});
             Tensor scratch_table(scratch.block_tables, DType::I32,
                                  {max_logical_pages, max_table_row + 1});
@@ -526,10 +539,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
             PagedKVBatchLayerView scratch_main{};
             scratch_main.k_pages = scratch_k;
             scratch_main.v_pages = scratch_v;
+            scratch_main.k_scale_pages = scratch_k_scale;
+            scratch_main.v_scale_pages = scratch_v_scale;
             scratch_main.block_tables = scratch_table;
             scratch_main.head_dim = head_dim_v;
             scratch_main.num_kv_heads = kv_heads_v;
-            scratch_main.storage = KvCacheStorage::BFloat16;
+            scratch_main.storage = main_cache.storage;
             const ops::QsaIndexCacheView scratch_index_cache{scratch_index, scratch_table};
             const ops::QsaCacheView scratch_cache{scratch_main, scratch_index_cache};
             const ops::QsaBatchView scratch_batch{scratch_positions, valid_columns,
@@ -558,6 +573,13 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
             qd::QsaTree16GatherArgs gather{};
             gather.k_pages = scratch.k_pages;
             gather.v_pages = scratch.v_pages;
+            gather.k_scales = scratch.k_scales;
+            gather.v_scales = scratch.v_scales;
+            gather.storage = main_cache.storage;
+            gather.kv_stage = rk4v4
+                                  ? scratch.kv_stage + static_cast<std::size_t>(fidx) *
+                                                            scratch.kv_stage_layer_bytes
+                                  : nullptr;
             gather.columns = static_cast<int>(width);
             gather.batch = static_cast<int>(batch);
             gather.head_dim = head_dim_v;
@@ -594,13 +616,49 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                                     static_cast<std::size_t>(row) * q_row_elems;
                 auto* out_row = static_cast<std::uint16_t*>(attention.data) +
                                 static_cast<std::size_t>(row) * q_row_elems;
-                strata::kernels::df2_tree16_attention_masked_bf16(
-                    q_row, k_scratch, v_scratch, tr.cache_positions, tr.visible,
-                    tr.valid_nodes, main_cache.k_pages.data, main_cache.v_pages.data,
-                    static_cast<const std::int32_t*>(main_cache.block_tables.data),
-                    table_rows_ptr + row, head_dim_v, query_hd_v, kv_heads_v,
-                    static_cast<int>(width), 1, persistent_logical_pages, attention_scale,
-                    out_row, s);
+                if (rk4v4) {
+                    qd::QsaTree16Rk4v4AttentionArgs attn{};
+                    attn.query = q_row;
+                    attn.k_columns = k_scratch;
+                    attn.v_columns = v_scratch;
+                    attn.cache_positions = tr.cache_positions;
+                    attn.visible = tr.visible;
+                    attn.valid_nodes = tr.valid_nodes;
+                    attn.k_pages = main_cache.k_pages.data;
+                    attn.v_pages = main_cache.v_pages.data;
+                    attn.k_scale_pages = main_cache.k_scale_pages.data;
+                    attn.v_scale_pages = main_cache.v_scale_pages.data;
+                    attn.k_token_stride = main_cache.k_pages.nb[1];
+                    attn.k_head_stride = main_cache.k_pages.nb[2];
+                    attn.k_page_stride = main_cache.k_pages.nb[3];
+                    attn.v_token_stride = main_cache.v_pages.nb[1];
+                    attn.v_head_stride = main_cache.v_pages.nb[2];
+                    attn.v_page_stride = main_cache.v_pages.nb[3];
+                    attn.ks_token_stride = main_cache.k_scale_pages.nb[1];
+                    attn.ks_head_stride = main_cache.k_scale_pages.nb[2];
+                    attn.ks_page_stride = main_cache.k_scale_pages.nb[3];
+                    attn.vs_token_stride = main_cache.v_scale_pages.nb[1];
+                    attn.vs_head_stride = main_cache.v_scale_pages.nb[2];
+                    attn.vs_page_stride = main_cache.v_scale_pages.nb[3];
+                    attn.block_tables =
+                        static_cast<const std::int32_t*>(main_cache.block_tables.data);
+                    attn.table_row = table_rows_ptr + row;
+                    attn.columns = static_cast<int>(width);
+                    attn.kv_heads = kv_heads_v;
+                    attn.query_heads = query_hd_v;
+                    attn.logical_pages = persistent_logical_pages;
+                    attn.scale = attention_scale;
+                    attn.out = out_row;
+                    qd::qsa_tree16_attention_masked_rk4v4(attn, s);
+                } else {
+                    strata::kernels::df2_tree16_attention_masked_bf16(
+                        q_row, k_scratch, v_scratch, tr.cache_positions, tr.visible,
+                        tr.valid_nodes, main_cache.k_pages.data, main_cache.v_pages.data,
+                        static_cast<const std::int32_t*>(main_cache.block_tables.data),
+                        table_rows_ptr + row, head_dim_v, query_hd_v, kv_heads_v,
+                        static_cast<int>(width), 1, persistent_logical_pages, attention_scale,
+                        out_row, s);
+                }
             }
             // Output gate (same as the dense reference arm).
             {
@@ -630,9 +688,9 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                 ++tree16_log_count;
                 std::fprintf(stderr,
                              "[qsa-tree16] layer=%d columns=%d batch=%d base0=%d live0=%d "
-                             "mode=bf16-dense-equivalent\n",
+                             "mode=%s-dense-equivalent\n",
                              fidx, static_cast<int>(width), static_cast<int>(batch),
-                             base_host[0], live_host[0]);
+                             base_host[0], live_host[0], rk4v4 ? "rk4v4" : "bf16");
                 std::fflush(stderr);
             }
             return;

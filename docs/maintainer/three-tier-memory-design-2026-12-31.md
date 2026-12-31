@@ -1113,3 +1113,118 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   reserve=3116.73 MiB、free=1212.3 MiB、target_free=1300 MiB、expert_pool=12109.5 MiB、
   qsa_slots=16384。两次 1028-prompt/54-output greedy 请求 HTTP 200（wall 1.41s / 0.70s，
   `finish=stop`，输出一致）。默认 live 仍为 chain/default-off（Tree-16 未开启、MTP exact 未开启）。
+
+## 16. 收尾第七轮（2027 元旦前夜）：Tree-16 默认 ON（含 GDN 正确性修复）、wide_fuse_red 默认启用、遗留验证
+
+### 16.1 快速遗留项：32K 复跑、manifest 清理、SSD resize 单测、captured 负向
+
+- **32K/C4 最终构建复跑**：`hc_wide_three_tier_gates.py serve`（q4native abliterated，MTP k7
+  rk4v4，C4，needle 2048，3 臂）`checks: 10 total, 0 failed`；unfused/wide/wide_fuse_red
+  各 4/4 HTTP 200、needle 4/4 命中。
+- **manifest 清理**：从维护文档回填 task208–task214 的 `program_sha256`/`serve_sha256`
+  （task208/209 来自 `strata-0-2-47-audit-next-round-plan.md`，task210–214 来自本设计文档
+  §9.1/§11.4/§12.8/§13.7/§14.7）；manifest `notes` 追加 task215 校验与恢复说明
+  （task197–207 在备份/现有脚本中无记录）。task215 当前程序哈希与 `SHA256SUMS.txt` 核对一致。
+- **SSD idle resize 拒绝确定性单测（task-61）**：`engine_core.h` 新增纯 inline
+  `ninfer::runtime::qsa_resize_ssd`（`refused_report`、`refusal_recovery_plan`、
+  `refusal_backoff_until_ms`、`next_state_profile_failures`、`append_policy_fallback`），
+  Engine catch 改用这些 helper（保持旧 geometry/不降 baseline/recapture、不进 fail-all）。
+  新增 `tests/runtime/test_qsa_resize_refusal.cpp`（覆盖旧 geometry 归一、disabled runtime、
+  recovery plan、5000ms/25×sample 退避、fallback token 去重）并注册为
+  `ninfer_qsa_resize_refusal_test`；host 运行 `ALL PASS`。
+- **captured Tree-16 负向（task-61）**：新增 host 测试
+  `tests/runtime/test_tree16_captured_chain.cpp`（`ninfer_tree16_captured_chain_test` ALL PASS：
+  captured 形状 env_on=false → EnvOff/inactive，headroom 再大也不能救回；eager 正对照 Ready）
+  与 `tools/gates/tree16_captured_chain_gate.py`。GPU 运行 PASS：captured_chain/captured_tree/
+  eager_chain/eager_tree 四臂 exit 0、32 ids；captured_tree ids == captured_chain、
+  captured_tree 无 `[tree16]` 验证 marker；eager_tree 有 `[tree16] rows=` 且 tree scratch
+  granted=70 MiB。CLI 单请求路径不打印 serve family capture marker，脚本兼容
+  `[pack-graph] captured seq=` 并用 eager 对照证明负向测试非空。
+- 其余 host 测试补充：`tests/cmake/RuntimeTests.cmake` 注册两个新测试；全量 host 测试
+  24/24 PASS（见 16.4）。
+
+### 16.2 wide_fuse_red / wide / NG4 默认启用（task-62）与崩溃复核
+
+- `src/ops/gated_residual/wide_pair_policy.h`：unset/空/truthy → `enabled()`、`ng4_enabled()`、
+  `fuse_red_enabled()` 全部默认 **true**（`max_tokens()==32`）；显式 `0*`、`false`、`off`、
+  `no`（大小写不敏感）关闭；NG4/FUSE_RED 仍要求 base ON。`wide_pair.h/.cu`、
+  `fused_gr_wide.{cu,cuh}` 注释同步。host 测试更新默认 ON/显式关闭矩阵
+  （`ninfer_hc_fused_wide_host_test` PASS、`ninfer_hc_fused_wide_plan_test` PASS），GPU
+  `ninfer_hc_fused_wide_test` 输出 `fused wide parity: OK`（2560x320 T=24/32 geometry OK）。
+- **启动 0xC0000005 复核**：静态确认 `[rope] scaling=...` 在 `load.cpp::plan_load` 早期，
+  `NINFER_HC_BF16TC*` 在 plan/materialize 期间未被读取，首次读取在 `startup.cpp:589`
+  `hc_mix_scratch`（物化之后），fuse counters 1 KiB `cudaMalloc` 仅首次真正 wide 调用时发生
+  → 不能归因于 wide/FUSE_RED kernel。最具体候选是 `Engine::Impl` 在 `construct_model()` 前
+  启动 `warmup_thread`（`device_warmup_launch` 驱动模块物化）与主线程 plan/bind、DeviceArena、
+  PinnedHostBuffer、H2D 并发，叠加载入期 host RAM/pinned 压力；无 dump 不能定帧。
+  用自写 `crash_watch.exe`（Debug API + `MiniDumpWriteDump`，目录 `.temp/round7-gpu/wer-dumps`）
+  做压力：显式 wide_fuse_red 262K/C4 12/12 启动健康、默认 env 12/12（见 16.5 记录），无 dump、
+  无 AV；WER LocalDumps 注册因无管理员权限失败（命令已记录在
+  `hc-wide-task62-default-on-and-crash-review-2026-12-31.md` §2）。
+- **默认启用验证**：DFlash2 d8/d12/d15（verify width 9/13/16）CLI 24-id 在
+  off / wide(separate reduce) / all(FUSE_RED) / default(未设 HC env) 四臂全部一致
+  （q4native、rk4v4、1024 context）；HC 32K/C4 serve `default` 与 `wide_fuse_red` 两臂
+  6/6 PASS（各 4/4 HTTP 200、needle 4/4）。门禁脚本已更新：`unfused`/default 臂显式
+  `NINFER_HC_BF16TC=0/_NG4=0/_FUSE_RED=0` + `NINFER_DF2_TREE16_CAL=0`，`wide` 臂
+  NG4 on/FUSE_RED off，`wide_fuse_red` 全 on；`SERVE_ENV_MAP` 新增 `default: []`。
+- **残余**：0xC0000005 未定根因（12+12 次压力未复现、无 dump）；默认已 ON，若复现可按
+  `NINFER_HC_BF16TC=0` 关闭 wide 并保留 dump 继续定因。默认显存标准未改；wide 默认使
+  `startup.cpp::hc_wide_planned=true`，工作区最多增加约 0.85 MiB（2560x320 T=32 最坏），
+  仍由既有 tier gate 覆盖。
+
+### 16.3 Tree-16 默认 ON 与正确性修复（task-63/64 + lead）
+
+- **默认 ON**：`dflash2_tree16.h` 的 `df2_tree16_cal_enabled()` 改为 unset/空/truthy → ON，
+  显式 falsy → OFF；`repeatable_mode.h` 仍强制 `NINFER_DF2_TREE16_CAL=0`。headroom 请求改为
+  `df2_tree16_scratch_requested(env_on, options.speculative.backend == DFlash2)`：仅 DFlash2
+  backend 申请 tree scratch；MTP/DFlash/None 不申请、不进入 tree16 候选 solve。实测
+  `--spec mtp --draft-tokens 7` env unset 与 CAL=0 ids 相同且无 tree16 日志（live 默认预算不变）。
+- **QSA tree 支持扩展（task-64）**：`qsa_tree16_rk4v4_device_ready=true`；
+  `qsa_tree16_paged_storage_supported(BF16|rk4v4)`；`qsa_tree16_ops.h/.cu` 新增 rk4v4
+  scratch（packed int4 K/V + FP16 G64 scales + 272B kv_stage cell）、
+  `qsa_tree16_attention_masked_rk4v4`、`qsa_tree16_commit_kv`（accepted path 原字节拷贝）；
+  BF16 gather batch>1 行偏移 bug 修复；draft.cpp 对 rk4v4 indexed 层每层一次 hoisted commit。
+  streamed QSA tree 仍未实现（无 shadow authority/预算/commit 支持）→ gate 保持 chain；35B
+  默认 live rk4v4+streamed 不启用树；rk4v4 **非 streamed**（`NINFER_QSA_STREAMED=0`）可用。
+- **正确性修复 1（GDN double fold）**：lead GPU 实测发现默认 ON 后约 3 轮输出退化为 token 0。
+  原因之一是 `prefill.cpp` speculative pending 收尾对所有轮再做一次 chain
+  `GdnReplayFoldPlan`，Tree-16 轮已在 `draft.cpp` 用 `tree16_gdn_commit_path` 提交过 GDN，第二次
+  折叠把树节点记录列按 chain 顺序覆盖。新增 `DFlashDecodeEgress.tree_gdn_committed`（host-only，
+  draft eval 置位；egress D2H 用 `offsetof` 排除该尾部字段避免异步覆盖）、
+  `PendingCandidate.tree_gdn_committed`、prefill 对树轮将 fold `commit_columns` 设 0。
+- **正确性修复 2（GDN gate record 布局）**：`tree_record_columns_kernel` 原来把 `{g,beta}` 写成
+  “每列 value_heads 个 g，再 value_heads 个 beta”，而 replay fold 按 `uint2` 每 (column,head)
+  交错读 `(g,beta)`；value_heads=1 的 toy 测试恰好通过，35B value_heads=32 时 g/beta 完全错配，
+  recurrent state 数值 ~1e13（conv 状态正确）。修复为每 head 对 `gate[2*(col*VH+h)] = g;
+  [+1] = beta`。修复后 chain/tree 第一轮后 GDN layer0 conv/recurrent 哈希与全部 30 层
+  recurrent 字节完全一致（`conv=041c547d622383d5 rec=68a03dcf4c9581c3`）。
+- **质量对照**（8 prompts × chain/tree，64 greedy ids，BF16 非 streamed，2048 context，
+  `NINFER_EXPERT_CACHE_MB=5000`，见 `dflash2-tree16-default-on-t63.md` §8）：16 臂全部 exit 0、
+  64 ids、0 error；default(unset) == explicit ON；每个树轮 `tree16 scratch requested=70 MiB
+  granted=70 MiB (free_after=14739, band intact)`。首差/acceptance：explain 58/24.5→30.0%，
+  fib 22/53.3→52.1%，alloc 43/28.9→36.1%，poem 44/54.4→37.0%，json identical/51.0→39.3%，
+  code 2/39.5→33.1%，math identical/77.9→82.8%，zh 59/48.5→33.1%。`code` 仅 index 2 单
+  token 差异（6348 vs 6486）后 61 token 与 chain 完全一致，其他差异在 22/43/44/58/59 的
+  greedy 近并列舍入分叉；输出全部连贯、无重复/零 token 退化，acceptance 无系统性塌缩。
+  Tree-16 仍非 chain 逐位一致（默认 ON 接受该已知数值差异；`NINFER_DF2_TREE16_CAL=0` 可回退）。
+- **rk4v4 非 streamed 实测**：fib 提示词 32-token tree 与 chain 完全一致，日志
+  `[qsa-tree16] layer=... mode=rk4v4-dense-equivalent` 与 `commit_kv ... storage=rk4v4`。
+  BF16 非 streamed 的三个提示词 32 token 完全一致、fib 首差 22（数值）。captured 保持
+  chain（16.1 门禁 PASS）。
+- **残余**：streamed QSA tree 未实现（35B 默认 streamed 路径仍 chain）；captured 树轮不支持
+  （安全退化 chain）；Tree-16 与 chain 未逐位一致；8 prompt 质量样本有限（建议后续扩大样本
+  记录 PPL/任务指标）。默认 ON 已落实且无控制路径/预算标准改变。
+
+### 16.4 构建与测试
+
+- 全量构建：`ninfer ninfer-serve ninfer-perplexity ninfer_bench` + 全部测试目标 exit 0。
+- host 测试 **24/24 PASS**：normalize_repeatable、repeatable_mode、tier_budget、
+  host_arena_budget、ssd_tier_policy、kv_spill_file、checkpoint_accounting、
+  checkpoint_backend_requirement、checkpoint_mapping_bounds、three_tier_telemetry、
+  tree16_state（1,078,423）、tree16_verify_frame、tree16_plan、tree16_gdn_host、tree16_ple、
+  qsa_tree16（rk4v4 ready + cell layout）、qsa_tier_policy、qsa_kv_stream_pin_fallback、
+  qsa_stream_runtime_resize、prefill_last_layer_prune、hc_fused_wide_plan、
+  qsa_resize_refusal、tree16_captured_chain、hc_fused_wide_host。
+- GPU 测试：`ninfer_qsa_stream_host_tier_test` PASS、`ninfer_hc_fused_wide_test` PASS
+  （fused wide parity OK）、captured Tree-16 gate PASS、Tree-16 质量/边界 CLI、HC 32K/C4
+  default wide serve gate 6/6 PASS、wide_fuse_red 262K/C4 启动压力（见 16.2/16.5）。

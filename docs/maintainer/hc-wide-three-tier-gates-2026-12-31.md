@@ -1,16 +1,22 @@
 # HC wide BF16-TC opt-in：三层门禁与 workspace 预留确认（task-30）
 
+- **task-62 更新（2026-12-31）**：用户明确要求默认启用 wide/NG4/FUSE_RED；自 task-62 起
+  `wide_pair_policy.h` 三个开关默认 ON，显式 `NINFER_HC_BF16TC*=0|false` 可关闭（NG4/FUSE_RED
+  仍需 base）。本文以下为 task-30/49 时期“默认 OFF”历史记录；当前默认值、启动崩溃静态复核、
+  影响评估与门禁命令见
+  [hc-wide-task62-default-on-and-crash-review-2026-12-31.md](<hc-wide-task62-default-on-and-crash-review-2026-12-31.md>)。
 - 任务：`task-30`（负责人 ada-gdn）；日期 2026-12-31。
 - ninfer 工作仓：`H:\TeleAgentWorks\ninfer-4090-port\ninfer`（`H:\repo-current` 是指向它的 junction）。
   落笔时 HEAD `27f7ba00d`（`docs: three-tier VRAM/RAM/SSD memory design and task re-plan`）；工作树有并行任务的未提交改动
   （`text.cpp`、`model_instance.cpp`、`control.cpp`、`qsa_*`、`dflash2*` 等），本文只认领下面列出的文件。
 - 设计依据：[three-tier-memory-design-2026-12-31.md](<three-tier-memory-design-2026-12-31.md>) §3.4/§4.2/§6/§7
-  （HC wide scratch 显式列入 workspace 预算；默认 OFF；GPU 由 lead 统一执行）。
+  （HC wide scratch 显式列入 workspace 预算；历史 task-30 时期默认 OFF；GPU 由 lead 统一执行）。
 - 写范围：`startup.cpp`（仅 scratch 预留）、新测试 `test_fused_wide_plan.cpp` + `tests.cmake` 注册、新脚本
   `tools/gates/hc_wide_three_tier_gates.py`、本文件。**未改** `controller_recipe.h`、`model_instance.cpp`、
   `execution/**`、`qsa/**`、`dflash2/**`；未跑项目构建、未跑 GPU、未提交。
-- 开关保持默认 OFF：`NINFER_HC_BF16TC`（T=9..24）、`NINFER_HC_BF16TC_NG4`（T=25..32，需 base）、
-  `NINFER_HC_BF16TC_FUSE_RED`（融合 reduce，需 base）。**过门禁前不进 recipe 默认**（§6）。
+- 开关默认值（task-62 起为 ON；显式 0/false 关闭）：`NINFER_HC_BF16TC`（T=9..24）、
+  `NINFER_HC_BF16TC_NG4`（T=25..32，需 base）、`NINFER_HC_BF16TC_FUSE_RED`（融合 reduce，需 base）。
+  历史 task-30 结论“过门禁前保持 OFF”已被 task-62 的用户要求取代；门禁脚本 unfused 臂需显式置 0。
 
 ## 0. 结论速览
 

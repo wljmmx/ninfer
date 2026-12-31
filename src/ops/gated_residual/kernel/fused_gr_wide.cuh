@@ -1,6 +1,7 @@
 #pragma once
 
-// Device-facing description of the opt-in wide BF16 Tensor-Core fused HC pair.
+// Device-facing description of the wide BF16 Tensor-Core fused HC pair (default ON since task-62;
+// explicit NINFER_HC_BF16TC*=0|false opts out).
 //
 // Per-token pointers: ninfer's hyper-connection tensors are contiguous with ne[0] as
 // the innermost axis, so the logical [width, 4, tokens] residual/normalized is laid

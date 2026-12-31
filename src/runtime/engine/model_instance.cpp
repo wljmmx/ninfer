@@ -8171,9 +8171,13 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // zero: tree intermediates have no Host/SSD authority. The request is added to
     // VramTierFacts::workspace_bytes (fixed, before KV/EC) for the candidate solve; if that would
     // break the [1200, 1300] MiB band the baseline plan is kept and the runtime tree path stays
-    // on the chain verifier. Default OFF is still zero.
+    // on the chain verifier. Task-63: the switch defaults ON, but the request is made only for the
+    // DFlash2 speculative backend (the only path that runs the pack-native Tree-16 drafter); MTP /
+    // DFlash / no-draft / live startups reserve zero, so their EC/KV/band plan is unchanged.
     std::uint64_t tree16_scratch_request_bytes = 0;
-    if (strata::spec::df2_tree16_cal_enabled()) {
+    if (strata::spec::df2_tree16_scratch_requested(
+            strata::spec::df2_tree16_cal_enabled(),
+            options.speculative.backend == SpeculativeBackend::DFlash2)) {
         using namespace models::text_arch::execution;
         // The runtime drafter always plans for PackDrafter::kMaxSequences (= 8) lanes and up to
         // kTree16VerifyColumns (16) columns, independent of the request concurrency, so the

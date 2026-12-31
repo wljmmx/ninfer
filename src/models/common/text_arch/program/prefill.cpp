@@ -993,6 +993,14 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             throw std::logic_error("speculative pending row has an invalid committed prefix");
         }
         const StateImageSelectors selectors = state_selectors(sequence);
+        if (pending.tree_gdn_committed && std::getenv("NINFER_DF2_TREE16_PROBE") != nullptr) {
+            std::fprintf(stderr,
+                         "[tree16] pending fold skip row=%zu lane=%u source=%d destination=%d "
+                         "produced=%u committed=%u\n",
+                         row, lane, selectors.source, selectors.destination, pending.produced,
+                         committed);
+            std::fflush(stderr);
+        }
         // Pass-major rows[p * active_batch + row]: pass p folds record row `row` of the compact
         // layer bank written by the verifier's pass p into the pass-p copy of the sequence's slot.
         for (std::int32_t pass = 0; pass < active_passes; ++pass) {
@@ -1000,7 +1008,13 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                 ops::GdnReplayFoldRow{
                     .source_state_slot = selectors.source + pass * base_state_slots,
                     .destination_state_slot = selectors.destination + pass * base_state_slots,
-                    .commit_columns         = static_cast<std::int32_t>(committed)};
+                    // Tree-16 accept already committed the accepted GDN path into the destination
+                    // slot (draft.cpp tree16_gdn_commit_path). Folding the tree-node record
+                    // columns again as a chain rectangle would overwrite that state with the wrong
+                    // node order; commit_columns=0 is the fold's documented no-op for the row.
+                    .commit_columns = pending.tree_gdn_committed
+                                          ? 0
+                                          : static_cast<std::int32_t>(committed)};
         }
         const bool partial_terminal =
             !discarded[row] && terminal[row] && committed < pending.produced;
@@ -1139,6 +1153,58 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                     : draft_window;
             const std::uint32_t width = pending_window + 1U;
             settle_state_fork(sequence);
+            if (const char* gdn_dump = std::getenv("NINFER_GDN_STATE_DUMP")) {
+                // Diagnostic: hash every GDN layer's persistent conv/recurrent state for this row's
+                // settled slot, so chain and tree commits after the same accepted tokens can be
+                // compared without a debugger.
+                try {
+                    const int slot = state_store->physical_slot(sequence.state.read);
+                    const auto& linear = state_images->linear();
+                    std::FILE* file = std::fopen(gdn_dump, "ab");
+                    if (file != nullptr) {
+                        for (std::uint32_t layer = 0; layer < linear.layer_count(); ++layer) {
+                            const Tensor conv = linear.conv_slot(layer, slot);
+                            const Tensor rec  = linear.recurrent_slot(layer, slot);
+                            std::vector<unsigned char> cb(conv.bytes());
+                            std::vector<unsigned char> rb(rec.bytes());
+                            CUDA_CHECK(cudaMemcpy(cb.data(), conv.data, cb.size(),
+                                                  cudaMemcpyDeviceToHost));
+                            CUDA_CHECK(cudaMemcpy(rb.data(), rec.data, rb.size(),
+                                                  cudaMemcpyDeviceToHost));
+                            auto fnv = [](const std::vector<unsigned char>& bytes) {
+                                std::uint64_t h = 1469598103934665603ULL;
+                                for (const unsigned char b : bytes) {
+                                    h ^= b;
+                                    h *= 1099511628211ULL;
+                                }
+                                return h;
+                            };
+                            if (layer == 0) {
+                                const std::string base(gdn_dump);
+                                if (std::FILE* raw = std::fopen((base + ".conv").c_str(), "wb")) {
+                                    std::fwrite(cb.data(), 1, cb.size(), raw);
+                                    std::fclose(raw);
+                                }
+                                if (std::FILE* raw = std::fopen((base + ".rec").c_str(), "wb")) {
+                                    std::fwrite(rb.data(), 1, rb.size(), raw);
+                                    std::fclose(raw);
+                                }
+                            }
+                            std::fprintf(file,
+                                         "row=%zu lane=%u slot=%d layer=%u conv=%016llx "
+                                         "rec=%016llx\n",
+                                         row, lanes[row], slot, layer,
+                                         static_cast<unsigned long long>(fnv(cb)),
+                                         static_cast<unsigned long long>(fnv(rb)));
+                        }
+                        std::fflush(file);
+                        std::fclose(file);
+                    }
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "[gdn-state-dump] failed: %s\n", error.what());
+                    std::fflush(stderr);
+                }
+            }
             const TokenId* token_base =
                 speculative_backend == SpeculativeBackend::Mtp
                     ? mtp_host_egress->licensed_tokens.data() + row * width

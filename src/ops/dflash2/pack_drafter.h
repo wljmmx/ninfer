@@ -108,7 +108,8 @@ struct Tree16VerifyFrameView {
 };
 
 // Process-cached operator switch for the experimental Tree-16 drafter path: true when
-// NINFER_DF2_TREE16_CAL (or the upstream alias STRATA_DF2_TREE16_CAL) is truthy, default false.
+// NINFER_DF2_TREE16_CAL (or the upstream alias STRATA_DF2_TREE16_CAL) is truthy, default true
+// (task-63; an explicit 0/false disables it and repeatable mode pins it off).
 // See dflash2_tree16.h. Nothing changes when this is false.
 [[nodiscard]] bool tree16_enabled();
 

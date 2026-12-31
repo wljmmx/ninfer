@@ -1,6 +1,7 @@
 // Host-only unit test for the wide BF16-TC fused HC pair policy (no CUDA device needed).
-// Covers the opt-in switches, the T=9..24 / NG4 T=25..32 domain, geometry tiling
-// constraints and the workspace layout shared with the kernel launcher.
+// task-62: covers the default-ON switches, explicit 0/false opt-outs, the T=9..24 / NG4
+// T=25..32 domain, geometry tiling constraints and the workspace layout shared with the kernel
+// launcher.
 
 #include "ops/gated_residual/wide_pair_policy.h"
 
@@ -39,57 +40,86 @@ int main() {
     set_env("NINFER_HC_BF16TC_NG4", nullptr);
     set_env("NINFER_HC_BF16TC_FUSE_RED", nullptr);
 
-    // Default OFF: the existing one-column fused / unfused routes stay untouched.
-    CHECK(!wp::enabled());
-    CHECK(!wp::ng4_enabled());
-    CHECK(!wp::fuse_red_enabled());
-    CHECK(wp::max_tokens() == 0);
-    CHECK(!wp::eligible(16, 2048, 256));
-
-    // Base opt-in: T = 9..24 only.
-    set_env("NINFER_HC_BF16TC", "1");
+    // task-62 default ON: wide, NG4 and FUSE_RED are enabled with no environment set.
     CHECK(wp::enabled());
-    CHECK(!wp::ng4_enabled());
-    CHECK(!wp::fuse_red_enabled());
-    CHECK(wp::max_tokens() == 24);
+    CHECK(wp::ng4_enabled());
+    CHECK(wp::fuse_red_enabled());
+    CHECK(wp::max_tokens() == 32);
+    CHECK(wp::max_tokens(false) == 24);
+    CHECK(wp::max_tokens(true) == 32);
     CHECK(!wp::eligible(8, 2048, 256));
     CHECK(wp::eligible(9, 2048, 256));
     CHECK(wp::eligible(16, 2048, 256));
     CHECK(wp::eligible(24, 2048, 256));
-    CHECK(!wp::eligible(25, 2048, 256));
-    CHECK(!wp::eligible(32, 2048, 256));
+    CHECK(wp::eligible(25, 2048, 256));
+    CHECK(wp::eligible(32, 2048, 256));
     CHECK(!wp::eligible(33, 2048, 256));
 
-    // NG4 extends the single-pass cap to 32, but only with the base switch on.
+    // Explicit opt-out spellings on the base switch turn the whole wide route off.
+    for (const char* off : {"0", "false", "FALSE", "Off", "off", "no", "NO"}) {
+        set_env("NINFER_HC_BF16TC", off);
+        CHECK(!wp::enabled());
+        CHECK(!wp::ng4_enabled());
+        CHECK(!wp::fuse_red_enabled());
+        CHECK(wp::max_tokens() == 0);
+        CHECK(!wp::eligible(16, 2048, 256));
+    }
+    // Other non-empty values keep the switch on.
+    set_env("NINFER_HC_BF16TC", "true");
+    CHECK(wp::enabled());
+    CHECK(wp::ng4_enabled());
+    CHECK(wp::fuse_red_enabled());
+    set_env("NINFER_HC_BF16TC", "1");
+    CHECK(wp::enabled());
+
+    // NG4 explicit off keeps the base T=9..24 window; NG4 on extends it to 32.
+    set_env("NINFER_HC_BF16TC_NG4", "0");
+    CHECK(wp::enabled());
+    CHECK(!wp::ng4_enabled());
+    CHECK(wp::max_tokens() == 24);
+    CHECK(wp::eligible(24, 2048, 256));
+    CHECK(!wp::eligible(25, 2048, 256));
+    CHECK(!wp::eligible(32, 2048, 256));
+    set_env("NINFER_HC_BF16TC_NG4", "false");
+    CHECK(!wp::ng4_enabled());
     set_env("NINFER_HC_BF16TC_NG4", "1");
     CHECK(wp::ng4_enabled());
     CHECK(wp::max_tokens() == 32);
     CHECK(wp::eligible(25, 2048, 256));
     CHECK(wp::eligible(32, 2048, 256));
     CHECK(!wp::eligible(33, 2048, 256));
-    set_env("NINFER_HC_BF16TC", "0");
-    CHECK(!wp::enabled());
-    CHECK(!wp::ng4_enabled());
-    CHECK(wp::max_tokens() == 0);
-    CHECK(!wp::eligible(16, 2048, 256));
-    set_env("NINFER_HC_BF16TC_NG4", nullptr);
-    set_env("NINFER_HC_BF16TC", "1");
 
-    // FUSE_RED is an independent opt-in that requires the base switch.
+    // FUSE_RED explicit off still runs the wide pair, only without the fused reduce. It cannot
+    // be enabled while the base switch is explicitly off.
+    set_env("NINFER_HC_BF16TC_FUSE_RED", "0");
+    CHECK(wp::enabled());
+    CHECK(!wp::fuse_red_enabled());
+    CHECK(wp::eligible(16, 2048, 256));
+    set_env("NINFER_HC_BF16TC_FUSE_RED", "false");
+    CHECK(!wp::fuse_red_enabled());
     set_env("NINFER_HC_BF16TC_FUSE_RED", "1");
     CHECK(wp::fuse_red_enabled());
     set_env("NINFER_HC_BF16TC", "0");
     CHECK(!wp::fuse_red_enabled());
+    CHECK(!wp::ng4_enabled());
+    CHECK(wp::max_tokens() == 0);
     set_env("NINFER_HC_BF16TC", "1");
     set_env("NINFER_HC_BF16TC_FUSE_RED", nullptr);
-    CHECK(!wp::fuse_red_enabled());
+    set_env("NINFER_HC_BF16TC_NG4", nullptr);
+    CHECK(wp::fuse_red_enabled());
+    CHECK(wp::ng4_enabled());
 
-    // Truthiness: unset, empty and "0" are off; any other non-empty value is on.
+    // Truthiness helper: unset/empty/0/false/off/no are off; other non-empty values are on.
     CHECK(!wp::env_truthy(nullptr));
     CHECK(!wp::env_truthy(""));
     CHECK(!wp::env_truthy("0"));
+    CHECK(!wp::env_truthy("false"));
+    CHECK(!wp::env_truthy("FALSE"));
+    CHECK(!wp::env_truthy("off"));
+    CHECK(!wp::env_truthy("no"));
     CHECK(wp::env_truthy("1"));
     CHECK(wp::env_truthy("2"));
+    CHECK(wp::env_truthy("true"));
 
     // Geometry: width multiple of 512 up to 2560, rank multiple of 64 up to 320.
     CHECK(wp::geometry_ok(2048, 256));

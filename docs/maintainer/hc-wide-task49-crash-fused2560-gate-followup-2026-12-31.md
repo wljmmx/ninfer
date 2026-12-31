@@ -3,6 +3,11 @@
 Date: 2026-12-31. Task `task-49` (closeout round 5). Baseline: ninfer HEAD `542d10ced` (clean tree).
 No GPU run, no project build, no commit, no default change.
 
+> **task-62 更新（2026-12-31）**：用户明确要求 HC wide/NG4/FUSE_RED 默认启用；task-62 已把
+> `wide_pair_policy.h` 三个开关改为默认 ON（显式 `0/false/off/no` 关闭）。本文 §0 中“保持默认
+> OFF”的结论是 task-49 的历史建议，已被覆盖；0xC0000005 仍无 dump，静态复核与最新复现/dump
+> 命令见 [hc-wide-task62-default-on-and-crash-review-2026-12-31.md](<hc-wide-task62-default-on-and-crash-review-2026-12-31.md>)。
+
 ## 0. TL;DR
 
 1. **0xC0000005（wide_fuse_red，262K/C4，日志停在 `[rope] scaling=...`）**：静态证据表明崩溃发生在

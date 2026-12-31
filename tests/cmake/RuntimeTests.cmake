@@ -133,3 +133,16 @@ ninfer_add_test(ninfer_checkpoint_accounting_test
 ninfer_add_test(ninfer_normalize_repeatable_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_normalize_repeatable.cpp"
   LIBRARIES ninfer_engine ninfer_runtime_support ninfer_core)
+
+# task-61: idle QSA host-tier resize SSD refusal: the refused report keeps the old geometry,
+# backoff / state-profile failure count / qsa_resize_ssd_refused fallback token / no fail-all
+# decisions are inline in runtime/engine/engine_core.h (no Device); this host test calls them.
+ninfer_add_test(ninfer_qsa_resize_refusal_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_qsa_resize_refusal.cpp"
+  LIBRARIES ninfer_engine ninfer_runtime_support ninfer_core)
+
+# task-61: captured Tree-16 negative gate (host half): env_on=false is the captured-round shape
+# (draft.cpp: tree16_enabled() && !capturing) and must stay on the chain verifier even when every
+# model capability and the VRAM scratch grant are present. Pure tree16_state.h header.
+ninfer_add_test(ninfer_tree16_captured_chain_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_tree16_captured_chain.cpp")

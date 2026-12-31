@@ -1,5 +1,6 @@
-// Host wrapper for the opt-in wide BF16 Tensor-Core fused HC pair. See wide_pair.h and
-// kernel/fused_gr_wide.cu for the numerics, the Strata origins and the skipped parts.
+// Host wrapper for the wide BF16 Tensor-Core fused HC pair (default ON since task-62; explicit
+// NINFER_HC_BF16TC*=0|false opts out). See wide_pair.h and kernel/fused_gr_wide.cu for the
+// numerics, the Strata origins and the skipped parts.
 
 #include "ops/gated_residual/wide_pair.h"
 

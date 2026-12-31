@@ -1,17 +1,20 @@
 #pragma once
 
-// Opt-in wide BF16 Tensor-Core fused pair policy for the four-stream hyper-connection
-// mix (Strata v0.2.47 wide BF16TC HC: f85220444, 24f98b014, 9f99c1991, e3c3e2a2b,
-// 84576583c, 0a36b83b1; the SM120 256-CTA, PDL and T>32 chunking parts are not ported).
+// Wide BF16 Tensor-Core fused pair policy for the four-stream hyper-connection mix (Strata v0.2.47
+// wide BF16TC HC: f85220444, 24f98b014, 9f99c1991, e3c3e2a2b, 84576583c, 0a36b83b1; the SM120
+// 256-CTA, PDL and T>32 chunking parts are not ported).
 //
-// Pure host arithmetic: no CUDA headers, no device calls. The defaults are OFF; the
-// existing one-column SIMT fused pair (NINFER_HC_FUSED) and the unfused
-// hc_combine_norm + hc_mix route keep running unless the caller explicitly opts in.
+// Pure host arithmetic: no CUDA headers, no device calls. task-62 makes the wide pair **default
+// ON** (enabled/NG4/FUSE_RED all true) per the operator's closeout request; the existing
+// one-column SIMT fused pair (NINFER_HC_FUSED) and the unfused hc_combine_norm + hc_mix route are
+// still used outside the wide T domain or after an explicit opt-out.
 //
 // Environment switches (mirroring Strata's names with the NINFER_ prefix):
-//   NINFER_HC_BF16TC=1            wide fused pair for T = 9..24 (NG=2/3 single pass)
-//   NINFER_HC_BF16TC_NG4=1        extends it to T = 25..32 (NG=4; requires the base switch)
-//   NINFER_HC_BF16TC_FUSE_RED=1   fuses the down reduction into the last CTA (requires the base switch)
+//   NINFER_HC_BF16TC=0|false      disable the wide pair (T=9..24 and T=25..32)
+//   NINFER_HC_BF16TC_NG4=0|false  keep the base T=9..24 window (disable NG=4 T=25..32)
+//   NINFER_HC_BF16TC_FUSE_RED=0|false  run the separate down reduce instead of the fused one
+// Unset (or empty) keeps the default ON. 0/false/off/no (case-insensitive) disables a switch;
+// other values (1/true/...) keep it on. NG4 and FUSE_RED still require the base switch.
 //
 // Why the lower bound is 9: ninfer's existing fused pair covers T=1 and the unfused
 // hc_mix handles T=2..8; the wide single-pass kernels start where Strata's wide path
@@ -40,23 +43,52 @@ inline constexpr int kUpCols        = 16;   // features per up block (x four str
 inline constexpr int kMaxWidthInner = kMaxWidth;
 inline constexpr int kMaxRankInner  = kMaxRank;
 
-inline bool env_truthy(const char* value) {
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
+inline bool ascii_iequals(const char* value, const char* word) {
+    if (value == nullptr || word == nullptr) { return false; }
+    while (*value != '\0' && *word != '\0') {
+        char a = *value++;
+        char b = *word++;
+        if (a >= 'A' && a <= 'Z') { a = static_cast<char>(a - 'A' + 'a'); }
+        if (b >= 'A' && b <= 'Z') { b = static_cast<char>(b - 'A' + 'a'); }
+        if (a != b) { return false; }
+    }
+    return *value == '\0' && *word == '\0';
 }
 
-inline bool enabled() { return env_truthy(std::getenv("NINFER_HC_BF16TC")); }
+// Explicit off values: anything starting with '0' (legacy env=0/00) and the words
+// false/off/no (case-insensitive). Unset/empty keeps the default.
+inline bool env_explicitly_off(const char* value) {
+    if (value == nullptr || value[0] == '\0') { return false; }
+    if (value[0] == '0') { return true; }
+    return ascii_iequals(value, "false") || ascii_iequals(value, "off") ||
+           ascii_iequals(value, "no");
+}
 
-inline bool ng4_requested() { return env_truthy(std::getenv("NINFER_HC_BF16TC_NG4")); }
+// Value truthiness for callers that need "is this explicit string on": unset/empty and explicit
+// off words are false; any other non-empty value is on.
+inline bool env_truthy(const char* value) {
+    return value != nullptr && value[0] != '\0' && !env_explicitly_off(value);
+}
+
+// task-62 default ON: the switch is enabled unless the environment explicitly turns it off.
+inline bool env_default_on(const char* name) {
+    const char* value = std::getenv(name);
+    return value == nullptr || value[0] == '\0' || env_truthy(value);
+}
+
+inline bool enabled() { return env_default_on("NINFER_HC_BF16TC"); }
+
+inline bool ng4_requested() { return env_default_on("NINFER_HC_BF16TC_NG4"); }
 
 inline bool ng4_enabled() { return enabled() && ng4_requested(); }
 
 inline bool fuse_red_enabled() {
-    return enabled() && env_truthy(std::getenv("NINFER_HC_BF16TC_FUSE_RED"));
+    return enabled() && env_default_on("NINFER_HC_BF16TC_FUSE_RED");
 }
 
 inline int max_tokens(bool with_ng4) { return with_ng4 ? kNg4MaxTokens : kBaseMaxTokens; }
 
-// 0 when the opt-in is off, else 24 (base) or 32 (NG=4).
+// 0 when the base switch is explicitly off, else 32 (NG4 default) or 24 (NG4 explicitly off).
 inline int max_tokens() { return enabled() ? max_tokens(ng4_enabled()) : 0; }
 
 inline bool geometry_ok(int width, int rank) {

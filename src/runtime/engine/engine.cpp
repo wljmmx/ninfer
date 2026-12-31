@@ -1165,13 +1165,12 @@ std::vector<std::string> Engine::tier_policy_fallbacks() const {
                         add("ssd_qsa_backing_grow_refused");
                     }
                 }
-                // task-57: an idle QSA host-tier resize refused by the sparse SSD backing (the
+                // task-57/61: an idle QSA host-tier resize refused by the sparse SSD backing (the
                 // previous geometry was kept). Live signal: the engine-core counter only moves on
-                // an actual refusal.
+                // an actual refusal; the pure helper also deduplicates against existing tokens.
                 if constexpr (requires { core->qsa_resize_ssd_refusal_snapshot(); }) {
-                    if (core->qsa_resize_ssd_refusal_snapshot() > 0) {
-                        add("qsa_resize_ssd_refused");
-                    }
+                    runtime::qsa_resize_ssd::append_policy_fallback(
+                        out, core->qsa_resize_ssd_refusal_snapshot());
                 }
                 // Process-wide QSA tier atomic: real zero until a pageable fallback runs.
                 const auto& counters = ninfer::ops::detail::qsa::qsa_tier_counters();

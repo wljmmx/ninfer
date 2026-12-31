@@ -24,7 +24,8 @@
 //   * per-node GDN replay/state addressing and PLE per-node history (T16-D);
 //   * tree accept with the greedy walk and the non-greedy explicit exit (T16-E).
 // Until those exist the engine keeps verifying the chain drafts; the calibrated selector builds the
-// frame only under the default-off NINFER_DF2_TREE16_CAL switch and nothing reads it in the hot path.
+// frame only under the (task-63 default-on, explicit 0 off) NINFER_DF2_TREE16_CAL switch; gate
+// readiness still decides whether a round runs the tree verifier or stays on the chain.
 
 #include "ops/dflash2/dflash2_tree16.h"
 

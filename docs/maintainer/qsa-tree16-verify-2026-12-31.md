@@ -1,4 +1,4 @@
-# Tree-16 QSA tree-aware verify（indexed attention）— task-52 / task-55
+# Tree-16 QSA tree-aware verify（indexed attention）— task-52 / task-55 / task-64
 
 - 日期：2026-12-31。基线 HEAD `542d10ced`（工作树干净；执行期间其他 agent 正在改
   `execution/tree16_state.h`/`tree16_verify.h`/`text.cpp`/`draft.cpp` 等 task-53/50/51 文件，本任务未碰它们）。
@@ -13,6 +13,8 @@
   （binding == nullptr）逐位不变。
 
 ## task-55 更新（2026-12-31）：BF16 非 streamed paged 设备子集（dense-equivalent）
+
+（历史状态：task-64 将非 streamed 子集扩展到 rk4v4 并修正 gather 的按行地址，见下一节。）
 
 **状态**：`qsa_tree16_device_ready = true`。实现的是 **BF16 非 streamed 64-token paged QSA KV** 的
 **dense-equivalent** 子集，默认仍 OFF（`NINFER_DF2_TREE16_CAL` / tree readiness 门控）、eager-only：
@@ -102,16 +104,201 @@
   留在 chain（非 BF16/streamed/前缀 >4S）。注意若 tree readiness 因 GDN/PLE 等未 Ready，binding 不会
   设置，日志也不会出现（仍走 chain）。
 
+## task-64 更新（2026-12-31）：rk4v4 非 streamed paged 子集 + streamed 可行性评估
+
+**状态**：`qsa_tree16_device_ready = true`（保持），新增
+`qsa_tree16_rk4v4_device_ready = true`（`qsa_tree16.h`，经 `qsa_tree16_ops.h` 亦可见）。
+`qsa_tree16_paged_storage_supported(storage)`：`BFloat16` → true；
+`RotatedInt4KeyInt4ValueGroup64` → true（仅当 rk4v4 marker）；其他 storage → false。
+支持范围**仅**：非 streamed 64-token paged QSA 主 KV（BF16 或 rk4v4）+ 每行
+`base + live_T <= 4 * selection_blocks`（dense-equivalent）+ eager（`!capturing`）。
+**streamed QSA（含 35B 默认 live 的 rk4v4 + streamed auto）仍走 chain**，本轮未实现 streamed tree
+路径（评估见下）。
+
+### task-64.1 rk4v4 非 streamed paged 实现
+
+- **存储布局（与链式 `ops::qsa_prepare` 一致）**：`RotatedInt4KeyInt4ValueGroup64` 的 K/V data 均为
+  U8 packed int4（256 dims → 128 B/head/token，低 nibble 为偶维度），G64 FP16 scales 为 4 half
+  （8 B/head/token，`scale[d/64]`）。K 在写入时经 `normalized_hadamard_d256_inplace` 旋转；V 保持
+  原始坐标域；index leaves 对两种 storage 都始终是 BF16（`qsa_prepare` 校验），所以
+  `qsa_tree16_commit_index_tail` 对 rk4v4 无需修改。
+- **scratch（`qsa_tree16_acquire_scratch(..., KvCacheStorage storage, ...)`）**：按 storage 选择
+  scratch paged cache 的物理布局。BF16：K `{256,64,kv_heads,pages}` BF16、V FP16、无 scale；
+  rk4v4：K/V data `{128,64,kv_heads,pages}` U8 + K/V scales `{4,64,kv_heads,pages}` FP16；index
+  leaves `{128,16,1,pages}` BF16 不变。`qsa_prepare` 直接把 staged 量化 bytes 写入 scratch
+  rk4v4 pages（不写持久 cache）。scratch 另加 rk4v4-only 的 per-layer staged 量化列区域
+  `kv_stage`：`[layers][batch][kv_heads][columns] x 272 B`，cell 布局常量见
+  `qsa_tree16.h`：`K data [0,128)`、`K scale [128,136)`、`V data [136,264)`、`V scale [264,272)`。
+  容量：8 lanes / 40 layers / 16 cols / kv_heads=2 时 BF16 ≈ 3.4 MiB，rk4v4 ≈ 4.6 MiB（其中
+  kv_stage 40×8×2×16×272 ≈ 2.66 MiB）；仍 < 8 MiB，上限不变。
+- **gather（`qsa_tree16_gather_kv_columns`，`storage` 字段）**：
+  - BF16：沿用 16-bit copy（K BF16 / V FP16）。
+  - rk4v4：`gather_kv_columns_rk4v4_kernel` 解码 scratch rk4v4 cell：K 解码到 **BF16 旋转域**
+    （不逆 Hadamard），V 解码到 **FP16 原始域**，写入每行 column scratch
+    `[D,Hkv,columns]`；同时把该 cell 的原始量化 bytes（128+8+128+8）拷入本 layer 的
+    `kv_stage`（供 accept 逐字节提交，保证与链式 prepare 写的持久 bytes 相同）。
+  - **修正 task-55 latent bug**：`rows[b].kv_k/kv_v` 是**每行**独立的 column buffer
+    （`tree16_verify.h` 契约：`[head_dim, kv_heads, columns]`，无 batch 维）。task-55 的 BF16
+    gather 对 `dst` 多加了 `columns * b`（第 2 行起写到 buffer 后半），dense attention/commit
+    按 `batch=1` 读第 0 段会读错；本任务改为每行 `dst = (h + kv_heads*col)*D`（rk4v4 gather 与
+    `qsa_tree16_commit_kv` 的 BF16 源地址同样按每行 buffer 处理）。batch=1 时行为不变。
+- **attention（`qsa_tree16_attention_masked_rk4v4`，`rk4v4_tree_attention_kernel`）**：每
+  `(column, query_head)` 一个 block、256 线程（8 warps），与 dense BF16 kernel 相同的 masked
+  online-softmax 结构：每 warp 先读 query 8 个维度的 BF16，随后
+  `normalized_hadamard_d256_inplace(qreg, lane)` 旋转 Q；持久前缀 `[0, base)` 用
+  `block_tables[table_row*logical_pages + (key>>6)]` 取 page，读 `k_pages`/`v_pages` U8 与
+  `k_scale_pages`/`v_scale_pages` FP16（Tensor `nb[1..3]` 字节 stride），
+  K：`rk4_unpack(kd[d>>1], d&1) * __half2float(ks[d/64])`（旋转域，与旋转后的 Q 点积），
+  V：同式解码（原始域）；staged 祖先列读 column scratch 的 BF16 旋转域 K / FP16 V；mask 为
+  `visible[u] & ((1<<T)-1)`，`u>=T` 或 band==0 写 BF16 零；输出 BF16 attention（gate 仍由
+  `qsa_layer` 的 `ops::sigmoid_mul` 施加）。`qsa_mix` 的 rk4v4 分支传入持久 rk4v4 cache 的
+  data/scale 指针及各自字节 stride（`k_pages.nb[1..3]` 等）。BF16 分支继续调用
+  `strata::kernels::df2_tree16_attention_masked_bf16`。
+- **accept KV commit（`qsa_tree16_commit_kv(args, stream)`）**：
+  - rk4v4：`commit_kv_rk4v4_kernel` 按 accepted path `path[b, k]`、`k < licensed_count[b]`，
+    把 `kv_stage` 中该 layer 的 272 B cell（K data 128、K scale 8、V data 128、V scale 8）
+    逐字节拷到持久 rk4v4 pages 的 `base_positions[b] + k`（page=`pos>>6`、off=`pos&63`，
+    data scale 各用 Tensor `nb[1..3]` 字节 stride；absent page/越界 page 跳过）。只写 accepted
+    path，不写 rejected columns 和已提交前缀；提交后持久 bytes 与链式 `qsa_prepare` 等价。
+  - BF16：`commit_kv_bf16_kernel` 从 `kv_k_rows/kv_v_rows + layer*kv_layer_stride_bytes`
+    的每行 column scratch 拷到持久 BF16/FP16 pages（需调用方传 row 指针与 layer stride）；
+    draft.cpp 目前 BF16 仍走既有 `df2_tree16_commit_kv_bf16`（逐行 batch=1），二者等价。
+  - index leaves + raw tail 仍由 `qsa_tree16_commit_index_tail` 提交（rk4v4 不需要改它）；
+    coarse planes 在非 streamed BF16/rk4v4 不存在（N/A）。
+- **gate / dflash-tree 集成（dflash-tree 已接线，并带两个 marker=true 在其 MSVC 工程 flags 下复编通过）**：`draft.cpp` 的门：
+  非 indexed attention layer 必须 BF16（`facts.dense_kv_bf16_supported`）；indexed layer 允许
+  `qsa_tree16_paged_storage_supported(cache.storage)`（BF16/rk4v4）且 `!qsa_streamed`；
+  `facts.indexed_tree_supported = qsa_tree16_device_ready && !qsa_streamed && indexed_kv_ok &&
+  dense_kv_bf16 && subset_ok`（`subset_ok` = 每行 `frontier + live_T <= 4*selection_blocks`）。
+  accept 时 indexed layer：BF16 → 既有 dense commit 循环；存储非 BF16（rk4v4）→
+  `QsaTree16CommitKvArgs{layer=compact, path=tree_path.data, licensed_counts, table_rows,
+  cache}`（不传 row 指针，rk4v4 不需要）调用 `qsa_tree16_commit_kv`；随后逐 indexed layer 调
+  `qsa_tree16_commit_index_tail`。dflash-tree 已把 rk4v4 的 `qsa_tree16_commit_kv` 调用提出逐 row
+  循环：每个 indexed 非 BF16 layer 一次（full-batch `tree_path`/`licensed_counts`/`text_rows` +
+  `cache`）；BF16 indexed layer 仍走既有 dense `df2_tree16_commit_kv_bf16` 循环；
+  `qsa_tree16_commit_index_tail` 仍逐 indexed layer 在 accept 后调用。captured 轮仍 chain。
+  **集成验证（dflash-tree 反馈）**：draft.cpp 在其 MSVC 工程 flags 下带
+  `qsa_tree16_device_ready=true` + `qsa_tree16_rk4v4_device_ready=true` 复编 **exit 0**
+  （1,096,061 B object）；tree host tests 通过（`test_tree16_state` 1,078,423 checks、
+  `test_tree16_verify_frame` OK）。
+- **日志**：verify 每 indexed layer/轮
+  `[qsa-tree16] layer=<fidx> columns=<w> batch=<b> base0=<base0> live0=<T0> mode=<bf16|rk4v4>-dense-equivalent`
+  （前 256 行）；rk4v4 accept 每 layer/调用
+  `[qsa-tree16] commit_kv layer=<compact> storage=rk4v4 columns=<w> batch=<b>`；
+  `[qsa-tree16] commit layer=<compact> columns=<w> batch=<b> index_tail=1`（两种 storage）。
+  BF16 走 dense commit 时没有 `commit_kv … storage=bf16` 日志（如需该行可让 draft 改调
+  `qsa_tree16_commit_kv` 并传 `kv_k_rows/kv_v_rows/kv_layer_stride_bytes`）。
+
+### task-64.2 streamed QSA（host-tier blocks / stream authority）可行性评估 — 本轮不可行
+
+**结论**：streamed QSA 的 tree verify/commit 本轮不可行，保持 chain；35B 默认 live（rk4v4 +
+streamed auto）不进入 `[qsa-tree16]` 路径。原因/不可行点：
+
+1. **streamed 没有可重用的 paged K/V 权威区**：非 streamed 的 tree 路径依赖 paged 主 cache
+   （`PagedKVBatchLayerView` + block table）做持久前缀读取与 accepted path 写入；streamed QSA
+   的主 KV 权威是逐层 host blocks/pinned window/backing 与 device slots/pager
+   （`KvStreamHostTier`、slot map、dirty/eviction），`qsa_prepare_streamed` 直接写持久 host
+   4-token blocks/slots/index planes（含 coarse 平面，默认 streamed index 是 q8/coarse/leaf-host）。
+   当前没有“树 staging 用的 shadow stream authority”（独立的 host block/slot/backing + 不写持久
+   权威），也没有 streamed tree scratch 的大小/布局/预算方案；直接复用会污染持久 KV/index/tail。
+2. **读取路径不同**：tree attention 需要读“已提交前缀 `[0, base)` + 显式祖先列”。已提交前缀在
+   streamed 下可能位于 host tier/pinned blocks/backing/SSD，需要经 tier resolver/demand upload
+   映射到 device slots（`qsa_stream_runtime`/`KvStreamHostTier` 的 window、slot、pin/evict
+   语义），而现有 tier resolver/direct 分支是为链式位置因果矩形与 slot map 设计的，不接受
+   tree binding 的显式 cell 列表/祖先 mask；tree 的 staging 列也不在 stream layout 中（而是
+   BF16/FP16 或 rk4v4 量化列的 dense-tree column scratch）。要支持需新增“tree-masked GQA over
+   streamed prefix + staged columns”路径，或先把前缀按 tree cell 显式解映射再上传/读取。
+3. **accept commit 路径不同**：streamed commit 要按 accepted path 生成/更新 streamed 4-token
+   block（含 index leaf/coarse planes、tail/host backing、dirty/flush、slot/window 状态、
+   eviction），且 tree 的列地址是 `base+path[k]` 的非连续子集；需要新的 streamed tree commit
+   kernel/更新协议，不能复用非 streamed 的 `qsa_tree16_commit_kv`/`qsa_tree16_commit_index_tail`
+   （后者的 index/tail 假定非 streamed 的 paged index planes 与持久 tail slots）。
+4. **预算与生命周期**：streamed tree 需要为 staging 列 + shadow host blocks/device slots 增加
+   预算（随可见前缀块数/tier window 增长，不再是一个小 VRAM scratch），并与
+   `KvStreamHostTier` 的 window/dirty/evict、`qsa_stream_runtime` 的 slot map 及 C8 并发状态
+   生命周期协调；本轮无法在保持现有 streamed 链路径不变的前提下安全落地。
+
+**后续拆分建议**：(a) `qsa_prepare_streamed_tree`：tree staging 的 shadow host blocks/slots +
+不写持久权威 + scratch 预算模型；(b) streamed tier 的 tree-masked 读取（显式 cell→slot 解析、
+demand upload、与 direct/demand 分支和 window/evict 协同）；(c) streamed accept commit
+（accepted path → streamed 4-token blocks/index/coarse/tail + dirty/flush + slot 状态）；
+(d) 该子集的 host 测试与 GPU 验证（35B 默认 live rk4v4+streamed auto）。在 (a)-(c) 完成前
+gate 必须让所有 streamed QSA 轮走 chain。
+
+### task-64 编译/测试（本任务已跑，未跑 GPU）
+
+- `nvcc 13.5 -std=c++20 -arch=sm_89 -Xcompiler /w -I src -I include -I third_party -c
+  src/ops/softmax_attention/qsa/qsa_tree16_ops.cu` → **exit 0**（`qsa_tree16_ops.obj`）。
+- `g++ -std=c++20 -fsyntax-only -Wall -Wextra` on `qsa_layer.cpp`（含 CUDA include）→ **exit 0**。
+- Host tests（g++ 独立编译并运行，全部 exit 0）：`test_qsa_tree16`（新增 rk4v4
+  marker/storage/cell-layout static_assert；输出含 `rk4v4 ready + cell layout`）、
+  `test_qsa_tier_policy`、`test_qsa_kv_stream_pin_fallback`、
+  `test_qsa_kv_stream_chunk_plan`、`test_qsa_rk4v4_i8`。
+- `git diff --check`（本任务写范围）→ 0。未跑工程完整构建/GPU。
+
+### task-64 lead GPU 验证命令（qwen4 q4native）
+
+```powershell
+$model = 'R:\model\qwen4_35b_a3b_abliterated_q4native\qwen4_35b_a3b_abliterated_q4native.ninfer'
+$serve = '<new build>\infer-serve.exe'
+$base  = @('--host','127.0.0.1','--port','11438','--max-context','262144','--max-concurrency','1',
+           '--max-pending-requests','4','--prefill-chunk','1024','--no-cuda-graph',
+           '--controller-mode','auto','--kv-capacity','auto','--kv-residency-slack-mib','auto',
+           '--kv-evict','auto','--preserve-thinking','--spec','dflash2','--draft-tokens','7',
+           '--default-max-tokens','64')
+```
+
+发短 prompt（例如 24-id/≤256 token，greedy，保证每行 `frontier + 16 <= 2048`）。三组对照：
+
+1. **rk4v4 非 streamed（新支持）**：`NINFER_DF2_TREE16_CAL=1`、`NINFER_QSA_STREAMED=0`、
+   `NINFER_QSA_HOST_TIER=0`，`--kv-dtype rk4v4`。预期每个 indexed layer 出现
+   `[qsa-tree16] layer=… mode=rk4v4-dense-equivalent` 与
+   `[qsa-tree16] commit_kv layer=… storage=rk4v4 …`（accepted 轮），以及
+   `[qsa-tree16] commit layer=… index_tail=1`；与不设 `NINFER_DF2_TREE16_CAL` 的链式 rk4v4 运行
+   对比 24-id / PPL / acceptance（dense vs sparse kernel 顺序不同会带来小数值差异）。
+2. **streamed 边界（必须保持 chain）**：`NINFER_DF2_TREE16_CAL=1`、`--kv-dtype rk4v4`，
+   `NINFER_QSA_STREAMED` 不设（auto，35B 默认 live 即 streamed）或 `=1`。预期**没有**
+   `[qsa-tree16] layer=…` / `commit_kv` / `commit layer=… index_tail=1` 行（gate 让
+   `indexed_tree_supported=false`）；仍出现 streamed 正常日志。若出现 `qsa_mix: QSA tree-aware
+   verify … streamed` 错误说明 gate 未拦下 streamed。
+3. **BF16 非 streamed 回归**：`NINFER_DF2_TREE16_CAL=1`、`NINFER_QSA_STREAMED=0`、
+   `NINFER_QSA_HOST_TIER=0`，`--kv-dtype bf16`。预期
+   `[qsa-tree16] layer=… mode=bf16-dense-equivalent` + `[qsa-tree16] commit layer=… index_tail=1`
+   （BF16 仍走既有 dense `df2_tree16_commit_kv_bf16`，无 `commit_kv` 行）；与无
+   `NINFER_DF2_TREE16_CAL` 的链式 BF16 对比 24-id / PPL / acceptance（task-55 回归）。
+
+若出现 `qsa_mix: QSA tree-aware verify …` 错误（非 streamed 轮）：说明该轮不满足 dense 子集
+（`frontier+live_T > 4*selection_blocks`）、storage 不在子集、或 gate 未保持 chain；检查
+`facts.indexed_tree_supported`/`subset_ok` 与 `qsa_tree16_paged_storage_supported`。
+
+### task-64 残余
+
+- **streamed QSA tree**（host-tier blocks/stream authority）未实现（见 task-64.2 的 (a)-(d)
+  拆分）；35B 默认 live rk4v4+streamed auto 仍 chain。
+- 完整 tree-aware **sparse** path（逻辑 indexer 选块/物理 remap/显式 cell sparse GQA）与
+  `frontier+live_T > 4*selection_blocks` 的长前缀仍 chain；其他 storage（int8/fp8/nvfp4/
+  RK*E8 等）仍 chain；captured 轮仍 chain；coarse planes 在非 streamed BF16/rk4v4 不存在。
+- 数值：rk4v4 dense kernel 在 FP32 中旋转 Q/解码 rk4（稀疏 kernel 将旋转后的 Q 与 dequant K/V
+  以 FP16 送入 MMA），BF16 dense attention 在 gate 前先做 BF16 舍入（稀疏 kernel 在 gate 后
+  做最终 BF16 舍入）；dense 与 sparse 的 online-softmax tile 顺序不同 → 与链式结果有微小数值
+  差异，数学上等价（dense-equivalent 子集）。
+- dflash-tree 已把 rk4v4 `qsa_tree16_commit_kv` 调用提出逐 row 循环（每个 indexed 非 BF16
+  layer 一次，full-batch）；BF16 仍 dense commit，`qsa_tree16_commit_index_tail` 仍逐 indexed
+  layer。draft.cpp 的 MSVC 复编（marker 均 true）+ tree host tests 已由 dflash-tree 确认通过
+  （见 task-64.1 集成验证）。
+- GPU 端到端本次未跑（由 lead 按上面命令验证）；我侧文件未做 MSVC 完整构建（仅 g++ 语法检查 +
+  nvcc 编译 + host 测试；draft.cpp 由 dflash-tree 做了 MSVC 复编）。
+
 ## 0. 结论（诚实状态）
 
 | 项 | 状态 |
 |---|---|
 | QSA tree-aware 的 host 规划/参考/接受路径提交计划（祖先链、物理 staging cell、逻辑选择→物理 cell 重映射、append ancestors、dense/sparse 参考 attention、accept commit plan） | **已实现并有 host 测试**：`src/ops/softmax_attention/qsa/qsa_tree16.h` + `tests/.../test_qsa_tree16.cpp`（`ninfer_qsa_tree16_test`，PASS） |
-| `qsa_mix` Verify 阶段的 tree binding 守卫/接口点 | **task-55 已实现设备子集路径**（BF16 非 streamed paged dense-equivalent，§task-55）：staging prepare → gathered K/V → 既有 masked dense tree GQA → sigmoid gate → output projection；越界/streamed/rk4v4 仍抛 `logic_error`。见 §2 |
+| `qsa_mix` Verify 阶段的 tree binding 守卫/接口点 | **task-55/64 已实现设备子集路径**（非 streamed paged dense-equivalent，BF16 或 rk4v4，§task-55/§task-64）：staging prepare → gathered K/V → masked dense tree GQA（BF16 复用 `df2_tree16_attention_masked_bf16`；rk4v4 新 kernel 旋转 Q + 解码 rk4v4 pages/列）→ sigmoid gate → output projection；越界/streamed/其他 storage 仍抛 `logic_error`。见 §2 |
 | QSA tree-masked indexer selection / sparse GQA 的**设备 kernel** | **完整版未实现**（长上下文仍 chain）；task-55 用 dense masked GQA 实现 `base+live_T ≤ 4*selection_blocks` 的精确等价子集（§task-55）。完整逻辑 indexer 选块/remap/显式 cell sparse GQA 为残余接口，见 §3.1 |
-| 中间节点只写 QSA 临时 slots/scratch、不写持久 KV/index/tail | **task-55 已实现子集**：`ops::qsa_prepare` 写到 QSA 自有 scratch paged cache + scratch raw records，verify 期间不触碰持久 authority（§task-55） |
-| accept 后只提交 accepted path 的 QSA KV/index leaf/coarse/tail | **task-55 已实现子集**：KV 由既有 dense commit 循环（BF16 K/FP16 V 列）；index leaf + raw tail 由 `qsa_tree16_commit_index_tail`；coarse 在非 streamed BF16 不存在（N/A）；见 §task-55 |
-| Gate `IndexedAttention` | `qsa_tree16_device_ready = true`（task-55 子集）；dflash-tree 的 gate 还需按轮检查 `frontier+live_T ≤ 4*selection_blocks`，否则 chain；streamed/rk4v4 保持 chain |
+| 中间节点只写 QSA 临时 slots/scratch、不写持久 KV/index/tail | **task-55/64 已实现子集**：`ops::qsa_prepare` 写到 QSA 自有 scratch paged cache（BF16 或 rk4v4）+ scratch raw records，verify 期间不触碰持久 authority（§task-55/§task-64） |
+| accept 后只提交 accepted path 的 QSA KV/index leaf/coarse/tail | **task-55/64 已实现子集**：BF16 KV 由既有 dense commit 循环或 `qsa_tree16_commit_kv`（逐行 BF16 K/FP16 V 列）；rk4v4 KV 由 `qsa_tree16_commit_kv` 把 staged 272 B 量化 cell 写回持久 rk4v4 pages；index leaf + raw tail 由 `qsa_tree16_commit_index_tail`；coarse 在非 streamed BF16/rk4v4 不存在（N/A）；见 §task-55/§task-64 |
+| Gate `IndexedAttention` | `qsa_tree16_device_ready = true`（task-55 子集）且 `qsa_tree16_rk4v4_device_ready = true`（task-64 子集）；dflash-tree 的 gate 已按轮检查 `frontier+live_T ≤ 4*selection_blocks`、indexed layer storage（BF16/rk4v4）+ `!qsa_streamed`、非 indexed attention layer BF16；streamed QSA/其他 storage/长前缀保持 chain |
 
 ## 1. Host 契约（`qsa_tree16.h`）
 

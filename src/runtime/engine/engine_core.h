@@ -63,6 +63,74 @@
 
 namespace ninfer::runtime {
 
+// task-61: pure decisions for the idle QSA host-tier resize SSD-refusal path. Inline in this
+// header (no Device, no CUDA calls) so tests/runtime/test_qsa_resize_refusal.cpp pins them on
+// host: a refused resize keeps the geometry it started with, reports refused_ssd, leaves the
+// settled baseline untouched, recaptures the released decode graphs under the old geometry and
+// never takes the worker's fail-all path. The qsa_resize_ssd_refused fallback token is published
+// only after an actual refusal.
+namespace qsa_resize_ssd {
+
+// Token added to Engine::tier_policy_fallbacks() (/control/state.tiers.policy.fallbacks).
+inline constexpr const char* kFallbackToken = "qsa_resize_ssd_refused";
+
+// Backoff after a refused resize, shared by the controller-pressure caller and its generic
+// resize-exception path: at least 5 s, or 25 WDDM sample intervals when those are longer.
+[[nodiscard]] inline std::uint64_t refusal_backoff_until_ms(std::uint64_t now_ms,
+                                                            std::uint64_t sample_ms) noexcept {
+    return now_ms + std::max<std::uint64_t>(5000, sample_ms * 25);
+}
+
+// Build the report returned when the resize attempt was refused by the sparse SSD backing.
+// `current` is the runtime's unchanged geometry (Program::qsa_stream_capacity()). Every
+// before/after pair is forced equal so callers can never observe a half-applied geometry, and
+// refused_ssd is set only when the streamed-QSA runtime is actually enabled.
+[[nodiscard]] inline models::text_arch::QsaStreamResizeReport
+refused_report(const models::text_arch::QsaStreamResizeReport& current) noexcept {
+    models::text_arch::QsaStreamResizeReport out = current;
+    out.slots_before             = out.slots_after;
+    out.window_blocks_before_min = out.window_blocks_after_min;
+    out.window_blocks_before_max = out.window_blocks_after_max;
+    out.slot_bytes_before        = out.slot_bytes_after;
+    out.refused_ssd              = out.enabled;
+    return out;
+}
+
+// Everything the Engine does after the refusal: keep the current geometry, leave the settled
+// baseline untouched (the caller returns before its report.enabled baseline update), recapture
+// the decode graphs released before the rebuild under the old geometry, and hand a failed
+// recapture to the existing pending-recapture retry (eager until SSD headroom returns). The idle
+// path never escalates to the worker's fail-all catch.
+struct RefusalRecoveryPlan {
+    bool keep_current_geometry              = true;
+    bool update_settled_baseline            = false;
+    bool recapture_decode_graphs            = true;
+    bool note_recapture_pending_if_released = true;
+    bool refresh_device_free_sample         = true;
+    bool report_as_refused                  = true;
+    bool escalate_to_fail_all               = false;
+};
+
+[[nodiscard]] constexpr RefusalRecoveryPlan refusal_recovery_plan() noexcept {
+    return RefusalRecoveryPlan{};
+}
+
+// A refused state-profile resize counts as one failed attempt so the existing exponential
+// backoff policy (qsa_state_profile_retry_delay_ms) applies to it.
+[[nodiscard]] inline std::uint32_t next_state_profile_failures(std::uint32_t current) noexcept {
+    return current + 1;
+}
+
+// Publish qsa_resize_ssd_refused only when a refusal actually happened; deduplicated against the
+// tokens already in `out` (the caller's list starts from the static ModelInstance tokens).
+inline void append_policy_fallback(std::vector<std::string>& out, std::uint64_t refusal_count) {
+    if (refusal_count == 0) { return; }
+    if (std::find(out.begin(), out.end(), kFallbackToken) != out.end()) { return; }
+    out.emplace_back(kFallbackToken);
+}
+
+} // namespace qsa_resize_ssd
+
 template <class Instance>
 class EngineCore {
 
@@ -2731,6 +2799,7 @@ public:
                 // Rebuild the graphs released above under that old geometry and report the refusal
                 // to the caller (unchanged geometry + refused_ssd); never let it reach the
                 // worker's fail-all catch.
+                const auto plan = qsa_resize_ssd::refusal_recovery_plan();
                 ++qsa_resize_ssd_refusals_;
                 std::fprintf(stderr,
                              "[qsa-tier] resize refused: sparse SSD backing growth refused (%s); "
@@ -2741,11 +2810,17 @@ public:
                              static_cast<unsigned long long>(current_qsa.window_blocks_after_max),
                              target_slots, static_cast<unsigned long long>(target_window_blocks));
                 std::fflush(stderr);
-                const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
-                note_recapture_pending_if_released(graphed);
-                refresh_device_free_sample_after_resize();
-                report = instance_.program->qsa_stream_capacity();
-                report.refused_ssd = report.enabled;
+                if (plan.recapture_decode_graphs) {
+                    const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+                    if (plan.note_recapture_pending_if_released) {
+                        note_recapture_pending_if_released(graphed);
+                    }
+                }
+                if (plan.refresh_device_free_sample) { refresh_device_free_sample_after_resize(); }
+                report = qsa_resize_ssd::refused_report(instance_.program->qsa_stream_capacity());
+                if (plan.escalate_to_fail_all) {
+                    throw std::logic_error("idle QSA resize refusal escalated to fail-all");
+                }
                 return report;
             }
             if (report.enabled) {
@@ -2907,7 +2982,7 @@ public:
             if (report.refused_ssd) {
                 // task-57: sparse SSD backing refused the resize growth; old geometry kept.
                 qsa_resize_backoff_until_ms_ =
-                    monotonic_ms() + std::max<std::uint64_t>(5000, wddm_sample_ms_ * 25);
+                    qsa_resize_ssd::refusal_backoff_until_ms(monotonic_ms(), wddm_sample_ms_);
                 std::fprintf(stderr,
                              "[ctl] qsa host tier resize deferred/refused: sparse SSD backing "
                              "refused growth (target slots=%d window=%llu; keeping slots=%d "
@@ -2940,7 +3015,7 @@ public:
             std::fflush(stderr);
         } catch (const std::exception& error) {
             qsa_resize_backoff_until_ms_ =
-                monotonic_ms() + std::max<std::uint64_t>(5000, wddm_sample_ms_ * 25);
+                qsa_resize_ssd::refusal_backoff_until_ms(monotonic_ms(), wddm_sample_ms_);
             std::fprintf(stderr,
                          "[ctl] qsa host tier resize deferred/refused: %s (target slots=%d "
                          "window=%llu; retry after backoff while pressure persists)\n",
@@ -3356,7 +3431,8 @@ public:
             if (report.refused_ssd) {
                 // task-57: sparse SSD backing refused growth; old geometry kept, count a failure
                 // so the state-profile retry backoff grows like any other failed resize.
-                ++state_profile_qsa_failures_;
+                state_profile_qsa_failures_ =
+                    qsa_resize_ssd::next_state_profile_failures(state_profile_qsa_failures_);
                 const std::uint64_t delay =
                     ninfer::qsa_state_profile_retry_delay_ms(state_profile_qsa_failures_);
                 state_profile_qsa_retry_at_ms_ = now + delay;

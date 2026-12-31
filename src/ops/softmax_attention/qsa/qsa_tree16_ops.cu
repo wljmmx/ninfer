@@ -3,6 +3,8 @@
 
 #include "ops/softmax_attention/qsa/qsa_tree16_ops.h"
 
+#include "ops/kv_cache/hadamard_d256.cuh"
+#include "ops/kv_cache/rk4_codec.cuh"
 #include "ops/softmax_attention/qsa/norm_rope.cuh"
 
 #include <cuda_bf16.h>
@@ -79,14 +81,78 @@ __global__ void gather_kv_columns_kernel(const __grid_constant__ GatherKernelArg
     const std::int64_t src =
         (static_cast<std::int64_t>(page) * a.kv_heads + h) * 64 * a.head_dim +
         static_cast<std::int64_t>(off) * a.head_dim;
+    // Per-row column scratch layout [head_dim, kv_heads, columns] (k_out[b] is the row's own
+    // base pointer; the dense tree attention and commit kernels read batch=1 per row).
     const std::int64_t dst =
         (static_cast<std::int64_t>(h) +
-         static_cast<std::int64_t>(a.kv_heads) * (col + static_cast<std::int64_t>(a.columns) * b)) *
+         static_cast<std::int64_t>(a.kv_heads) * static_cast<std::int64_t>(col)) *
         a.head_dim;
     if (a.k_out[b] == nullptr || a.v_out[b] == nullptr) return;
     for (int d = threadIdx.x; d < a.head_dim; d += blockDim.x) {
         a.k_out[b][dst + d] = a.k_pages[src + d];
         a.v_out[b][dst + d] = a.v_pages[src + d];
+    }
+}
+
+// rk4v4 gather: decode the staged scratch rk4v4 pages into the dense-tree column layout.
+// K stays in the rotated (Hadamard) domain as BF16 — the rk4v4 attention kernel rotates the
+// query with normalized_hadamard_d256_inplace and scores in the rotated domain, exactly like the
+// QSA sparse rk4v4 kernel. V is decoded in the original frame as FP16.
+struct GatherRk4KernelArgs {
+    const std::uint8_t* k_data;
+    const std::uint8_t* v_data;
+    const std::uint16_t* k_scale; // FP16 [pages][kv_heads][64][4]
+    const std::uint16_t* v_scale;
+    __nv_bfloat16* k_out[kTreeLanes];
+    __half* v_out[kTreeLanes];
+    int base[kTreeLanes];
+    int columns;
+    int kv_heads;
+    std::uint8_t* kv_stage; // per-layer staged quantized columns (may be null)
+};
+
+__global__ void gather_kv_columns_rk4v4_kernel(const __grid_constant__ GatherRk4KernelArgs a) {
+    const int col = blockIdx.x;
+    const int b = blockIdx.y;
+    const int h = blockIdx.z;
+    const int pos = a.base[b] + col;
+    const int rel = (pos >> 6) - (a.base[b] >> 6);
+    const int page = 2 * b + rel;
+    const int off = pos & 63;
+    if (a.k_out[b] == nullptr || a.v_out[b] == nullptr) return;
+    const std::int64_t cell =
+        (static_cast<std::int64_t>(page) * a.kv_heads + h) * 64 + off;
+    const std::uint8_t* kd = a.k_data + cell * 128;
+    const std::uint8_t* vd = a.v_data + cell * 128;
+    const __half* ks = reinterpret_cast<const __half*>(a.k_scale) + cell * 4;
+    const __half* vs = reinterpret_cast<const __half*>(a.v_scale) + cell * 4;
+    const std::int64_t dst =
+        (static_cast<std::int64_t>(h) +
+         static_cast<std::int64_t>(a.kv_heads) * col) * 256;
+    if (a.kv_stage != nullptr) {
+        const std::int64_t sidx =
+            ((static_cast<std::int64_t>(b) * a.kv_heads + h) * a.columns + col) *
+            kQsaTree16Rk4v4CellBytes;
+        std::uint8_t* st = a.kv_stage + sidx;
+        const auto* ksc = reinterpret_cast<const std::uint8_t*>(ks);
+        const auto* vsc = reinterpret_cast<const std::uint8_t*>(vs);
+        for (int i = threadIdx.x; i < kQsaTree16Rk4v4KDataBytes; i += blockDim.x) {
+            st[i] = kd[i];
+            st[kQsaTree16Rk4v4VDataOffset + i] = vd[i];
+        }
+        if (threadIdx.x < kQsaTree16Rk4v4KScaleBytes) {
+            st[kQsaTree16Rk4v4KScaleOffset + threadIdx.x] = ksc[threadIdx.x];
+            st[kQsaTree16Rk4v4VScaleOffset + threadIdx.x] = vsc[threadIdx.x];
+        }
+    }
+    for (int d = threadIdx.x; d < 256; d += blockDim.x) {
+        const int group = d / 64;
+        const float kv = static_cast<float>(rk4_unpack(kd[d >> 1], d & 1)) *
+                         __half2float(ks[group]);
+        const float vv = static_cast<float>(rk4_unpack(vd[d >> 1], d & 1)) *
+                         __half2float(vs[group]);
+        a.k_out[b][dst + d] = __float2bfloat16_rn(kv);
+        a.v_out[b][dst + d] = __float2half_rn(vv);
     }
 }
 
@@ -269,6 +335,359 @@ __global__ void tail_commit_kernel(const __grid_constant__ TailCommitKernelArgs 
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// task-64: rk4v4 masked dense tree GQA. Mirrors df2_tree16_attention_masked_bf16 but decodes the
+// persistent rk4v4 pages (U8 packed int4 + FP16 G64 scales) and rotates the query once per warp
+// with normalized_hadamard_d256_inplace (the QSA sparse rk4v4 kernel rotates Q the same way and
+// keeps K in the rotated domain). Tree column scratch: K BF16 rotated / V FP16 original frame.
+// One block per (column, query head), 256 threads = 8 warps; batch = 1 pointer layout.
+// ---------------------------------------------------------------------------------------------
+struct Rk4v4AttnKernelArgs {
+    const __nv_bfloat16* query;
+    const __nv_bfloat16* k_columns;
+    const __half* v_columns;
+    const std::int32_t* cache_positions;
+    const std::uint32_t* visible;
+    const std::int32_t* valid_nodes;
+    const std::uint8_t* k_pages;
+    const std::uint8_t* v_pages;
+    const std::uint8_t* k_scale_pages;
+    const std::uint8_t* v_scale_pages;
+    std::int64_t k_token_stride;
+    std::int64_t k_head_stride;
+    std::int64_t k_page_stride;
+    std::int64_t v_token_stride;
+    std::int64_t v_head_stride;
+    std::int64_t v_page_stride;
+    std::int64_t ks_token_stride;
+    std::int64_t ks_head_stride;
+    std::int64_t ks_page_stride;
+    std::int64_t vs_token_stride;
+    std::int64_t vs_head_stride;
+    std::int64_t vs_page_stride;
+    const std::int32_t* block_tables;
+    const std::int32_t* table_row;
+    int kv_heads;
+    int query_heads;
+    int columns;
+    int logical_pages;
+    float scale;
+    __nv_bfloat16* out;
+};
+
+__global__ void rk4v4_tree_attention_kernel(const __grid_constant__ Rk4v4AttnKernelArgs a) {
+    constexpr int kWarps = 8;
+    constexpr int kLanes = 32;
+    constexpr int D = 256;
+    constexpr int kDimsPerLane = D / kLanes;
+    const int u = blockIdx.x;
+    const int hq = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kLanes - 1);
+    const int warp = tid >> 5;
+    const std::int64_t out_base =
+        static_cast<std::int64_t>(D) *
+        (hq + static_cast<std::int64_t>(a.query_heads) * u);
+    int T = a.valid_nodes[0];
+    if (T > a.columns) { T = a.columns; }
+    const std::uint32_t band = T > 0 ? (a.visible[u] & ((1u << T) - 1u)) : 0u;
+    if (u >= T || band == 0u) {
+        for (int d = tid; d < D; d += blockDim.x) {
+            a.out[out_base + d] = __float2bfloat16(0.0f);
+        }
+        return;
+    }
+    float qreg[kDimsPerLane];
+    float oreg[kDimsPerLane];
+    for (int i = 0; i < kDimsPerLane; ++i) {
+        qreg[i] = __bfloat162float(a.query[out_base + lane + 32 * i]);
+        oreg[i] = 0.0f;
+    }
+    // rk4v4 K is stored in the Hadamard-rotated domain; rotate the query to match.
+    normalized_hadamard_d256_inplace(qreg, lane);
+    const int group = a.query_heads / a.kv_heads;
+    const int hkv = hq / group;
+    const int base = a.cache_positions[0];
+    const int table_row = a.table_row[0];
+    const std::int32_t* table =
+        a.block_tables + static_cast<std::int64_t>(table_row) * a.logical_pages;
+
+    __shared__ float s_scores[kWarps];
+    __shared__ int s_scratch_cols[16];
+    __shared__ int s_scratch_count;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const auto read_key_k = [&](int key, int warp_index) {
+        const int lp = key >> 6;
+        if (lp < 0 || lp >= a.logical_pages) {
+            if (lane == 0) { s_scores[warp_index] = -INFINITY; }
+            return;
+        }
+        const int page = table[lp];
+        if (page < 0) {
+            if (lane == 0) { s_scores[warp_index] = -INFINITY; }
+            return;
+        }
+        const int off = key & 63;
+        const std::uint8_t* kd = a.k_pages + static_cast<std::int64_t>(page) * a.k_page_stride +
+                                 static_cast<std::int64_t>(hkv) * a.k_head_stride +
+                                 static_cast<std::int64_t>(off) * a.k_token_stride;
+        const std::uint8_t* ksb =
+            a.k_scale_pages + static_cast<std::int64_t>(page) * a.ks_page_stride +
+            static_cast<std::int64_t>(hkv) * a.ks_head_stride +
+            static_cast<std::int64_t>(off) * a.ks_token_stride;
+        const __half* ks = reinterpret_cast<const __half*>(ksb);
+        float dot = 0.0f;
+        for (int i = 0; i < kDimsPerLane; ++i) {
+            const int d = lane + 32 * i;
+            dot += qreg[i] * (static_cast<float>(rk4_unpack(kd[d >> 1], d & 1)) *
+                               __half2float(ks[d / 64]));
+        }
+#pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) { dot += __shfl_xor_sync(0xffffffffu, dot, sh); }
+        if (lane == 0) { s_scores[warp_index] = dot * a.scale; }
+    };
+    int k0 = 0;
+    while (k0 < base) {
+        const int key = k0 + warp;
+        if (key < base) {
+            read_key_k(key, warp);
+        } else if (lane == 0) {
+            s_scores[warp] = -INFINITY;
+        }
+        __syncthreads();
+        const int tile_n = (base - k0) < kWarps ? (base - k0) : kWarps;
+        float tile_max = -INFINITY;
+        for (int j = 0; j < tile_n; ++j) { tile_max = fmaxf(tile_max, s_scores[j]); }
+        if (tile_max > -INFINITY) {
+            const float m_new = fmaxf(m, tile_max);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
+            l *= alpha;
+            for (int i = 0; i < kDimsPerLane; ++i) { oreg[i] *= alpha; }
+            m = m_new;
+            for (int j = 0; j < tile_n; ++j) {
+                const float score = s_scores[j];
+                if (score == -INFINITY) { continue; }
+                const int key_j = k0 + j;
+                const int page = table[key_j >> 6];
+                if (page < 0) { continue; }
+                const int off = key_j & 63;
+                const std::uint8_t* vd =
+                    a.v_pages + static_cast<std::int64_t>(page) * a.v_page_stride +
+                    static_cast<std::int64_t>(hkv) * a.v_head_stride +
+                    static_cast<std::int64_t>(off) * a.v_token_stride;
+                const std::uint8_t* vsb =
+                    a.v_scale_pages + static_cast<std::int64_t>(page) * a.vs_page_stride +
+                    static_cast<std::int64_t>(hkv) * a.vs_head_stride +
+                    static_cast<std::int64_t>(off) * a.vs_token_stride;
+                const __half* vs = reinterpret_cast<const __half*>(vsb);
+                const float p = __expf(score - m);
+                l += p;
+                for (int i = 0; i < kDimsPerLane; ++i) {
+                    const int d = lane + 32 * i;
+                    oreg[i] += p * (static_cast<float>(rk4_unpack(vd[d >> 1], d & 1)) *
+                                     __half2float(vs[d / 64]));
+                }
+            }
+        }
+        k0 += kWarps;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int n = 0;
+        for (int c = 0; c < T && c < a.columns; ++c) {
+            if ((band >> c) & 1u) { s_scratch_cols[n++] = c; }
+        }
+        s_scratch_count = n;
+    }
+    __syncthreads();
+    const int n_scratch = s_scratch_count;
+    int k0s = 0;
+    while (k0s < n_scratch) {
+        const int idx = k0s + warp;
+        if (idx < n_scratch) {
+            const int col = s_scratch_cols[idx];
+            const std::int64_t kb =
+                static_cast<std::int64_t>(D) *
+                (hkv + static_cast<std::int64_t>(a.kv_heads) * col);
+            float dot = 0.0f;
+            for (int i = 0; i < kDimsPerLane; ++i) {
+                dot += qreg[i] * __bfloat162float(a.k_columns[kb + lane + 32 * i]);
+            }
+#pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) { dot += __shfl_xor_sync(0xffffffffu, dot, sh); }
+            if (lane == 0) { s_scores[warp] = dot * a.scale; }
+        } else if (lane == 0) {
+            s_scores[warp] = -INFINITY;
+        }
+        __syncthreads();
+        const int tile_n = (n_scratch - k0s) < kWarps ? (n_scratch - k0s) : kWarps;
+        float tile_max = -INFINITY;
+        for (int j = 0; j < tile_n; ++j) { tile_max = fmaxf(tile_max, s_scores[j]); }
+        if (tile_max > -INFINITY) {
+            const float m_new = fmaxf(m, tile_max);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
+            l *= alpha;
+            for (int i = 0; i < kDimsPerLane; ++i) { oreg[i] *= alpha; }
+            m = m_new;
+            for (int j = 0; j < tile_n; ++j) {
+                const float score = s_scores[j];
+                if (score == -INFINITY) { continue; }
+                const int col = s_scratch_cols[k0s + j];
+                const std::int64_t vb =
+                    static_cast<std::int64_t>(D) *
+                    (hkv + static_cast<std::int64_t>(a.kv_heads) * col);
+                const float p = __expf(score - m);
+                l += p;
+                for (int i = 0; i < kDimsPerLane; ++i) {
+                    oreg[i] += p * __half2float(a.v_columns[vb + lane + 32 * i]);
+                }
+            }
+        }
+        k0s += kWarps;
+        __syncthreads();
+    }
+    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
+    for (int i = 0; i < kDimsPerLane; ++i) {
+        a.out[out_base + lane + 32 * i] = __float2bfloat16(oreg[i] * inv_l);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// task-64: accept-path KV commit.
+//   rk4v4: copy the staged quantized cell bytes (K data 128, K scale 8, V data 128, V scale 8)
+//          from the per-layer scratch stage into the persistent rk4v4 pages at base+k.
+//   BF16:  copy the gathered per-row column scratch (K BF16, V FP16) into the persistent pages.
+// Only accepted path columns are written; absent pages (negative table entry) are skipped.
+// ---------------------------------------------------------------------------------------------
+struct CommitKvRk4KernelArgs {
+    const std::uint8_t* kv_stage; // [batch][kv_heads][columns][272]
+    const std::int32_t* path;
+    const std::int32_t* counts;
+    const std::int32_t* base_positions;
+    const std::int32_t* block_tables;
+    const std::int32_t* table_rows;
+    std::uint8_t* k_pages;
+    std::uint8_t* v_pages;
+    std::uint8_t* k_scales;
+    std::uint8_t* v_scales;
+    std::int64_t k_token_stride;
+    std::int64_t k_head_stride;
+    std::int64_t k_page_stride;
+    std::int64_t v_token_stride;
+    std::int64_t v_head_stride;
+    std::int64_t v_page_stride;
+    std::int64_t ks_token_stride;
+    std::int64_t ks_head_stride;
+    std::int64_t ks_page_stride;
+    std::int64_t vs_token_stride;
+    std::int64_t vs_head_stride;
+    std::int64_t vs_page_stride;
+    int kv_heads;
+    int columns;
+    int logical_pages;
+};
+
+__global__ void commit_kv_rk4v4_kernel(const __grid_constant__ CommitKvRk4KernelArgs a) {
+    const int k = blockIdx.x;
+    const int b = blockIdx.y;
+    const int h = blockIdx.z;
+    const int count = a.counts[b];
+    if (k >= count) { return; }
+    const int col = a.path[static_cast<std::int64_t>(b) * a.columns + k];
+    if (col < 0 || col >= a.columns) { return; }
+    const int pos = a.base_positions[b] + k;
+    const int lp = pos >> 6;
+    if (lp < 0 || lp >= a.logical_pages) { return; }
+    const int table_row = a.table_rows[b];
+    const int page =
+        a.block_tables[static_cast<std::int64_t>(table_row) * a.logical_pages + lp];
+    if (page < 0) { return; }
+    const int off = pos & 63;
+    const std::uint8_t* st =
+        a.kv_stage +
+        ((static_cast<std::int64_t>(b) * a.kv_heads + h) * a.columns + col) *
+            kQsaTree16Rk4v4CellBytes;
+    std::uint8_t* kd = a.k_pages + static_cast<std::int64_t>(page) * a.k_page_stride +
+                       static_cast<std::int64_t>(h) * a.k_head_stride +
+                       static_cast<std::int64_t>(off) * a.k_token_stride;
+    std::uint8_t* vd = a.v_pages + static_cast<std::int64_t>(page) * a.v_page_stride +
+                       static_cast<std::int64_t>(h) * a.v_head_stride +
+                       static_cast<std::int64_t>(off) * a.v_token_stride;
+    std::uint8_t* ks = a.k_scales + static_cast<std::int64_t>(page) * a.ks_page_stride +
+                       static_cast<std::int64_t>(h) * a.ks_head_stride +
+                       static_cast<std::int64_t>(off) * a.ks_token_stride;
+    std::uint8_t* vs = a.v_scales + static_cast<std::int64_t>(page) * a.vs_page_stride +
+                       static_cast<std::int64_t>(h) * a.vs_head_stride +
+                       static_cast<std::int64_t>(off) * a.vs_token_stride;
+    for (int i = threadIdx.x; i < kQsaTree16Rk4v4KDataBytes; i += blockDim.x) {
+        kd[i] = st[i];
+        vd[i] = st[kQsaTree16Rk4v4VDataOffset + i];
+    }
+    if (threadIdx.x < kQsaTree16Rk4v4KScaleBytes) {
+        ks[threadIdx.x] = st[kQsaTree16Rk4v4KScaleOffset + threadIdx.x];
+        vs[threadIdx.x] = st[kQsaTree16Rk4v4VScaleOffset + threadIdx.x];
+    }
+}
+
+struct CommitKvBf16KernelArgs {
+    const std::uint16_t* k_columns[kTreeLanes];
+    const std::uint16_t* v_columns[kTreeLanes];
+    const std::int32_t* path;
+    const std::int32_t* counts;
+    const std::int32_t* base_positions;
+    const std::int32_t* block_tables;
+    const std::int32_t* table_rows;
+    std::uint16_t* k_pages;
+    std::uint16_t* v_pages;
+    std::int64_t k_token_stride;
+    std::int64_t k_head_stride;
+    std::int64_t k_page_stride;
+    std::int64_t v_token_stride;
+    std::int64_t v_head_stride;
+    std::int64_t v_page_stride;
+    int kv_heads;
+    int columns;
+    int logical_pages;
+};
+
+__global__ void commit_kv_bf16_kernel(const __grid_constant__ CommitKvBf16KernelArgs a) {
+    constexpr int D = 256;
+    const int k = blockIdx.x;
+    const int b = blockIdx.y;
+    const int h = blockIdx.z;
+    const int count = a.counts[b];
+    if (k >= count) { return; }
+    const int col = a.path[static_cast<std::int64_t>(b) * a.columns + k];
+    if (col < 0 || col >= a.columns) { return; }
+    const int pos = a.base_positions[b] + k;
+    const int lp = pos >> 6;
+    if (lp < 0 || lp >= a.logical_pages) { return; }
+    const int table_row = a.table_rows[b];
+    const int page =
+        a.block_tables[static_cast<std::int64_t>(table_row) * a.logical_pages + lp];
+    if (page < 0) { return; }
+    if (a.k_columns[b] == nullptr || a.v_columns[b] == nullptr) { return; }
+    const int off = pos & 63;
+    const std::int64_t src =
+        static_cast<std::int64_t>(D) *
+        (h + static_cast<std::int64_t>(a.kv_heads) * static_cast<std::int64_t>(col));
+    auto* kd = reinterpret_cast<std::uint16_t*>(
+        reinterpret_cast<std::uint8_t*>(a.k_pages) +
+        static_cast<std::int64_t>(page) * a.k_page_stride +
+        static_cast<std::int64_t>(h) * a.k_head_stride +
+        static_cast<std::int64_t>(off) * a.k_token_stride);
+    auto* vd = reinterpret_cast<std::uint16_t*>(
+        reinterpret_cast<std::uint8_t*>(a.v_pages) +
+        static_cast<std::int64_t>(page) * a.v_page_stride +
+        static_cast<std::int64_t>(h) * a.v_head_stride +
+        static_cast<std::int64_t>(off) * a.v_token_stride);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        kd[d] = a.k_columns[b][src + d];
+        vd[d] = a.v_columns[b][src + d];
+    }
+}
+
 struct ColumnStrides {
     std::int64_t column = 0;
     std::int64_t outer = 0;
@@ -284,7 +703,8 @@ ColumnStrides column_strides(const Tensor& t) {
 
 QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int batch, int head_dim,
                                                 int kv_heads, int logical_pages,
-                                                int table_rows_cap, std::string* error) {
+                                                int table_rows_cap, KvCacheStorage storage,
+                                                std::string* error) {
     auto fail = [&](const char* why) {
         if (error != nullptr) *error = why;
         return QsaTree16ScratchView{};
@@ -292,17 +712,24 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     if (layers < 1 || layers > kTreeLayers) return fail("layers out of range (1..256)");
     if (columns < 1 || columns > kTreeColumns) return fail("columns out of range (1..16)");
     if (batch < 1 || batch > kTreeLanes) return fail("batch out of range (1..8)");
-    if (head_dim != 256) return fail("head_dim must be 256 for the QSA BF16 paged subset");
+    if (head_dim != 256) return fail("head_dim must be 256 for the QSA paged tree subset");
     if (kv_heads < 1 || kv_heads > 2) return fail("kv_heads out of range (1..2)");
     if (logical_pages < 1 || logical_pages > 4096)
         return fail("logical_pages out of range (1..4096)");
     if (table_rows_cap < 1 || table_rows_cap > 64)
         return fail("table_rows out of range (1..64)");
+    const bool rk4v4 = storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+    if (storage != KvCacheStorage::BFloat16 && !rk4v4)
+        return fail("unsupported QSA tree scratch storage (BF16 or rk4v4 only)");
 
     const int pages = 2 * batch;
     const std::size_t kv_page_bytes =
-        static_cast<std::size_t>(head_dim) * 64u * static_cast<std::size_t>(kv_heads) * 2u;
+        rk4v4 ? static_cast<std::size_t>(128) * 64u * static_cast<std::size_t>(kv_heads)
+              : static_cast<std::size_t>(head_dim) * 64u * static_cast<std::size_t>(kv_heads) * 2u;
     const std::size_t kv_bytes = static_cast<std::size_t>(pages) * kv_page_bytes;
+    const std::size_t scale_bytes =
+        rk4v4 ? static_cast<std::size_t>(pages) * 64u * static_cast<std::size_t>(kv_heads) * 4u * 2u
+              : 0u;
     const std::size_t index_bytes = static_cast<std::size_t>(pages) * 16u * 128u * 2u;
     const std::size_t table_bytes =
         static_cast<std::size_t>(table_rows_cap) * static_cast<std::size_t>(logical_pages) * 4u;
@@ -314,6 +741,11 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     const std::int64_t rope_layer = static_cast<std::int64_t>(3) * columns * batch * 4;
     const std::size_t raw_bytes = static_cast<std::size_t>(layers) * raw_layer;
     const std::size_t rope_bytes = static_cast<std::size_t>(layers) * rope_layer;
+    const std::int64_t kv_stage_layer =
+        rk4v4 ? static_cast<std::int64_t>(batch) * kv_heads * columns *
+                    kQsaTree16Rk4v4CellBytes
+              : 0;
+    const std::size_t kv_stage_bytes = static_cast<std::size_t>(layers) * kv_stage_layer;
 
     std::size_t cursor = 0;
     const auto take = [&](std::size_t bytes) {
@@ -323,6 +755,8 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     };
     const std::size_t off_k = take(kv_bytes);
     const std::size_t off_v = take(kv_bytes);
+    const std::size_t off_ks = take(scale_bytes);
+    const std::size_t off_vs = take(scale_bytes);
     const std::size_t off_index = take(index_bytes);
     const std::size_t off_table = take(table_bytes);
     const std::size_t off_pos = take(positions_bytes);
@@ -330,6 +764,7 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     const std::size_t off_base = take(scalar_bytes);
     const std::size_t off_raw = take(raw_bytes);
     const std::size_t off_rope = take(rope_bytes);
+    const std::size_t off_stage = take(kv_stage_bytes);
     const std::size_t total = std::max<std::size_t>(cursor, 256u);
 
     auto& holder = tree_scratch_holder();
@@ -338,7 +773,8 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
         holder.view.k_pages != nullptr && holder.view.layers == layers &&
         holder.view.columns == columns && holder.view.batch == batch &&
         holder.view.head_dim == head_dim && holder.view.kv_heads == kv_heads &&
-        holder.view.logical_pages == logical_pages && holder.view.table_rows_cap == table_rows_cap;
+        holder.view.logical_pages == logical_pages && holder.view.table_rows_cap == table_rows_cap &&
+        holder.view.storage == storage;
     if (!same_geometry) {
         if (holder.allocation != nullptr) {
             (void)cudaFree(holder.allocation);
@@ -362,6 +798,8 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     QsaTree16ScratchView view{};
     view.k_pages = base + off_k;
     view.v_pages = base + off_v;
+    view.k_scales = rk4v4 ? base + off_ks : nullptr;
+    view.v_scales = rk4v4 ? base + off_vs : nullptr;
     view.index_keys = base + off_index;
     view.block_tables = reinterpret_cast<std::int32_t*>(base + off_table);
     view.stage_positions = reinterpret_cast<std::int32_t*>(base + off_pos);
@@ -369,6 +807,8 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     view.base_positions = reinterpret_cast<std::int32_t*>(base + off_base);
     view.raw_records = base + off_raw;
     view.rope_records = base + off_rope;
+    view.kv_stage = rk4v4 ? base + off_stage : nullptr;
+    view.kv_stage_layer_bytes = kv_stage_layer;
     view.raw_layer_bytes = raw_layer;
     view.rope_layer_bytes = rope_layer;
     view.pages = pages;
@@ -379,6 +819,7 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     view.batch = batch;
     view.head_dim = head_dim;
     view.kv_heads = kv_heads;
+    view.storage = storage;
     holder.view = view;
     return view;
 }
@@ -401,6 +842,33 @@ void qsa_tree16_gather_kv_columns(const QsaTree16GatherArgs& args, cudaStream_t 
         args.head_dim != 256 || args.kv_heads < 1 || args.kv_heads > 2) {
         throw std::invalid_argument("qsa_tree16_gather_kv_columns: invalid geometry");
     }
+    if (args.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64) {
+        if (args.k_scales == nullptr || args.v_scales == nullptr)
+            throw std::invalid_argument("qsa_tree16_gather_kv_columns: missing rk4v4 scales");
+        GatherRk4KernelArgs kernel{};
+        kernel.k_data = static_cast<const std::uint8_t*>(args.k_pages);
+        kernel.v_data = static_cast<const std::uint8_t*>(args.v_pages);
+        kernel.k_scale = static_cast<const std::uint16_t*>(args.k_scales);
+        kernel.v_scale = static_cast<const std::uint16_t*>(args.v_scales);
+        for (int b = 0; b < args.batch; ++b) {
+            if (args.k_out[b] == nullptr || args.v_out[b] == nullptr)
+                throw std::invalid_argument("qsa_tree16_gather_kv_columns: null column scratch");
+            if (args.base[b] < 0)
+                throw std::invalid_argument("qsa_tree16_gather_kv_columns: negative base position");
+            kernel.k_out[b] = static_cast<__nv_bfloat16*>(args.k_out[b]);
+            kernel.v_out[b] = static_cast<__half*>(args.v_out[b]);
+            kernel.base[b] = args.base[b];
+        }
+        kernel.columns = args.columns;
+        kernel.kv_heads = args.kv_heads;
+        kernel.kv_stage = static_cast<std::uint8_t*>(args.kv_stage);
+        gather_kv_columns_rk4v4_kernel<<<dim3(args.columns, args.batch, args.kv_heads), 256, 0,
+                                         stream>>>(kernel);
+        check_cuda(cudaGetLastError(), "rk4v4 gather_kv_columns launch failed");
+        return;
+    }
+    if (args.storage != KvCacheStorage::BFloat16)
+        throw std::invalid_argument("qsa_tree16_gather_kv_columns: unsupported storage");
     GatherKernelArgs kernel{};
     kernel.k_pages = static_cast<const std::uint16_t*>(args.k_pages);
     kernel.v_pages = static_cast<const std::uint16_t*>(args.v_pages);
@@ -517,6 +985,169 @@ bool qsa_tree16_commit_index_tail(const QsaTree16CommitIndexTailArgs& args, cuda
     if (commit_log_count < 256) {
         ++commit_log_count;
         std::fprintf(stderr, "[qsa-tree16] commit layer=%d columns=%d batch=%d index_tail=1\n",
+                     args.layer, columns, batch);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+void qsa_tree16_attention_masked_rk4v4(const QsaTree16Rk4v4AttentionArgs& args,
+                                       cudaStream_t stream) {
+    if (args.columns < 1 || args.columns > kTreeColumns || args.kv_heads < 1 ||
+        args.kv_heads > 2 || args.query_heads < 1 || args.query_heads % args.kv_heads != 0 ||
+        args.logical_pages < 1) {
+        throw std::invalid_argument("qsa_tree16_attention_masked_rk4v4: invalid geometry");
+    }
+    if (args.query == nullptr || args.k_columns == nullptr || args.v_columns == nullptr ||
+        args.cache_positions == nullptr || args.visible == nullptr || args.valid_nodes == nullptr ||
+        args.k_pages == nullptr || args.v_pages == nullptr || args.k_scale_pages == nullptr ||
+        args.v_scale_pages == nullptr || args.block_tables == nullptr || args.table_row == nullptr ||
+        args.out == nullptr) {
+        throw std::invalid_argument("qsa_tree16_attention_masked_rk4v4: null argument");
+    }
+    if (args.k_token_stride < 0 || args.k_head_stride < 0 || args.k_page_stride < 0 ||
+        args.v_token_stride < 0 || args.v_head_stride < 0 || args.v_page_stride < 0 ||
+        args.ks_token_stride < 0 || args.ks_head_stride < 0 || args.ks_page_stride < 0 ||
+        args.vs_token_stride < 0 || args.vs_head_stride < 0 || args.vs_page_stride < 0) {
+        throw std::invalid_argument("qsa_tree16_attention_masked_rk4v4: invalid strides");
+    }
+    Rk4v4AttnKernelArgs a{};
+    a.query = static_cast<const __nv_bfloat16*>(args.query);
+    a.k_columns = static_cast<const __nv_bfloat16*>(args.k_columns);
+    a.v_columns = static_cast<const __half*>(args.v_columns);
+    a.cache_positions = args.cache_positions;
+    a.visible = args.visible;
+    a.valid_nodes = args.valid_nodes;
+    a.k_pages = static_cast<const std::uint8_t*>(args.k_pages);
+    a.v_pages = static_cast<const std::uint8_t*>(args.v_pages);
+    a.k_scale_pages = static_cast<const std::uint8_t*>(args.k_scale_pages);
+    a.v_scale_pages = static_cast<const std::uint8_t*>(args.v_scale_pages);
+    a.k_token_stride = args.k_token_stride;
+    a.k_head_stride = args.k_head_stride;
+    a.k_page_stride = args.k_page_stride;
+    a.v_token_stride = args.v_token_stride;
+    a.v_head_stride = args.v_head_stride;
+    a.v_page_stride = args.v_page_stride;
+    a.ks_token_stride = args.ks_token_stride;
+    a.ks_head_stride = args.ks_head_stride;
+    a.ks_page_stride = args.ks_page_stride;
+    a.vs_token_stride = args.vs_token_stride;
+    a.vs_head_stride = args.vs_head_stride;
+    a.vs_page_stride = args.vs_page_stride;
+    a.block_tables = args.block_tables;
+    a.table_row = args.table_row;
+    a.kv_heads = args.kv_heads;
+    a.query_heads = args.query_heads;
+    a.columns = args.columns;
+    a.logical_pages = args.logical_pages;
+    a.scale = args.scale;
+    a.out = static_cast<__nv_bfloat16*>(args.out);
+    rk4v4_tree_attention_kernel<<<dim3(args.columns, 1, args.query_heads), 256, 0, stream>>>(a);
+    check_cuda(cudaGetLastError(), "rk4v4 tree attention launch failed");
+}
+
+bool qsa_tree16_commit_kv(const QsaTree16CommitKvArgs& args, cudaStream_t stream) {
+    QsaTree16ScratchView scratch{};
+    {
+        auto& holder = tree_scratch_holder();
+        std::lock_guard<std::mutex> lock(holder.mutex);
+        scratch = holder.view;
+    }
+    if (scratch.k_pages == nullptr || args.layer < 0 || args.layer >= scratch.layers) return false;
+    const int columns = scratch.columns;
+    const int batch = scratch.batch;
+    const int kv_heads = scratch.kv_heads;
+    if (columns < 1 || batch < 1 || kv_heads < 1 || args.path == nullptr ||
+        args.licensed_counts == nullptr || args.table_rows == nullptr ||
+        args.cache.k_pages.data == nullptr || args.cache.v_pages.data == nullptr ||
+        args.cache.block_tables.data == nullptr ||
+        args.cache.storage != scratch.storage || args.cache.head_dim != 256 ||
+        args.cache.num_kv_heads != kv_heads || scratch.base_positions == nullptr) {
+        return false;
+    }
+    const int logical_pages = args.cache.block_tables.ne[0];
+    if (logical_pages < 1) return false;
+    static int commit_log_count = 0;
+    if (scratch.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64) {
+        if (scratch.kv_stage == nullptr || args.cache.k_scale_pages.data == nullptr ||
+            args.cache.v_scale_pages.data == nullptr) {
+            return false;
+        }
+        CommitKvRk4KernelArgs a{};
+        a.kv_stage = scratch.kv_stage +
+                     static_cast<std::int64_t>(args.layer) * scratch.kv_stage_layer_bytes;
+        a.path = args.path;
+        a.counts = args.licensed_counts;
+        a.base_positions = scratch.base_positions;
+        a.block_tables = static_cast<const std::int32_t*>(args.cache.block_tables.data);
+        a.table_rows = args.table_rows;
+        a.k_pages = static_cast<std::uint8_t*>(args.cache.k_pages.data);
+        a.v_pages = static_cast<std::uint8_t*>(args.cache.v_pages.data);
+        a.k_scales = static_cast<std::uint8_t*>(args.cache.k_scale_pages.data);
+        a.v_scales = static_cast<std::uint8_t*>(args.cache.v_scale_pages.data);
+        a.k_token_stride = args.cache.k_pages.nb[1];
+        a.k_head_stride = args.cache.k_pages.nb[2];
+        a.k_page_stride = args.cache.k_pages.nb[3];
+        a.v_token_stride = args.cache.v_pages.nb[1];
+        a.v_head_stride = args.cache.v_pages.nb[2];
+        a.v_page_stride = args.cache.v_pages.nb[3];
+        a.ks_token_stride = args.cache.k_scale_pages.nb[1];
+        a.ks_head_stride = args.cache.k_scale_pages.nb[2];
+        a.ks_page_stride = args.cache.k_scale_pages.nb[3];
+        a.vs_token_stride = args.cache.v_scale_pages.nb[1];
+        a.vs_head_stride = args.cache.v_scale_pages.nb[2];
+        a.vs_page_stride = args.cache.v_scale_pages.nb[3];
+        a.kv_heads = kv_heads;
+        a.columns = columns;
+        a.logical_pages = logical_pages;
+        commit_kv_rk4v4_kernel<<<dim3(columns, batch, kv_heads), 128, 0, stream>>>(a);
+        check_cuda(cudaGetLastError(), "rk4v4 KV commit launch failed");
+        if (commit_log_count < 256) {
+            ++commit_log_count;
+            std::fprintf(stderr,
+                         "[qsa-tree16] commit_kv layer=%d storage=rk4v4 columns=%d batch=%d\n",
+                         args.layer, columns, batch);
+            std::fflush(stderr);
+        }
+        return true;
+    }
+    if (scratch.storage != KvCacheStorage::BFloat16) return false;
+    if (args.kv_k_rows == nullptr || args.kv_v_rows == nullptr ||
+        args.kv_layer_stride_bytes == 0) {
+        return false;
+    }
+    CommitKvBf16KernelArgs a{};
+    for (int b = 0; b < batch; ++b) {
+        if (args.kv_k_rows[b] == nullptr || args.kv_v_rows[b] == nullptr) return false;
+        a.k_columns[b] = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(args.kv_k_rows[b]) +
+            static_cast<std::size_t>(args.layer) * args.kv_layer_stride_bytes);
+        a.v_columns[b] = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(args.kv_v_rows[b]) +
+            static_cast<std::size_t>(args.layer) * args.kv_layer_stride_bytes);
+    }
+    a.path = args.path;
+    a.counts = args.licensed_counts;
+    a.base_positions = scratch.base_positions;
+    a.block_tables = static_cast<const std::int32_t*>(args.cache.block_tables.data);
+    a.table_rows = args.table_rows;
+    a.k_pages = static_cast<std::uint16_t*>(args.cache.k_pages.data);
+    a.v_pages = static_cast<std::uint16_t*>(args.cache.v_pages.data);
+    a.k_token_stride = args.cache.k_pages.nb[1];
+    a.k_head_stride = args.cache.k_pages.nb[2];
+    a.k_page_stride = args.cache.k_pages.nb[3];
+    a.v_token_stride = args.cache.v_pages.nb[1];
+    a.v_head_stride = args.cache.v_pages.nb[2];
+    a.v_page_stride = args.cache.v_pages.nb[3];
+    a.kv_heads = kv_heads;
+    a.columns = columns;
+    a.logical_pages = logical_pages;
+    commit_kv_bf16_kernel<<<dim3(columns, batch, kv_heads), 256, 0, stream>>>(a);
+    check_cuda(cudaGetLastError(), "BF16 KV commit launch failed");
+    if (commit_log_count < 256) {
+        ++commit_log_count;
+        std::fprintf(stderr,
+                     "[qsa-tree16] commit_kv layer=%d storage=bf16 columns=%d batch=%d\n",
                      args.layer, columns, batch);
         std::fflush(stderr);
     }

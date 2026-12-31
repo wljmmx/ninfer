@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 using ninfer::models::text_arch::execution::Tree16DfsStep;
@@ -809,6 +810,34 @@ void test_readiness() {
           "readiness: QSA prefix over the dense-subset cap stays chain");
 }
 
+// T16 task-63: calibrated Tree-16 defaults ON (explicit falsy disables); the startup scratch
+// request is made only for the DFlash2 speculative backend.
+void test_default_on() {
+    check(strata::spec::df2_tree16_cal_value_enabled(nullptr),
+          "default-on: unset env enables the calibrated tree");
+    check(strata::spec::df2_tree16_cal_value_enabled(""),
+          "default-on: empty env enables the calibrated tree");
+    check(strata::spec::df2_tree16_cal_value_enabled("1"), "default-on: explicit 1 enabled");
+    check(strata::spec::df2_tree16_cal_value_enabled("true"), "default-on: truthy enabled");
+    check(!strata::spec::df2_tree16_cal_value_enabled("0"),
+          "default-on: explicit 0 disables the calibrated tree");
+    check(!strata::spec::df2_tree16_cal_value_enabled("false"),
+          "default-on: explicit false disables the calibrated tree");
+    check(!strata::spec::df2_tree16_cal_value_enabled("no"),
+          "default-on: explicit no disables the calibrated tree");
+    check(strata::spec::df2_tree16_scratch_requested(true, true),
+          "scratch request: env on + DFlash2 backend reserves");
+    check(!strata::spec::df2_tree16_scratch_requested(true, false),
+          "scratch request: MTP/DFlash/None backend reserves zero");
+    check(!strata::spec::df2_tree16_scratch_requested(false, true),
+          "scratch request: explicit env off reserves zero");
+    if (std::getenv("NINFER_DF2_TREE16_CAL") == nullptr &&
+        std::getenv("STRATA_DF2_TREE16_CAL") == nullptr) {
+        check(strata::spec::df2_tree16_cal_enabled(),
+              "default-on: process default is enabled when both env names are unset");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -819,6 +848,7 @@ int main() {
     test_gate();
     test_dense_helpers();
     test_readiness();
+    test_default_on();
     if (g_fail == 0) {
         std::printf("tree16_state_test: OK (%d checks: budget + geometry + exhaustive/random DFS "
                     "schedule + greedy accept vs walk + tier gate + dense helpers)\n",

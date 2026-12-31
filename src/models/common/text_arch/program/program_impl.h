@@ -92,6 +92,10 @@ struct PendingCandidate {
     std::uint32_t produced      = 0;
     // MTP draft window used by the submitted round (zero means the configured wide window).
     std::uint32_t mtp_window    = 0;
+    // Tree-16 rounds commit their GDN state through tree16_gdn_commit_path inside the accept
+    // pass; the pending-batch replay fold must leave those rows untouched (see DFlashDecodeEgress
+    // tree_gdn_committed).
+    bool tree_gdn_committed     = false;
 };
 enum class Lifecycle : std::uint8_t {
     Empty,

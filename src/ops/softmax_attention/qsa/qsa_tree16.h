@@ -1,22 +1,31 @@
 #pragma once
 
+#include "ninfer/types.h"
+
 // task-52 (Tree-16 QSA tree-aware verify): host planner, reference attention and accept commit
 // plan for indexed (QSA) verify rectangles.
 //
-// STATUS (task-55): the BF16 non-streamed paged **dense-equivalent** device subset is implemented
-// in qsa_tree16_ops.h/.cu and `qsa_tree16_device_ready == true`:
+// STATUS (task-55 / task-64): the non-streamed paged **dense-equivalent** device subset is
+// implemented in qsa_tree16_ops.h/.cu and `qsa_tree16_device_ready == true` for BOTH storage
+// BFloat16 and RotatedInt4KeyInt4ValueGroup64 (rk4v4):
 //   * tree-masked staging prepare writes prepared K/V + index leaves + raw records into VRAM
 //     scratch via ops::qsa_prepare on a scratch paged cache (no persistent KV/index/tail write);
-//   * attention is the existing dense masked tree GQA over the persistent BF16 paged main cache
-//     [0, base) + visible ancestor columns in the dense-tree per-lane column scratch, followed by
-//     the output gate (sigmoid_mul);
-//   * accept commit writes only the accepted path: KV via the dense-tree commit kernel, index
-//     leaf blocks + raw tail state via qsa_tree16_commit_index_tail.
+//     BF16 uses K BF16 / V FP16; rk4v4 uses the same rk4v4 int4 + G64 scale layout as the chain
+//     prepare (rotated K, original-frame V; index leaves stay BF16 for both storages);
+//   * attention is the dense masked tree GQA over the persistent paged main cache [0, base) +
+//     visible ancestor columns (BF16: existing df2_tree16_attention_masked_bf16; rk4v4:
+//     qsa_tree16_attention_masked_rk4v4 rotates Q and decodes rk4v4 pages / staged columns),
+//     followed by the output gate (sigmoid_mul);
+//   * accept commit writes only the accepted path: KV via qsa_tree16_commit_kv (rk4v4 copies the
+//     staged quantized 272-byte cells; BF16 copies the gathered columns; draft.cpp keeps the
+//     existing dense BF16 commit loop), index leaf blocks + raw tail state via
+//     qsa_tree16_commit_index_tail.
 // The subset is exact only when every complete 4-token block is selected by the QSA indexer,
 // i.e. base_position + live_T <= 4 * selection_blocks (2048 tokens for selection_blocks=512); see
 // qsa_tree16_dense_subset_visible_limit / qsa_tree16_plan_within_dense_subset. Longer prefixes,
-// rk4v4 / other storages and streamed host-tier QSA stay on the chain verifier (qsa_mix throws a
-// guarded std::logic_error if a tree binding arrives outside the subset).
+// other storages and streamed host-tier QSA stay on the chain verifier (qsa_mix throws a guarded
+// std::logic_error if a tree binding arrives outside the subset). rk4v4 eligibility is gated by
+// qsa_tree16_rk4v4_device_ready / qsa_tree16_paged_storage_supported.
 //
 // Contract (mirrors execution/tree16_verify.h):
 //   * column u is a live tree node (0 = anchor root); parent[u] < u (best-first selector order);
@@ -55,6 +64,36 @@ namespace ninfer::ops::detail::qsa {
 // the chain verifier; the gate must also keep longer prefixes on the chain verifier.
 inline constexpr bool qsa_tree16_device_ready = true;
 inline constexpr int kQsaTree16MaxColumns = 16;
+
+// task-64: rk4v4 (RotatedInt4KeyInt4ValueGroup64) non-streamed paged QSA tree support marker.
+// Flipped to true together with the compiled/tested rk4v4 gather/attention/commit ops; the
+// readiness gate should key rk4v4 eligibility on this marker (or on
+// qsa_tree16_paged_storage_supported, which consults it).
+inline constexpr bool qsa_tree16_rk4v4_device_ready = true;
+
+// True for the QSA paged main-KV storages supported by the tree-aware device subset
+// (BFloat16 always; RotatedInt4KeyInt4ValueGroup64 only when qsa_tree16_rk4v4_device_ready).
+// The caller must additionally require the non-streamed QSA layout (NINFER_QSA_STREAMED=0) and
+// the dense-equivalent visible limit.
+[[nodiscard]] inline constexpr bool
+qsa_tree16_paged_storage_supported(KvCacheStorage storage) noexcept {
+    return storage == KvCacheStorage::BFloat16 ||
+           (qsa_tree16_rk4v4_device_ready &&
+            storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64);
+}
+
+// task-64 rk4v4 staged quantized cell layout (per kv head, per token column):
+//   K data [0,128), K G64 FP16 scales [128,136), V data [136,264), V G64 FP16 scales [264,272).
+// The gather kernel copies the scratch rk4v4 cell into this 272-byte layout and the accept commit
+// kernel copies it verbatim into the persistent rk4v4 pages (so committed bytes equal a chain
+// prepare). Layout constants are host-visible for the gating/tests.
+inline constexpr int kQsaTree16Rk4v4KDataBytes = 128;
+inline constexpr int kQsaTree16Rk4v4KScaleOffset = 128;
+inline constexpr int kQsaTree16Rk4v4KScaleBytes = 8;
+inline constexpr int kQsaTree16Rk4v4VDataOffset = 136;
+inline constexpr int kQsaTree16Rk4v4VScaleOffset = 264;
+inline constexpr int kQsaTree16Rk4v4VScaleBytes = 8;
+inline constexpr int kQsaTree16Rk4v4CellBytes = 272;
 
 [[nodiscard]] inline int qsa_tree16_popcount(std::uint32_t v) noexcept {
     int count = 0;
