@@ -527,6 +527,20 @@ DiscardResult ProgramImpl::abort_pending(PendingBatch&& pending) noexcept {
     return out;
 }
 
+DiscardResult ProgramImpl::discard_pending_transaction() noexcept {
+    DiscardResult out;
+    if (!pending_transaction_) { return out; }
+    const PendingTransaction transaction = *pending_transaction_;
+    std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+    const std::size_t count = std::min<std::size_t>(transaction.size, kMaximumConcurrency);
+    for (std::size_t row = 0; row < count; ++row) { lanes[row] = transaction.lanes[row]; }
+    out.row_count = count;
+    clear_execution_failure_lanes(std::span<const std::uint32_t>(lanes.data(), count));
+    pending_transaction_.reset();
+    out.status = runtime::ConsumeStatus::Consumed;
+    return out;
+}
+
 FinishResult ProgramImpl::finish(SequenceHandle handle) noexcept {
     FinishResult out;
     if (pending_transaction_ || !valid_sequence(handle)) { return out; }

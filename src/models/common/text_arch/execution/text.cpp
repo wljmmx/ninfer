@@ -15,6 +15,7 @@
 #include "models/common/text_arch/program/loop_cd_flags.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/workspace.h"
+#include "ops/dflash2/strata/kernels/dflash2.hpp"
 
 #include "core/nvtx.h"
 #include "core/transfer.h"
@@ -3542,7 +3543,51 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         kv_split_mirror_.prepare(qn, cache_positions, kv_table_rows,
                                  batch_text_kv_->batch_layer_view(fidx), fidx, s);
     if (mirror_ready) { detail::KvHostSplitMirror::install(&kv_split_mirror_.view()); }
-    if (active_sequence_batch_ != 0) {
+    if (ph == Phase::Verify && tree16_attention_ != nullptr && active_sequence_batch_ != 0) {
+        // T16 dense-only tree verify (default off; bound only when the readiness gate is active):
+        // stage this row's K/V columns into the lane's VRAM scratch and run the masked tree
+        // attention. The chain append below is skipped, so no intermediate node writes the
+        // persistent KV cache. Accepted path columns are committed after accept.
+        const Tree16AttentionBinding& tb = *tree16_attention_;
+        const std::int32_t tb_width = active_sequence_width_;
+        if (tb.rows == nullptr || tb.batch != active_sequence_batch_ || tb.columns != tb_width ||
+            tb_width * tb.batch != T) {
+            throw std::logic_error("text: tree verify binding does not match the verify rectangle");
+        }
+        const int head_dim = static_cast<int>(dimension(config_.attention->head_dim));
+        const int q_heads = static_cast<int>(dimension(config_.attention->num_attention_heads));
+        const int kv_heads = static_cast<int>(dimension(config_.attention->num_key_value_heads));
+        const auto tree_cache = batch_text_kv_->batch_layer_view(static_cast<std::uint32_t>(fidx));
+        if (tree_cache.storage != KvCacheStorage::BFloat16) {
+            throw std::logic_error("text: tree masked dense attention needs a BF16 paged KV cache");
+        }
+        const int logical_pages = tree_cache.block_tables.ne[0];
+        const std::size_t q_row_elems =
+            static_cast<std::size_t>(head_dim) * q_heads * static_cast<std::size_t>(tb_width);
+        const std::size_t kv_row_elems =
+            static_cast<std::size_t>(head_dim) * kv_heads * static_cast<std::size_t>(tb_width);
+        const std::size_t kv_layer_bytes = tb.kv_layer_stride_bytes;
+        const auto* table_rows = static_cast<const std::int32_t*>(kv_table_rows.data);
+        for (std::int32_t row = 0; row < tb.batch; ++row) {
+            const Tree16AttentionRow& tr = tb.rows[row];
+            auto* k_scratch = static_cast<std::uint8_t*>(tr.kv_k) +
+                              static_cast<std::size_t>(fidx) * kv_layer_bytes;
+            auto* v_scratch = static_cast<std::uint8_t*>(tr.kv_v) +
+                              static_cast<std::size_t>(fidx) * kv_layer_bytes;
+            const auto* k_row = static_cast<const std::uint16_t*>(kn.data) + row * kv_row_elems;
+            const auto* v_row = static_cast<const std::uint16_t*>(v.data) + row * kv_row_elems;
+            const auto* q_row = static_cast<const std::uint16_t*>(qn.data) + row * q_row_elems;
+            auto* out_row = static_cast<std::uint16_t*>(a.data) + row * q_row_elems;
+            strata::kernels::df2_tree16_stage_kv_bf16(k_row, v_row, k_scratch, v_scratch, head_dim,
+                                                      kv_heads, tb_width, 1, s);
+            strata::kernels::df2_tree16_attention_masked_bf16(
+                q_row, k_scratch, v_scratch, tr.cache_positions, tr.visible, tr.valid_nodes,
+                tree_cache.k_pages.data, tree_cache.v_pages.data,
+                static_cast<const std::int32_t*>(tree_cache.block_tables.data),
+                table_rows + row, head_dim, q_heads, kv_heads, tb_width, 1, logical_pages,
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim))), out_row, s);
+        }
+    } else if (active_sequence_batch_ != 0) {
         const std::int32_t width = active_sequence_width_;
         if (width <= 0 || width * active_sequence_batch_ != T) {
             throw std::logic_error("Text sequence batch binding does not match aggregate columns");

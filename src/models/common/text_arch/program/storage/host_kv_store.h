@@ -287,6 +287,9 @@ public:
     [[nodiscard]] bool spill_configured() const noexcept {
         return spill_file_ != nullptr || (auto_spill_requested_ && !auto_spill_failed_);
     }
+    // task-43: cumulative spill-need events -- spill_redundant() passes that ran with a spill
+    // file available (the `[spill] need=...` events). Telemetry only; no policy reads it.
+    [[nodiscard]] std::uint64_t spill_need_count() const noexcept { return spill_need_count_; }
 
     // Spills Host extents until at least `needed_bytes` have been given back, coldest first.
     // Extents whose pages all still hold a Device replica go first: moving that Host copy out
@@ -362,6 +365,7 @@ public:
                 freed += candidate.bytes;
             }
         }
+        ++spill_need_count_;
         if (std::getenv("NINFER_KV_SPILL_DEBUG") != nullptr) {
             std::fprintf(stderr, "[spill] need=%zu freed=%zu candidates=%zu\n", needed_bytes,
                          freed, candidates.size());
@@ -1265,6 +1269,7 @@ private:
     bool auto_spill_failed_                = false;
     std::unordered_map<std::uint32_t, SpilledOwner> spilled_owners_;
     std::uint64_t spill_epoch_    = 0;
+    std::uint64_t spill_need_count_ = 0;
     std::uint32_t refusal_reports_ = 0;
     std::uint32_t spill_failure_reports_ = 0;
 };

@@ -4160,7 +4160,14 @@ public:
                 capture_pending)) {
             return false;
         }
-        return instance_.program->evict_unreferenced_state_checkpoints_for_lowest_slot() != 0U;
+        const bool changed =
+            instance_.program->evict_unreferenced_state_checkpoints_for_lowest_slot() != 0U;
+        if (changed) {
+            // The drop releases checkpoint records directly; forget the resource manager's
+            // references so a later capture publish does not see a stale handle.
+            resources_.prune_invalid(*instance_.program);
+        }
+        return changed;
     }
 
     [[nodiscard]] bool try_active_state_ec_shrink() {
@@ -4236,6 +4243,7 @@ public:
                 instance_.program->drop_unreferenced_device_only_state_checkpoints(
                     std::numeric_limits<std::uint32_t>::max());
             if (device_only_dropped != 0) {
+                resources_.prune_invalid(*instance_.program);
                 std::fprintf(stderr,
                              "[state-slot-major] active shrink cleanup: dropped %u unreferenced "
                              "DeviceOnly retained checkpoint(s); prefix cache entries may be "
@@ -4536,6 +4544,9 @@ public:
                       std::numeric_limits<std::uint32_t>::max())
                 : 0U;
         if (host_dropped + device_only_dropped != 0U) {
+            if (device_only_dropped != 0U) {
+                resources_.prune_invalid(*instance_.program);
+            }
             std::fprintf(stderr,
                          "[ctl] %s: released %u host-backed + %u unreferenced DeviceOnly StateImage "
                          "checkpoint replica(s) to open a capture slot\n",
@@ -5957,7 +5968,35 @@ private:
         const auto owner = materializing_ ? materializing_->request : context_owner_;
         const auto cancellation =
             owner ? CancellationFlagView{&owner->cancelled} : CancellationFlagView{};
-        auto progress = instance_.program->poll_context(cancellation);
+        models::text_arch::ContextProgress progress;
+        bool ssd_refusal_handled = false;
+        try {
+            progress = instance_.program->poll_context(cancellation);
+        } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+            // task-44: a checkpoint export/restore inside the context transaction hit the sparse
+            // QSA SSD growth headroom. Unwind the transaction cleanly and fail only its owning
+            // request; other lanes and the worker keep serving. If the unwind cannot clear the
+            // context transaction, fall through to the worker's fail-all cleanup.
+            const auto failed = materializing_ ? materializing_->request : context_owner_;
+            if (!instance_.program->abort_context_transaction()) { throw; }
+            materializing_.reset();
+            materializing_since_ms_ = 0;
+            context_owner_.reset();
+            if (!failed) { throw; }
+            if (failed->sequence) {
+                auto aborted                = instance_.program->abort(*failed->sequence);
+                failed->generation_timings = aborted.timings;
+                failed->speculative_stats  = std::move(aborted.speculative);
+            }
+            complete_error(
+                failed,
+                std::make_exception_ptr(RequestError(
+                    RequestErrorKind::Unavailable,
+                    std::string("SSD backing growth refused: ") + refusal.what())));
+            request_admission_check();
+            ssd_refusal_handled = true;
+        }
+        if (ssd_refusal_handled) { return true; }
         if (!progress.complete) {
             // Watchdog: nothing else will ever time a stuck materialization out, and the lane stays
             // occupied meanwhile (`running 0 | materializing 1` is what it looks like from outside).
@@ -6222,20 +6261,66 @@ private:
                     "max_context, or serve one long prefix at a time)")));
     }
 
-    // task-40: an SSD backing-growth refusal is a capacity failure of the request(s) whose QSA
+    // task-40/44: an SSD backing-growth refusal is a capacity failure of the request(s) whose QSA
     // host tier could not be pinned/flushed, not a reason to stop serving. The typed refusal
     // (KvStreamHostSsdRefused) guarantees the host-tier state was left consistent (dirty pages
     // preserved, no half-written window), so abort the affected sequence, complete its request
-    // with Unavailable and keep the worker alive. When a Program context transaction is open,
-    // abort() is a no-op; returning false lets the caller rethrow into the existing fail-all
-    // cleanup so no half-aborted state is left behind.
+    // with Unavailable and keep the worker alive.
+    //
+    // Program state rules this helper handles (task-44):
+    //  * a Program pending batch (wrap_pending() ran, commit()/abort_pending() not yet) makes
+    //    ProgramImpl::abort() a no-op. discard_pending_transaction() clears that batch's lanes and
+    //    resets pending_transaction_ first. If the thrower (ProgramImpl::commit()/decode() or the
+    //    Engine's commit_pending() staging catch) already performed its own failure cleanup, both
+    //    calls are harmless no-ops and only the Engine request remains to complete.
+    //  * a context transaction (Bind/Capture/Demote/Pause) on THIS request's lane (or a
+    //    materializing request still owned by it) is unwound with abort_context_transaction()
+    //    before the lane is cleared; a transaction owned by a different lane is left alone.
+    //  * any cleanup step that cannot restore Program consistency returns false so the caller
+    //    rethrows into the existing fail-all cleanup (never leaves a half-aborted Program).
     bool handle_ssd_backing_refusal(const std::shared_ptr<Request>& request,
                                     const std::exception& refusal) {
-        if (!request || !request->sequence) { return false; }
-        if (instance_.program->has_context_transaction()) { return false; }
-        auto aborted                = instance_.program->abort(*request->sequence);
-        request->generation_timings = aborted.timings;
-        request->speculative_stats  = std::move(aborted.speculative);
+        if (!request) { return false; }
+        auto& program = *instance_.program;
+        if (program.has_pending_transaction()) {
+            const auto discarded = program.discard_pending_transaction();
+            if (discarded.status != runtime::ConsumeStatus::Consumed) { return false; }
+        }
+        if (materializing_ && materializing_->request == request) {
+            if (program.has_context_transaction() && !program.abort_context_transaction()) {
+                return false;
+            }
+            materializing_.reset();
+            materializing_since_ms_ = 0;
+        }
+        if (request->sequence) {
+            if (program.has_context_transaction()) {
+                std::uint32_t context_lane = 0;
+                if (program.context_transaction_lane(&context_lane) && request->lane &&
+                    request->lane->value == context_lane) {
+                    if (!program.abort_context_transaction()) { return false; }
+                }
+            }
+            auto aborted                = program.abort(*request->sequence);
+            request->generation_timings = aborted.timings;
+            request->speculative_stats  = std::move(aborted.speculative);
+            // A non-Consumed abort is expected when ProgramImpl::commit()/decode() or
+            // abort_pending() already cleared this lane on the throwing path. Only a context
+            // transaction that still owns this lane means the cleanup did not take effect.
+            if (aborted.status != runtime::ConsumeStatus::Consumed &&
+                program.has_context_transaction()) {
+                std::uint32_t context_lane = 0;
+                if (program.context_transaction_lane(&context_lane) && request->lane &&
+                    request->lane->value == context_lane) {
+                    return false;
+                }
+            }
+        } else if (program.has_context_transaction()) {
+            // A binding request without a Program sequence yet: only the context-progress catch
+            // (progress_context_transaction) owns that unwind.
+            return false;
+        }
+        if (context_owner_ == request) { context_owner_.reset(); }
         complete_error(
             request,
             std::make_exception_ptr(RequestError(
@@ -8560,7 +8645,20 @@ private:
                     // v8 9.3: control rounds are decode-family work for the serial rule's
                     // purposes (spec-decode tokens, one layer pass = one token).
                     models::text_arch::execution::policy_controller().observe_prefill(false);
-                    run_control_batch(controls);
+                    try {
+                        run_control_batch(controls);
+                    } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                        // task-44: a typed SSD refusal from append_forced_tokens() (control batch
+                        // execution) fails only the control rows of this membership.
+                        bool handled = false;
+                        for (std::size_t row = 0; row < controls.size; ++row) {
+                            auto req = slots_[controls.lanes[row]];
+                            if (!req) { continue; }
+                            if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                            handled = true;
+                        }
+                        if (!handled) { throw; }
+                    }
                     executed = true;
                 }
                 // P0-7: when prefill work is waiting, a pass may take up to
@@ -9009,20 +9107,39 @@ private:
                             request->begin = merged->summaries[row];
                         }
                     }
+                    bool merged_commit_refused = false;
                     if (merged->progress.pending) {
-                        commit_pending(
-                            std::move(*merged->progress.pending),
-                            std::span<const std::uint32_t>(merged->lanes.data(), merged->count), false,
-                            snapshot_cancellations());
+                        try {
+                            commit_pending(
+                                std::move(*merged->progress.pending),
+                                std::span<const std::uint32_t>(merged->lanes.data(), merged->count),
+                                false, snapshot_cancellations());
+                        } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                            // task-44: a typed refusal during the merged batch's commit phase
+                            // (commit()/pending transaction) is not wrapped by advance_merged().
+                            // The Program's own commit catch has already cleared the pending
+                            // lanes and reset pending_transaction_; fail only these requests.
+                            bool handled = false;
+                            for (std::size_t row = 0; row < merged->count; ++row) {
+                                auto req = slots_[merged->lanes[row]];
+                                if (!req) { continue; }
+                                if (!handle_ssd_backing_refusal(req, refusal)) { throw; }
+                                handled = true;
+                            }
+                            if (!handled) { throw; }
+                            merged_commit_refused = true;
+                        }
                     }
                     executed = true;
-                    const double merge_seconds =
-                        std::chrono::duration<double>(Clock::now() - merge_started).count();
-                    const std::uint32_t merge_tokens = merged->progress.processed_prompt_tokens;
-                    observe_prefill_turn_wall(merge_seconds, true);
-                    if (merge_tokens != 0 && merge_seconds > 0.0) {
-                        models::text_arch::execution::policy_controller()
-                            .observe_prefill_merge_pass(merge_tokens, merge_seconds);
+                    if (!merged_commit_refused) {
+                        const double merge_seconds =
+                            std::chrono::duration<double>(Clock::now() - merge_started).count();
+                        const std::uint32_t merge_tokens = merged->progress.processed_prompt_tokens;
+                        observe_prefill_turn_wall(merge_seconds, true);
+                        if (merge_tokens != 0 && merge_seconds > 0.0) {
+                            models::text_arch::execution::policy_controller()
+                                .observe_prefill_merge_pass(merge_tokens, merge_seconds);
+                        }
                     }
                 } else if (hold_prefill || !prefill_turn_allowed) {
                     // A deliberate pass, not an idle one: the loop must not sleep waiting for work

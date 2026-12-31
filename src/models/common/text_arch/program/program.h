@@ -847,6 +847,11 @@ public:
                                    runtime::ExecutionTiming* timing = nullptr);
     [[nodiscard]] ContextProgress poll_context(runtime::CancellationFlagView cancellation);
     [[nodiscard]] bool has_context_transaction() const noexcept;
+    // task-44: pending/context transaction introspection and cleanup used by the Engine's
+    // typed-SSD-refusal request-level error path (see ProgramImpl for details).
+    [[nodiscard]] bool has_pending_transaction() const noexcept;
+    [[nodiscard]] bool context_transaction_lane(std::uint32_t* lane) const noexcept;
+    [[nodiscard]] bool abort_context_transaction() noexcept;
     // P0-3: per-kind cost of a context transaction (Bind, Capture, Demote, Pause). Admission refuses
     // while one is engaged, so this separates "one transaction is slow" from "captures open back to
     // back". Counts, total milliseconds and the worst single one, indexed by ContextOperationKind.
@@ -881,6 +886,7 @@ public:
            runtime::CommitObservation observation  = runtime::CommitObservation::AllRows,
            runtime::ExecutionTiming* failed_timing = nullptr);
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&& pending) noexcept;
+    [[nodiscard]] DiscardResult discard_pending_transaction() noexcept;
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     void fail_all_cleanup() noexcept;

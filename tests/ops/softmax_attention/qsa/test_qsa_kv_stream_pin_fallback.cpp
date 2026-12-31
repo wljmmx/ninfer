@@ -46,6 +46,7 @@ void clear_env() {
     set_env("NINFER_QSA_HOST_TIER_PAGEABLE", nullptr);
     set_env("NINFER_QSA_STREAMED", nullptr);
     set_env("NINFER_QSA_STREAM_SLOTS_DEFAULTED", nullptr);
+    set_env("NINFER_QSA_TEST_FORCE_REPLAN", nullptr);
 }
 
 void policy_defaults() {
@@ -256,6 +257,38 @@ void auto_replan_policy() {
     clear_env();
 }
 
+// task-45 (A7 Layer 3 deterministic test hook): NINFER_QSA_TEST_FORCE_REPLAN=1/true/on/force
+// enables the QsaStreamRuntime construction hook that throws
+// QsaStreamTierUnavailable(replan_allowed=true) after every runtime fallback succeeded; unset and
+// the explicit off spellings keep it disabled. It is independent of the operator storage/fallback
+// envs (the hook is an explicit test override, so the runtime passes replan_allowed=true).
+void force_replan_hook() {
+    clear_env();
+    check(!kv_stream_test_force_replan_from_env(), "force-replan hook: off by default");
+    for (const char* on : {"1", "true", "on", "force", "yes", "2"}) {
+        set_env("NINFER_QSA_TEST_FORCE_REPLAN", on);
+        check(kv_stream_test_force_replan_from_env(),
+              std::string("force-replan hook on value ") + on);
+    }
+    for (const char* off : {"0", "false", "False", "off", "no", "n"}) {
+        set_env("NINFER_QSA_TEST_FORCE_REPLAN", off);
+        check(!kv_stream_test_force_replan_from_env(),
+              std::string("force-replan hook off value ") + off);
+    }
+    set_env("NINFER_QSA_TEST_FORCE_REPLAN", "1");
+    // The hook is parsed independently of the auto-replan env gate: even when the normal gate
+    // would refuse a replan (explicit STREAMED/PAGEABLE/geometry), turning the test hook on is
+    // what the runtime uses to pass replan_allowed=true. The gate helper itself stays unchanged.
+    set_env("NINFER_QSA_STREAMED", "1");
+    check(qsa_stream_auto_replan_allowed_from_env() == false,
+          "auto-replan env gate unchanged by the test hook");
+    check(kv_stream_test_force_replan_from_env(),
+          "test hook stays enabled with explicit operator env");
+    clear_env();
+    check(!kv_stream_test_force_replan_from_env(),
+          "force-replan hook: unset after clear is off");
+}
+
 } // namespace
 
 int main() {
@@ -266,6 +299,7 @@ int main() {
     resident_bytes();
     pageable_policy();
     auto_replan_policy();
+    force_replan_hook();
     clear_env();
     if (failures != 0) {
         std::fprintf(stderr, "qsa kv stream pin fallback: FAIL (%d checks)\n", failures);
@@ -275,6 +309,7 @@ int main() {
         "OK qsa_kv_stream_pin_fallback (default on failure only; explicit STREAM_SLOTS / "
         "HOST_TIER_WINDOW suppress device-resident, not pageable; DEVICE_RESIDENT forces; "
         "PAGEABLE auto after ladder / forced=1 / off=0; auto-replan env gate; "
+        "TEST_FORCE_REPLAN hook parse; "
         "C1 262K=%.1f MiB C8 262K=%.1f MiB)\n",
         static_cast<double>(kv_stream_device_resident_bytes(131072ULL, 2176ULL, 10)) / 1048576.0,
         static_cast<double>(kv_stream_device_resident_bytes(1048576ULL, 2176ULL, 10)) / 1048576.0);

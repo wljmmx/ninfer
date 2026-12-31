@@ -17,6 +17,7 @@
 #include "models/common/text_arch/program/round_buffers.h"
 #include "models/common/text_arch/execution/kv_host_split_mirror.h"
 #include "models/common/text_arch/execution/workspace.h"
+#include "models/common/text_arch/execution/tree16_verify.h"
 
 #include <array>
 #include <cstddef>
@@ -147,6 +148,11 @@ public:
 
     void set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot);
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
+    // T16 next increment: bind the per-row dense tree verify frame for one verify pass (null = chain
+    // rectangle). The span/pointers borrow the caller's storage for the duration of the pass.
+    void set_tree16_attention(const Tree16AttentionBinding* binding) noexcept {
+        tree16_attention_ = binding;
+    }
 
     [[nodiscard]] const LinearParameters* proposal_head() const noexcept { return proposal_head_; }
 
@@ -550,6 +556,7 @@ private:
     const LinearParameters* tier0_head_         = nullptr;
     int tier0_n_                                = 0;
     bool mtp_tier0_active_                      = false;
+    const Tree16AttentionBinding* tree16_attention_ = nullptr;
     const ops::SamplingConfig* sampling_config_ = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     // The CPU-partial producer (default off): mirrors one layer's pages, Q/positions and the row's

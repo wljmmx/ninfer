@@ -163,6 +163,19 @@ struct KvStreamPageablePolicy {
     return true;
 }
 
+// task-45 (A7 Layer 3 deterministic test hook): NINFER_QSA_TEST_FORCE_REPLAN=1 makes
+// QsaStreamRuntime construction, after the whole runtime (pinned window ladder / pageable window /
+// device-resident retry) succeeded, throw QsaStreamTierUnavailable(replan_allowed=true). That
+// exercises the Program-level non-streamed paged-KV replan without a real host-pin/budget failure.
+// Internal test/diagnostic switch only: unset or explicit off (0/false/off/no/n) = off; any other
+// non-empty value = on. The hook is parsed once per process by the runtime; it never changes a
+// production construction path that does not set it.
+[[nodiscard]] inline bool kv_stream_test_force_replan_from_env() noexcept {
+    const char* value = std::getenv("NINFER_QSA_TEST_FORCE_REPLAN");
+    if (value == nullptr || *value == '\0') return false;
+    return !kv_stream_env_off_value(value);
+}
+
 [[nodiscard]] inline KvStreamResidencyPolicy kv_stream_residency_policy_from_env() noexcept {
     KvStreamResidencyPolicy policy;
     {

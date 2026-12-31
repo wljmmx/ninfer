@@ -14,6 +14,7 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/tier0_vocab.h"
 #include "models/common/text_arch/execution/tree16_verify.h"
+#include "models/common/text_arch/execution/tree16_state.h"
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/program/execution_context.h"
 #include "models/common/text_arch/execution/workspace.h"
@@ -45,6 +46,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ops/dflash2/pack_drafter.h"
+#include "ops/dflash2/strata/kernels/dflash2.hpp"
 
 #include <cuda_runtime.h>
 
@@ -1898,6 +1900,168 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             host_verify_valid[row] = state.host_ingress.target_valid_columns[row];
             host_verify_rows[row]  = state.host_ingress.text_kv_table_rows[row];
         }
+        // ---- Tree-16 dense-only verify staging (default off, eager only) -------------------------
+        // `tree16_round_readiness` composes the policy gate (env on, greedy, no grammar, width,
+        // dense-only, BF16 KV, no GDN, no PLE) with the VRAM state/budget gate. Every current pack
+        // carries GDN (the 35B also QSA and PLE), so this normally stays inactive and the chain
+        // rectangle below is untouched. When active, the PackDrafter per-lane frames replace the
+        // chain rectangle and the lane's VRAM KV scratch is bound for attn_mix + post-accept commit.
+        std::vector<Tree16VerifyRow> tree_forward_rows;
+        std::vector<Tree16AcceptRow> tree_accept_rows;
+        std::vector<std::int32_t> tree_live_host;
+        std::size_t tree_kv_layer_stride_bytes = 0;
+        {
+            const auto& tree_text = state.execution.parameters.model.config().text;
+            const int tree_head_dim =
+                tree_text.attention.has_value()
+                    ? static_cast<int>(dimension(tree_text.attention->head_dim))
+                    : 0;
+            const int tree_kv_heads =
+                tree_text.attention.has_value()
+                    ? static_cast<int>(dimension(tree_text.attention->num_key_value_heads))
+                    : 0;
+            const int tree_layers = static_cast<int>(tree_text.num_hidden_layers);
+            Tree16VerifyModelFacts facts;
+            facts.env_on = ninfer::dflash2::tree16_enabled() && !capturing;
+            facts.all_rows_greedy = true;
+            for (std::int32_t row = 0; row < batch_size; ++row) {
+                const auto& sampling = state.host_ingress.sampling[static_cast<std::size_t>(row)];
+                if (!(sampling.temperature <= 0.0f) || sampling.presence_penalty != 0.0f ||
+                    sampling.frequency_penalty != 0.0f) {
+                    facts.all_rows_greedy = false;
+                }
+                if (sampling.mask.words != nullptr) { facts.any_grammar_masked = true; }
+            }
+            facts.indexed_attention_present = tree_text.indexed_attention_layers != 0;
+            facts.has_linear_attention_layers = tree_text.linear_attention_layers != 0;
+            facts.has_ple = state.execution.ple != nullptr;
+            facts.dense_kv_bf16_supported = false;
+            facts.plan_fits = tree_head_dim > 0 && tree_kv_heads > 0 && tree_layers > 0;
+            if (facts.env_on && facts.plan_fits && !facts.indexed_attention_present &&
+                !facts.has_linear_attention_layers && !facts.has_ple) {
+                facts.dense_kv_bf16_supported = true;
+                for (int layer = 0; layer < tree_layers; ++layer) {
+                    if (state.text_cache
+                            .batch_layer_view(static_cast<std::uint32_t>(layer))
+                            .storage != KvCacheStorage::BFloat16) {
+                        facts.dense_kv_bf16_supported = false;
+                        break;
+                    }
+                }
+            }
+            // Dense-only state plan: KV columns for every attention layer (K BF16 + V FP16 per
+            // token/layer), no GDN/PLE scratch (those layers gate the tree path off for now). The
+            // draft-time plan has no measured VRAM headroom, so the budget half of the readiness
+            // decision uses the exact request; the TierBudgetPlan headroom grant is a startup-plan
+            // responsibility (docs/maintainer/dflash2-tree16-t46-scratch-forward.md).
+            Tree16StateGeometry tree_geometry;
+            tree_geometry.kv_block_bytes = static_cast<std::uint64_t>(tree_head_dim) *
+                                           static_cast<std::uint64_t>(tree_kv_heads) * 4u;
+            tree_geometry.kv_block_tokens = 1;
+            tree_geometry.kv_layers_budgeted = tree_layers;
+            tree_geometry.gdn_layer_state_bytes = 0;
+            tree_geometry.gdn_layers_budgeted = 0;
+            tree_geometry.ple_history_bytes = 0;
+            tree_geometry.ple_layers_budgeted = 0;
+            tree_geometry.lanes = ninfer::dflash2::PackDrafter::kMaxSequences;
+            tree_geometry.columns = width;
+            const Tree16StatePlan tree_plan = plan_tree16_state(tree_geometry);
+            const std::uint64_t tree_headroom =
+                tree_plan.valid ? tree_plan.total_scratch_bytes : 0u;
+            auto* tree_drafter = pack_drafter_instance(dflash_state(state), state.execution);
+            facts.plan_fits = facts.plan_fits && tree_plan.valid;
+            std::array<ninfer::dflash2::Tree16VerifyFrameView,
+                       ninfer::dflash2::PackDrafter::kMaxSequences>
+                tree_frames{};
+            if (facts.plan_fits) {
+                for (std::int32_t row = 0; row < batch_size; ++row) {
+                    const int lane = state.host_ingress.active_lanes[static_cast<std::size_t>(row)];
+                    if (lane < 0 || lane >= ninfer::dflash2::PackDrafter::kMaxSequences) {
+                        facts.plan_fits = false;
+                        break;
+                    }
+                    tree_frames[static_cast<std::size_t>(row)] =
+                        tree_drafter->tree16_verify_frame(lane);
+                    if (tree_frames[static_cast<std::size_t>(row)].columns != width ||
+                        tree_frames[static_cast<std::size_t>(row)].ids == nullptr) {
+                        facts.plan_fits = false;
+                        break;
+                    }
+                }
+            }
+            const Tree16RoundReadiness tree_ready =
+                tree16_round_readiness(facts, tree_plan, tree_headroom);
+            if (tree_ready.active) {
+                const std::uint64_t tree_half_bytes =
+                    static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(tree_head_dim) *
+                    static_cast<std::uint64_t>(tree_kv_heads) * 2u;
+                tree_kv_layer_stride_bytes = static_cast<std::size_t>(2u * tree_half_bytes);
+                std::string tree_err;
+                const bool scratch_ok = tree_drafter->ensure_tree16_scratch(
+                    ninfer::dflash2::PackDrafter::kMaxSequences, width, tree_layers,
+                    tree_plan.total_scratch_bytes, tree_plan.kv_offset_bytes,
+                    static_cast<std::uint64_t>(tree_kv_layer_stride_bytes),
+                    state.execution.device.stream, tree_err);
+                if (!scratch_ok) {
+                    static std::atomic<bool> tree_scratch_warned{false};
+                    if (!tree_scratch_warned.exchange(true)) {
+                        std::fprintf(stderr,
+                                     "[tree16] scratch allocation failed (%s); chain verify remains\n",
+                                     tree_err.c_str());
+                        std::fflush(stderr);
+                    }
+                } else {
+                    const auto tree_scratch = tree_drafter->tree16_scratch();
+                    const cudaStream_t stream = state.execution.device.stream;
+                    tree_forward_rows.resize(static_cast<std::size_t>(batch_size));
+                    tree_accept_rows.resize(static_cast<std::size_t>(batch_size));
+                    tree_live_host.resize(static_cast<std::size_t>(batch_size));
+                    for (std::int32_t row = 0; row < batch_size; ++row) {
+                        const int lane =
+                            state.host_ingress.active_lanes[static_cast<std::size_t>(row)];
+                        const ninfer::dflash2::Tree16VerifyFrameView& view =
+                            tree_frames[static_cast<std::size_t>(row)];
+                        std::int32_t live = 0;
+                        CUDA_CHECK(cudaMemcpyAsync(&live, view.valid_nodes, sizeof(std::int32_t),
+                                                   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        if (live < 1 || live > width) { live = width; }
+                        tree_live_host[static_cast<std::size_t>(row)] = live;
+                        // The tree frame replaces the chain rectangle for this row.
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::int32_t*>(verify_ids.data) +
+                                static_cast<std::size_t>(row) * width,
+                            view.ids, static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::int32_t*>(target_positions.data) +
+                                static_cast<std::size_t>(row) * width,
+                            view.cache_positions,
+                            static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::int32_t*>(target_rope.data) +
+                                static_cast<std::size_t>(row) * width,
+                            view.rope_positions,
+                            static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::int32_t*>(valid_columns.data) + row,
+                            &tree_live_host[static_cast<std::size_t>(row)], sizeof(std::int32_t),
+                            cudaMemcpyHostToDevice, stream));
+                        auto* row_base = static_cast<std::uint8_t*>(tree_scratch.base) +
+                                         static_cast<std::size_t>(lane) * tree_scratch.lane_bytes;
+                        auto* kv_k = row_base + tree_plan.kv_offset_bytes;
+                        auto* kv_v = kv_k + tree_half_bytes;
+                        tree_forward_rows[static_cast<std::size_t>(row)] = {
+                            view.ids,       view.cache_positions, view.rope_positions,
+                            view.visible,   view.valid_nodes,     kv_k,
+                            kv_v,           width,                live};
+                        tree_accept_rows[static_cast<std::size_t>(row)] = {view.ids, view.parent};
+                    }
+                }
+            }
+        }
         {
             nvtx::ScopedRange target_range(nvtx::Name::DecodeDFlashTarget, nvtx::Category::DFlash,
                                            static_cast<std::uint64_t>(width) * batch_size);
@@ -1940,6 +2104,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             .host_valid_columns   = host_verify_valid,
             .host_table_rows      = host_verify_rows,
             .loop_cd_flags        = &loop_cd_flags,
+            .tree_rows            = std::span<const Tree16AcceptRow>(tree_accept_rows),
+            .tree_forward         = std::span<const Tree16VerifyRow>(tree_forward_rows),
+            .tree_kv_layer_stride_bytes = tree_kv_layer_stride_bytes,
         };
             if (std::getenv("NINFER_DFLASH_TRACE") != nullptr) {
                 std::fprintf(stderr, "[dfl] verify phase finish batch=%d k=%d lanes=%d,%d\n",
@@ -1960,6 +2127,60 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             if (timing) CUDA_CHECK(cudaEventRecord(timer.accept_begin, state.execution.device.stream));
         target_accept(state.execution, state.continuation_hidden_store, verify,
                       state.continuation_hidden_slot_stride_bytes);
+            if (!tree_forward_rows.empty()) {
+                // T16: accepted-path KV commit from the lane's VRAM scratch into the persistent BF16
+                // paged KV. Recompute the greedy path (idempotent with target_accept) and copy only
+                // the path columns to the contiguous positions base..base+a per row/layer.
+                const cudaStream_t stream = state.execution.device.stream;
+                const auto& tree_text = state.execution.parameters.model.config().text;
+                const int tree_head_dim =
+                    static_cast<int>(dimension(tree_text.attention->head_dim));
+                const int tree_kv_heads =
+                    static_cast<int>(dimension(tree_text.attention->num_key_value_heads));
+                const int tree_layers = static_cast<int>(tree_text.num_hidden_layers);
+                Tensor tree_path = state.execution.work.alloc(DType::I32, {width, batch_size});
+                Tensor tree_emitted = state.execution.work.alloc(DType::I32, {width, batch_size});
+                const auto* tree_targets =
+                    static_cast<const std::int32_t*>(target_tokens.data);
+                for (std::int32_t row = 0; row < batch_size; ++row) {
+                    strata::kernels::df2_tree16_accept_greedy(
+                        tree_accept_rows[static_cast<std::size_t>(row)].ids,
+                        tree_accept_rows[static_cast<std::size_t>(row)].parent,
+                        tree_targets + static_cast<std::size_t>(row) * width, width, width,
+                        static_cast<std::int32_t*>(tree_path.data) +
+                            static_cast<std::size_t>(row) * width,
+                        static_cast<std::int32_t*>(tree_emitted.data) +
+                            static_cast<std::size_t>(row) * width,
+                        static_cast<std::int32_t*>(accepted.data) + row,
+                        static_cast<std::int32_t*>(licensed_counts.data) + row,
+                        static_cast<std::int32_t*>(licensed_tokens.data) +
+                            static_cast<std::size_t>(row) * width,
+                        stream);
+                }
+                for (std::int32_t row = 0; row < batch_size; ++row) {
+                    const Tree16VerifyRow& tr = tree_forward_rows[static_cast<std::size_t>(row)];
+                    const auto* table_row =
+                        static_cast<const std::int32_t*>(text_rows.data) + row;
+                    for (int layer = 0; layer < tree_layers; ++layer) {
+                        const auto cache = state.text_cache.batch_layer_view(
+                            static_cast<std::uint32_t>(layer));
+                        auto* k_scratch = static_cast<std::uint8_t*>(tr.kv_k) +
+                                          static_cast<std::size_t>(layer) *
+                                              tree_kv_layer_stride_bytes;
+                        auto* v_scratch = static_cast<std::uint8_t*>(tr.kv_v) +
+                                          static_cast<std::size_t>(layer) *
+                                              tree_kv_layer_stride_bytes;
+                        strata::kernels::df2_tree16_commit_kv_bf16(
+                            k_scratch, v_scratch, cache.k_pages.data, cache.v_pages.data,
+                            static_cast<const std::int32_t*>(cache.block_tables.data), table_row,
+                            static_cast<const std::int32_t*>(tree_path.data) +
+                                static_cast<std::size_t>(row) * width,
+                            static_cast<const std::int32_t*>(licensed_counts.data) + row,
+                            tr.cache_positions, tree_head_dim, tree_kv_heads, width, 1,
+                            cache.block_tables.ne[0], stream);
+                    }
+                }
+            }
             if (timing) {
                 CUDA_CHECK(cudaEventRecord(timer.accept_end, state.execution.device.stream));
                 CUDA_CHECK(cudaEventSynchronize(timer.accept_end));

@@ -652,3 +652,107 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   （99.4%，checkpoint），decode 100.4/100.8 tok/s，mtp accepted 40/75（53.3%）。
 - T=2：`graph=True active=2 max=2 bypass=False wddm=False`；切回 off：`active=1 bypass=True`；
   两次短请求 200（0.60s/0.38s）。
+
+## 13. 收尾第四轮（2026-12-31 晚）：剩余未完成项
+
+### 13.1 遥测最后 5 个 unobserved 字段（task-43）
+
+- `vram.used_mib`：`Engine::tier_memory_observation()` 调 `device_memory_snapshot(device)`（cudaMemGetInfo
+  total−free）；失败/异常时保持 null。
+- `vram.reserve_mib`：`construct_model_once()` 最终 `solve_tier_budget` 后把
+  `tier_plan.vram.reserve_bytes` 存入 `ModelInstance::tier_vram_reserve_bytes_`（只读 getter，仅遥测）。
+- `ram.expert_pinned_mib/pageable_mib`：`HostExpertResidency::arena_bytes()/pinned_bytes()` 只读 getter，
+  pageable = arena − pinned。
+- `counters.kv_spill_need`：`HostKVExtentStore::spill_need_count_`（`spill_redundant()` 实际执行 spill
+  时 +1，事件次数非字节），经 `Program::ssd_tier_stats()` → `SsdTierObservation`。
+- 结果：原 5 个 unobserved 全部转为真实观测（JSON 中 `unobserved` 仅剩 policy.fallbacks 以及无
+  SSD/graph 时的本来无来源字段）；`test_three_tier_telemetry` 更新并通过。
+
+### 13.2 checkpoints 口径 + commit 阶段 SSD 拒绝（task-44）
+
+- `checkpoint_accounting.h` 新增 `checkpoint_backend_coverage()`（转发
+  `checkpoint_backend_requirement`，MTP 且 frontier!=0 时 `max(stored, frontier-1)`）；
+  `checkpoints.cpp` 的 `checkpoint_footprint/checkpoint_summary/host_bytes_released` 全部改用该口径
+  （imported 652/0 → 651 计 11 页；surviving imported 释放 721 仅计 12−11=1 页），
+  `test_checkpoint_accounting` 新增断言通过。
+- `Program` 新增 `has_pending_transaction()` / `context_transaction_lane()` /
+  `abort_context_transaction()` / `discard_pending_transaction()`；`engine_core.h` 重写
+  `handle_ssd_backing_refusal`（pending → discard；本请求 context → abort_context；sequence →
+  abort；清理失败回退 fail-all），并给 `progress_context_transaction` 的 poll_context、control batch、
+  merged prefill 的 commit_pending 增加 typed catch。
+- 语义：请求级拒绝使用 `RequestErrorKind::Unavailable`，serve 映射为 **HTTP 503**
+  （`service_unavailable`），body 含 "SSD backing growth refused"；引擎 failed 后的新请求也是 503，
+  区分依据是响应 body + 短请求仍能 200 + stderr 无 `NInfer worker failed:`。
+- 残余（未包 typed catch，仍回退 fail-all）：admission/try_admit_one/start_capture/prepare_capture/
+  start_pause 入口，以及 poll_context 之后的 adopt 阶段；serve 级 sparse hook 验证尚未由 lead 执行。
+
+### 13.3 A7 Layer 2 pageable 与 Layer 3 回退 GPU 实测（task-45 + lead）
+
+- 新增确定性测试钩子 `NINFER_QSA_TEST_FORCE_REPLAN=1`（仅显式 env；在 QsaStreamRuntime 所有运行时
+  回退成功后抛 `QsaStreamTierUnavailable(replan_allowed=true)`，模拟 pin/预算耗尽）。
+- **pageable**（`NINFER_QSA_HOST_TIER_PAGEABLE=1`，abliterated q4native，C4 262K + MTP k7 + vision +
+  profile env，recipe）：启动成功，日志 `[qsa-tier] window_mode=pageable window_blocks=32768
+  window_mib=68.0 mirror_mib=68.0 slot_table_mib=2.0`、`[qsa-stream] host-tier pageable=1
+  reason=env_override window=32768 window_mib=680.0 mirror_mib=680.0 layers=10`、
+  `host_tier ... pinned_window_mib=0.0..0.0 slot_table_mib=20.0 ... window_mode=pageable
+  pageable_window_mib=680.0 pageable_slot_table_mib=20.0`、`[qsa-tier-stats] ...
+  pageable_fallbacks=0 pageable_tier_layers=10`。同一 1003/64 请求 3 次 200（3.06/1.35/0.99s），
+  cache 997 (99.4%)，decode **75.2/78.7/77.8 tok/s**（pinned 基线 ~97–101 tok/s，约 −22%，符合每步
+  slot-table H2D/新块 H2D 的预期代价）。
+- **Layer 3**（`NINFER_QSA_TEST_FORCE_REPLAN=1`，C1 262K，no-cuda-graph，profile env）：
+  `[qsa-stream] test_hook=... first_attempt_mode=pinned-host-tier layers=10 n_slots=32768` →
+  `[tier-plan] fallbacks=[ram_pin_refused->non_streamed_paged_kv] reason="...forced Layer-3 replan..."`
+  → 第二次规划 `[host-context] ... host KV 23376 -> 22173 MiB; resolved 299648 tokens (4682 logical /
+  4682 resident page groups, host KV payload 0 MiB)`，`[tier-gate] expert cache 16000 -> 14501 MiB`，
+  `/health ok`。短请求 2/2 200（2.62s/0.14s，completion 8，decode 101.9/97.1 tok/s）；
+  `/control/state` 显示 `qsa_slots=0`、`host_kv=23867.6 MiB`、`vram.free=1736.5 MiB` —
+  即非 streamed paged KV 路径真实运行。
+
+### 13.4 新发现并修复：HC 262K/C4 长提示触发 "checkpoint handle is stale" worker 失败
+
+- 现象：HC serve 262K/C4/MTP k7（140–148K prompt，recipe + vision + profile）首轮出现
+  `[publish] cache export skipped: checkpoint handle is stale`，随后
+  `NInfer worker failed: checkpoint handle is stale | phase=reclaim`；unfused 臂 2/4 请求 500，
+  wide / wide_fuse_red 臂 4/4 503（引擎 failed 后不可用）。
+- 根因：状态槽清理（`evict_unreferenced_state_checkpoints_for_lowest_slot()` /
+  `drop_unreferenced_device_only_state_checkpoints(_below)`）会把"无引用"的 DeviceOnly checkpoint
+  记录直接 `release_checkpoint()`，但 `ResourceManager` 的 owner->points 可能仍持有这些 handle；
+  `publish()` 入口没有 prune 且遍历 owner->points 时直接 `checkpoint_metadata(point.handle)` →
+  抛 stale；异常逃逸使 worker fail-all。
+- 修复：`ResourceManager` 新增公开 `prune_invalid(Program&)`（调用既有私有 prune 清除失效 handle），
+  `publish()` 入口先 `prune(program)`；在 `evict_unreferenced_state_checkpoints_for_lowest_slot`、
+  活跃收缩清理的 `drop_unreferenced_device_only_state_checkpoints`、捕获槽释放的
+  `drop_unreferenced_device_only_state_checkpoints` 之后调用 `prune_invalid`。
+- 复测：同一 262K/C4/MTP k7 三臂门禁重跑，unfused 臂 8/8 请求全部完成（4 warmup + 4 main，
+  TTFT ~38–170s，无 stale/publish skipped/worker failed）；结果见 §13.7。
+
+### 13.5 其余验证
+
+- **VRAM 门禁 fixed 容差**：MTP k7 8K CLI 第二次出现 `vram_fixed_exceeded deficit=188 MiB`
+  （桌面/页缓存压力下 free 更低），64 MiB 容差不足；容差调整为 **256 MiB**（仍以
+  `NINFER_TIER_GATE_STRICT=1` 恢复硬拒绝，更大超量仍拒绝）。复测 `--spec none` 与
+  `--spec mtp --draft-tokens 7` 均 exit 0。
+- **repeatable 性能**：8K bench（p8192, n64, warmup1）off decode **139.23 tok/s** vs on
+  **136.41 tok/s**（−2.0%）；prefill 9157.55 vs 9170.36 tok/s（+0.1%）。repeatable 的代价约 2% decode。
+- **MTP vs `spec none` token 差异**：`--max-new 96 --greedy` 下前 24 个 token 完全一致
+  （`760 1156 6587 264 ...`），约第 29 个 token 起分叉（none `...7786 1 1532 4222...` vs mtp
+  `...7786 1 1892 4222...`）。这是 verify 多列路径与单行 decode 的数值差异导致的贪心翻转，
+  24-id 门禁不受影响；若需逐位一致需让 verify 注意力数值与 decode 路径对齐（未做）。
+- **Tree-16 下一增量（task-46）**：dense-only tree verify 已从 `draft.cpp` 经
+  `target_verification` / `TextContext::set_tree16_attention` 接到 `attn_mix` 与 accept 后
+  `df2_tree16_commit_kv_bf16`：新增 per-lane VRAM scratch 生命周期
+  （`PackDrafter::ensure_tree16_scratch`，仅在 readiness active 时按 `plan_tree16_state` 分配，
+  C8 16 列 70.66 MiB 上限，RAM/SSD 0）、tree forward frame 字段、readiness/暂存/tree_rows 填充；
+  但所有现 pack 都有 GDN（35B 还有 QSA/PLE）→ gate 仍非 active、树分支不会实际执行；默认 OFF；
+  `test_tree16_state` 1,078,398 checks、`test_tree16_verify_frame` 通过；未跑 GPU。
+
+### 13.6 构建/测试（本轮）
+
+- 四程序 + 17 个 host 测试重编 exit 0；17 个 host 测试全过；GPU `ninfer_qsa_stream_host_tier_test` PASS。
+- 新增/更新文档：`three-tier-telemetry-2026-12-31.md`、
+  `ssd-tier-commit-refusal-and-checkpoint-accounting-2026-12-31.md`、
+  `qsa-a7-layer2-layer3-pageable-replan-2026-12-31.md`、`dflash2-tree16-t46-scratch-forward.md`。
+
+### 13.7 HC 262K/C4 重跑与发布
+
+（见下节追加记录）

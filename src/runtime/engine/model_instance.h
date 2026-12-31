@@ -113,6 +113,13 @@ struct ModelInstance {
     // The decision the ledger above is a projection of: one named line per consumer, per tier. Kept on
     // the instance because the tiered-KV path re-reads it when the host KV owner activates.
     core::TierPlan tier_plan;
+    // task-43: final VRAM tier-budget reserve (TierBudgetPlan.vram.reserve_bytes) from the unified
+    // solve in construct_model_once(); persisted so /control/state.tiers can report the plan's
+    // reserve instead of a stack-local value. Telemetry only; no policy reads it.
+    std::uint64_t tier_vram_reserve_bytes_ = 0;
+    [[nodiscard]] std::uint64_t tier_vram_reserve_bytes() const noexcept {
+        return tier_vram_reserve_bytes_;
+    }
 
     ModelInstance(std::unique_ptr<models::text_arch::Model> model, const EngineOptions& options,
                   models::text_arch::execution::PleTableBinding ple = {});

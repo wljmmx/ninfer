@@ -677,6 +677,9 @@ void HttpServer::register_control_routes() {
             }
             {
                 const auto memory_tiers = service_->tier_memory_observation();
+                if (memory_tiers.vram_used_observed) {
+                    tiers.vram_used_mib = memory_tiers.vram_used_mib;
+                }
                 if (memory_tiers.target_free_observed) {
                     tiers.vram_target_free_mib = memory_tiers.vram_target_free_mib;
                 }

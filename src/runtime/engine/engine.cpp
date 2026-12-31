@@ -7,6 +7,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "models/common/text_arch/execution/control_plane.h"
+#include "models/common/text_arch/execution/host_expert_residency.h"
 #include "ops/launcher/scalar.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "ops/softmax_attention/qsa/qsa_tier_stats.h"
@@ -1097,13 +1098,12 @@ SsdTierObservation Engine::ssd_tier_observation() const {
                 out.spill_writes = stats.counters.spill_writes;
                 out.spill_grow_refusals = stats.counters.spill_grow_refusals;
                 out.kv_restored_bytes = stats.counters.kv_restored;
-                // kv_spill_need has no producer in the tree (SsdCounters.spill_need stays 0);
-                // publish it as unobserved rather than as a measured zero.
-                out.kv_spill_need_observed = false;
-                out.kv_spill_need = 0;
-                // KVSpillFile::spilled_bytes(): logical bytes spilled to SSD, i.e. host-arena
-                // bytes given back by spill; real zero when nothing ever spilled.
-                out.kv_spill_freed = instance.program->kv_spill_status().spilled_bytes;
+                // task-43: HostKVExtentStore::spill_redundant() counts spill-need events and
+                // Program::ssd_tier_stats() overlays it (and KVSpillFile::spilled_bytes(), the
+                // host-arena bytes given back by spill). Both are real zeros when nothing spilled.
+                out.kv_spill_need_observed = true;
+                out.kv_spill_need = stats.counters.spill_need;
+                out.kv_spill_freed = stats.counters.spill_freed;
                 out.kv_spill_freed_observed = true;
                 return out;
             }
@@ -1113,8 +1113,9 @@ SsdTierObservation Engine::ssd_tier_observation() const {
 
 TierMemoryObservation Engine::tier_memory_observation() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    const int device = impl_->options.device;
     return std::visit(
-        [](const auto& core) -> TierMemoryObservation {
+        [device](const auto& core) -> TierMemoryObservation {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
                 throw std::logic_error("Engine core is unavailable");
@@ -1122,13 +1123,31 @@ TierMemoryObservation Engine::tier_memory_observation() const {
                 TierMemoryObservation out;
                 const auto& instance = core->instance();
                 constexpr double kMib = 1048576.0;
+                // task-43: live VRAM used = total - free from one cudaMemGetInfo reading on the
+                // Engine's device (device_memory_snapshot restores the previous current device).
+                // A failed read leaves used unobserved (JSON null), never a fabricated zero.
+                try {
+                    const DeviceMemorySnapshot snapshot = device_memory_snapshot(device);
+                    if (snapshot.total_bytes >= snapshot.free_bytes) {
+                        out.vram_used_mib =
+                            static_cast<double>(snapshot.total_bytes - snapshot.free_bytes) /
+                            kMib;
+                        out.vram_used_observed = true;
+                    }
+                } catch (const std::exception&) {
+                    out.vram_used_observed = false;
+                }
                 // The VRAM gate always solves against the default [1200, 1300] MiB band:
                 // build_vram_facts()/gate_facts leave target_free_* zero, so the policy constant
-                // is the plan's target. reserve_bytes comes from the stack-local TierBudgetPlan
-                // and has no getter yet, so reserve stays unobserved (JSON null).
+                // is the plan's target.
                 out.target_free_observed = true;
                 out.vram_target_free_mib =
                     static_cast<double>(ninfer::runtime::kTierVramBandHighBytes) / kMib;
+                // task-43: the final tier-budget solve persists TierBudgetPlan.vram.reserve_bytes
+                // on ModelInstance (instance.tier_vram_reserve_bytes_).
+                out.reserve_observed = true;
+                out.vram_reserve_mib =
+                    static_cast<double>(instance.tier_vram_reserve_bytes()) / kMib;
                 // Host expert arena: the three host rows of the core::TierPlan are the grants the
                 // expert tier was built with (routed + read-ahead + second-chance). 0 without an
                 // expert tier is a real zero.
@@ -1140,8 +1159,16 @@ TierMemoryObservation Engine::tier_memory_observation() const {
                         plan.bytes_of(ninfer::core::Budget::HostSecondChance)) /
                     kMib;
                 out.expert_arena_observed = true;
-                // expert_pinned_mib / expert_pageable_mib: HostExpertResidency has no public
-                // byte getters (arena_bytes_/pinned_bytes_ are private); unobserved for now.
+                // task-43: HostExpertResidency::arena_bytes()/pinned_bytes(); the pageable tail
+                // is arena - pinned. No host expert tier: 0/0 are real zeros.
+                out.expert_pinned_observed = true;
+                if (instance.expert_host_residency) {
+                    const auto& host = *instance.expert_host_residency;
+                    const std::uint64_t arena = host.arena_bytes();
+                    const std::uint64_t pinned = std::min(host.pinned_bytes(), arena);
+                    out.expert_pinned_mib = static_cast<double>(pinned) / kMib;
+                    out.expert_pageable_mib = static_cast<double>(arena - pinned) / kMib;
+                }
                 if (instance.program) {
                     const auto qsa_bytes = instance.program->qsa_host_tier_bytes();
                     out.qsa_host_observed = true;

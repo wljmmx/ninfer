@@ -154,6 +154,24 @@ struct Tree16AcceptRow {
     const std::int32_t* parent = nullptr;
 };
 
+// T16 next increment: one row's tree verify frame for the forward pass. `ids`, `cache_positions`,
+// `rope_positions` (I32 [columns]), `visible` (U32 [columns]) and `valid_nodes` (I32 [1]) are device
+// views from PackDrafter::tree16_verify_frame(lane); `kv_k` / `kv_v` point to this lane's layer-0
+// KV scratch columns ([head_dim, kv_heads, columns] BF16 / FP16), advanced per attention layer by
+// `TargetVerifyFrameView::tree_kv_layer_stride_bytes`. `live_nodes` is the host mirror of T used
+// to stage the rectangle's valid_columns. Empty `tree_forward` = chain verify rectangle.
+struct Tree16VerifyRow {
+    const std::int32_t* ids = nullptr;
+    const std::int32_t* cache_positions = nullptr;
+    const std::int32_t* rope_positions = nullptr;
+    const std::uint32_t* visible = nullptr;
+    const std::int32_t* valid_nodes = nullptr;
+    void* kv_k = nullptr;
+    void* kv_v = nullptr;
+    std::int32_t columns = 0;
+    std::int32_t live_nodes = 0;
+};
+
 struct TargetVerifyFrameView {
     Tensor ids;
     Tensor cache_positions;
@@ -203,6 +221,9 @@ struct TargetVerifyFrameView {
     const Tensor* loop_cd_flags = nullptr;
     // T16-E: per-row tree accept frames (empty = chain accept path).
     std::span<const Tree16AcceptRow> tree_rows;
+    // T16 next increment: per-row tree forward frames (empty = chain verify rectangle).
+    std::span<const Tree16VerifyRow> tree_forward;
+    std::size_t tree_kv_layer_stride_bytes = 0;
 };
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,

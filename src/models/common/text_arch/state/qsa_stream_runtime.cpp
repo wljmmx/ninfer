@@ -821,6 +821,33 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     // capture or the compute stream race that first reset.
     if (cudaDeviceSynchronize() != cudaSuccess)
         throw std::runtime_error("QSA stream runtime: initial map reset failed");
+    // task-45 (A7 Layer 3 deterministic test hook): NINFER_QSA_TEST_FORCE_REPLAN=1. Parsed once
+    // per process (and only used after every runtime fallback has already succeeded). When set,
+    // throw the typed Layer-3 signal with replan_allowed=true so the Program planner's
+    // non-streamed paged-KV replan path can be exercised on GPU without a real pin/budget
+    // failure. The hook is a test override: replan_allowed is true regardless of explicit operator
+    // envs (the Program catch handler only checks replan_allowed()). Off by default.
+    static const bool qsa_test_force_replan = [] {
+        return ops::detail::qsa::kv_stream_test_force_replan_from_env();
+    }();
+    if (qsa_test_force_replan) {
+        const char* first_mode =
+            device_resident_ ? "device-resident"
+                             : (pageable_host_tier_ ? "pageable"
+                                                    : (host_tiered ? "pinned-host-tier" : "host-pool"));
+        std::fprintf(stderr,
+                     "[qsa-stream] test_hook=NINFER_QSA_TEST_FORCE_REPLAN first_attempt_mode=%s "
+                     "layers=%u n_slots=%d: throwing QsaStreamTierUnavailable(replan_allowed=1) "
+                     "for deterministic Layer-3 replan\n",
+                     first_mode, indexed_layers, n_slots_);
+        std::fflush(stderr);
+        throw QsaStreamTierUnavailable(
+            std::string("QSA stream runtime: NINFER_QSA_TEST_FORCE_REPLAN=1 forced Layer-3 replan "
+                        "after all runtime fallbacks succeeded (test hook; simulated pin/budget "
+                        "exhaustion); first_attempt_mode=") +
+                first_mode,
+            true);
+    }
 }
 
 QsaStreamRuntime::~QsaStreamRuntime() = default;

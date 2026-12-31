@@ -289,6 +289,11 @@ struct PackDrafter::Impl {
     std::uint32_t* vf_vis_    = nullptr;   // kMaxSequences * 16
     std::int32_t* vf_parent_  = nullptr;   // kMaxSequences * 16
     std::int32_t* vf_valid_   = nullptr;   // kMaxSequences
+    // Tree verify VRAM scratch (T16 next increment): allocated only when ensure_tree16_scratch is
+    // called by an active tree path; no host/SSD backing.
+    std::uint8_t* tree16_scratch_ = nullptr;
+    std::uint64_t tree16_scratch_bytes_ = 0;
+    PackDrafter::Tree16ScratchView tree16_scratch_view_{};
     int vf_rows_[PackDrafter::kMaxSequences] = {};
     int vf_columns_[PackDrafter::kMaxSequences] = {};
     void* kring_all_[PackDrafter::kMaxSequences][kMaxLayers]  = {};
@@ -571,6 +576,7 @@ PackDrafter::~PackDrafter() {
     fr(i.vf_vis_);
     fr(i.vf_parent_);
     fr(i.vf_valid_);
+    fr(i.tree16_scratch_);
     fr(i.tag_base_);
     fr(i.tmp_);
     fr(i.graph_anchor_);
@@ -1446,5 +1452,45 @@ bool PackDrafter::topk_from_logits(const float* logits_row_major, int rows, int 
         return false;
     }
 }
+
+bool PackDrafter::ensure_tree16_scratch(int lanes, int columns, int kv_layers,
+                                        std::uint64_t lane_bytes, std::uint64_t kv_offset,
+                                        std::uint64_t kv_layer_bytes, cudaStream_t stream,
+                                        std::string& err) {
+    (void) stream;
+    Impl& i = *impl_;
+    try {
+        if (lanes < 1 || lanes > kMaxSequences || columns < 1 || columns > kTree16MaxNodes ||
+            kv_layers < 1) {
+            throw std::invalid_argument("tree16 scratch: lanes/columns/kv_layers out of range");
+        }
+        if (lane_bytes == 0 || kv_layer_bytes == 0 ||
+            kv_offset > lane_bytes ||
+            static_cast<std::uint64_t>(kv_layers) * kv_layer_bytes > lane_bytes - kv_offset) {
+            throw std::invalid_argument("tree16 scratch: KV region does not fit lane_bytes");
+        }
+        const std::uint64_t total = static_cast<std::uint64_t>(lanes) * lane_bytes;
+        if (i.tree16_scratch_ != nullptr && i.tree16_scratch_bytes_ >= total) {
+            i.tree16_scratch_view_ = {i.tree16_scratch_, lane_bytes, kv_offset, kv_layer_bytes,
+                                      lanes, columns, kv_layers};
+            return true;
+        }
+        if (i.tree16_scratch_ != nullptr) {
+            cudaFree(i.tree16_scratch_);
+            i.tree16_scratch_ = nullptr;
+            i.tree16_scratch_bytes_ = 0;
+        }
+        i.dev(&i.tree16_scratch_, static_cast<std::size_t>(total));
+        i.tree16_scratch_bytes_ = total;
+        i.tree16_scratch_view_ = {i.tree16_scratch_, lane_bytes, kv_offset, kv_layer_bytes, lanes,
+                                  columns, kv_layers};
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+PackDrafter::Tree16ScratchView PackDrafter::tree16_scratch() const { return impl_->tree16_scratch_view_; }
 
 } // namespace ninfer::dflash2

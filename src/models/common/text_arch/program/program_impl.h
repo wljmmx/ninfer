@@ -566,10 +566,28 @@ public:
     [[nodiscard]] bool has_context_transaction() const noexcept {
         return context_transaction_.has_value();
     }
+    // task-44: a pending batch (between wrap_pending() and commit()/abort_pending()) makes
+    // abort() a no-op; these expose/discard it so the Engine can fail only the affected request(s)
+    // when a typed SSD refusal escapes during the commit phase.
+    [[nodiscard]] bool has_pending_transaction() const noexcept {
+        return pending_transaction_.has_value();
+    }
+    // True when a context transaction (Bind/Capture/Demote/Pause) is open; `lane` receives the
+    // native lane it owns so a refusal can be attributed to the owning request/lane.
+    [[nodiscard]] bool context_transaction_lane(std::uint32_t* lane) const noexcept {
+        if (!context_transaction_) { return false; }
+        if (lane != nullptr) { *lane = context_transaction_->lane; }
+        return true;
+    }
     // task-85: abort only a Capture context transaction at a quiescent worker point so queued
     // state growth is not blocked by a long optional prompt-frontier capture. Bind/Pause/Demote
     // transactions are not cancelable through this seam.
     [[nodiscard]] bool abort_active_capture_transaction() noexcept;
+    // task-44: unwind whichever context transaction is open (same cleanup fail_all_cleanup()
+    // uses: transfer abort, reservations released, binding forks/views/activations dropped) and
+    // clear context_transaction_. Returns false when there was nothing to abort or the unwind did
+    // not clear it; the Engine uses this to fail the owning request instead of the whole worker.
+    [[nodiscard]] bool abort_context_transaction() noexcept;
 
     // P0-3: admission refuses while a context transaction is engaged, and the engine cannot tell
     // from the outside whether a lane is held back by one slow transaction or by transactions
@@ -646,6 +664,11 @@ public:
     [[nodiscard]] CommitResult commit(PendingBatch&&, std::span<const runtime::CommitDecision>,
                                       runtime::CommitObservation, runtime::ExecutionTiming*);
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&&) noexcept;
+    // task-44: discard the Program's in-flight pending transaction without an Engine
+    // PendingBatch handle (the Engine no longer owns one after commit() took it). Clears the
+    // lanes recorded in pending_transaction_ and resets it. Returns Consumed when a pending
+    // transaction was discarded, the default (InvariantMismatch) when none was open.
+    [[nodiscard]] DiscardResult discard_pending_transaction() noexcept;
     [[nodiscard]] FinishResult finish(SequenceHandle) noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle) noexcept;
     void fail_all_cleanup() noexcept;

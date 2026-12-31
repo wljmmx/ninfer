@@ -2,7 +2,9 @@
 
 - 任务：`task-31`（初版策略/遥测）+ `task-38`（repeatable 接入 `normalize_engine_options` +
   集成测试）+ `task-39`（补齐 `/control/state.tiers` 的 vram target、RAM expert/pinned/pageable、
-  QSA host 开销与 QSA/spill/checkpoint 计数；见 §2.2 的 task-39 行与残余说明）。
+  QSA host 开销与 QSA/spill/checkpoint 计数）+ `task-43`（补齐最后 5 个 unobserved 字段：
+  `vram.used_mib`、`vram.reserve_mib`、`ram.expert_pinned_mib`/`pageable_mib`、
+  `counters.kv_spill_need`；见 §2.2 的 task-43 行）。
   设计依据：`docs/maintainer/three-tier-memory-design-2026-12-31.md` §2、§3.2、§6、§7。
 - 写入日期：2026-12-31。
 - **未运行项目构建 / GPU / 服务**，未提交 commit；用独立 g++ 17 编译并运行了纯头
@@ -250,33 +252,27 @@ model_instance 构造路径触发，未在 host 测试执行）。
 | `counters.qsa_backing_reads` | `Engine::ssd_tier_observation()` ← `SsdTierStats.counters.qsa_backing_reads` | task-39：host tier backing 读回计数（经 `QsaStreamRuntime::ssd_counters()` 汇总） |
 | `counters.kv_spill_freed` | `Engine::ssd_tier_observation()` ← `Program::kv_spill_status().spilled_bytes` | task-39：已 spill 到 SSD 文件的逻辑字节（=由 spill 归还 host arena 的字节）；单位 bytes；未 spill 过为真实 0 |
 | `counters.checkpoint_replica_dropped` | `Engine::tier_memory_observation()` ← `Program::state_replica_counts().host_backed_device_replicas_dropped` | task-39：host-backed checkpoint 的冗余 Device replica 累计丢弃数（host 副本保留） |
+| `vram.used_mib` | `Engine::tier_memory_observation()` ← `device_memory_snapshot(impl_->options.device)` 的 `total_bytes - free_bytes` | task-43：一次实时 `cudaMemGetInfo`（读前切换设备、读后恢复）；读失败或 `total<free` 时保持 unobserved，不造假 0 |
+| `vram.reserve_mib` | `Engine::tier_memory_observation()` ← `ModelInstance::tier_vram_reserve_bytes()` | task-43：`construct_model_once()` 最终 `solve_tier_budget()` 的 `tier_plan.vram.reserve_bytes`（gate 赋值之后）持久化到 `tier_vram_reserve_bytes_`；仅遥测，无策略读取 |
+| `ram.expert_pinned_mib` / `expert_pageable_mib` | `Engine::tier_memory_observation()` ← `HostExpertResidency::pinned_bytes()` / `arena_bytes()` | task-43：`pinned = min(pinned_bytes, arena)`，`pageable = arena - pinned`；无 host expert tier 时 0/0 是真实 0 |
+| `counters.kv_spill_need` | `Engine::ssd_tier_observation()` ← `SsdTierStats.counters.spill_need` | task-43：`HostKVExtentStore::spill_redundant()` 在拿到 spill 文件后累计一次 need 事件（等价于 `[spill] need=...` 日志条数）；经 `Program::ssd_tier_stats()` 覆盖进 `SsdCounters.spill_need`；未 spill 过为真实 0；`kv_spill_freed` 同处覆盖为 `KVSpillFile::spilled_bytes()` |
 
-当前仍为 **null 并列入 `unobserved`** 的字段：`vram.used_mib`、`vram.reserve_mib`、
-`ram.expert_pinned_mib`、`ram.expert_pageable_mib`、`counters.kv_spill_need`（以及无 SSD store 时的
-`ssd.*` 字节字段；ssd counters 仍可观测）。原因：
+task-43 之后，仍未观测（JSON null + `unobserved`）的只剩：
 
-- `vram.used_mib`：handler 未查询总显存（避免在控制轮询里调 CUDA 属性查询）；可由
-  `query_server_log_environment(device).total_device_memory_bytes − wddm_free_mib` 计算，或由 Engine
-  发布 live free/total。
-- `vram.reserve_mib`：`TierBudgetPlan.vram.reserve_bytes` 是 `model_instance.cpp` 的栈上局部变量
-  （task-33），未存入 ModelInstance、无 getter；需 `model_instance.cpp` 加观测字段/访问器（不在本任务写范围）。
-- `ram.expert_pinned_mib` / `expert_pageable_mib`：`HostExpertResidency` 的 `arena_bytes_`/`pinned_bytes_`
-  是私有成员且无 getter（`execution/host_expert_residency.h` 不在本任务写范围）；最小后续 patch 是在
-  `HostExpertResidency` 增加 `arena_bytes()` / `pinned_bytes()` 两个只读 getter，然后
-  `Engine::tier_memory_observation()` 从 `instance.expert_host_residency` 取 `pinned` 与 `arena-pinned`。
-- `counters.kv_spill_need`：`HostKVExtentStore::spill_redundant` 只在 `NINFER_KV_SPILL_DEBUG` 下打印
-  `[spill] need=... freed=...`，没有累计计数器（`SsdCounters.spill_need` 无生产者）；需在
-  `program/storage/host_kv_store.h` 增加计数（不在本任务写范围）。`Engine::ssd_tier_observation()`
-  显式把 `kv_spill_need_observed=false`，不把未测量的 0 当结果。
+- `policy.fallbacks`：TierBudgetPlan/controller 尚未发布 fallback 列表（仍为空数组）。
+- 无 SSD store 时 `ssd.*` 字节字段（`free/headroom/qsa_*/spill_*/stale_files`）与无 graph 时的
+  `vram.graphs_mib`：确实没有对象/来源，保持 null；ssd counters 只要 Program 存在仍可观测。
+- `vram.used_mib`：仅当 `device_memory_snapshot()` 抛错（`cudaMemGetInfo` 失败）或瞬时 `total < free`
+  时保持 null。不存在“未测却报 0”的路径。
 
-### 2.3 剩余字段的引擎侧精确 patch（未应用，不在本任务写范围）
+### 2.3 剩余字段的引擎侧精确 patch（task-43 已应用前四项；`policy.fallbacks` 仍待后续）
 
 | 目标字段 | 引擎侧来源/改法 |
 |---|---|
-| `vram.used_mib` | handler 用 `query_server_log_environment(device).total_device_memory_bytes` 与 `control.wddm_free_mib` 算（serve 侧可选），或 Engine 发布 total/free gauge |
-| `vram.reserve_mib` | `model_instance.cpp` 把 `TierBudgetPlan`（至少 `vram.reserve_bytes`、`vram.target_band_*`）存入 ModelInstance 或发布到 `RuntimeStats`/新 observation；Engine 读取并转 MiB |
-| `ram.expert_pinned_mib` / `expert_pageable_mib` | `execution/host_expert_residency.h` 增加 `arena_bytes()`/`pinned_bytes()` 只读 getter；`Engine::tier_memory_observation()` 从 `instance.expert_host_residency` 计算 `pinned` 与 `arena-pinned` |
-| `counters.kv_spill_need` | `host_kv_store.h` 的 `spill_redundant` 增加 need 事件计数；`ProgramImpl::ssd_tier_stats()` 填入 `SsdCounters.spill_need` 并在 Engine 设 `kv_spill_need_observed=true` |
+| `vram.used_mib` | **已由 task-43 应用**：`Engine::tier_memory_observation()` 调 `device_memory_snapshot(impl_->options.device)` 计算 `total-free`；`control.cpp` 在 `vram_used_observed` 时填入 |
+| `vram.reserve_mib` | **已由 task-43 应用**：`construct_model_once()` 最终 solve 后写 `ModelInstance::tier_vram_reserve_bytes_`，getter `tier_vram_reserve_bytes()`；Engine 读取并转 MiB |
+| `ram.expert_pinned_mib` / `expert_pageable_mib` | **已由 task-43 应用**：`HostExpertResidency` 新增 `arena_bytes()`/`pinned_bytes()` 只读 getter；`Engine::tier_memory_observation()` 计算 `pinned` 与 `arena-pinned` |
+| `counters.kv_spill_need` | **已由 task-43 应用**：`HostKVExtentStore` 新增 `spill_need_count()`（`spill_redundant` 持有 spill 文件时每次 need 事件 +1）；`Program::ssd_tier_stats()` 覆盖 `SsdCounters.spill_need`/`spill_freed`；Engine 设 `kv_spill_need_observed=true`。注意：这是 need **事件次数**，不是字节数 |
 | `policy.fallbacks` | TierBudgetPlan/controller 的 fallback 列表（task-33/controller），直接映射到该数组 |
 
 ---
@@ -453,8 +449,10 @@ warning 精确字符串断言）。`test_normalize_repeatable.cpp` 需要链接 
   - task-39：新增 `vram.target_free_mib=1300`、`ram.expert_arena_mib`、`ram.qsa_slot_table_mib`、
     `ram.qsa_index_host_mib`、`counters.qsa_slot_misses=0`（真实零）/`qsa_window_hits`/
     `qsa_backing_reads`/`kv_spill_freed`/`checkpoint_replica_dropped` 的填充断言；
-    `ram.expert_pinned_mib`/`vram.reserve_mib`/`counters.kv_spill_need` 仍为 null 且留在
-    `unobserved` 中。
+  - task-43：默认观测下 `vram.reserve_mib`/`ram.expert_pinned_mib`/`expert_pageable_mib`/
+    `counters.kv_spill_need` 仍为 null；填充观测新增 `vram.used_mib=20480`、`vram.reserve_mib=700`、
+    `ram.expert_pinned_mib=16000`、`ram.expert_pageable_mib=3000`、`counters.kv_spill_need=4` 的断言，
+    并断言这 5 项离开 `unobserved`（仍留 `ssd.qsa_capacity_mib` 等无来源字段）。
 
 **注册片段（需加到 `tests/cmake/ProductTests.cmake`，与 `:65-67` 的
 `ninfer_runtime_control_test` 同区；本任务未改该文件）：**

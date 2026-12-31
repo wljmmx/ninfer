@@ -491,8 +491,13 @@ bool ProgramImpl::abort_active_capture_transaction() noexcept {
     return !context_transaction_.has_value();
 }
 
-} // namespace ninfer::models::text_arch::detail
+bool ProgramImpl::abort_context_transaction() noexcept {
+    if (!context_transaction_) { return false; }
+    abort_context();
+    return !context_transaction_.has_value();
+}
 
+} // namespace ninfer::models::text_arch::detail
 
 
 

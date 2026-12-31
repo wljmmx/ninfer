@@ -123,9 +123,12 @@ struct SsdTierObservation {
 // task-39: VRAM-plan/RAM/counter observations for GET /control/state.tiers beyond the SSD bytes.
 // Every `*_observed` false field is not published by the running Program and must stay JSON null.
 struct TierMemoryObservation {
+    // Live VRAM used = total - free from one cudaMemGetInfo reading on the Engine's device.
+    bool vram_used_observed = false;
+    double vram_used_mib = 0.0;
     // VRAM target free band high (tier_budget.h kTierVramBandHighBytes, the value the VRAM gate
-    // solves against) and the plan reserve. reserve_observed stays false: the TierBudgetPlan is a
-    // stack local in model_instance's tier solve and has no getter yet.
+    // solves against) and the plan reserve (TierBudgetPlan.vram.reserve_bytes persisted on
+    // ModelInstance by construct_model_once).
     bool target_free_observed = false;
     double vram_target_free_mib = 0.0;
     bool reserve_observed = false;
@@ -134,7 +137,9 @@ struct TierMemoryObservation {
     // ModelInstance's core::TierPlan (the three host rows the tier was built with).
     bool expert_arena_observed = false;
     double expert_arena_mib = 0.0;
-    // Pinned prefix vs pageable tail of HostExpertResidency; no public byte getters exist yet.
+    // Pinned prefix vs pageable tail of HostExpertResidency (arena_bytes()/pinned_bytes());
+    // pageable = arena - pinned. Observed whenever the Engine has an instance (0/0 without a host
+    // expert tier).
     bool expert_pinned_observed = false;
     double expert_pinned_mib = 0.0;
     double expert_pageable_mib = 0.0;

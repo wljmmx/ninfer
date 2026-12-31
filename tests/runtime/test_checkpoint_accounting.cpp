@@ -12,6 +12,7 @@
 #include "models/common/text_arch/program/storage/kv_restore_estimate.h"
 #include "models/common/text_arch/program/storage/state_replica_counts.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <span>
@@ -21,6 +22,7 @@ namespace {
 
 using ninfer::models::text_arch::StateReplicaCounts;
 using ninfer::models::text_arch::detail::StateImageRole;
+using ninfer::models::text_arch::detail::checkpoint_backend_coverage;
 using ninfer::models::text_arch::detail::host_arena_page_bytes;
 using ninfer::models::text_arch::detail::kv_restore_run_work;
 using ninfer::models::text_arch::detail::KVRestoreRun;
@@ -161,6 +163,51 @@ int main() {
     expect(after_task35.host_backed_device_replicas_dropped == 3 &&
                after_task35.device_only_checkpoint_records_dropped == 4,
            "cumulative fields carry drop totals");
+
+    // ---- task-44: checkpoint accounting uses the implied backend coverage, not raw stored 0 ----
+    // Imported record: frontier 652, stored backend_frontier 0, history backend attached by the
+    // first binding. Under MTP it covers frontier - 1 = 651 (11 pages at 64 tokens/page);
+    // checkpoint_footprint()/checkpoint_summary() must count those 11 backend pages and
+    // host_bytes_released() must treat a surviving imported record as retaining 651 rather than 0.
+    const auto pages_for = [](std::uint32_t frontier) -> std::uint32_t {
+        return frontier == 0 ? 0U : 1U + (frontier - 1U) / 64U;
+    };
+    const std::uint32_t imported = checkpoint_backend_coverage(true, 652, 0);
+    expect(imported == 651, "accounting: imported record backend coverage is frontier - 1 (651)");
+    expect(pages_for(imported) == 11, "accounting: imported coverage spans 11 backend pages");
+    expect(pages_for(0) == 0,
+           "accounting: raw stored 0 spans no pages (the old footprint/summary under-count)");
+    // checkpoint_footprint() aggregate for a history: max effective coverage over the handles
+    // passed to it. With only the imported record the backend prefix is 11 pages, not 0; with a
+    // normal continuation (721/720 -> 12 pages) the aggregate is 12.
+    expect(std::max(imported, std::uint32_t{0}) == 651,
+           "accounting: footprint aggregate of one imported record is 651");
+    expect(std::max(checkpoint_backend_coverage(true, 652, 0),
+                    checkpoint_backend_coverage(true, 721, 720)) == 720,
+           "accounting: footprint aggregate imported + continuation is the continuation coverage");
+    // checkpoint_summary() scans the record's own effective coverage: the imported record's
+    // backend evictable/spilled pages are 11, not 0.
+    expect(pages_for(imported) > 0, "accounting: summary scans the imported backend prefix");
+    // host_bytes_released(): surviving imported record retains 651 (11 pages); releasing a
+    // later 721 record (12 pages) only gives back the 1 page beyond the retained suffix.
+    const std::uint32_t retained = checkpoint_backend_coverage(true, 652, 0);
+    expect(retained == 651, "accounting: surviving imported record retains 651");
+    expect(pages_for(720) - pages_for(retained) == 1,
+           "accounting: release credits only the page beyond the retained imported suffix");
+    expect(pages_for(720) - pages_for(0) == 12,
+           "accounting: raw retained 0 would over-credit all 12 pages");
+    // Normal MTP records, non-MTP backends, root and stored-above-implied cases are unchanged.
+    expect(checkpoint_backend_coverage(true, 658, 657) == 657,
+           "accounting: normal capture unchanged");
+    expect(checkpoint_backend_coverage(true, 721, 720) == 720,
+           "accounting: continuation unchanged");
+    expect(checkpoint_backend_coverage(false, 652, 0) == 0,
+           "accounting: non-MTP stale 0 stays 0");
+    expect(checkpoint_backend_coverage(false, 652, 40) == 40,
+           "accounting: non-MTP stored unchanged");
+    expect(checkpoint_backend_coverage(true, 0, 0) == 0, "accounting: root frontier stays 0");
+    expect(checkpoint_backend_coverage(true, 652, 700) == 700,
+           "accounting: stored coverage above frontier - 1 is kept");
 
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

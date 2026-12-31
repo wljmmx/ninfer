@@ -57,6 +57,11 @@ void test_tier_state_shape_and_nulls() {
               tiers.at("ram").at("expert_arena_mib").is_null() &&
               tiers.at("counters").at("checkpoint_replica_dropped").is_null(),
           "task-39 fields without an observed source stay null");
+    check(tiers.at("vram").at("reserve_mib").is_null() &&
+              tiers.at("ram").at("expert_pinned_mib").is_null() &&
+              tiers.at("ram").at("expert_pageable_mib").is_null() &&
+              tiers.at("counters").at("kv_spill_need").is_null(),
+          "task-43 fields without an observed source stay null");
     check(tiers.at("policy").at("mode") == "auto" &&
               tiers.at("policy").at("source") == "controller" &&
               tiers.at("policy").at("repeatable") == false &&
@@ -68,8 +73,12 @@ void test_tier_state_shape_and_nulls() {
 void test_tier_state_populated() {
     ninfer::serve::TierStateObservation observation;
     observation.vram_free_mib      = 1300.5;
+    observation.vram_used_mib      = 20480.0;
     observation.vram_target_free_mib = 1300.0;
+    observation.vram_reserve_mib   = 700.0;
     observation.expert_arena_mib   = 19000.0;
+    observation.expert_pinned_mib  = 16000.0;
+    observation.expert_pageable_mib = 3000.0;
     observation.qsa_slot_table_mib = 80.0;
     observation.qsa_index_host_mib = 3300.0;
     observation.expert_pool_mib    = 12224.0;
@@ -96,6 +105,7 @@ void test_tier_state_populated() {
     observation.qsa_slot_misses    = 0;
     observation.qsa_window_hits    = 5;
     observation.qsa_backing_reads  = 7;
+    observation.kv_spill_need      = 4;
     observation.kv_spill_freed     = 4096;
     observation.checkpoint_replica_dropped = 2;
     observation.ssd_dir            = "R:/cache";
@@ -104,14 +114,18 @@ void test_tier_state_populated() {
 
     const Json tiers = ninfer::serve::tier_state_json(observation);
     check(tiers.at("vram").at("free_mib").get<double>() == 1300.5, "vram free mib");
+    check(tiers.at("vram").at("used_mib").get<double>() == 20480.0, "vram used mib");
     check(tiers.at("vram").at("target_free_mib").get<double>() == 1300.0,
           "vram target free mib");
+    check(tiers.at("vram").at("reserve_mib").get<double>() == 700.0, "vram reserve mib");
     check(tiers.at("vram").at("expert_pool_mib").get<double>() == 12224.0, "expert pool mib");
     check(tiers.at("vram").at("qsa_slots").is_number_integer() &&
               tiers.at("vram").at("qsa_slots").get<std::int64_t>() == 16384,
           "qsa slots integer");
     check(tiers.at("ram").at("host_kv_mib").get<double>() == 23373.0 &&
               tiers.at("ram").at("expert_arena_mib").get<double>() == 19000.0 &&
+              tiers.at("ram").at("expert_pinned_mib").get<double>() == 16000.0 &&
+              tiers.at("ram").at("expert_pageable_mib").get<double>() == 3000.0 &&
               tiers.at("ram").at("qsa_slot_table_mib").get<double>() == 80.0 &&
               tiers.at("ram").at("qsa_index_host_mib").get<double>() == 3300.0 &&
               tiers.at("ram").at("qsa_window_mib").get<double>() == 680.0 &&
@@ -139,18 +153,24 @@ void test_tier_state_populated() {
               tiers.at("counters").at("kv_spill_freed").get<std::int64_t>() == 4096 &&
               tiers.at("counters").at("checkpoint_replica_dropped").get<std::int64_t>() == 2,
           "task-39 counters: measured zero and counts");
+    check(tiers.at("counters").at("kv_spill_need").get<std::int64_t>() == 4 &&
+              tiers.at("counters").at("kv_spill_freed").get<std::int64_t>() == 4096,
+          "task-43 counters: spill need events and spilled bytes");
     check(!unobserved_contains(tiers, "vram.free_mib") &&
               !unobserved_contains(tiers, "ram.qsa_window_mib") &&
               !unobserved_contains(tiers, "ssd.dir") &&
               !unobserved_contains(tiers, "ram.expert_arena_mib") &&
               !unobserved_contains(tiers, "counters.qsa_backing_reads") &&
-              !unobserved_contains(tiers, "counters.checkpoint_replica_dropped"),
+              !unobserved_contains(tiers, "counters.checkpoint_replica_dropped") &&
+              !unobserved_contains(tiers, "vram.used_mib") &&
+              !unobserved_contains(tiers, "vram.reserve_mib") &&
+              !unobserved_contains(tiers, "ram.expert_pinned_mib") &&
+              !unobserved_contains(tiers, "ram.expert_pageable_mib") &&
+              !unobserved_contains(tiers, "counters.kv_spill_need"),
           "observed fields leave the unobserved list");
-    check(unobserved_contains(tiers, "vram.used_mib") &&
-              unobserved_contains(tiers, "vram.reserve_mib") &&
-              unobserved_contains(tiers, "ram.expert_pinned_mib") &&
-              unobserved_contains(tiers, "counters.kv_spill_need"),
-          "still-unobserved fields stay listed");
+    check(unobserved_contains(tiers, "ssd.qsa_capacity_mib") &&
+              unobserved_contains(tiers, "ssd.spill_written_mib"),
+          "fields with no populated value stay listed as unobserved");
 }
 
 void test_request_done_three_tier_fields() {

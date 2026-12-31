@@ -215,6 +215,25 @@ public:
     // Device view of the frame built for `sequence` (all-null / zero when none was built).
     [[nodiscard]] Tree16VerifyFrameView tree16_verify_frame(int sequence) const;
 
+    // Tree verify VRAM scratch (default off: nothing is allocated until the tree path is active).
+    // `lane_bytes` is the exact plan_tree16_state total for one lane (KV + GDN + PLE), `kv_offset`
+    // its KV region offset, `kv_layer_bytes` one attention layer's K/V columns and `kv_layers` the
+    // number of attention layers kept live until accept. The base is a single cudaMalloc'd VRAM
+    // block (VRAM-only; no host/SSD backing) of lanes * lane_bytes bytes.
+    struct Tree16ScratchView {
+        void* base = nullptr;
+        std::uint64_t lane_bytes = 0;
+        std::uint64_t kv_offset = 0;
+        std::uint64_t kv_layer_bytes = 0;
+        int lanes = 0;
+        int columns = 0;
+        int kv_layers = 0;
+    };
+    bool ensure_tree16_scratch(int lanes, int columns, int kv_layers, std::uint64_t lane_bytes,
+                               std::uint64_t kv_offset, std::uint64_t kv_layer_bytes,
+                               cudaStream_t stream, std::string& err);
+    [[nodiscard]] Tree16ScratchView tree16_scratch() const;
+
     // The reference's head/top-k shape for an A/B: FP32 row-major [rows][n] logits and the vendored
     // reference `df2_topk`, writing row-major [rows][top_k] values and token ids.
     bool topk_from_logits(const float* logits_row_major, int rows, int n,

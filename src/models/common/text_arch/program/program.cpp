@@ -336,7 +336,19 @@ CheckpointTierGeometry Program::checkpoint_geometry() const { return impl_->chec
 
 KvSpillStatus Program::kv_spill_status() const { return impl_->kv_spill_status(); }
 
-ninfer::runtime::SsdTierStats Program::ssd_tier_stats() const { return impl_->ssd_tier_stats(); }
+// task-43: the spill-need event counter lives on HostKVExtentStore::spill_redundant(); the
+// ProgramImpl aggregate has no access to it, so overlay it (and the KVSpillFile spilled-byte
+// counter, which is the same value kv_spill_status().spilled_bytes reports) here.
+ninfer::runtime::SsdTierStats Program::ssd_tier_stats() const {
+    ninfer::runtime::SsdTierStats out = impl_->ssd_tier_stats();
+    if (impl_->host_kv_extents != nullptr) {
+        out.counters.spill_need = impl_->host_kv_extents->spill_need_count();
+        if (KVSpillFile* file = impl_->host_kv_extents->spill_file()) {
+            out.counters.spill_freed = file->spilled_bytes();
+        }
+    }
+    return out;
+}
 
 CheckpointPoolHeadroom Program::checkpoint_pool_headroom() const {
     return impl_->checkpoint_pool_headroom();
@@ -501,6 +513,18 @@ bool Program::recovery_pending(SequenceHandle sequence) const noexcept {
 
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
 
+bool Program::has_pending_transaction() const noexcept {
+    return impl_->has_pending_transaction();
+}
+
+bool Program::context_transaction_lane(std::uint32_t* lane) const noexcept {
+    return impl_->context_transaction_lane(lane);
+}
+
+bool Program::abort_context_transaction() noexcept {
+    return impl_->abort_context_transaction();
+}
+
 bool Program::abort_active_capture_transaction() noexcept {
     return impl_->abort_active_capture_transaction();
 }
@@ -553,6 +577,10 @@ CommitResult Program::commit(PendingBatch&& p, std::span<const runtime::CommitDe
 
 DiscardResult Program::abort_pending(PendingBatch&& p) noexcept {
     return impl_->abort_pending(std::move(p));
+}
+
+DiscardResult Program::discard_pending_transaction() noexcept {
+    return impl_->discard_pending_transaction();
 }
 
 FinishResult Program::finish(SequenceHandle s) noexcept { return impl_->finish(s); }

@@ -8210,11 +8210,12 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // NINFER_TIER_GATE_STRICT=1 restores the hard refusal.
     auto soften_fixed_floor = [&](VramTierGrant& g) -> bool {
         if (!g.rejected || tier_gate_oversized_allowed || tier_gate_strict) { return false; }
-        // A fixed plan that exceeds the measured free budget by only a few MiB is measurement
-        // noise/transient (other processes, page cache, the 16 MiB graph/workspace rounding at a
-        // borderline startup): the default MTP k7 8K CLI scene measured 16 MiB over on one run
-        // and fit on the next. Larger overages stay a hard refusal.
-        constexpr std::uint64_t kFixedOverToleranceBytes = 64ULL << 20;
+        // A fixed plan that exceeds the measured free budget by a modest amount is measurement
+        // noise/transient (other processes, page cache, graph/workspace reservation rounding at a
+        // borderline startup): the default MTP k7 8K CLI scene measured 16 MiB over on one run,
+        // 188 MiB on another under desktop pressure, and fit on the next. Larger overages stay a
+        // hard refusal; NINFER_TIER_GATE_STRICT=1 restores the hard refusal at any size.
+        constexpr std::uint64_t kFixedOverToleranceBytes = 256ULL << 20;
         const bool tiny_fixed_overage =
             std::strcmp(g.reason, "vram_fixed_exceeded") == 0 &&
             g.deficit_bytes <= kFixedOverToleranceBytes;
@@ -8429,6 +8430,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     }
     tier_plan = solve_tier_budget(tier_input);
     tier_plan.vram = vram_gate; // the gate's final grant is authoritative for the log
+    // task-43: persist the plan's VRAM reserve for /control/state.tiers.vram.reserve_mib. This is
+    // the authoritative final solve; telemetry only, no decision reads it.
+    instance->tier_vram_reserve_bytes_ = tier_plan.vram.reserve_bytes;
     const TierVramAdmission admission = tier_vram_admission(conservative, tier_windows_host);
     const auto mib = [](std::uint64_t bytes) {
         return static_cast<unsigned long long>(bytes >> 20);

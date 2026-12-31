@@ -2173,6 +2173,12 @@ public:
     // port (sm_89), ledger 98: the upper bound, not the layout. A slot owns `slot_stride(slot)`
     // bytes; this is the widest of them, kept because callers use it as "one slot at most".
     [[nodiscard]] std::uint64_t slot_bytes() const noexcept { return slot_bytes_; }
+    // task-43: read-only byte facts for /control/state.tiers.ram. arena_bytes() is the block the
+    // tier addresses; pinned_bytes() is the registered pinned prefix (equal to arena_bytes() for
+    // a whole pinned block, a strict prefix for a pinned-prefix block, 0 for a pageable block).
+    // The pageable tail is arena_bytes() - pinned_bytes(). No policy reads these.
+    [[nodiscard]] std::uint64_t arena_bytes() const noexcept { return arena_bytes_; }
+    [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return pinned_bytes_; }
     // The bytes one slot owns, and where it starts inside the arena. Both are per slot now: the
     // tier lays a bank out at its own width, so `slot * slot_bytes()` is no longer an address.
     [[nodiscard]] std::uint64_t slot_stride(std::uint32_t slot) const noexcept {

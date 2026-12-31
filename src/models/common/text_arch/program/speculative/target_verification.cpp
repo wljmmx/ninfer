@@ -1,12 +1,14 @@
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/program/execution_context.h"
 #include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/tree16_verify.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ops/dflash2/strata/kernels/dflash2.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace ninfer::models::text_arch::execution {
 
@@ -31,6 +33,22 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
     const Tensor* destination =
         frame.state_destination_slots.data != nullptr ? &frame.state_destination_slots : nullptr;
     card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
+    // T16 dense-only tree verify (default off; empty tree_forward is the chain rectangle). The
+    // binding is a pointer view of the per-row frames staged by draft.cpp; attn_mix consumes it
+    // only for Phase::Verify and leaves QSA/GDN/PLE on their chain paths.
+    std::vector<Tree16AttentionRow> tree_rows;
+    Tree16AttentionBinding tree_binding;
+    if (!frame.tree_forward.empty()) {
+        tree_rows.resize(frame.tree_forward.size());
+        for (std::size_t row = 0; row < tree_rows.size(); ++row) {
+            const Tree16VerifyRow& source = frame.tree_forward[row];
+            tree_rows[row] = {source.cache_positions, source.visible, source.valid_nodes,
+                              source.kv_k, source.kv_v};
+        }
+        tree_binding = {tree_rows.data(), static_cast<int>(tree_rows.size()),
+                        frame.tree_forward[0].columns, frame.tree_kv_layer_stride_bytes};
+        card.set_tree16_attention(&tree_binding);
+    }
     if (frame.feature_sink != nullptr) {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
@@ -49,6 +67,7 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
                                  frame.host_valid_columns, frame.host_table_rows,
                                  destination, frame.loop_cd_flags);
     }
+    if (!frame.tree_forward.empty()) { card.set_tree16_attention(nullptr); }
 }
 
 void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,

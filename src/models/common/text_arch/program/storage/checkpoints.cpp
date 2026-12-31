@@ -589,6 +589,7 @@ ProgramImpl::checkpoint_footprint(std::span<const CheckpointHandle> handles) con
     };
 
     std::unordered_map<const KVHistory*, Coverage> histories;
+    const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
     const auto count = [&](const KVAddressSpaceStore& addresses, const LogicalKVPageStore& pages,
                            KVAddressSpaceHandle address, std::uint32_t frontier,
                            std::vector<std::uint8_t>& seen, std::uint32_t& device_pages) {
@@ -618,7 +619,11 @@ ProgramImpl::checkpoint_footprint(std::span<const CheckpointHandle> handles) con
         }
         auto& coverage   = histories[record.kv.get()];
         coverage.main    = std::max(coverage.main, record.frontier);
-        coverage.backend = std::max(coverage.backend, record.backend_frontier);
+        // task-44: implied backend coverage, not the raw stored backend_frontier (an imported
+        // record keeps 0 after its history gains a backend; see checkpoint_backend_coverage).
+        coverage.backend = std::max(
+            coverage.backend,
+            checkpoint_backend_coverage(mtp, record.frontier, record.backend_frontier));
     }
     for (const auto& [history, coverage] : histories) {
         count(*text_kv_addresses, *text_kv_pages, history->text, coverage.main, main,
@@ -641,6 +646,7 @@ CheckpointMetadata ProgramImpl::checkpoint_metadata(CheckpointHandle handle) con
 
 CheckpointSummary ProgramImpl::checkpoint_summary(CheckpointHandle handle) const {
     const auto& record = checkpoint(handle);
+    const bool mtp     = speculative_backend == SpeculativeBackend::Mtp;
     CheckpointSummary out{.key = record.key, .frontier = record.frontier, .role = record.role};
     const bool unpinned   = checkpoints[handle.index].pins == 0;
     out.leased            = checkpoint_metadata(handle).leased;
@@ -676,7 +682,9 @@ CheckpointSummary ProgramImpl::checkpoint_summary(CheckpointHandle handle) const
     scan(*text_kv_addresses, *text_kv_pages, record.kv->text, record.frontier,
          out.evictable_resources.main_kv_pages, out.spilled_main_kv_pages);
     if (record.kv->backend) {
-        scan(*backend_kv_addresses, *backend_kv_pages, *record.kv->backend, record.backend_frontier,
+        // task-44: the backend prefix this record really covers (imported stale 0 -> frontier - 1).
+        scan(*backend_kv_addresses, *backend_kv_pages, *record.kv->backend,
+             checkpoint_backend_coverage(mtp, record.frontier, record.backend_frontier),
              out.evictable_resources.backend_kv_pages, out.spilled_backend_kv_pages);
     }
     return out;
@@ -691,6 +699,7 @@ runtime::ContextResourceUsage ProgramImpl::snapshot_resources(const ResumeState&
 }
 
 std::size_t ProgramImpl::host_bytes_released(std::span<const CheckpointHandle> handles) const {
+    const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
     struct StateReferences {
         StateImageHandle state;
         std::uint32_t references = 0;
@@ -735,7 +744,12 @@ std::size_t ProgramImpl::host_bytes_released(std::span<const CheckpointHandle> h
             references = slot.value->kv.use_count();
             if (!records.contains(index)) {
                 retained_main    = std::max(retained_main, slot.value->frontier);
-                retained_backend = std::max(retained_backend, slot.value->backend_frontier);
+                // task-44: a surviving imported record retains frontier - 1 backend coverage, not
+                // the raw stored 0; otherwise a release over-credits pages it still needs.
+                retained_backend = std::max(
+                    retained_backend,
+                    checkpoint_backend_coverage(mtp, slot.value->frontier,
+                                                slot.value->backend_frontier));
             }
         }
         // Active sequences and in-flight history holders keep their directories independently

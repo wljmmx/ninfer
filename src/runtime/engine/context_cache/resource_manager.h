@@ -1412,6 +1412,11 @@ public:
     }
 
     void publish(Program& program, OwnerToken token, Handle handle, std::uint64_t now_ms) {
+        // A checkpoint record can be released outside the resource manager (the state-slot-major
+        // low-slot / active-shrink cleanup drops unreferenced DeviceOnly records directly). Forget
+        // such stale points before inspecting owner->points below; otherwise checkpoint_metadata()
+        // throws "checkpoint handle is stale" from the capture publish path and the worker exits.
+        prune(program);
         if (std::getenv("NINFER_PUBLISH_PROBE") != nullptr) {
             std::fprintf(stderr,
                          "[publish] finish: valid=%d enabled=%d token=%llu frontier=%u\n",
@@ -2007,6 +2012,9 @@ public:
     [[nodiscard]] bool has_retained_checkpoints() const noexcept {
         return !owners_.empty() || !shared_.empty() || !waiting_.empty();
     }
+    // Forget references whose checkpoint record was released directly by Program/StateStore
+    // cleanup (low-slot / active-shrink drops). Keeps owner->points free of stale handles.
+    void prune_invalid(Program& program) { prune(program); }
 
 private:
     struct WaitingSource {

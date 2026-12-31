@@ -189,4 +189,24 @@ enum class Tree16VerifyGate : std::uint8_t {
     return "unknown";
 }
 
+// T16 next increment: per-row attention binding consumed by TextContext::attn_mix under a tree
+// verify pass. `cache_positions` / `visible` / `valid_nodes` are device I32 [columns] / U32
+// [columns] / I32 [1] from PackDrafter::tree16_verify_frame(lane); `kv_k` / `kv_v` point to the
+// lane's layer-0 KV columns ([head_dim, kv_heads, columns] BF16 / FP16) and advance by
+// `kv_layer_stride_bytes` per attention layer. Pure pointer view; no ownership.
+struct Tree16AttentionRow {
+    const std::int32_t* cache_positions = nullptr;
+    const std::uint32_t* visible = nullptr;
+    const std::int32_t* valid_nodes = nullptr;
+    void* kv_k = nullptr;
+    void* kv_v = nullptr;
+};
+
+struct Tree16AttentionBinding {
+    const Tree16AttentionRow* rows = nullptr;
+    int batch = 0;
+    int columns = 0;
+    std::size_t kv_layer_stride_bytes = 0;
+};
+
 } // namespace ninfer::models::text_arch::execution
