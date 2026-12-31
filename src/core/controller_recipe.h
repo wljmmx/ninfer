@@ -484,8 +484,9 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
 }
 
 // Loop T>=2 runtime is requested by a loaded adapter (an explicit NINFER_LOOP_ADAPTER, or the
-// opt-in NINFER_LOOP_AUTOLOAD discovery path). There is no experiment env gate; stock T=1 is the
-// startup default via NINFER_LOOP_BYPASS for auto-discovered adapters.
+// default NINFER_LOOP_AUTOLOAD discovery path; NINFER_LOOP_AUTOLOAD=0 opts out). There is no
+// experiment env gate; stock T=1 is the startup default via NINFER_LOOP_BYPASS for auto-discovered
+// adapters.
 [[nodiscard]] inline bool controller_recipe_loop_runtime_requested() noexcept {
     const char* adapter = std::getenv("NINFER_LOOP_ADAPTER");
     return adapter != nullptr && *adapter != '\0';

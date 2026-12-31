@@ -318,8 +318,9 @@ public:
         warmup_thread.join();
         if (warmup_failure != nullptr) { std::rethrow_exception(warmup_failure); }
         // A loaded loop adapter starts in stock T=1 bypass only when the launch asked for it:
-        // NINFER_LOOP_BYPASS=1 (set by the explicit NINFER_LOOP_AUTOLOAD=1 discovery path, or by
-        // the operator). Keep the control-plane mode consistent with that effective depth:
+        // NINFER_LOOP_BYPASS=1 (set by the default autoload discovery path, which
+        // NINFER_LOOP_AUTOLOAD=0 opts out of, or by the operator). Keep the control-plane mode
+        // consistent with that effective depth:
         // leaving it at "auto" would let a later controller-mode change resolve auto to
         // default_passes and silently lift the startup bypass to T>=2 even though nobody selected
         // a looped depth. Explicit /control/loop auto/tN still opt in.
