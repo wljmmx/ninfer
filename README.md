@@ -42,16 +42,13 @@ console and docs). It builds on the v1.1.0-rtx4090 final7 line summarized below.
 
 ### What is new
 
-- **Decode / LOOP fixes (v1.3.0).** Sibling LOOP autoload is default-on: a launch with a
-  discoverable adapter preloads it (`NINFER_LOOP_AUTOLOAD=0` or an explicit
-  `NINFER_LOOP_ADAPTER` opts out) and starts in T=1 bypass, so `/control/loop off|t2|off` can
-  switch depth at runtime. A loaded adapter still reserves T=2 StateImage/KV/QSA startup
-  geometry; use `NINFER_LOOP_AUTOLOAD=0` for stock scenes that need the T=1 geometry. A loaded
-  adapter's T=1 bypass captures and replays the stock single-pass graph,
-  `/control/loop off|t2|off` release/refold/recaptures and replays frozen requests, and
-  controller-mode auto refresh is deferred to the worker (no blocking HTTP control wait; explicit
-  loop modes win). The eager host-tier QSA path pins only new prefix tails per
-  `(layer, table row, window epoch)`.
+- **Decode / LOOP fixes (v1.3.0).** Sibling LOOP autoload is now opt-in (`NINFER_LOOP_AUTOLOAD=1`
+  or explicit `NINFER_LOOP_ADAPTER`); the default stock launch no longer reserves T=2
+  StateImage/KV/QSA geometry or pays the old forced-eager penalty. A loaded adapter's T=1
+  bypass now captures and replays the stock single-pass graph, `/control/loop off|t2|off`
+  release/refold/recaptures and replays frozen requests, and controller-mode auto refresh is
+  deferred to the worker (no blocking HTTP control wait; explicit loop modes win). The eager
+  host-tier QSA path pins only new prefix tails per `(layer, table row, window epoch)`.
 - **`--kv-capacity auto` captures the graph automatically.** When the default 1024 MiB
   automatic KV sizing headroom prevents the KV anchor from fitting under the WDDM-evictable
   budget (for example 8K serve with a loaded LOOP adapter), the planner retries the same budget

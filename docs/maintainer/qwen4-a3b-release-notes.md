@@ -126,17 +126,15 @@
   cold second request); the harness's 1024 MiB expert-arena override remains an infeasible
   static-host-leg configuration (documented, not a spill-code defect).
 
-## 2026-12-31 — v1.3.0 decode fixes: LOOP autoload, T=1 bypass graph, eager QSA pin, auto KV graph capture
+## 2026-12-31 — v1.3.0 decode fixes: LOOP autoload opt-in, T=1 bypass graph, eager QSA pin, auto KV graph capture
 
 Team work on the stock no-spec decode regression (RTX 4090 24 GB, master):
 
-- **LOOP adapter autoload is default-on (follow-up: restored after the opt-in revision).**
-  `discover_loop_adapter_for_artifact()` runs by default; explicit `NINFER_LOOP_ADAPTER` always
-  wins, and `NINFER_LOOP_AUTOLOAD=0` opts out for the stock T=1 geometry. A discoverable sibling
-  adapter loads with T=1 bypass and T=2 capacity so `/control/loop` can switch depth at runtime.
-  A loaded adapter still reserves T=2 StateImage/KV/QSA geometry; the old `loaded && bypass`
-  forced-eager gate is removed. A launch with no adapter (or `NINFER_LOOP_AUTOLOAD=0`) keeps the
-  stock 8K no-spec memory 151.6/85.6 MiB sequence/KV and the captured graph.
+- **LOOP adapter autoload is opt-in.** `discover_loop_adapter_for_artifact()` now requires
+  `NINFER_LOOP_AUTOLOAD` (non-empty, not starting with `0`) or explicit `NINFER_LOOP_ADAPTER`.
+  Default launches no longer load a sibling adapter, reserve T=2 StateImage/KV/QSA geometry, or
+  hit the old `loaded && bypass` forced-eager gate (removed). Stock 8K no-spec memory returns to
+  151.6/85.6 MiB sequence/KV and the captured graph.
 - **T=1 bypass graph and runtime switching.** `graphs.cpp` captures the schedule currently
   installed (T=1 bypass -> stock single pass; T>=2 -> looped schedule), and `prepare_graphs()`
   drops QSA host-tier mappings each capture generation (epoch guard against runtime address
@@ -177,8 +175,7 @@ Team work on the stock no-spec decode regression (RTX 4090 24 GB, master):
   model-card golden (artifact/doc drift suspected; no pre-change binary with that artifact);
   `git diff --check` clean.
 - **Known limits:** preloaded LOOP still reserves T=2 startup geometry (true T=1 stock geometry
-  + dynamic grow on T>=2 is not implemented; default autoload accepts that cost and
-  `NINFER_LOOP_AUTOLOAD=0` opts out); 262K host-expert
+  + dynamic grow on T>=2 is not implemented; default autoload stays opt-in); 262K host-expert
   graph skip remains; C2/C>1 long, MTP/DFlash2, and LOOP+262K combinations were not re-verified
   in this round. Docs: `docs/maintainer/qwen4-stock-decode-loop-autoload.md`,
   `docs/maintainer/qwen4-262k-recipe-host-leg-graph-2026-12-31.md`.

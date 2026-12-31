@@ -3015,21 +3015,22 @@ std::filesystem::path find_loop_safetensors(const std::filesystem::path& dir,
     return {};
 }
 
-// LOOP is a base capability (task-33): by default, before controller-recipe defaults and model
-// plumbing read the adapter env, discover a looped adapter from the artifact layout. An explicit
-// NINFER_LOOP_ADAPTER (even empty) suppresses discovery and always wins; NINFER_LOOP_AUTOLOAD=0
-// opts out for a stock T=1 geometry launch.
+// LOOP is opt-in. An explicit NINFER_LOOP_ADAPTER (even empty) suppresses discovery; the explicit
+// path always wins. A user who wants the old convenience discovery can set
+// NINFER_LOOP_AUTOLOAD=1.
 //
-// Auto-loaded adapters start in stock T=1 bypass so default output is unchanged, and T=1 bypass
-// now captures/replays the stock single-pass graph (the old forced-eager gate is gone). The
-// startup plan still reserves the T=2 capacity while the adapter is loaded (a second StateImage /
-// KV table-row set and a 2x QSA host-tier), which costs memory and can push a tight serve plan
-// into host-fetch fallback; use NINFER_LOOP_AUTOLOAD=0 on those stock scenes. With the adapter
-// loaded, /control/loop can switch to t2..tN without restarting.
+// Auto-loading a sibling adapter changed the stock path even though it started in T=1 bypass:
+// the startup plan reserves the T=2 capacity (a second StateImage / KV table-row set and a 2x
+// QSA host-tier), which costs memory and can push a tight serve plan into host-fetch fallback.
+// The old forced-eager gate for loaded+bypass has been removed (graphs.cpp captures the schedule
+// currently installed and decode.cpp replays it), but the T=2 startup geometry remains. Autoload
+// is therefore an explicit choice, not a side effect of leaving a loop file next to the model;
+// NINFER_LOOP_AUTOLOAD=1 or an explicit NINFER_LOOP_ADAPTER preloads the adapter and enables
+// runtime /control/loop switching.
 void discover_loop_adapter_for_artifact(const std::filesystem::path& artifact_path) {
     if (std::getenv("NINFER_LOOP_ADAPTER") != nullptr || artifact_path.empty()) { return; }
     const char* autoload = std::getenv("NINFER_LOOP_AUTOLOAD");
-    if (autoload != nullptr && autoload[0] == '0') { return; }
+    if (autoload == nullptr || autoload[0] == '\0' || autoload[0] == '0') { return; }
     const auto dir = artifact_path.parent_path();
     const auto dir_name = dir.filename().string();
     if (dir_name.empty()) { return; }

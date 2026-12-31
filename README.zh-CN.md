@@ -38,14 +38,12 @@ Windows RTX 4090 发布目录（`R:\infer-a3b-release-20261224-final7`）已为
 
 ### 新增内容
 
-- **解码 / LOOP 修复（v1.3.0）。** 同目录 LOOP 自动加载恢复默认开启：启动时发现 adapter 即
-  预加载（`NINFER_LOOP_AUTOLOAD=0` 或显式 `NINFER_LOOP_ADAPTER` 可退出/覆盖），并以 T=1 bypass
-  启动，`/control/loop off|t2|off` 可在运行期切换深度。已加载 adapter 仍会按 T=2 预留
-  StateImage/KV/QSA 几何；需要 stock T=1 几何的场景请设 `NINFER_LOOP_AUTOLOAD=0`。已加载
-  adapter 的 T=1 bypass 现在捕获并回放 stock 单 pass 图；`/control/loop off|t2|off`
-  释放/重折叠/重捕获并重放冻结请求；控制器模式自动刷新移到 worker 异步执行（HTTP 不再阻塞
-  等待；显式 loop 模式优先）。eager host-tier QSA 路径按 `(layer, table row, window epoch)`
-  只 pin 新增前缀尾部。
+- **解码 / LOOP 修复（v1.3.0）。** 同目录 LOOP 自动加载改为显式 opt-in（`NINFER_LOOP_AUTOLOAD=1`
+  或显式 `NINFER_LOOP_ADAPTER`）；默认 stock 启动不再预留 T=2 StateImage/KV/QSA 几何，也不再
+  承担旧的强制 eager 回退。已加载 adapter 的 T=1 bypass 现在捕获并回放 stock 单 pass 图；
+  `/control/loop off|t2|off` 释放/重折叠/重捕获并重放冻结请求；控制器模式自动刷新移到 worker
+  异步执行（HTTP 不再阻塞等待；显式 loop 模式优先）。eager host-tier QSA 路径按
+  `(layer, table row, window epoch)` 只 pin 新增前缀尾部。
 - **`--kv-capacity auto` 自动捕获图。** 当默认 1024 MiB 自动 KV 容量 headroom 使 KV 锚点在
   WDDM 可回收预算下装不下（例如 8K serve 预加载 LOOP）时，规划器以同一预算、0 MiB headroom
   重试，保留全专家驻留、可捕获图的方案。8K serve 实测：stock auto 165.1 tok/s；autoload LOOP
