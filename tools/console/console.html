@@ -3948,9 +3948,13 @@ $('clock').textContent = new Date().toLocaleTimeString();
         const f=document.createElement('span'); f.className='flag'; f.textContent=flag;
         const d=document.createElement('span'); d.className='desc'; d.textContent=desc;
         row.append(cb,f,d);
-        if (type==='enum'){ const s=document.createElement('select'); for(const v of arg){const o=document.createElement('option');o.value=v;o.textContent=v;s.appendChild(o);} s.value=def; s.disabled=true; row.appendChild(s); }
-        else if (type==='int'){ const i=document.createElement('input'); i.type='number'; i.min=arg[0]; i.max=arg[1]; i.value=def; i.disabled=true; row.appendChild(i); }
-        else if (type==='text'){ const i=document.createElement('input'); i.type='text'; i.value=def; i.disabled=true; row.appendChild(i); }
+        // Text options historically carry their default in slot 4 (arg), enum/int in slot 5 (def).
+        // Accept either so an unchecked option always shows a real default (auto/0/recommended),
+        // never the literal "undefined" produced by input.value = undefined.
+        const defaultVal = (def !== undefined) ? def : (type === 'text' ? arg : '');
+        if (type==='enum'){ const s=document.createElement('select'); for(const v of arg){const o=document.createElement('option');o.value=v;o.textContent=v;s.appendChild(o);} s.value=defaultVal; s.disabled=true; row.appendChild(s); }
+        else if (type==='int'){ const i=document.createElement('input'); i.type='number'; i.min=arg[0]; i.max=arg[1]; i.value=defaultVal; i.disabled=true; row.appendChild(i); }
+        else if (type==='text'){ const i=document.createElement('input'); i.type='text'; i.value=defaultVal; i.disabled=true; row.appendChild(i); }
         cb.onchange=()=>{ const c=row.querySelector('input:not([type=checkbox]),select'); if(c) c.disabled=!cb.checked; };
         box.appendChild(row);
       }

@@ -848,4 +848,23 @@ assert.match(rtEl('i-rt-stamp').textContent, /^runtime · /);
 assert.equal(rtEl('i-rt-ec').textContent, '—');
 assert.equal(rtEl('i-rt-qsa').textContent, '—');
 
+// Launch-option text inputs must show recommended defaults / auto, never "undefined": text
+// options historically carry the default in slot 4 (arg) while enum/int use slot 5 (def).
+const loptsStart = html.indexOf('const LOPTS = [');
+const loptsEnd = html.indexOf('function buildOpts()', loptsStart);
+assert.ok(loptsStart > 0 && loptsEnd > loptsStart, 'LOPTS block must exist');
+const LOPTS = new Function(html.slice(loptsStart, loptsEnd) + '; return LOPTS;')();
+const textDefaults = {};
+for (const g of LOPTS)
+  for (const [flag, desc, type, arg, def] of g.items)
+    if (type === 'text') textDefaults[flag] = (def !== undefined) ? def : arg;
+assert.equal(textDefaults['--temperature'], '0.6');
+assert.equal(textDefaults['--top-p'], '0.95');
+assert.equal(textDefaults['--kv-capacity'], 'auto');
+assert.equal(textDefaults['--kv-residency-slack-mib'], 'auto');
+for (const [flag, value] of Object.entries(textDefaults))
+  assert.notEqual(value, undefined, `${flag} must have a real default`);
+assert.match(html, /const defaultVal = \(def !== undefined\) \? def : \(type === 'text' \? arg : ''\)/);
+assert.match(html, /i\.value=defaultVal/);
+
 console.log('console recipe/hot_set state: ok');
