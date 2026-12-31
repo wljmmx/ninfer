@@ -1319,3 +1319,45 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   实现，开图下为 tree-eligible 轮 eager Finish bypass；streamed commit coarse superblock 跨 base
   用 leaf-mean 回退；Tree-16 与 chain 非逐位一致；0xC0000005 仍未复现/未定根因；batch>1 streamed
   tree 轮未 GPU 覆盖（引擎按 batch=1 轮次调度）。
+
+## 18. Round 9：262K/C8 q4native DFlash2 解码/prefill 性能回退修复（2027-01-01）
+
+- **用户基线**：v1.1/v1.2 同一套 console 启动参数（262K/C8/rk4v4/--prefill-chunk 4096/
+  `--spec dflash2 --draft-tokens 12`）decode ~100 tok/s、prefill 3k+；v1.4.1 live 长 agent 请求
+  decode 22–61 tok/s、prefill 2.05–2.28k、cache 0%、TTFT 24–27s。
+- **根因与修复**（提交 `61b4358516339020459402b3a5754f5d9fd07f49`，详见
+  `perf-regression-round9-2027-01-01.md` 与四份专项文档）：
+  1) v1.4.0 `cd081272f` 将 262K/C8 的 leaf+coarse QSA index（~1.65GiB）从 Device 搬到 mapped
+     pinned host（loop 自动发现对 T=1 也无条件设 host）。修复：recipe 恢复 `LEAF_HOST=0`；
+     `loop_startup_looped_requested()` 仅在真正 T≥2 启动时启用 host index/full-KV graph/EC trim；
+     T=1 保持 device index + 自动 KV cap（KV residency guard skip 图 → eager）。
+  2) C8 merge + `KEEP_TAIL_CAPTURE=0` 把单 user 长 chat 的唯一近尾 InputReplay capture 折叠为空 →
+     LMCache 永空。修复：`request_plan.cpp` 仅在存在其它 capture 时折叠；保留唯一近尾 capture
+     （实测 publish covers 7123/7129，下一轮 cache 100% checkpoint，TTFT 24–27s → 0.85s）。
+  3) Tree-16 默认 ON 的非 eligible 轮额外开销：Forward `select_tree16`/frame 每 lane 每轮；eager
+     Finish 轮逐行 `valid_nodes` D2H+sync。修复：proposal/Finish host 预门禁 + 无效 frame 清空。
+  4) QSA direct dirty mark 每 4-token block 一次；LMCache publish-skip 诊断 + 3 个新 host 测试。
+- **Lead GPU A/B（同机同 prompt）**：修复后 DFlash2 默认（tree ON，eager）prefill 2.81k/3.58–3.74k
+  （7k/64k），decode 短 90.6 / 7k 70.9 / 64k 57.8；tree off 短 122.7 / 76.3 / 59.1；MTP k7
+  94.4 / 82.2 / 75.2、prefill 3.89k。实验的 full-KV+graph+trim 版（device index）64k decode
+  仅 25.7（262K Finish profile 包络过宽）→ 已回退。`NINFER_MTP_TIER0_VOCAB=0` 与默认一致
+  （tier0 非原因）；DFlash2 Finish batch_limit=1 为既有。
+- **最终 live**（新 console 进程 pid 85776 + release pid 82652，D Flash2 d12/262K/C8/rk4v4）：
+  冷 74,752/72,105 token prompt prefill **3.68k tok/s**（TTFT 20.3–21.0s）；短 greedy 42/128
+  decode **93.6 tok/s**；74,765-token 增长 prompt cache **74,746 (100.0%, checkpoint)**、
+  TTFT 0.853s、decode 75.4 tok/s；`index_planes leaf=device coarse=device`；`[graph] skipped:
+  KV residency may need a Host fetch...`（eager 路径，与 v1.2.1 一致）。
+- **发布**：提交 `61b4358516339020459402b3a5754f5d9fd07f49`（分支 `perf-regress-2027-01-01`，
+  已推 master；避开并行 sm75-2080ti cherry-pick 工作树，在独立 worktree 提交）；tag
+  `v1.4.2-rtx4090`；release https://github.com/wljmmx/ninfer/releases/tag/v1.4.2-rtx4090；
+  release 目录 manifest **task218**（task217 备份为 `manifest.task217.bak.json`），
+  SHA256SUMS 139 行（排除易变 `console/console*.log`）；serve
+  `ea0a9758c88c7cb7a42025690006c92ed3ccd9a69d75703835dbd8640ebdc32c`、ninfer
+  `e03b8e2c04c6800898e15bf3c4651ea018d2cd6de90692444e800ab0c6627d69`。
+- **测试**：host 6/6 PASS（controller_recipe、cache_prefix_publish、loop_index_placement、
+  tree16_state 1,078,454 checks、tree16_verify_frame、qsa_tree16）。
+- **残余**：T1 默认不开 captured Finish 图（device index + 自动 KV cap → guard skip；A/B 显示
+  捕获图 262K 包络在 64k 反而更慢，若需开图需 hybrid capture 或 VRAM 预算取舍）；Tree-16 默认 ON
+  使短 greedy decode 90.6 vs CAL=0 122.7；DFlash2 d12 在 64k agent prompt 接受率 12–17%
+  （MTP k7 长上下文更快 75–82）；batch>1 Finish eager 为既有；旧 console/engine 进程冷 prefill
+  仅 2.25–2.60k 的现象重启 console 后恢复，未完全定因（疑似其启动会话继承的 NINFER_* 操作员 env）。

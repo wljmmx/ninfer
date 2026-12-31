@@ -61,7 +61,10 @@ T1 默认保持 device index + 自动 KV cap（eager）更优。
 
 ## 3. Live 复测（新的 console 进程 + 修复版 release 二进制）
 
-- console 遗留进程（23:30 启动）环境导致 live 慢（重启 console 后同一二进制 prefill 恢复）。
+- 重启 console 并重新 `/api/launch` 后 live prefill 恢复（旧 console/engine 进程期间冷长
+  prompt 只有 2.25–2.60k tok/s，新 console/engine 进程 3.68k；旧 console 进程由其启动会话
+  继承的 NINFER_* 操作员 env 覆盖是最大嫌疑，未完全定因；重启后 `[qsa-stream] index_planes
+  leaf=device coarse=device`、`[graph] skipped` 与规范配置一致）。
 - 当前 live：`--spec dflash2 --draft-tokens 12 --max-context 262144 --max-concurrency 8
   --kv-dtype rk4v4`，pid 82652（console pid 85776），`/health ok`。
 - 冷长 prompt：74,752 / 72,105 tokens，**prefill 3.68k tok/s**（TTFT 20.3–21.0s），
