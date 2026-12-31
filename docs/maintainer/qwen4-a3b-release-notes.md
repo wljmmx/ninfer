@@ -92,19 +92,23 @@
   `H:\TeleAgentWorks\.temp\kv\pre-push-gate.log`). MTP/DFlash smoke (`--spec mtp --draft-tokens 2`,
   `--spec dflash2`) exits 0 with expected ids (`verify-c8-1m-mtp-smoke.log` /
   `-dflash2-smoke.log`).
-- **Legacy KV spill end-to-end is currently blocked by a pre-existing hang.** The
-  `b2_spillfile.ps1` precision/65K harness with the 51,035-char prompt_mid (14,735 tokens)
-  stalls in `materializing 1` / `[hang] no scheduling pass for 20 s | phase=prefill step`
-  on this host (no `[spill] opened`/`need=`/re-read, no cudaError). The same harness and
-  prompt reproduce identically with the v1.3.0 release binary (HEAD b0907668c), while the
-  2026-12-14 log completed in 4.5 s and logged `[spill] need=82575360 freed=82575360
-  candidates=2` on req#2 — the regression lies between 2026-12-14 and HEAD, not in this
-  change. Evidence: `verify-c8-1m-legacy-spill-b2s256.err.log`, `...-b2ctrl1024.err.log`,
-  `...-HEAD-head_s256.err.log`; the startup page-in probe still logs
-  `[kv-page-in] probe text: demoted=1 refetched=1 ...`. Unit tests
-  (`ninfer_kv_spill_file_test`, including full-file refusal, slot reuse, 2 GiB disk guard
-  and no-leftover) and independent review pass; the C8+1M default lazy spill never opened a
-  file.
+- **Legacy KV spill end-to-end fixed and passing (post-release hotfix).** Root cause: for a
+  precision artifact whose KV dtype has no measured `profiles/` candidate (bf16 at 65K),
+  the precision-seed policy dropped the all-zero legacy root `expert-profile.bin` and stayed
+  in dynamic bootstrap — host-only experts were then fetched from the host tier every step
+  (24-token prompt prefill 7.4 tok/s; a 14.7k prompt takes ~33 minutes and looks hung).
+  Separately, the harness default `NINFER_EXPERT_HOST_ARENA_MB=1024` makes the 4292-expert
+  complement exceed the ~1474 host routed slots, so static host-leg is infeasible (dynamic
+  window + 4292 unslotted experts + WDDM pressure stalls in `materializing 1`).
+  Fix: when precision has no direct candidate, seed from the nearest measured bucket profile
+  in `profiles/` (fp8 -> int8 -> rk4v4), logged as `policy candidate ... (measured kv
+  fallback for bf16)`; run the harness with `-KeepFamilyDefaults` (family host arena
+  ~28.9 GiB, static seats 4292) and `NINFER_LMCACHE_RESTORE=0` so the second request is cold.
+  Verified: req#1 8.0 s (prefill 3.21k tok/s), req#2 3.4 s with `[spill] need=82575360
+  freed=82575360 candidates=2`; pool dump `spilled_pages=205 spilled_bytes=268697600
+  fetched_pages=1`; spill file 267,386,880 B; `-HostMb 1024` control does not spill and both
+  arms produce identical r1 contents (r2 varies run-to-run even in the 2026-12-14 evidence,
+  so it is not a bit-exact gate). Unit tests pass.
 - **Known/residual**: 8K LOOP autoload T=2 first request still logs one WDDM transient free
   602–614 MiB (< LOW 850), handled by the existing governor (graph release/recapture/cache
   invalidation); captured pin/dirty coverage is the 24 GB paths (O1/host-leg ordinary graph +
@@ -118,7 +122,9 @@
   generated this round; a persistent checkpoint state restored under both HEAD and the new
   build gives the same `cef46a860541efa1`, while new-build cold/self-restore both give
   `cfa9cfbc83308002` (same as old-build cold) — the restore-vs-cold difference is pre-existing;
-  legacy spill E2E is blocked by the pre-existing precision/65K long-prompt materializing hang.
+  legacy spill E2E passes with the corrected harness invocation (family expert defaults +
+  cold second request); the harness's 1024 MiB expert-arena override remains an infeasible
+  static-host-leg configuration (documented, not a spill-code defect).
 
 ## 2026-12-31 — v1.3.0 decode fixes: LOOP autoload opt-in, T=1 bypass graph, eager QSA pin, auto KV graph capture
 

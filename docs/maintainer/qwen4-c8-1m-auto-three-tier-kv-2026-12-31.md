@@ -215,14 +215,19 @@ replay 都不 mark dirty，跨过 window 边界（C8+1M/C8+262K auto：window 32
   fallback）`760 1156 682 ... 4434 279` 与修前一致；q4native PPL(512/256) 1.175399。
   C8 多 lane 贪心存在既有多种 outcome（A/A2/B 每 lane sha 集合不同但 8/8 200），故数值门
   以确定性的单 lane 臂为准。
-- **legacy spill 端到端本轮未通过（既有阻塞）**：`b2_spillfile.ps1`（precision/65K，
-  prompt_mid 51,035 chars/14,735 tokens）在当前 host 上卡在 `materializing 1` /
-  `[hang] no scheduling pass for 20 s | phase=prefill step`，无 `[spill] opened`/回读、无
-  cudaError；**v1.3.0 release 二进制（HEAD b0907668c）同 harness 同 prompt 同样卡住**，
-  而 2026-12-14 旧日志 4.5s 完成且 req#2 有 `[spill] need=82575360 freed=82575360
-  candidates=2` → 回归位于 2026-12-14→HEAD 之间，非本轮未提交 diff 引入。启动期
-  `[kv-page-in] probe text: demoted=1 refetched=1` 仍工作；单测（满文件拒绝、释放复用、
-  2GiB 磁盘余量、无残留）与独立复核通过；C8+1M 默认 lazy spill 从未创建文件。
+- **legacy spill 端到端已修复并通过**：根因是 `profiles/` 没有 bf16 的 measurement 时
+  precision-seed 策略把全零 root `expert-profile.bin` 清掉、落到 dynamic bootstrap
+  （无 route prior → host-only experts 每步跨 PCIe 取，24-token 请求 prefill 7.4 tok/s，
+  14.7k prompt ~33 分钟）；另默认 harness 的 `NINFER_EXPERT_HOST_ARENA_MB=1024` 使
+  complement 4292 > host routed slots ~1474，static host-leg 不可行 → dynamic window +
+  unslotted + WDDM 压力停在 materializing。修复：precision 无直接候选时从 `profiles/`
+  取同 bucket 最近实测 profile（fp8→int8→rk4v4）seed（`measured kv fallback for bf16`）；
+  harness 用 `-KeepFamilyDefaults`（family host arena ~28884 MiB / static seats 4292）+
+  `NINFER_LMCACHE_RESTORE=0` 使 req#2 冷路径。实测：req#1 8.0 s（prefill 3.21k tok/s）、
+  req#2 3.4 s 出现 `[spill] need=82575360 freed=82575360 candidates=2`；pool dump
+  `spilled_pages=205 spilled_bytes=268697600 fetched_pages=1`；spill 文件 267,386,880 B；
+  `-HostMb 1024` 对照不 spill，两臂 r1 内容逐字一致（r2 在旧 Dec14 证据也有 run-to-run
+  变化，不作逐位门）。
 - 已知/残余：
   - 8K LOOP autoload T=2 首请求 WDDM 瞬时 free 602–614 MiB（既有机制处理），启动稳态
     2.06–2.11 GiB 在带以上。

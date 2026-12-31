@@ -6493,6 +6493,34 @@ void apply_family_decode_defaults(EngineOptions& options,
                 }
                 ec.clear();
             }
+            if (profile.empty() && selection.variant == "precision") {
+                // A precision artifact whose KV dtype has no measured profile (e.g. bf16 at a
+                // 64K ceiling: profiles/ only ships fp8/int8/rk4v4) used to fall through to the
+                // zero legacy root expert-profile.bin, which the precision-seed policy then
+                // rejects, leaving dynamic bootstrap. Without a prior the host-only experts are
+                // fetched from the host tier every step (measured 24-token prompt prefill
+                // 7.4 tok/s instead of the 3.5-5.2k tok/s static host-leg path), so a long
+                // spill-test prompt looks hung. Seed from the nearest measured bucket profile in
+                // profiles/ (fp8, int8, rk4v4) instead of the zero root file; the controller
+                // still adapts/rebuilds seats at runtime.
+                for (const char* alt_kv : {"fp8", "int8", "rk4v4"}) {
+                    if (selection.kv_dtype == alt_kv) { continue; }
+                    for (const auto& name :
+                         expert_profile_candidates(bucket, alt_kv, selection.mode)) {
+                        const auto candidate = dir / name;
+                        if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+                            profile = candidate.string();
+                            selection.fallback = true;
+                            selection.reason = "policy candidate " + name +
+                                               " (measured kv fallback for " +
+                                               selection.kv_dtype + ")";
+                            break;
+                        }
+                        ec.clear();
+                    }
+                    if (!profile.empty()) { break; }
+                }
+            }
             if (profile.empty()) {
                 for (const char* legacy : {"expert-profile-legacy.bin", "expert-profile.bin"}) {
                     const auto candidate = std::filesystem::path(artifact).parent_path() / legacy;

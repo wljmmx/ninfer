@@ -88,17 +88,24 @@ build-win\tests\ninfer_kv_spill_file_test.exe        # 或 ctest --test-dir buil
 现有 `H:\TeleAgentWorks\repo\.temp\kv-regress\b2_spillfile.ps1`（precision、`--max-context 65536`、`NINFER_KV_EVICT_WINDOW=128`、`NINFER_KV_EVICT_SINK=1`、`NINFER_KV_PAGE_IN_PROBE=4`、`--kv-evict on --kv-evict-window 4`、`--host-context-mib 2048`）：
 
 ```powershell
+# 在 pwsh 7 下运行；NINFER_LMCACHE_RESTORE=0 让第二个请求走冷路径，真正触发 host-only spill
+# （否则 req#2 命中本地 checkpoint cache，不会压 host arena）。
+# -KeepFamilyDefaults 必须加：默认脚本会把 expert host arena 压到 1024 MiB，precision 的
+# complement 4292 experts 放不进 ~1474 个 host routed slots，static host-leg 不可行，落到
+# dynamic window placement + 4292 unslotted experts + WDDM 压力，请求会停在 materializing。
+$env:NINFER_LMCACHE_RESTORE='0'
 # 显式 spill 臂（HostMb 必须是 256：该 recipe 的单次 page group=79 MiB，旧默认 128 装不下）
-.\.temp\kv-regress\b2_spillfile.ps1 -HostMb 256 -SpillMb 256
-# 对照/满载臂：高 RAM 不触发 spill，同 window 下输出应与 spill 臂逐字一致
-.\.temp\kv-regress\b2_spillfile.ps1 -HostMb 1024 -SpillMb 256
+.\.temp\kv-regress\b2_spillfile.ps1 -KeepFamilyDefaults -HostMb 256 -SpillMb 256 -Prompt prompt_mid.txt -MaxNew 24
+# 对照/高 RAM 臂：HostMb 1024 不触发 spill，同 window 下输出应与 spill 臂逐字一致
+.\.temp\kv-regress\b2_spillfile.ps1 -KeepFamilyDefaults -HostMb 1024 -SpillMb 256 -Prompt prompt_mid.txt -MaxNew 24
+Remove-Item Env:NINFER_LMCACHE_RESTORE
 ```
 
 - 旧证据：`b2c_spill256.err.log` 的 `HostMb 256` 已出现 `[spill] need=82575360 freed=82575360 candidates=2`；旧默认 `HostMb 128`（`b2_spillfile.evidence.txt`）因 79 MiB group 大于 64 MiB arena extent 且 budget 无法扩容而 `candidates=0`/`budget exhausted`，**不是** spill 覆盖问题，验证时不要把 `HostMb` 设到装不下最大 group。
 - 该脚本默认 `prompt_mid.txt` 约 14.7k tokens（<resident=432 pages）；只触发冗余 spill 时可能所有 spilled 页仍有 Device 副本，不能证明 host-only → SSD → 回读。要证明完整链路，用约 30k-token prompt（`prompt_mid.txt` 重复两次，>432 pages），让 demote 产生无 Device 副本的 host-only extent、Host 装不下时 spill、后续 decode/page-in 经 `ensure_host_resident()` 从文件读回；观察 `[spill] need=... freed=... candidates=...`（freed>0）、`[kv-page-in] ... refetched>0`、`NINFER_KV_PAGE_IN_TRACE`/pool dump，且请求完成输出与高 RAM 对照臂一致。
 - 自动策略臂：复制脚本/清空 `NINFER_KV_SPILL_MB` 赋值（`HostMb 256`、`NINFER_KV_SPILL_DEBUG=1`），预期只出现 `[spill] auto capacity=... (lazy: created on first spill)`，**首次请求触发 spill 时**才出现 `[spill] opened file=...`；spill 目录在启动/首个请求前为空，进程正常退出后文件被删除。显式 `-SpillMb 0` 应完全不创建文件、不出现 `[spill] opened`；容量过小应看到 `[spill] refused: KV spill file is full`/`[host-kv] budget exhausted ... refusing this group`，不得静默错误输出。
 - 磁盘不足臂：`NINFER_KV_SPILL_DIR` 指向小容量卷/配额目录（或单测里合成 headroom；真机可用很小的 VHD/内存盘）。显式 `NINFER_KV_SPILL_MB` 大于 `free - 2 GiB` 时应在启动抛出 `KV spill file needs ... MiB free (... but the target volume has ... MiB available: <path>)`；自动模式下启动只打印 `[spill] auto ... free=...`，首次请求触发 spill 时才打印 `[spill] auto spill disabled: KV spill file needs ...` 并降级（若 host 装不下则退化为 `budget exhausted` 拒绝，不会写满盘）。
-- **2026-12-31 当前 host 实测（阻塞项）**：本机用 precision `qwen4_35b_a3b.ninfer`/65K 跑 `-HostMb 256 -SpillMb 256 -Prompt prompt_mid.txt`（51,035 chars/14,735 tokens）时请求卡在 `materializing 1`，日志 `[hang] no scheduling pass for 20 s | phase=prefill step`，无 `[spill] opened`/`need=`/回读、无 cudaError；`-HostMb 1024` 对照同样卡住；用 **v1.3.0 release 二进制（HEAD b0907668c）** 同 harness/同 prompt 同样卡住（`verify-c8-1m-legacy-spill-HEAD-head_s256.err.log`），而 2026-12-14 旧日志 4.5 s 完成并在 req#2 出现 `[spill] need=82575360 freed=82575360 candidates=2`。因此该端到端回归发生在 2026-12-14→HEAD 之间，不是本轮未提交修改引入；本轮 legacy spill 的端到端（spill 写盘→回读→对照输出）**尚未在真机通过**，仅有单测、启动期 `[kv-page-in] probe text: demoted=1 refetched=1`、C8+1M 默认不建文件与独立复核证据。修复该既有 hang 后按上述 harness 复测。
+- **2026-12-31 根因与修复（已改 engine，见下）**：precision + `kv_dtype bf16` + 65K 等没有专门 measurement 的 KV dtype 时，`profiles/` 里只有 fp8/int8/rk4v4 profile；`apply_family_decode_defaults()` 的 precision-seed 策略因没有 policy-dir 候选而把 legacy root `expert-profile.bin`（全零，30720 floats）丢弃 → `policy=dynamic/phase=bootstrap`。没有 route prior 时 static host-leg 不装 seat，host-only complement experts 每步从 host 取（24-token 请求实测 prefill 仅 7.4 tok/s；14.7k prompt 需 ~33 分钟，看起来像挂死）；同时默认脚本的 `NINFER_EXPERT_HOST_ARENA_MB=1024`（不加 `-KeepFamilyDefaults`）让 complement 4292 > host routed slots ~1474，static host-leg 不可行 → dynamic window placement + 4292 unslotted + WDDM free ~400 MiB，请求停在 `materializing 1`。修复：precision 没有直接候选时从 `profiles/` 选同 bucket 的最近实测 profile（fp8→int8→rk4v4）作为 `policy candidate ... (measured kv fallback for bf16)` seed；加上 `-KeepFamilyDefaults` + `NINFER_LMCACHE_RESTORE=0` 后实测通过：req#1 8.0 s（prefill 3.21k tok/s）、req#2 3.4 s 且日志出现 `[spill] need=82575360 freed=82575360 candidates=2`、pool dump `spilled_pages=205 spilled_bytes=268697600 fetched_pages=1`、spill 文件 267,386,880 B；`-HostMb 1024` 高 RAM 对照不触发 spill；两臂 r1（冷首请求）内容逐字一致（85 chars）；r2 在旧 Dec14 证据里也存在 run-to-run 变化（旧 b2b/b2c 的 r2 不同），不作为逐位门。Dec14 旧成功日志用的也是 family-defaults 的 host arena（27639 MiB / static seats 4292），不是 1024 MiB 臂。
 
 ### 5.3 默认数值回归
 
