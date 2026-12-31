@@ -1089,3 +1089,27 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   captured 树轮未 GPU 实测；SSD idle resize 拒绝缺确定性 GPU 单测；MTP vs none 仍首差
   index 30（剩余 T-dependent 组件见 15.4）；`wide_fuse_red` 偶发启动 AV 未抓 dump；
   flashnext DFlash2 能力受 artifact 限制。
+
+### 15.7 构建、提交、发布与 live
+
+- 提交：`07b3f2df41d6e55d9b583e08ec2cb3735103c0cf`
+  （`feat(tier): closeout 6 - QSA tree device path + Tree-16 GPU, LMCache restore fixes, SSD resize refusal, #8817 telemetry, MTP exact verify`）。
+- 发布 `R:\infer-a3b-release-20261224-final7`（manifest **task215**；四程序 SHA256 与
+  `SHA256SUMS.txt` 核对一致）：
+  - `ninfer-serve.exe de6557132a34cb09e3f24e78e95d6fc35691dabfe942036370b3dd81cd222e0e`
+  - `ninfer.exe d1e6ca40a73c4cfab07e68f7e3f7e14e54846c91315a46906c32be9f1793c6a8`
+  - `ninfer-perplexity.exe 5ec48352596ee9b007b0356c10c6fa6c3248fd813d50866ba571797cff57025f`
+  - `ninfer_bench.exe 104e30b200e0f4c760df819bc018b06eaecbf1405a68c9bf517e38eb3ed72bc5`
+- 发布脚本事故与恢复：`update-release-task215.ps1` 首次执行时读取 `manifest.json` 得到
+  空对象并把清单截断为 0 字节；已用 `.temp\release-backup-round10\manifest.json` 恢复
+  产品/程序/note 基础元数据，并从 `update-release-task208..214.ps1` 重建 task208–214 条目，
+  重写 task215（commit/builtUtc/校验/文档/task215 完整哈希）。task215 的 submit、title、
+  validation、program_sha256 与当前四程序/SHA256SUMS 均已重新解析核对一致；task208–214
+  的历史 program_sha256 置空（旧二进制已被本轮覆盖），task197–207 在备份与现有脚本中无
+  记录。发布目录二进制不受影响。
+- live：console pid 63828；经 console `/api/launch` 启动 pid **24216**（与上轮相同的
+  q4native 262K/C8 MTP k7 rk4v4 参数），`/api/launch/status.json` running=True；`/health ok`；
+  `/control/state.tiers` `unobserved=[]`、`policy.fallbacks=[]`；`vram` 实测 used=23351.3 MiB、
+  reserve=3116.73 MiB、free=1212.3 MiB、target_free=1300 MiB、expert_pool=12109.5 MiB、
+  qsa_slots=16384。两次 1028-prompt/54-output greedy 请求 HTTP 200（wall 1.41s / 0.70s，
+  `finish=stop`，输出一致）。默认 live 仍为 chain/default-off（Tree-16 未开启、MTP exact 未开启）。
