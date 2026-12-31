@@ -5,9 +5,10 @@
 // task-52 (Tree-16 QSA tree-aware verify): host planner, reference attention and accept commit
 // plan for indexed (QSA) verify rectangles.
 //
-// STATUS (task-55 / task-64): the non-streamed paged **dense-equivalent** device subset is
-// implemented in qsa_tree16_ops.h/.cu and `qsa_tree16_device_ready == true` for BOTH storage
-// BFloat16 and RotatedInt4KeyInt4ValueGroup64 (rk4v4):
+// STATUS (task-55 / task-64 / task-66): the non-streamed paged AND streamed (shadow) paged
+// **dense-equivalent** device subset is implemented in qsa_tree16_ops.h/.cu and
+// `qsa_tree16_device_ready == true` for BOTH storage BFloat16 and RotatedInt4KeyInt4ValueGroup64
+// (rk4v4); streamed QSA tree support is gated by `qsa_tree16_streamed_device_ready`:
 //   * tree-masked staging prepare writes prepared K/V + index leaves + raw records into VRAM
 //     scratch via ops::qsa_prepare on a scratch paged cache (no persistent KV/index/tail write);
 //     BF16 uses K BF16 / V FP16; rk4v4 uses the same rk4v4 int4 + G64 scale layout as the chain
@@ -22,10 +23,17 @@
 //     qsa_tree16_commit_index_tail.
 // The subset is exact only when every complete 4-token block is selected by the QSA indexer,
 // i.e. base_position + live_T <= 4 * selection_blocks (2048 tokens for selection_blocks=512); see
-// qsa_tree16_dense_subset_visible_limit / qsa_tree16_plan_within_dense_subset. Longer prefixes,
-// other storages and streamed host-tier QSA stay on the chain verifier (qsa_mix throws a guarded
-// std::logic_error if a tree binding arrives outside the subset). rk4v4 eligibility is gated by
+// qsa_tree16_dense_subset_visible_limit / qsa_tree16_plan_within_dense_subset. Longer prefixes
+// and other storages stay on the chain verifier (qsa_mix throws a guarded std::logic_error if a
+// tree binding arrives outside the subset). rk4v4 eligibility is gated by
 // qsa_tree16_rk4v4_device_ready / qsa_tree16_paged_storage_supported.
+// Streamed QSA (task-66): when `qsa_tree16_streamed_device_ready == true` and the caller gates on
+// !capturing, the verify path builds a shadow paged cache in QSA scratch (prefix [0, base) copied
+// from the stream authority + staged columns via ops::qsa_prepare) and reuses the dense masked
+// tree GQA kernels; accept commits only the accepted path through qsa_stream_tree_commit()
+// (state/qsa_stream_runtime.h): stream 4-token K/V blocks in host authority + device-slot
+// write-through, stream leaf/coarse index planes, and persistent tail state. All-attention-layers-
+// indexed layouts (Qwen4 35B) only; captured rounds stay chain.
 //
 // Contract (mirrors execution/tree16_verify.h):
 //   * column u is a live tree node (0 = anchor root); parent[u] < u (best-first selector order);
@@ -70,6 +78,12 @@ inline constexpr int kQsaTree16MaxColumns = 16;
 // readiness gate should key rk4v4 eligibility on this marker (or on
 // qsa_tree16_paged_storage_supported, which consults it).
 inline constexpr bool qsa_tree16_rk4v4_device_ready = true;
+
+// task-66: streamed QSA (host-tier blocks / stream authority) tree support marker. Enabled after
+// the streamed shadow verify + stream accept commit ops compiled (nvcc/MSVC), passed host tests
+// and passed lead GPU validation on 262K q4native rk4v4 streamed DFlash2 with CUDA Graph on
+// (short-prefix dense-equivalent subset; long prefixes > 4*S stay on the chain verifier).
+inline constexpr bool qsa_tree16_streamed_device_ready = true;
 
 // True for the QSA paged main-KV storages supported by the tree-aware device subset
 // (BFloat16 always; RotatedInt4KeyInt4ValueGroup64 only when qsa_tree16_rk4v4_device_ready).

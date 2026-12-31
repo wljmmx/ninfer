@@ -12,6 +12,7 @@
 //     non-streamed paged dense-equivalent subset is implemented, so device_ready is true);
 //   * task-64: rk4v4 non-streamed paged support markers and the staged rk4v4 cell layout
 //     constants (272 bytes = K data 128 + K scale 8 + V data 128 + V scale 8).
+//   * task-66: streamed QSA tree device marker (shadow verify + stream accept commit).
 
 #include "ops/softmax_attention/qsa/qsa_tree16.h"
 
@@ -474,6 +475,8 @@ int main() {
                   "task-55: the BF16 non-streamed paged dense-equivalent device subset is ready");
     static_assert(qsa_tree16_rk4v4_device_ready,
                   "task-64: the rk4v4 non-streamed paged dense-equivalent device subset is ready");
+    static_assert(qsa_tree16_streamed_device_ready,
+                  "task-66: the streamed QSA tree subset is device ready");
     static_assert(qsa_tree16_paged_storage_supported(ninfer::KvCacheStorage::BFloat16),
                   "BF16 paged storage supported");
     static_assert(qsa_tree16_paged_storage_supported(
@@ -500,6 +503,7 @@ int main() {
     std::printf(
         "OK qsa_tree16 (frame validation; chain/staging plan; selection remap + ancestor append; "
         "dense/sparse chain-consistency + sibling isolation; accept commit plan in place; "
-        "dense-subset visible limit; device_ready=true; rk4v4 ready + cell layout)\n");
+        "dense-subset visible limit; device_ready=true; rk4v4 ready + cell layout; "
+        "streamed ready)\n");
     return 0;
 }

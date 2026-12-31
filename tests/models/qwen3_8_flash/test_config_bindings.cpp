@@ -567,7 +567,7 @@ void check_config_and_bindings() {
     // the artifact's bindings reached a logical parameter.
     artifact::Binder binder(reader);
     qwen::loading::Bindings bindings(binder);
-    (void)qwen::loading::bind_text(bindings, text, {});
+    (void)qwen::loading::bind_text(bindings, text, {}, false);
     std::set<std::string> claimed;
     for (const auto& pending : bindings.weights) { claimed.insert(pending.binding_name); }
     check(claimed == declared_bindings(reader.directory()),

@@ -1,6 +1,14 @@
 #include "core/decode_graph.h"
 
 extern "C" void ninfer_layer_gpu_report();
+// core-only test binaries link decode_graph.cpp without the model runtime (text.cpp defines the
+// real reporter). Give the linker a fallback so those tests do not need a hand-written stub.
+#if defined(_MSC_VER)
+extern "C" void ninfer_layer_gpu_report_fallback() {}
+#pragma comment(linker, "/alternatename:ninfer_layer_gpu_report=ninfer_layer_gpu_report_fallback")
+#elif defined(__GNUC__) || defined(__clang__)
+extern "C" __attribute__((weak)) void ninfer_layer_gpu_report() {}
+#endif
 
 #include <cstdlib>
 #include <map>

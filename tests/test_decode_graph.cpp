@@ -9,6 +9,10 @@
 #include <exception>
 #include <iostream>
 
+// decode_graph.cpp reports layer timing through the model runtime's export; this standalone test
+// links core only, so provide the same empty stub the other core-level tests carry.
+extern "C" void ninfer_layer_gpu_report() {}
+
 namespace {
 
 bool cuda_unavailable(cudaError_t err) {

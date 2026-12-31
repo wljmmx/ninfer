@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/paged_kv_storage.h"
+#include "ninfer/ops/qsa.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "runtime/engine/ssd_tier_policy.h"
 
@@ -277,5 +278,30 @@ private:
     std::uint64_t ssd_spill_reserved_bytes_ = 0;
     ninfer::runtime::SsdReason ssd_plan_reason_ = ninfer::runtime::SsdReason::none;
 };
+
+// task-66: streamed QSA Tree-16 accept commit for one indexed layer. Commits the accepted tree
+// path into the persistent stream authority: pins and marks dirty the target 4-token blocks of the
+// tiered host window, writes the accepted K/V into the stream block layout (host authority +
+// device-slot write-through), writes the stream leaf/coarse index planes and the persistent raw
+// tail state. `layer` is the compact attention ordinal (qsa_mix fidx / qsa_tail_layer index).
+// BF16 requires per-row column scratch pointers already offset to this layer (rows[b].kv_k/kv_v +
+// layer*kv_layer_stride_bytes) in kv_k_rows/kv_v_rows; rk4v4 ignores them (uses the staged
+// quantized cells from verify).
+// `before`/`after` are the persistent tail state views at the source/destination state slots.
+// Returns false when the layer is not a streamed QSA layer or the QSA tree scratch does not match.
+struct QsaStreamTreeCommitArgs {
+    const std::int32_t* path = nullptr;            // device [batch][columns] row-major
+    const std::int32_t* licensed_counts = nullptr; // device [batch]
+    const std::int32_t* table_rows = nullptr;      // device [batch]
+    int columns = 0;
+    void* const* kv_k_rows = nullptr;
+    void* const* kv_v_rows = nullptr;
+    std::size_t kv_layer_stride_bytes = 0;
+    ops::QsaTailStateView before = {};
+    ops::QsaTailStateView after = {};
+};
+[[nodiscard]] bool qsa_stream_tree_commit(QsaStreamRuntime& runtime, int layer,
+                                          const QsaStreamTreeCommitArgs& args,
+                                          cudaStream_t stream);
 
 } // namespace ninfer::models::text_arch

@@ -26,6 +26,7 @@
 using ninfer::models::text_arch::execution::Tree16DfsStep;
 using ninfer::models::text_arch::execution::Tree16GreedyAccept;
 using ninfer::models::text_arch::execution::Tree16DenseKeyPlan;
+using ninfer::models::text_arch::execution::Tree16CaptureRoundFacts;
 using ninfer::models::text_arch::execution::Tree16PleHistorySource;
 using ninfer::models::text_arch::execution::Tree16RoundReadiness;
 using ninfer::models::text_arch::execution::Tree16StateGate;
@@ -42,8 +43,12 @@ using ninfer::models::text_arch::execution::tree16_dense_key_plan;
 using ninfer::models::text_arch::execution::tree16_dfs_stack_bound;
 using ninfer::models::text_arch::execution::tree16_greedy_accept;
 using ninfer::models::text_arch::execution::tree16_attention_kv_supported;
+using ninfer::models::text_arch::execution::tree16_capture_bypass_eligible;
+using ninfer::models::text_arch::execution::tree16_env_default_on_value;
 using ninfer::models::text_arch::execution::tree16_qsa_dense_subset_supported;
 using ninfer::models::text_arch::execution::tree16_qsa_dense_subset_visible_limit;
+using ninfer::models::text_arch::execution::tree16_streamed_qsa_device_ready;
+using ninfer::models::text_arch::execution::tree16_streamed_qsa_tree_supported;
 using ninfer::models::text_arch::execution::tree16_ple_history_sources;
 using ninfer::models::text_arch::execution::tree16_qwen4_35b_state_geometry;
 using ninfer::models::text_arch::execution::tree16_round_readiness;
@@ -838,6 +843,61 @@ void test_default_on() {
     }
 }
 
+// T16 task-65: tree-eligible rounds bypass the Finish CUDA graph (eager verify/accept);
+// NINFER_DF2_TREE16_CAPTURE=0 restores the old captured->chain gate.
+void test_capture_bypass() {
+    check(tree16_env_default_on_value(nullptr), "capture bypass env: unset -> on");
+    check(tree16_env_default_on_value(""), "capture bypass env: empty -> on");
+    check(tree16_env_default_on_value("1"), "capture bypass env: 1 -> on");
+    check(!tree16_env_default_on_value("0"), "capture bypass env: 0 -> off");
+    check(!tree16_env_default_on_value("false"), "capture bypass env: false -> off");
+    check(!tree16_env_default_on_value("no"), "capture bypass env: no -> off");
+    Tree16CaptureRoundFacts f;
+    f.capture_bypass_enabled = true;
+    f.tree_env_on = true;
+    f.all_rows_greedy = true;
+    f.any_grammar_masked = false;
+    f.attention_kv_supported = true;
+    f.gdn_supported = true;
+    f.ple_supported = true;
+    f.headroom_granted = true;
+    f.qsa_subset_ok = true;
+    f.full_extent = true;
+    check(tree16_capture_bypass_eligible(f),
+          "capture bypass: all tree-eligible facts -> eager Finish round");
+    { Tree16CaptureRoundFacts g = f; g.capture_bypass_enabled = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: NINFER_DF2_TREE16_CAPTURE=0 -> no bypass"); }
+    { Tree16CaptureRoundFacts g = f; g.tree_env_on = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: tree env off -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.all_rows_greedy = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: non-greedy -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.any_grammar_masked = true;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: grammar -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.attention_kv_supported = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: unsupported/streamed KV -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.gdn_supported = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: unsupported GDN -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.ple_supported = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: unsupported PLE -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.headroom_granted = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: no headroom grant -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.qsa_subset_ok = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: QSA prefix over 4*S -> captured"); }
+    { Tree16CaptureRoundFacts g = f; g.full_extent = false;
+      check(!tree16_capture_bypass_eligible(g), "capture bypass: partial extent -> captured"); }
+    // T16 task-66: streamed QSA tree readiness (placeholder marker is false while task-66 is in
+    // progress; the helper itself is exercised for all three conditions).
+    check(tree16_streamed_qsa_tree_supported(true, true, true),
+          "streamed qsa: marker + all-indexed + BF16/rk4v4 storage -> supported");
+    check(!tree16_streamed_qsa_tree_supported(false, true, true),
+          "streamed qsa: device marker false -> chain");
+    check(!tree16_streamed_qsa_tree_supported(true, false, true),
+          "streamed qsa: dense attention layer present -> chain");
+    check(!tree16_streamed_qsa_tree_supported(true, true, false),
+          "streamed qsa: unsupported storage -> chain");
+    (void)tree16_streamed_qsa_device_ready; // placeholder now; replaced by the QSA streamed marker
+}
+
 } // namespace
 
 int main() {
@@ -849,6 +909,7 @@ int main() {
     test_dense_helpers();
     test_readiness();
     test_default_on();
+    test_capture_bypass();
     if (g_fail == 0) {
         std::printf("tree16_state_test: OK (%d checks: budget + geometry + exhaustive/random DFS "
                     "schedule + greedy accept vs walk + tier gate + dense helpers)\n",

@@ -19,6 +19,7 @@
 #include "models/common/text_arch/execution/tree16_gdn.h"
 #include "ops/softmax_attention/qsa/qsa_tree16.h"
 #include "ops/softmax_attention/qsa/qsa_tree16_ops.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "core/controller_mode.h"
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/program/execution_context.h"
@@ -1931,7 +1932,13 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                     : 0;
             const int tree_layers = static_cast<int>(tree_text.num_hidden_layers);
             Tree16VerifyModelFacts facts;
-            facts.env_on = ninfer::dflash2::tree16_enabled() && !capturing;
+            // T16 task-65: the DFlash2 eager warm before Finish capture is a dummy round
+            // (`prepare_representative` sets anchor=0 / full extent) that only shapes scratch.
+            // Running the tree verifier there commits dummy GDN/QSA/PLE state and can fail on the
+            // un-routed warm ingress ("route copy: invalid argument" observed with a large expert
+            // pool + host-leg graph). Suppress the tree gate for the whole warm dry run.
+            facts.env_on =
+                ninfer::dflash2::tree16_enabled() && !capturing && !warm_dry_run();
             facts.all_rows_greedy = true;
             for (std::int32_t row = 0; row < batch_size; ++row) {
                 const auto& sampling = state.host_ingress.sampling[static_cast<std::size_t>(row)];
@@ -1963,9 +1970,32 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             // QSA tree device subset (`qsa_tree16_paged_storage_supported`: rk4v4 only once
             // qsa_tree16_rk4v4_device_ready). The paged cache is indexed by the compact attention
             // ordinal (GDN layers own no paged KV plane).
+            const bool qsa_streamed =
+                state.text_cache.has_qsa() &&
+                qsa_streamed_enabled(controller_mode(), state.text_cache.max_context());
             bool dense_kv_bf16 = true;
             bool indexed_kv_ok = true;
-            if (tree_text.layer_types.empty()) {
+            if (qsa_streamed) {
+                // T16 task-66: streamed QSA tree is allowed only when the QSA streamed device
+                // subset is ready, every attention layer is indexed (the 35B layout) and the
+                // streamed storage is BF16 or rk4v4. No PagedKVCache::batch_layer_view() may be
+                // requested here (streamed main planes are a dummy inventory; the view throws).
+                bool all_indexed = tree_text.indexed_attention_layers != 0;
+                if (!tree_text.layer_types.empty()) {
+                    for (const MixerKind kind : tree_text.layer_types) {
+                        if (kind == MixerKind::LinearAttention) { continue; }
+                        if (kind != MixerKind::IndexedAttention) { all_indexed = false; }
+                    }
+                } else {
+                    all_indexed = false;
+                }
+                const bool streamed_storage_ok =
+                    ninfer::ops::detail::qsa::qsa_tree16_paged_storage_supported(
+                        state.text_cache.storage());
+                indexed_kv_ok = tree16_streamed_qsa_tree_supported(
+                    tree16_streamed_qsa_device_ready, all_indexed, streamed_storage_ok);
+                dense_kv_bf16 = indexed_kv_ok; // all-indexed layout: no dense layers to check
+            } else if (tree_text.layer_types.empty()) {
                 dense_kv_bf16 = state.text_cache.storage() == KvCacheStorage::BFloat16;
                 indexed_kv_ok = ninfer::ops::detail::qsa::qsa_tree16_paged_storage_supported(
                     state.text_cache.storage());
@@ -1987,12 +2017,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                     }
                 }
             }
-            const bool qsa_streamed =
-                state.text_cache.has_qsa() &&
-                qsa_streamed_enabled(controller_mode(), state.text_cache.max_context());
             facts.dense_kv_bf16_supported = tree16_attention_kv_supported(dense_kv_bf16, false);
             facts.indexed_tree_supported =
-                ninfer::ops::detail::qsa::qsa_tree16_device_ready && !qsa_streamed &&
+                ninfer::ops::detail::qsa::qsa_tree16_device_ready &&
+                (!qsa_streamed || indexed_kv_ok) &&
                 tree16_attention_kv_supported(indexed_kv_ok && dense_kv_bf16, false);
             // State plan: KV columns for every attention layer (K BF16 + V FP16 per token/layer),
             // the GDN per-node region (layer-local copies), and no PLE region (PLE history lives in
@@ -2250,6 +2278,17 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 const int tree_kv_heads =
                     static_cast<int>(dimension(tree_text.attention->num_key_value_heads));
                 const int tree_layers = static_cast<int>(tree_text.num_hidden_layers);
+                // T16 task-66: streamed QSA accept uses the stream helper (K/V into stream host
+                // authority + device-slot write-through, stream leaf/coarse index + tail) instead
+                // of the paged KV/index-tail commits; `batch_layer_view` throws in streamed mode.
+                const QsaStreamRuntime* tree_qsa_stream_const =
+                    state.text_cache.qsa_stream_runtime();
+                QsaStreamRuntime* tree_qsa_stream =
+                    const_cast<QsaStreamRuntime*>(tree_qsa_stream_const);
+                const bool tree_streamed =
+                    tree_qsa_stream != nullptr && tree_qsa_stream->enabled();
+                std::vector<void*> tree_qsa_k_rows;
+                std::vector<void*> tree_qsa_v_rows;
                 if (std::getenv("NINFER_DF2_TREE16_PROBE") != nullptr) {
                     std::fprintf(stderr,
                                  "[tree16] layer counts linear=%u indexed=%u full=%u total=%d "
@@ -2327,7 +2366,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                     }
                     std::fflush(stderr);
                 }
-                {
+                if (!tree_streamed) {
                     // T16 task-64: indexed layers with non-BF16 (rk4v4) paged KV are committed once
                     // per layer for the whole batch through the QSA tree helper (staged cells copied
                     // verbatim into persistent rk4v4 pages at the accepted path positions); the raw
@@ -2380,12 +2419,17 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                             continue;
                         }
                         const int compact = compact_attention++;
-                        const auto cache = state.text_cache.batch_layer_view(
-                            static_cast<std::uint32_t>(compact));
                         const bool indexed_layer =
                             layer < static_cast<int>(tree_text.layer_types.size()) &&
                             tree_text.layer_types[static_cast<std::size_t>(layer)] ==
                                 MixerKind::IndexedAttention;
+                        if (tree_streamed && indexed_layer) {
+                            // Streamed indexed layers are committed once per layer by
+                            // qsa_stream_tree_commit below (no paged KV planes exist here).
+                            continue;
+                        }
+                        const auto cache = state.text_cache.batch_layer_view(
+                            static_cast<std::uint32_t>(compact));
                         if (indexed_layer && cache.storage != KvCacheStorage::BFloat16) {
                             // Non-BF16 (rk4v4) indexed layers were already committed once per layer
                             // for the whole batch by the hoisted QSA loop above.
@@ -2442,7 +2486,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 // for indexed layers is already committed by the loop above. `if constexpr` keeps
                 // the call out of the binary while qsa_tree16_device_ready is false.
                 if constexpr (ninfer::ops::detail::qsa::qsa_tree16_device_ready) {
-                    if (tree_text.indexed_attention_layers != 0) {
+                    if (!tree_streamed && tree_text.indexed_attention_layers != 0) {
                         int qsa_compact = 0;
                         for (int layer = 0; layer < tree_layers; ++layer) {
                             const bool has_types =
@@ -2478,6 +2522,60 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                 throw std::logic_error(
                                     "tree target accept: QSA index/tail commit failed");
                             }
+                        }
+                    }
+                }
+                if (tree_streamed && tree_text.indexed_attention_layers != 0) {
+                    // T16 task-66: streamed QSA accept commit, once per indexed layer (full batch).
+                    // Commits the accepted path's K/V into the stream host authority (+ device-slot
+                    // write-through), stream leaf/coarse index planes and the persistent tail.
+                    int stream_compact = 0;
+                    for (int layer = 0; layer < tree_layers; ++layer) {
+                        const bool has_types =
+                            layer < static_cast<int>(tree_text.layer_types.size());
+                        if (has_types &&
+                            tree_text.layer_types[static_cast<std::size_t>(layer)] ==
+                                MixerKind::LinearAttention) {
+                            continue;
+                        }
+                        const int compact = stream_compact++;
+                        if (has_types &&
+                            tree_text.layer_types[static_cast<std::size_t>(layer)] !=
+                                MixerKind::IndexedAttention) {
+                            continue;
+                        }
+                        const auto slot = state.text_cache.qsa_tail_layer(
+                            static_cast<std::uint32_t>(compact));
+                        QsaStreamTreeCommitArgs args;
+                        args.path = static_cast<const std::int32_t*>(tree_path.data);
+                        args.licensed_counts =
+                            static_cast<const std::int32_t*>(licensed_counts.data);
+                        args.table_rows = static_cast<const std::int32_t*>(text_rows.data);
+                        args.columns = width;
+                        if (state.text_cache.storage() == KvCacheStorage::BFloat16) {
+                            tree_qsa_k_rows.resize(static_cast<std::size_t>(batch_size));
+                            tree_qsa_v_rows.resize(static_cast<std::size_t>(batch_size));
+                            for (std::int32_t row = 0; row < batch_size; ++row) {
+                                const Tree16VerifyRow& tr =
+                                    tree_forward_rows[static_cast<std::size_t>(row)];
+                                tree_qsa_k_rows[static_cast<std::size_t>(row)] =
+                                    static_cast<std::uint8_t*>(tr.kv_k) +
+                                    static_cast<std::size_t>(compact) *
+                                        tree_kv_layer_stride_bytes;
+                                tree_qsa_v_rows[static_cast<std::size_t>(row)] =
+                                    static_cast<std::uint8_t*>(tr.kv_v) +
+                                    static_cast<std::size_t>(compact) *
+                                        tree_kv_layer_stride_bytes;
+                            }
+                            args.kv_k_rows = tree_qsa_k_rows.data();
+                            args.kv_v_rows = tree_qsa_v_rows.data();
+                            args.kv_layer_stride_bytes = tree_kv_layer_stride_bytes;
+                        }
+                        args.before = {slot.raw_keys, slot.first_rope, state_sources};
+                        args.after = {slot.raw_keys, slot.first_rope, state_destinations};
+                        if (!qsa_stream_tree_commit(*tree_qsa_stream, compact, args, stream)) {
+                            throw std::logic_error(
+                                "tree target accept: QSA streamed KV/index/tail commit failed");
                         }
                     }
                 }

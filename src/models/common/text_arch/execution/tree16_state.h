@@ -29,9 +29,11 @@
 //     lowering the band.
 
 #include "models/common/text_arch/execution/tree16_verify.h"
+#include "ops/softmax_attention/qsa/qsa_tree16.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 
 namespace ninfer::models::text_arch::execution {
@@ -573,5 +575,63 @@ struct Tree16RoundReadiness {
     }
     return out;
 }
+
+// ---------------------------------------------------------------------------------------------------
+// T16 task-65: CUDA Graph + Tree-16. When CUDA Graph is enabled, DFlash2 Finish rounds are normally
+// captured and `capturing == true` forces the chain verifier (tree frames/accept/commits use host
+// readbacks). To let Tree-16 run with CUDA Graph on, a tree-eligible round bypasses the Finish
+// graph in decode.cpp (`finish = nullptr` -> eager verify/accept, `capturing == false`) while every
+// other round keeps the captured Finish graph. NINFER_DF2_TREE16_CAPTURE (default ON; explicit
+// falsy value disables) restores the old captured->chain gate when set to 0.
+// `qsa_subset_ok` is evaluated with the conservative worst-case live_T = width so any tree plan
+// (T <= width) the selector produces stays inside the dense-equivalent QSA subset.
+[[nodiscard]] inline bool tree16_env_default_on_value(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') { return true; }
+    return !(value[0] == '0' || value[0] == 'f' || value[0] == 'F' || value[0] == 'n' ||
+             value[0] == 'N');
+}
+
+[[nodiscard]] inline bool tree16_capture_bypass_enabled() noexcept {
+    static const bool on = tree16_env_default_on_value(std::getenv("NINFER_DF2_TREE16_CAPTURE"));
+    return on;
+}
+
+struct Tree16CaptureRoundFacts {
+    bool capture_bypass_enabled = false; // NINFER_DF2_TREE16_CAPTURE
+    bool tree_env_on = false;            // calibrated Tree-16 switch
+    bool all_rows_greedy = false;
+    bool any_grammar_masked = true;
+    bool attention_kv_supported = false; // dense BF16; indexed BF16/rk4v4; non-streamed
+    bool gdn_supported = false;          // no GDN layers, or geometry valid + per-node wired
+    bool ple_supported = false;          // no PLE, or per-node wired
+    bool headroom_granted = false;       // tree16_scratch_headroom_bytes != 0
+    bool qsa_subset_ok = true;           // every row frontier + width <= 4*selection_blocks
+    bool full_extent = true;             // every row proposal_extent + 1 == width
+};
+
+[[nodiscard]] inline constexpr bool tree16_capture_bypass_eligible(
+    const Tree16CaptureRoundFacts& facts) noexcept {
+    return facts.capture_bypass_enabled && facts.tree_env_on && facts.all_rows_greedy &&
+           !facts.any_grammar_masked && facts.attention_kv_supported && facts.gdn_supported &&
+           facts.ple_supported && facts.headroom_granted && facts.qsa_subset_ok &&
+           facts.full_extent;
+}
+
+// T16 task-66: streamed QSA tree readiness. Allowed only when the QSA streamed device subset is
+// ready, every attention layer is indexed (the 35B layout; streamed QSA with dense FullAttention
+// layers stays chain), the streamed storage is BF16 or rk4v4, and the round is non-captured with
+// the same dense-equivalent QSA subset. `streamed_device_ready` is fed from
+// ninfer::ops::detail::qsa::qsa_tree16_streamed_device_ready at the draft.cpp/decode.cpp call
+// sites (see the placeholder below until the QSA header declares that marker).
+[[nodiscard]] inline constexpr bool tree16_streamed_qsa_tree_supported(
+    bool streamed_device_ready, bool all_attention_layers_indexed,
+    bool storage_supported) noexcept {
+    return streamed_device_ready && all_attention_layers_indexed && storage_supported;
+}
+
+// The streamed QSA tree device marker (task-66). Draft/round prechecks key on this alias so the
+// gate opens automatically when qsa-prompt flips qsa_tree16_streamed_device_ready.
+inline constexpr bool tree16_streamed_qsa_device_ready =
+    ninfer::ops::detail::qsa::qsa_tree16_streamed_device_ready;
 
 } // namespace ninfer::models::text_arch::execution

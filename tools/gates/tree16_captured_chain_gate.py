@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 r"""Captured Tree-16 negative gate (task-61).
 
+SUPERSEDED (round 8, task-65/task-66): the `ninfer.exe` single-prompt path does NOT capture the
+DFlash2 Finish graph (the 262K controller recipe only applies at 262K serve, and
+`[pack-graph] captured` is only the drafter's internal pack graph). In round 7 this gate's
+`captured_tree` arm actually ran Tree-16 verify (`[qsa-tree16] layer=...` lines) while the gate
+only looked for `[tree16] rows=` (PROBE-only), so the captured-chain negative was vacuous.
+Round 8 adds `NINFER_DF2_TREE16_CAPTURE` (default ON) and the decode.cpp eager-Finish bypass for
+tree-eligible rounds. Use `tools/gates/tree16_graph_serve_gate.py` for the real serve-level
+capture + bypass + streamed-tree gate. This script now hard-fails when the captured arm shows
+`[qsa-tree16] layer=` lines so it cannot silently pass as a capture negative again.
+
 Tree-16 verify is eager-only: draft.cpp computes the readiness facts as
 `facts.env_on = tree16_enabled() && !capturing`, so a CUDA-graph capture round must always
 stay on the chain verifier. This gate proves that on the live GPU path with a DFlash2
@@ -89,6 +99,7 @@ CAPTURE_SKIP_RE = re.compile(
 TREE_VERIFY_MARKER_RE = re.compile(
     r"\[tree16\] (?:scratch allocation failed|verify frame build failed|rows=)"
 )
+QSA_TREE16_LAYER_RE = re.compile(r"\[qsa-tree16\] layer=\d+")
 TREE_SELECTOR_FAILED_RE = re.compile(r"\[tree16\] selector failed")
 TREE_SCRATCH_GRANT_RE = re.compile(
     r"\[tier-plan\] tree16 scratch requested=(\d+) MiB granted=(\d+) MiB"
@@ -273,6 +284,13 @@ def main() -> int:
         failures.append(
             "captured_tree shows Tree-16 verify staging inside capture: "
             f"{captured_tree['tree_verify_markers']}")
+    captured_tree_text = Path(captured_tree["stderr_path"]).read_text(
+        encoding="utf-8", errors="replace")
+    if QSA_TREE16_LAYER_RE.search(captured_tree_text):
+        failures.append(
+            "captured_tree ran Tree-16 QSA verify ([qsa-tree16] layer= lines); the CLI path does "
+            "not capture the DFlash2 Finish graph, so this negative gate is vacuous; use "
+            "tools/gates/tree16_graph_serve_gate.py for the serve-level capture gate")
     if captured_tree["tree_selector_failed"]:
         notes.append("captured_tree selector failed (chain proposals remain): "
                      f"{captured_tree['tree_selector_failed']}")

@@ -5,7 +5,9 @@
 
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/rk4_codec.cuh"
+#include "ops/common/quant/fp8.cuh"
 #include "ops/softmax_attention/qsa/norm_rope.cuh"
+#include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 
 #include <cuda_bf16.h>
 
@@ -65,6 +67,8 @@ struct GatherKernelArgs {
     std::uint16_t* k_out[kTreeLanes];
     std::uint16_t* v_out[kTreeLanes];
     int base[kTreeLanes];
+    int pages_per_row;
+    int first_page[kTreeLanes];
     int columns;
     int head_dim;
     int kv_heads;
@@ -75,8 +79,7 @@ __global__ void gather_kv_columns_kernel(const __grid_constant__ GatherKernelArg
     const int b = blockIdx.y;
     const int h = blockIdx.z;
     const int pos = a.base[b] + col;
-    const int rel = (pos >> 6) - (a.base[b] >> 6);
-    const int page = 2 * b + rel;
+    const int page = b * a.pages_per_row + ((pos >> 6) - a.first_page[b]);
     const int off = pos & 63;
     const std::int64_t src =
         (static_cast<std::int64_t>(page) * a.kv_heads + h) * 64 * a.head_dim +
@@ -106,6 +109,8 @@ struct GatherRk4KernelArgs {
     __nv_bfloat16* k_out[kTreeLanes];
     __half* v_out[kTreeLanes];
     int base[kTreeLanes];
+    int pages_per_row;
+    int first_page[kTreeLanes];
     int columns;
     int kv_heads;
     std::uint8_t* kv_stage; // per-layer staged quantized columns (may be null)
@@ -116,8 +121,7 @@ __global__ void gather_kv_columns_rk4v4_kernel(const __grid_constant__ GatherRk4
     const int b = blockIdx.y;
     const int h = blockIdx.z;
     const int pos = a.base[b] + col;
-    const int rel = (pos >> 6) - (a.base[b] >> 6);
-    const int page = 2 * b + rel;
+    const int page = b * a.pages_per_row + ((pos >> 6) - a.first_page[b]);
     const int off = pos & 63;
     if (a.k_out[b] == nullptr || a.v_out[b] == nullptr) return;
     const std::int64_t cell =
@@ -688,6 +692,415 @@ __global__ void commit_kv_bf16_kernel(const __grid_constant__ CommitKvBf16Kernel
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// task-66: streamed QSA tree support.
+//   (1) stream_prefix_copy: copy persistent prefix tokens from the stream authority (host-tier
+//       window / non-tiered host pool / device-resident slots, stream block layout) into the QSA
+//       shadow paged cache (BF16 K/FP16 V or rk4v4 int4 + G64 scales).
+//   (2) stream_commit_kv: scatter accepted-path staged quantized K/V cells into the stream 4-token
+//       block layout in host authority (and device-slot write-through).
+//   (3) stream_index_commit + stream_coarse_fixup + tail commit: write the stream leaf index
+//       plane (BF16/Q8/Q4/FP8), Q8 coarse superblock plane and persistent raw tail state.
+// ---------------------------------------------------------------------------------------------
+struct StreamPrefixKernelArgs {
+    const std::uint8_t* stream_block_base;
+    const std::int32_t* stream_slot_table;
+    std::uint8_t* shadow_k;
+    std::uint8_t* shadow_v;
+    std::uint8_t* shadow_ks;
+    std::uint8_t* shadow_vs;
+    std::int64_t blocks_per_row;
+    SparseGqaStreamLayout layout;
+    int pages_per_row;
+    int row_index;
+    int table_row;
+    int first_block;
+    int base;
+    int kv_heads;
+};
+
+template <bool Rk4v4>
+__global__ void stream_prefix_copy_kernel(const __grid_constant__ StreamPrefixKernelArgs a) {
+    const int g = a.first_block + blockIdx.x;
+    const int h = blockIdx.y;
+    const int within = blockIdx.z;
+    const int pos = g * 4 + within;
+    if (pos >= a.base) return;
+    const std::int64_t global = static_cast<std::int64_t>(a.table_row) * a.blocks_per_row + g;
+    std::int64_t slot = global;
+    if (a.stream_slot_table != nullptr) {
+        slot = a.stream_slot_table[global];
+        if (slot < 0) return;
+    }
+    const std::uint8_t* block =
+        a.stream_block_base + slot * static_cast<std::int64_t>(a.layout.block_bytes);
+    const std::uint8_t* ksrc = block + a.layout.key_offset +
+                               static_cast<std::int64_t>(h) * a.layout.key_head +
+                               static_cast<std::int64_t>(within) * a.layout.key_row;
+    const std::uint8_t* vsrc = block + a.layout.value_offset +
+                               static_cast<std::int64_t>(h) * a.layout.value_head +
+                               static_cast<std::int64_t>(within) * a.layout.value_row;
+    const int page = a.row_index * a.pages_per_row + (pos >> 6);
+    const int off = pos & 63;
+    const std::int64_t cell =
+        (static_cast<std::int64_t>(page) * a.kv_heads + h) * 64 + off;
+    const int tid = threadIdx.x;
+    if constexpr (Rk4v4) {
+        const std::uint8_t* kssrc = block + a.layout.key_scale_offset +
+                                    static_cast<std::int64_t>(h) * a.layout.key_scale_head +
+                                    static_cast<std::int64_t>(within) * a.layout.key_scale_row;
+        const std::uint8_t* vssrc = block + a.layout.value_scale_offset +
+                                    static_cast<std::int64_t>(h) * a.layout.value_scale_head +
+                                    static_cast<std::int64_t>(within) * a.layout.value_scale_row;
+        std::uint8_t* kd = a.shadow_k + cell * 128;
+        std::uint8_t* vd = a.shadow_v + cell * 128;
+        std::uint8_t* ks = a.shadow_ks + cell * 8;
+        std::uint8_t* vs = a.shadow_vs + cell * 8;
+        if (tid < kQsaTree16Rk4v4KDataBytes) {
+            kd[tid] = ksrc[tid];
+            vd[tid] = vsrc[tid];
+        }
+        if (tid < kQsaTree16Rk4v4KScaleBytes) {
+            ks[tid] = kssrc[tid];
+            vs[tid] = vssrc[tid];
+        }
+    } else {
+        std::uint8_t* kd = a.shadow_k + cell * 512;
+        std::uint8_t* vd = a.shadow_v + cell * 512;
+        for (int i = tid; i < 512; i += blockDim.x) {
+            kd[i] = ksrc[i];
+            vd[i] = vsrc[i];
+        }
+    }
+}
+
+struct StreamCommitKvKernelArgs {
+    const std::int32_t* path;
+    const std::int32_t* counts;
+    const std::int32_t* base_positions;
+    const std::int32_t* table_rows;
+    std::int64_t blocks_per_row;
+    std::uint8_t* host_blocks;
+    const std::int32_t* host_slot_table;
+    std::uint8_t* device_slots;
+    const std::int32_t* device_slot_table;
+    SparseGqaStreamLayout layout;
+    const std::uint8_t* kv_stage;
+    const std::uint16_t* k_columns[kTreeLanes];
+    const std::uint16_t* v_columns[kTreeLanes];
+    int kv_heads;
+    int columns;
+};
+
+template <bool Rk4v4>
+__global__ void stream_commit_kv_kernel(const __grid_constant__ StreamCommitKvKernelArgs a) {
+    const int k = blockIdx.x;
+    const int b = blockIdx.y;
+    const int h = blockIdx.z;
+    const int count = a.counts[b];
+    if (k >= count) return;
+    const int col = a.path[static_cast<std::int64_t>(b) * a.columns + k];
+    if (col < 0 || col >= a.columns) return;
+    const int pos = a.base_positions[b] + k;
+    const int within = pos & 3;
+    const std::int64_t global =
+        static_cast<std::int64_t>(a.table_rows[b]) * a.blocks_per_row + (pos >> 2);
+    const std::uint8_t* cell = nullptr;
+    std::int64_t src_row = 0;
+    if constexpr (Rk4v4) {
+        cell = a.kv_stage +
+               ((static_cast<std::int64_t>(b) * a.kv_heads + h) * a.columns + col) *
+                   kQsaTree16Rk4v4CellBytes;
+    } else {
+        src_row = static_cast<std::int64_t>(h + a.kv_heads * col) * 256;
+    }
+    const auto write_dest = [&](std::uint8_t* dest) {
+        std::uint8_t* kd = dest + a.layout.key_offset +
+                           static_cast<std::int64_t>(h) * a.layout.key_head +
+                           static_cast<std::int64_t>(within) * a.layout.key_row;
+        std::uint8_t* vd = dest + a.layout.value_offset +
+                           static_cast<std::int64_t>(h) * a.layout.value_head +
+                           static_cast<std::int64_t>(within) * a.layout.value_row;
+        if constexpr (Rk4v4) {
+            std::uint8_t* ksd = dest + a.layout.key_scale_offset +
+                                static_cast<std::int64_t>(h) * a.layout.key_scale_head +
+                                static_cast<std::int64_t>(within) * a.layout.key_scale_row;
+            std::uint8_t* vsd = dest + a.layout.value_scale_offset +
+                                static_cast<std::int64_t>(h) * a.layout.value_scale_head +
+                                static_cast<std::int64_t>(within) * a.layout.value_scale_row;
+            for (int i = threadIdx.x; i < kQsaTree16Rk4v4KDataBytes; i += blockDim.x) {
+                kd[i] = cell[i];
+                vd[i] = cell[kQsaTree16Rk4v4VDataOffset + i];
+            }
+            if (threadIdx.x < kQsaTree16Rk4v4KScaleBytes) {
+                ksd[threadIdx.x] = cell[kQsaTree16Rk4v4KScaleOffset + threadIdx.x];
+                vsd[threadIdx.x] = cell[kQsaTree16Rk4v4VScaleOffset + threadIdx.x];
+            }
+        } else {
+            const std::uint16_t* krow = a.k_columns[b];
+            const std::uint16_t* vrow = a.v_columns[b];
+            auto* kd16 = reinterpret_cast<std::uint16_t*>(kd);
+            auto* vd16 = reinterpret_cast<std::uint16_t*>(vd);
+            for (int d = threadIdx.x; d < 256; d += blockDim.x) {
+                kd16[d] = krow[src_row + d];
+                vd16[d] = vrow[src_row + d];
+            }
+        }
+    };
+    if (a.host_blocks != nullptr) {
+        std::int64_t slot = global;
+        if (a.host_slot_table != nullptr) slot = a.host_slot_table[global];
+        if (slot >= 0)
+            write_dest(a.host_blocks + slot * static_cast<std::int64_t>(a.layout.block_bytes));
+    }
+    if (a.device_slots != nullptr && a.device_slot_table != nullptr) {
+        const std::int64_t slot = a.device_slot_table[global];
+        if (slot >= 0)
+            write_dest(a.device_slots + slot * static_cast<std::int64_t>(a.layout.block_bytes));
+    }
+}
+
+struct StreamIndexKernelArgs {
+    const __nv_bfloat16* raw_records;
+    const std::int32_t* rope_records;
+    const std::int32_t* path;
+    const std::int32_t* counts;
+    const std::int32_t* base_positions;
+    const std::int32_t* table_rows;
+    std::int64_t blocks_per_row;
+    std::uint8_t* index_keys;
+    float* index_scales;
+    std::uint8_t index_bits;
+    std::uint8_t* coarse_keys;
+    float* coarse_scales;
+    const __nv_bfloat16* tail_raw;
+    std::int64_t tail_raw_column;
+    std::int64_t tail_raw_outer;
+    const std::int32_t* tail_rope;
+    std::int64_t tail_rope_column;
+    const std::int32_t* source_slots;
+    const __nv_bfloat16* wik;
+    float epsilon;
+    double frequency[32];
+    bool unit_offset;
+    int columns;
+};
+
+template <bool BoundedPhase>
+__global__ void stream_index_commit_kernel(const __grid_constant__ StreamIndexKernelArgs a) {
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (lane >= 32) return;
+    const int count = a.counts[b];
+    if (count < 1) return;
+    const int base = a.base_positions[b];
+    const int frontier = base + count;
+    const int slot = a.source_slots[b];
+    const int table_row = a.table_rows[b];
+    const std::int64_t raw_batch = static_cast<std::int64_t>(a.columns) * 128;
+    for (int g = base / 4;; ++g) {
+        const int p = 4 * g + 3;
+        if (p >= frontier) break;
+        const int first = 4 * g;
+        if (first < 0) break;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        bool ok = true;
+        for (int j = 0; j < 4; ++j) {
+            const int token = first + j;
+            const __nv_bfloat16* raw = nullptr;
+            if (token < base) {
+                const int idx = token - (base - base % 4);
+                if (idx < 0 || idx >= 3) {
+                    ok = false;
+                    break;
+                }
+                raw = a.tail_raw + idx * a.tail_raw_column + slot * a.tail_raw_outer;
+            } else {
+                const int kk = token - base;
+                if (kk < 0 || kk >= a.columns) {
+                    ok = false;
+                    break;
+                }
+                const int col = a.path[static_cast<std::int64_t>(b) * a.columns + kk];
+                if (col < 0 || col >= a.columns) {
+                    ok = false;
+                    break;
+                }
+                raw = a.raw_records + static_cast<std::int64_t>(col) * 128 +
+                      static_cast<std::int64_t>(b) * raw_batch;
+            }
+            for (int c = 0; c < 4; ++c)
+                pooled[c] += 0.25F * __bfloat162float(raw[lane + 32 * c]);
+        }
+        if (!ok) continue;
+        for (int c = 0; c < 4; ++c)
+            pooled[c] = __bfloat162float(__float2bfloat16_rn(pooled[c]));
+        const int axis = lane % 3;
+        std::int32_t rho = 0;
+        if (first < base) {
+            rho = a.tail_rope[axis + slot * a.tail_rope_column];
+        } else {
+            const int kk = first - base;
+            if (kk < 0 || kk >= a.columns) continue;
+            const int col = a.path[static_cast<std::int64_t>(b) * a.columns + kk];
+            if (col < 0 || col >= a.columns) continue;
+            rho = a.rope_records[axis + static_cast<std::int64_t>(col) * 3 +
+                                 static_cast<std::int64_t>(b) * a.columns * 3];
+        }
+        const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
+        norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane, a.unit_offset);
+        const std::int64_t block =
+            static_cast<std::int64_t>(table_row) * a.blocks_per_row + g;
+        if (a.index_bits == 0) {
+            __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(a.index_keys) + block * 128;
+            for (int c = 0; c < 4; ++c)
+                out[lane + 32 * c] = __float2bfloat16_rn(pooled[c]);
+        } else if (a.index_bits == 4) {
+            float amax[4];
+            for (int c = 0; c < 4; ++c) amax[c] = fabsf(pooled[c]);
+            for (int off = 16; off > 0; off >>= 1) {
+                for (int c = 0; c < 4; ++c)
+                    amax[c] = fmaxf(amax[c], __shfl_xor_sync(0xffffffffu, amax[c], off));
+            }
+            std::uint8_t* q4 = a.index_keys + block * 64;
+            for (int c = 0; c < 4; ++c) {
+                const float scale = amax[c] > 0.0F ? amax[c] / 7.0F : 0.0F;
+                const float inv = amax[c] > 0.0F ? 7.0F / amax[c] : 0.0F;
+                const int q = max(-7, min(7, __float2int_rn(pooled[c] * inv)));
+                const int other = __shfl_xor_sync(0xffffffffu, q, 1);
+                if ((lane & 1) == 0) {
+                    q4[(lane >> 1) + 16 * c] =
+                        static_cast<std::uint8_t>((q & 0xF) | ((other & 0xF) << 4));
+                }
+                if (lane == 0) a.index_scales[block * 4 + c] = scale;
+            }
+        } else if (a.index_bits == 1) {
+            std::uint8_t* q8 = a.index_keys + block * 128;
+            for (int c = 0; c < 4; ++c)
+                q8[lane + 32 * c] = common::fp8_quant_code(pooled[c], 1.0F);
+            if (lane == 0) a.index_scales[block] = 1.0F;
+        } else {
+            float amax = 0.0F;
+            for (int c = 0; c < 4; ++c) amax = fmaxf(amax, fabsf(pooled[c]));
+            for (int off = 16; off > 0; off >>= 1)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const float scale = amax > 0.0F ? amax / 127.0F : 0.0F;
+            const float inv = amax > 0.0F ? 127.0F / amax : 0.0F;
+            auto* q8 = reinterpret_cast<std::int8_t*>(a.index_keys) + block * 128;
+            for (int c = 0; c < 4; ++c) {
+                const int q = __float2int_rn(pooled[c] * inv);
+                q8[lane + 32 * c] = static_cast<std::int8_t>(max(-127, min(127, q)));
+            }
+            if (lane == 0) a.index_scales[block] = scale;
+            const int coarse_first = p - 15;
+            if (a.coarse_keys != nullptr && a.coarse_scales != nullptr &&
+                (block & 3) == 3 && coarse_first >= base) {
+                float coarse_pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                bool coarse_ok = true;
+                for (int j = 0; j < 16; ++j) {
+                    const int kk = (coarse_first - base) + j;
+                    if (kk < 0 || kk >= a.columns) {
+                        coarse_ok = false;
+                        break;
+                    }
+                    const int col = a.path[static_cast<std::int64_t>(b) * a.columns + kk];
+                    if (col < 0 || col >= a.columns) {
+                        coarse_ok = false;
+                        break;
+                    }
+                    const auto* raw = a.raw_records + static_cast<std::int64_t>(col) * 128 +
+                                      static_cast<std::int64_t>(b) * raw_batch;
+                    for (int c = 0; c < 4; ++c)
+                        coarse_pooled[c] += (1.0F / 16.0F) * __bfloat162float(raw[lane + 32 * c]);
+                }
+                if (!coarse_ok) continue;
+                for (int c = 0; c < 4; ++c)
+                    coarse_pooled[c] =
+                        __bfloat162float(__float2bfloat16_rn(coarse_pooled[c]));
+                const int first_kk = coarse_first - base;
+                const int first_col =
+                    a.path[static_cast<std::int64_t>(b) * a.columns + first_kk];
+                const std::int32_t coarse_rho =
+                    a.rope_records[axis + static_cast<std::int64_t>(first_col) * 3 +
+                                   static_cast<std::int64_t>(b) * a.columns * 3];
+                const float2 coarse_sc =
+                    prepare_sincos<BoundedPhase>(a.frequency[lane], coarse_rho);
+                norm_rotate<128>(coarse_pooled, a.wik, a.epsilon, coarse_sc, lane,
+                                 a.unit_offset);
+                float coarse_amax = 0.0F;
+                for (int c = 0; c < 4; ++c)
+                    coarse_amax = fmaxf(coarse_amax, fabsf(coarse_pooled[c]));
+                for (int off = 16; off > 0; off >>= 1)
+                    coarse_amax =
+                        fmaxf(coarse_amax, __shfl_xor_sync(0xffffffffu, coarse_amax, off));
+                const float coarse_scale =
+                    coarse_amax > 0.0F ? coarse_amax / 127.0F : 0.0F;
+                const float coarse_inv =
+                    coarse_amax > 0.0F ? 127.0F / coarse_amax : 0.0F;
+                auto* coarse = reinterpret_cast<std::int8_t*>(a.coarse_keys) +
+                               (block >> 2) * 128;
+                for (int c = 0; c < 4; ++c) {
+                    const int q = __float2int_rn(coarse_pooled[c] * coarse_inv);
+                    coarse[lane + 32 * c] =
+                        static_cast<std::int8_t>(max(-127, min(127, q)));
+                }
+                if (lane == 0) a.coarse_scales[block >> 2] = coarse_scale;
+            }
+        }
+    }
+}
+
+struct StreamCoarseFixupArgs {
+    const std::int32_t* counts;
+    const std::int32_t* base_positions;
+    const std::int32_t* table_rows;
+    std::int64_t blocks_per_row;
+    const std::int8_t* index_keys;
+    const float* index_scales;
+    std::int8_t* coarse_keys;
+    float* coarse_scales;
+};
+
+__global__ void stream_coarse_fixup_kernel(const __grid_constant__ StreamCoarseFixupArgs a) {
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (lane >= 32) return;
+    const int count = a.counts[b];
+    if (count < 1) return;
+    const int base = a.base_positions[b];
+    const int frontier = base + count;
+    const int table_row = a.table_rows[b];
+    for (int g = base / 4;; ++g) {
+        const int p = 4 * g + 3;
+        if (p >= frontier) break;
+        const std::int64_t block =
+            static_cast<std::int64_t>(table_row) * a.blocks_per_row + g;
+        if ((block & 3) != 3) continue;
+        if (p - 15 >= base) continue;
+        const std::int64_t super = block >> 2;
+        float mean[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < 4; ++j) {
+            const std::int64_t leaf = block - 3 + j;
+            const std::int8_t* keys = a.index_keys + leaf * 128;
+            const float scale = a.index_scales[leaf];
+            for (int c = 0; c < 4; ++c)
+                mean[c] += 0.25F * static_cast<float>(keys[lane + 32 * c]) * scale;
+        }
+        float amax = 0.0F;
+        for (int c = 0; c < 4; ++c) amax = fmaxf(amax, fabsf(mean[c]));
+        for (int off = 16; off > 0; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float scale = amax > 0.0F ? amax / 127.0F : 0.0F;
+        const float inv = amax > 0.0F ? 127.0F / amax : 0.0F;
+        std::int8_t* coarse = a.coarse_keys + super * 128;
+        for (int c = 0; c < 4; ++c) {
+            const int q = __float2int_rn(mean[c] * inv);
+            coarse[lane + 32 * c] = static_cast<std::int8_t>(max(-127, min(127, q)));
+        }
+        if (lane == 0) a.coarse_scales[super] = scale;
+    }
+}
+
 struct ColumnStrides {
     std::int64_t column = 0;
     std::int64_t outer = 0;
@@ -703,7 +1116,8 @@ ColumnStrides column_strides(const Tensor& t) {
 
 QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int batch, int head_dim,
                                                 int kv_heads, int logical_pages,
-                                                int table_rows_cap, KvCacheStorage storage,
+                                                int table_rows_cap, int pages_per_row,
+                                                KvCacheStorage storage,
                                                 std::string* error) {
     auto fail = [&](const char* why) {
         if (error != nullptr) *error = why;
@@ -718,11 +1132,13 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
         return fail("logical_pages out of range (1..4096)");
     if (table_rows_cap < 1 || table_rows_cap > 64)
         return fail("table_rows out of range (1..64)");
+    if (pages_per_row < 1 || pages_per_row > 64)
+        return fail("pages_per_row out of range (1..64)");
     const bool rk4v4 = storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
     if (storage != KvCacheStorage::BFloat16 && !rk4v4)
         return fail("unsupported QSA tree scratch storage (BF16 or rk4v4 only)");
 
-    const int pages = 2 * batch;
+    const int pages = pages_per_row * batch;
     const std::size_t kv_page_bytes =
         rk4v4 ? static_cast<std::size_t>(128) * 64u * static_cast<std::size_t>(kv_heads)
               : static_cast<std::size_t>(head_dim) * 64u * static_cast<std::size_t>(kv_heads) * 2u;
@@ -774,7 +1190,7 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
         holder.view.columns == columns && holder.view.batch == batch &&
         holder.view.head_dim == head_dim && holder.view.kv_heads == kv_heads &&
         holder.view.logical_pages == logical_pages && holder.view.table_rows_cap == table_rows_cap &&
-        holder.view.storage == storage;
+        holder.view.pages_per_row == pages_per_row && holder.view.storage == storage;
     if (!same_geometry) {
         if (holder.allocation != nullptr) {
             (void)cudaFree(holder.allocation);
@@ -812,6 +1228,7 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     view.raw_layer_bytes = raw_layer;
     view.rope_layer_bytes = rope_layer;
     view.pages = pages;
+    view.pages_per_row = pages_per_row;
     view.logical_pages = logical_pages;
     view.table_rows_cap = table_rows_cap;
     view.layers = layers;
@@ -839,7 +1256,8 @@ bool qsa_tree16_record_layer_meta(int layer, const void* index_key_norm, float r
 void qsa_tree16_gather_kv_columns(const QsaTree16GatherArgs& args, cudaStream_t stream) {
     if (args.k_pages == nullptr || args.v_pages == nullptr || args.columns < 1 ||
         args.columns > kTreeColumns || args.batch < 1 || args.batch > kTreeLanes ||
-        args.head_dim != 256 || args.kv_heads < 1 || args.kv_heads > 2) {
+        args.head_dim != 256 || args.kv_heads < 1 || args.kv_heads > 2 ||
+        args.pages_per_row < 1) {
         throw std::invalid_argument("qsa_tree16_gather_kv_columns: invalid geometry");
     }
     if (args.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64) {
@@ -858,7 +1276,9 @@ void qsa_tree16_gather_kv_columns(const QsaTree16GatherArgs& args, cudaStream_t 
             kernel.k_out[b] = static_cast<__nv_bfloat16*>(args.k_out[b]);
             kernel.v_out[b] = static_cast<__half*>(args.v_out[b]);
             kernel.base[b] = args.base[b];
+            kernel.first_page[b] = args.first_page[b];
         }
+        kernel.pages_per_row = args.pages_per_row;
         kernel.columns = args.columns;
         kernel.kv_heads = args.kv_heads;
         kernel.kv_stage = static_cast<std::uint8_t*>(args.kv_stage);
@@ -880,7 +1300,9 @@ void qsa_tree16_gather_kv_columns(const QsaTree16GatherArgs& args, cudaStream_t 
         kernel.k_out[b] = static_cast<std::uint16_t*>(args.k_out[b]);
         kernel.v_out[b] = static_cast<std::uint16_t*>(args.v_out[b]);
         kernel.base[b] = args.base[b];
+        kernel.first_page[b] = args.first_page[b];
     }
+    kernel.pages_per_row = args.pages_per_row;
     kernel.columns = args.columns;
     kernel.head_dim = args.head_dim;
     kernel.kv_heads = args.kv_heads;
@@ -1152,6 +1574,266 @@ bool qsa_tree16_commit_kv(const QsaTree16CommitKvArgs& args, cudaStream_t stream
         std::fflush(stderr);
     }
     return true;
+}
+
+void qsa_tree16_stream_copy_prefix(const QsaTree16StreamPrefixArgs& args, cudaStream_t stream) {
+    const bool rk4v4 = args.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+    if ((args.storage != KvCacheStorage::BFloat16 && !rk4v4) || args.k_pages == nullptr ||
+        args.v_pages == nullptr || args.stream_block_base == nullptr || args.kv_heads < 1 ||
+        args.kv_heads > 2 || args.pages_per_row < 1 || args.row_index < 0 || args.row_index > 7 ||
+        args.table_row < 0 || args.first_block < 0 || args.block_count < 1 || args.base < 0 ||
+        args.blocks_per_row <= 0) {
+        throw std::invalid_argument("qsa_tree16_stream_copy_prefix: invalid arguments");
+    }
+    if (rk4v4 && (args.k_scales == nullptr || args.v_scales == nullptr))
+        throw std::invalid_argument("qsa_tree16_stream_copy_prefix: missing rk4v4 shadow scales");
+    const auto layout = sparse_gqa_stream_layout(args.storage, args.kv_heads);
+    const std::int64_t data_bytes = rk4v4 ? 128 : 512;
+    if (layout.key_row != data_bytes || layout.value_row != data_bytes ||
+        layout.key_scale_row != (rk4v4 ? 8 : 0) ||
+        layout.value_scale_row != (rk4v4 ? 8 : 0) || layout.block_bytes == 0) {
+        throw std::invalid_argument("qsa_tree16_stream_copy_prefix: unexpected stream layout");
+    }
+    StreamPrefixKernelArgs a{};
+    a.stream_block_base = static_cast<const std::uint8_t*>(args.stream_block_base);
+    a.stream_slot_table = args.stream_slot_table;
+    a.shadow_k = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(args.k_pages));
+    a.shadow_v = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(args.v_pages));
+    a.shadow_ks = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(args.k_scales));
+    a.shadow_vs = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(args.v_scales));
+    a.blocks_per_row = args.blocks_per_row;
+    a.layout = layout;
+    a.pages_per_row = args.pages_per_row;
+    a.row_index = args.row_index;
+    a.table_row = args.table_row;
+    a.first_block = args.first_block;
+    a.base = args.base;
+    a.kv_heads = args.kv_heads;
+    const dim3 grid(static_cast<unsigned>(args.block_count),
+                    static_cast<unsigned>(args.kv_heads), 4u);
+    if (rk4v4) {
+        stream_prefix_copy_kernel<true><<<grid, 128, 0, stream>>>(a);
+    } else {
+        stream_prefix_copy_kernel<false><<<grid, 128, 0, stream>>>(a);
+    }
+    check_cuda(cudaGetLastError(), "stream prefix copy launch failed");
+}
+
+bool qsa_tree16_stream_commit_kv(const QsaTree16StreamCommitKvArgs& args, cudaStream_t stream) {
+    QsaTree16ScratchView scratch{};
+    {
+        auto& holder = tree_scratch_holder();
+        std::lock_guard<std::mutex> lock(holder.mutex);
+        scratch = holder.view;
+    }
+    if (scratch.k_pages == nullptr || args.layer < 0 || args.layer >= scratch.layers) return false;
+    const int columns = scratch.columns;
+    const int batch = scratch.batch;
+    const int kv_heads = scratch.kv_heads;
+    if (columns < 1 || batch < 1 || kv_heads < 1 || args.storage != scratch.storage ||
+        args.path == nullptr || args.licensed_counts == nullptr || args.table_rows == nullptr ||
+        args.blocks_per_row <= 0 || scratch.base_positions == nullptr ||
+        (args.host_blocks == nullptr &&
+         (args.device_slots == nullptr || args.device_slot_table == nullptr))) {
+        return false;
+    }
+    const bool rk4v4 = args.storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+    if (!rk4v4 && args.storage != KvCacheStorage::BFloat16) return false;
+    const auto layout = sparse_gqa_stream_layout(args.storage, kv_heads);
+    const std::int64_t data_bytes = rk4v4 ? 128 : 512;
+    if (layout.key_row != data_bytes || layout.value_row != data_bytes ||
+        layout.key_scale_row != (rk4v4 ? 8 : 0) ||
+        layout.value_scale_row != (rk4v4 ? 8 : 0) || layout.block_bytes == 0) {
+        return false;
+    }
+    StreamCommitKvKernelArgs a{};
+    a.path = args.path;
+    a.counts = args.licensed_counts;
+    a.base_positions = scratch.base_positions;
+    a.table_rows = args.table_rows;
+    a.blocks_per_row = args.blocks_per_row;
+    a.host_blocks = static_cast<std::uint8_t*>(args.host_blocks);
+    a.host_slot_table = args.host_slot_table;
+    a.device_slots = static_cast<std::uint8_t*>(args.device_slots);
+    a.device_slot_table = args.device_slot_table;
+    a.layout = layout;
+    a.kv_heads = kv_heads;
+    a.columns = columns;
+    if (rk4v4) {
+        if (scratch.kv_stage == nullptr) return false;
+        a.kv_stage = scratch.kv_stage +
+                     static_cast<std::int64_t>(args.layer) * scratch.kv_stage_layer_bytes;
+    } else {
+        if (args.kv_k_rows == nullptr || args.kv_v_rows == nullptr ||
+            args.kv_layer_stride_bytes == 0) {
+            return false;
+        }
+        for (int b = 0; b < batch; ++b) {
+            if (args.kv_k_rows[b] == nullptr || args.kv_v_rows[b] == nullptr) return false;
+            // Stream commit callers pass per-row pointer arrays already offset to this layer
+            // (rows[b].kv_k/kv_v + layer*kv_layer_stride_bytes).
+            a.k_columns[b] = reinterpret_cast<const std::uint16_t*>(
+                static_cast<const std::uint8_t*>(args.kv_k_rows[b]));
+            a.v_columns[b] = reinterpret_cast<const std::uint16_t*>(
+                static_cast<const std::uint8_t*>(args.kv_v_rows[b]));
+        }
+    }
+    const dim3 grid(static_cast<unsigned>(columns), static_cast<unsigned>(batch),
+                    static_cast<unsigned>(kv_heads));
+    if (rk4v4) {
+        stream_commit_kv_kernel<true><<<grid, 128, 0, stream>>>(a);
+    } else {
+        stream_commit_kv_kernel<false><<<grid, 128, 0, stream>>>(a);
+    }
+    check_cuda(cudaGetLastError(), "stream KV commit launch failed");
+    static int stream_kv_log_count = 0;
+    if (stream_kv_log_count < 256) {
+        ++stream_kv_log_count;
+        std::fprintf(stderr,
+                     "[qsa-tree16] stream_commit_kv layer=%d storage=%s columns=%d batch=%d\n",
+                     args.layer, rk4v4 ? "rk4v4" : "bf16", columns, batch);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+bool qsa_tree16_stream_commit_index_tail(const QsaTree16StreamIndexTailArgs& args,
+                                         cudaStream_t stream) {
+    QsaTree16ScratchView scratch{};
+    TreeLayerMeta meta{};
+    {
+        auto& holder = tree_scratch_holder();
+        std::lock_guard<std::mutex> lock(holder.mutex);
+        scratch = holder.view;
+        if (scratch.raw_records == nullptr || args.layer < 0 || args.layer >= scratch.layers)
+            return false;
+        meta = holder.meta[args.layer];
+        if (meta.index_key_norm == nullptr) return false;
+    }
+    const int columns = scratch.columns;
+    const int batch = scratch.batch;
+    if (args.path == nullptr || args.licensed_counts == nullptr || args.table_rows == nullptr ||
+        args.index_keys == nullptr || args.blocks_per_row <= 0 || scratch.base_positions == nullptr ||
+        args.before.raw_keys.data == nullptr || args.after.raw_keys.data == nullptr ||
+        args.before.first_rope.data == nullptr || args.after.first_rope.data == nullptr ||
+        args.before.slots.data == nullptr || args.after.slots.data == nullptr || columns < 1 ||
+        batch < 1) {
+        return false;
+    }
+    if (args.index_key_bits != 0 && args.index_key_bits != 1 && args.index_key_bits != 4 &&
+        args.index_key_bits != 8) {
+        return false;
+    }
+    if (args.index_key_bits != 0 && args.index_key_scales == nullptr) return false;
+    const bool coarse = args.coarse_keys != nullptr || args.coarse_scales != nullptr;
+    if (coarse && (args.index_key_bits != 8 || args.coarse_keys == nullptr ||
+                   args.coarse_scales == nullptr || args.index_key_scales == nullptr)) {
+        return false;
+    }
+    const auto* raw_layer = reinterpret_cast<const __nv_bfloat16*>(
+        scratch.raw_records + static_cast<std::int64_t>(args.layer) * scratch.raw_layer_bytes);
+    const auto* rope_layer = reinterpret_cast<const std::int32_t*>(
+        scratch.rope_records + static_cast<std::int64_t>(args.layer) * scratch.rope_layer_bytes);
+    const auto before_raw = column_strides<__nv_bfloat16>(args.before.raw_keys);
+    const auto after_raw = column_strides<__nv_bfloat16>(args.after.raw_keys);
+    const auto before_rope = column_strides<std::int32_t>(args.before.first_rope);
+    const auto after_rope = column_strides<std::int32_t>(args.after.first_rope);
+
+    double frequency[32]{};
+    for (int i = 0; i < 32; ++i)
+        frequency[i] = std::pow(static_cast<double>(meta.rope_theta), -double(i) / 32.0);
+
+    StreamIndexKernelArgs index{};
+    index.raw_records = raw_layer;
+    index.rope_records = rope_layer;
+    index.path = args.path;
+    index.counts = args.licensed_counts;
+    index.base_positions = scratch.base_positions;
+    index.table_rows = args.table_rows;
+    index.blocks_per_row = args.blocks_per_row;
+    index.index_keys = static_cast<std::uint8_t*>(args.index_keys);
+    index.index_scales = args.index_key_scales;
+    index.index_bits = args.index_key_bits;
+    index.coarse_keys = static_cast<std::uint8_t*>(args.coarse_keys);
+    index.coarse_scales = args.coarse_scales;
+    index.tail_raw = static_cast<const __nv_bfloat16*>(args.before.raw_keys.data);
+    index.tail_raw_column = before_raw.column;
+    index.tail_raw_outer = before_raw.outer;
+    index.tail_rope = static_cast<const std::int32_t*>(args.before.first_rope.data);
+    index.tail_rope_column = before_rope.column;
+    index.source_slots = static_cast<const std::int32_t*>(args.before.slots.data);
+    index.wik = static_cast<const __nv_bfloat16*>(meta.index_key_norm);
+    index.epsilon = meta.rms_epsilon;
+    for (int i = 0; i < 32; ++i) index.frequency[i] = frequency[i];
+    index.unit_offset = meta.norm_unit_offset;
+    index.columns = columns;
+    if (meta.rope_theta >= 1.0f) {
+        stream_index_commit_kernel<true><<<batch, 32, 0, stream>>>(index);
+    } else {
+        stream_index_commit_kernel<false><<<batch, 32, 0, stream>>>(index);
+    }
+    check_cuda(cudaGetLastError(), "stream index commit launch failed");
+    if (coarse) {
+        StreamCoarseFixupArgs fix{};
+        fix.counts = args.licensed_counts;
+        fix.base_positions = scratch.base_positions;
+        fix.table_rows = args.table_rows;
+        fix.blocks_per_row = args.blocks_per_row;
+        fix.index_keys = static_cast<const std::int8_t*>(args.index_keys);
+        fix.index_scales = args.index_key_scales;
+        fix.coarse_keys = static_cast<std::int8_t*>(args.coarse_keys);
+        fix.coarse_scales = args.coarse_scales;
+        stream_coarse_fixup_kernel<<<batch, 32, 0, stream>>>(fix);
+        check_cuda(cudaGetLastError(), "stream coarse fixup launch failed");
+    }
+    TailCommitKernelArgs tail{};
+    tail.raw_records = raw_layer;
+    tail.rope_records = rope_layer;
+    tail.path = args.path;
+    tail.counts = args.licensed_counts;
+    tail.base_positions = scratch.base_positions;
+    tail.before_raw = static_cast<const __nv_bfloat16*>(args.before.raw_keys.data);
+    tail.before_raw_column = before_raw.column;
+    tail.before_raw_outer = before_raw.outer;
+    tail.after_raw = static_cast<__nv_bfloat16*>(args.after.raw_keys.data);
+    tail.after_raw_column = after_raw.column;
+    tail.after_raw_outer = after_raw.outer;
+    tail.before_rope = static_cast<const std::int32_t*>(args.before.first_rope.data);
+    tail.before_rope_column = before_rope.column;
+    tail.after_rope = static_cast<std::int32_t*>(args.after.first_rope.data);
+    tail.after_rope_column = after_rope.column;
+    tail.source_slots = static_cast<const std::int32_t*>(args.before.slots.data);
+    tail.destination_slots = static_cast<const std::int32_t*>(args.after.slots.data);
+    tail.columns = columns;
+    tail_commit_kernel<<<batch, 128, 0, stream>>>(tail);
+    check_cuda(cudaGetLastError(), "stream tail commit launch failed");
+    static int stream_idx_log_count = 0;
+    if (stream_idx_log_count < 256) {
+        ++stream_idx_log_count;
+        std::fprintf(stderr,
+                     "[qsa-tree16] stream_commit_index_tail layer=%d bits=%d coarse=%d "
+                     "columns=%d batch=%d\n",
+                     args.layer, static_cast<int>(args.index_key_bits), coarse ? 1 : 0, columns,
+                     batch);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+QsaTree16StreamInfo qsa_tree16_stream_info() noexcept {
+    QsaTree16StreamInfo out{};
+    auto& holder = tree_scratch_holder();
+    std::lock_guard<std::mutex> lock(holder.mutex);
+    const auto& v = holder.view;
+    if (v.base_positions == nullptr) return out;
+    out.base_positions = v.base_positions;
+    out.batch = v.batch;
+    out.columns = v.columns;
+    out.kv_heads = v.kv_heads;
+    out.layers = v.layers;
+    out.storage = v.storage;
+    out.ready = true;
+    return out;
 }
 
 } // namespace ninfer::ops::detail::qsa

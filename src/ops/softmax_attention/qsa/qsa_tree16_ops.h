@@ -1,13 +1,14 @@
 #pragma once
 
-// task-55 / task-64: device support for the Tree-16 QSA tree-aware verify dense-equivalent
-// non-streamed paged subset (BF16 and rk4v4).
+// task-55 / task-64 / task-66: device support for the Tree-16 QSA tree-aware verify
+// dense-equivalent subset (non-streamed paged and streamed shadow authority; BF16 and rk4v4).
 //
 // Scope of the device subset (qsa_tree16_device_ready == true):
-//   * storage: non-streamed 64-token paged QSA main KV with storage BFloat16 (K BF16 / V FP16)
-//     or RotatedInt4KeyInt4ValueGroup64 (rk4v4: rotated int4 K + int4 V, G64 FP16 scales, index
-//     leaves stay BF16) + the BF16 index leaf plane. Streamed host-tier QSA and all other
-//     storages stay on the chain verifier (gated by the caller).
+//   * storage: 64-token paged/shadow QSA main KV with storage BFloat16 (K BF16 / V FP16) or
+//     RotatedInt4KeyInt4ValueGroup64 (rk4v4: rotated int4 K + int4 V, G64 FP16 scales, index
+//     leaves stay BF16) + the BF16 index leaf plane. Non-streamed and streamed (host-tier /
+//     host-pool / device-resident) are supported when the caller gates on
+//     qsa_tree16_streamed_device_ready for streamed rounds; all other storages stay chain.
 //   * dense-equivalent: all complete 4-token blocks are selected by the QSA indexer, i.e. for
 //     every row base_position + live_T <= 4 * selection_blocks (selection_blocks=512 -> 2048
 //     visible tokens). In that regime the QSA sparse attention over "all blocks + tail" equals
@@ -50,14 +51,16 @@ namespace ninfer::ops::detail::qsa {
 // Raw scratch view returned by qsa_tree16_acquire_scratch. All pointers are device memory owned
 // by the process-global QSA tree scratch (reused across rounds; reallocated only on geometry
 // change). The scratch is intentionally QSA-owned: no change to Tree16AttentionBinding or the
-// PackDrafter scratch plan is required (VRAM footprint: ~4-8 MiB for 40 layers / 8 lanes).
+// PackDrafter scratch plan is required. Non-streamed: 2 pages/row (~4.6 MiB rk4v4 / ~3.4 MiB BF16
+// for 8 lanes / 40 layers / 16 cols). Streamed shadow (task-66): pages_per_row = logical_pages
+// covering [0, base+columns) (~9 MiB rk4v4 / ~33.5 MiB BF16 worst case at the 2048-token limit).
 struct QsaTree16ScratchView {
-    void* k_pages = nullptr;      // [2*batch pages][kv_heads][64][head_dim] BF16 staging K
-    void* v_pages = nullptr;      // [2*batch pages][kv_heads][64][head_dim] FP16 staging V
-    // rk4v4 only: [2*batch pages][kv_heads][64][4] FP16 group scales for K and V (null for BF16).
+    void* k_pages = nullptr;      // [pages][kv_heads][64][head_dim] BF16 staging K
+    void* v_pages = nullptr;      // [pages][kv_heads][64][head_dim] FP16 staging V
+    // rk4v4 only: [pages][kv_heads][64][4] FP16 group scales for K and V (null for BF16).
     void* k_scales = nullptr;
     void* v_scales = nullptr;
-    void* index_keys = nullptr;   // [2*batch pages][16][128] BF16 staging index leaves
+    void* index_keys = nullptr;   // [pages][16][128] BF16 staging index leaves
     std::int32_t* block_tables = nullptr;  // [table_rows_cap][logical_pages] I32
     std::int32_t* stage_positions = nullptr; // [columns][batch] I32 (base + column)
     std::int32_t* offsets_zero = nullptr;    // [batch] I32 zeroed record offsets
@@ -70,8 +73,9 @@ struct QsaTree16ScratchView {
     std::int64_t kv_stage_layer_bytes = 0;
     std::int64_t raw_layer_bytes = 0;
     std::int64_t rope_layer_bytes = 0;
-    int pages = 0;            // 2*batch physical staging pages
-    int logical_pages = 0;    // logical page capacity covering base..base+columns-1
+    int pages = 0;            // pages_per_row*batch physical staging pages
+    int pages_per_row = 2;    // non-streamed: 2 (pages covering base..base+columns-1)
+    int logical_pages = 0;    // logical block-table page capacity
     int table_rows_cap = 0;
     int layers = 0;
     int columns = 0;
@@ -84,11 +88,12 @@ struct QsaTree16ScratchView {
 // Acquires (or reuses) the QSA tree scratch for the given geometry. Returns a view with null
 // pointers and a reason in `error` on failure. Geometry validation: columns 1..16, batch 1..8,
 // head_dim == 256, kv_heads 1..2, layers 1..256, logical_pages 1..4096, table_rows_cap 1..64,
-// storage BFloat16 or RotatedInt4KeyInt4ValueGroup64.
+// pages_per_row 1..64, storage BFloat16 or RotatedInt4KeyInt4ValueGroup64.
 [[nodiscard]] QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int batch,
                                                              int head_dim, int kv_heads,
                                                              int logical_pages,
                                                              int table_rows_cap,
+                                                             int pages_per_row,
                                                              KvCacheStorage storage,
                                                              std::string* error = nullptr);
 
@@ -113,6 +118,12 @@ struct QsaTree16GatherArgs {
     void* k_out[8] = {};           // per-row device pointer for this layer's column scratch
     void* v_out[8] = {};
     int base[8] = {};              // host base position per row (scratch physical page mapping)
+    // task-66 shadow mapping: physical page of row b/logical page lp is
+    // b*pages_per_row + (lp - first_page[b]). Non-streamed: pages_per_row=2,
+    // first_page[b]=base[b]>>6 (2 pages/row). Streamed shadow: pages_per_row=logical_pages,
+    // first_page[b]=0 (all prefix + staged pages shadowed).
+    int pages_per_row = 2;
+    int first_page[8] = {};
     int columns = 0;
     int batch = 0;
     int head_dim = 0;
@@ -212,5 +223,106 @@ struct QsaTree16CommitIndexTailArgs {
 // arguments are inconsistent; otherwise launches the commit kernels on `stream`.
 [[nodiscard]] bool qsa_tree16_commit_index_tail(const QsaTree16CommitIndexTailArgs& args,
                                                 cudaStream_t stream);
+
+// ---------------------------------------------------------------------------------------------
+// task-66 streamed QSA tree support (shadow verify + stream accept commit).
+// ---------------------------------------------------------------------------------------------
+
+// Shadow prefix copy: copy persistent prefix tokens [0, base) of one table row chunk from the
+// stream authority into the QSA shadow paged cache (QSA-owned scratch built by qsa_layer).
+// stream_block_base addresses slot 0 of the authority view:
+//   * tiered host tier: host_tier->window_device_base() + stream_slot_table=device_slot_table()
+//   * non-tiered host pool: host->device_view(), slot table null (direct global block index)
+//   * device-resident: state->slots(), slot table null (identity block index)
+// Emits tokens [4*first_block, min(base, 4*(first_block+block_count))) of table row `table_row`.
+// Shadow destination page of position pos is row_index*pages_per_row + (pos >> 6); token layout
+// follows the shadow storage (BF16 K/FP16 V or rk4v4 int4 data + FP16 G64 scales).
+struct QsaTree16StreamPrefixArgs {
+    KvCacheStorage storage = KvCacheStorage::BFloat16;
+    const void* k_pages = nullptr;
+    const void* v_pages = nullptr;
+    const void* k_scales = nullptr;
+    const void* v_scales = nullptr;
+    int pages_per_row = 0;
+    int row_index = 0;
+    int table_row = 0;
+    int first_block = 0;
+    int block_count = 0;
+    int base = 0;
+    int kv_heads = 0;
+    std::int64_t blocks_per_row = 0;
+    const void* stream_block_base = nullptr;
+    const std::int32_t* stream_slot_table = nullptr;
+};
+void qsa_tree16_stream_copy_prefix(const QsaTree16StreamPrefixArgs& args, cudaStream_t stream);
+
+// Stream accept KV commit: accepted path tokens base+k write their staged quantized bytes into the
+// stream 4-token block layout [head][4 tokens][row] at table_rows[b]*blocks_per_row + (base+k)/4,
+// token offset (base+k)&3:
+//   * host_blocks: authoritative host/window base pointer. host_slot_table != null addresses the
+//     block through host_slot_table[global] (pinned window; negative skips); otherwise
+//     host_blocks + global*block_bytes.
+//   * device_slots + device_slot_table (optional): write-through when slot_table[global] >= 0.
+// rk4v4 copies the 272-byte staged cell (scratch kv_stage of args.layer, filled by the rk4v4
+// gather); BF16 copies the per-row gathered column scratch. kv_k_rows/kv_v_rows are per-row
+// pointers ALREADY offset to args.layer (rows[b].kv_k/kv_v + layer*kv_layer_stride_bytes);
+// kv_layer_stride_bytes is only validated non-zero.
+struct QsaTree16StreamCommitKvArgs {
+    int layer = 0;
+    KvCacheStorage storage = KvCacheStorage::BFloat16;
+    const std::int32_t* path = nullptr;
+    const std::int32_t* licensed_counts = nullptr;
+    const std::int32_t* table_rows = nullptr;
+    std::int64_t blocks_per_row = 0;
+    void* host_blocks = nullptr;
+    const std::int32_t* host_slot_table = nullptr;
+    void* device_slots = nullptr;
+    const std::int32_t* device_slot_table = nullptr;
+    void* const* kv_k_rows = nullptr;
+    void* const* kv_v_rows = nullptr;
+    std::size_t kv_layer_stride_bytes = 0;
+};
+[[nodiscard]] bool qsa_tree16_stream_commit_kv(const QsaTree16StreamCommitKvArgs& args,
+                                               cudaStream_t stream);
+
+// Stream accept index leaf/coarse + tail commit. Reads the staged raw records/rope/meta of
+// args.layer from QSA scratch. Writes the stream leaf index plane (index_keys layout per
+// index_key_bits: 0 = BF16 [block][128], 8 = int8 [block][128] + one float scale per block,
+// 4 = packed int4 [block][64] + four float group scales per block, 1 = fp8 e4m3 [block][128] +
+// scale 1), the Q8 coarse superblock plane when present (bits==8) and the persistent tail state
+// (same tail extraction as qsa_tail_extract over the accepted path). Coarse keys: raw-pooled
+// (16-token average + norm_rotate + Q8) for superblocks entirely inside the accepted path;
+// superblocks straddling base use a deterministic leaf-mean fallback computed from the four
+// persistent leaf keys (prefix leaves + newly committed leaves).
+struct QsaTree16StreamIndexTailArgs {
+    int layer = 0;
+    const std::int32_t* path = nullptr;
+    const std::int32_t* licensed_counts = nullptr;
+    const std::int32_t* table_rows = nullptr;
+    std::int64_t blocks_per_row = 0;
+    void* index_keys = nullptr;
+    float* index_key_scales = nullptr;
+    std::uint8_t index_key_bits = 0;
+    void* coarse_keys = nullptr;
+    float* coarse_scales = nullptr;
+    QsaTailStateView before = {};
+    QsaTailStateView after = {};
+};
+[[nodiscard]] bool qsa_tree16_stream_commit_index_tail(const QsaTree16StreamIndexTailArgs& args,
+                                                       cudaStream_t stream);
+
+// Snapshot of the current QSA tree scratch geometry for the models-layer stream accept helper
+// (host-tier pin/dirty orchestration). Pointers are device pointers valid until the next
+// qsa_tree16_acquire_scratch call.
+struct QsaTree16StreamInfo {
+    const std::int32_t* base_positions = nullptr;
+    int batch = 0;
+    int columns = 0;
+    int kv_heads = 0;
+    int layers = 0;
+    KvCacheStorage storage = KvCacheStorage::BFloat16;
+    bool ready = false;
+};
+[[nodiscard]] QsaTree16StreamInfo qsa_tree16_stream_info() noexcept;
 
 } // namespace ninfer::ops::detail::qsa

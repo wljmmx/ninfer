@@ -4,11 +4,13 @@
 #include "ops/softmax_attention/qsa/kv_stream.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
+#include "ops/softmax_attention/qsa/qsa_tree16_ops.h"
 #include "ops/softmax_attention/qsa/qsa_tier_policy.h"
 #include "ops/softmax_attention/qsa/qsa_tier_stats.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 #include "runtime/engine/ssd_tier_runtime.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -1478,6 +1480,109 @@ QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) {
 const QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) const {
     if (index >= layers_.size()) throw std::out_of_range("QSA stream runtime: layer index");
     return *layers_[index];
+}
+
+bool qsa_stream_tree_commit(QsaStreamRuntime& runtime, int layer,
+                            const QsaStreamTreeCommitArgs& args, cudaStream_t stream) {
+    if (!runtime.enabled() || layer < 0 || static_cast<std::uint32_t>(layer) >= runtime.layers())
+        return false;
+    QsaStreamLayerRuntime& sl = runtime.layer(static_cast<std::uint32_t>(layer));
+    const auto info = ops::detail::qsa::qsa_tree16_stream_info();
+    if (!info.ready || info.storage != runtime.storage() || info.kv_heads != runtime.kv_heads() ||
+        info.layers <= layer || args.path == nullptr || args.licensed_counts == nullptr ||
+        args.table_rows == nullptr || args.columns <= 0 || args.columns != info.columns ||
+        info.batch < 1) {
+        return false;
+    }
+    const int batch = info.batch;
+    const std::int64_t blocks_per_row = runtime.blocks_per_row();
+    const std::int64_t table_rows_total = runtime.table_rows();
+    std::vector<std::int32_t> base_positions(static_cast<std::size_t>(batch));
+    std::vector<std::int32_t> counts(static_cast<std::size_t>(batch));
+    std::vector<std::int32_t> table_rows(static_cast<std::size_t>(batch));
+    if (cudaMemcpyAsync(base_positions.data(), info.base_positions,
+                        static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(counts.data(), args.licensed_counts,
+                        static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(table_rows.data(), args.table_rows,
+                        static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        return false;
+    }
+    std::vector<std::uint64_t> targets;
+    if (sl.tiered()) {
+        targets.reserve(static_cast<std::size_t>(batch) * static_cast<std::size_t>(args.columns));
+    }
+    for (int b = 0; b < batch; ++b) {
+        const int count = counts[static_cast<std::size_t>(b)];
+        const int base = base_positions[static_cast<std::size_t>(b)];
+        const int table_row = table_rows[static_cast<std::size_t>(b)];
+        if (count < 0 || count > args.columns || base < 0 || table_row < 0 ||
+            table_row >= table_rows_total) {
+            return false;
+        }
+        for (int k = 0; k < count; ++k) {
+            const std::int64_t pos = static_cast<std::int64_t>(base) + k;
+            const std::int64_t g = pos >> 2;
+            if (g < 0 || g >= blocks_per_row) return false;
+            if (sl.tiered()) {
+                targets.push_back(static_cast<std::uint64_t>(table_row) * blocks_per_row + g);
+            }
+        }
+    }
+    if (sl.tiered()) {
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        if (!targets.empty()) {
+            sl.host_tier->pin_blocks(targets.data(), targets.size(), stream);
+            for (const std::uint64_t global : targets) sl.host_tier->mark_dirty_global(global);
+        }
+    }
+    ops::detail::qsa::QsaTree16StreamCommitKvArgs kv{};
+    kv.layer = layer;
+    kv.storage = runtime.storage();
+    kv.path = args.path;
+    kv.licensed_counts = args.licensed_counts;
+    kv.table_rows = args.table_rows;
+    kv.blocks_per_row = blocks_per_row;
+    if (sl.tiered()) {
+        kv.host_blocks = const_cast<std::uint8_t*>(sl.host_tier->window_device_base());
+        kv.host_slot_table = sl.host_tier->device_slot_table();
+    } else if (!sl.device_resident && sl.host) {
+        kv.host_blocks = static_cast<std::uint8_t*>(sl.host->device_view());
+    }
+    if (sl.state != nullptr) {
+        kv.device_slots = sl.state->slots();
+        kv.device_slot_table = sl.state->map().page_table;
+    }
+    kv.kv_k_rows = args.kv_k_rows;
+    kv.kv_v_rows = args.kv_v_rows;
+    kv.kv_layer_stride_bytes = args.kv_layer_stride_bytes;
+    if (!ops::detail::qsa::qsa_tree16_stream_commit_kv(kv, stream)) return false;
+
+    ops::detail::qsa::QsaTree16StreamIndexTailArgs index{};
+    index.layer = layer;
+    index.path = args.path;
+    index.licensed_counts = args.licensed_counts;
+    index.table_rows = args.table_rows;
+    index.blocks_per_row = blocks_per_row;
+    index.index_keys = sl.index_keys;
+    index.index_key_scales = sl.index_key_scales;
+    index.index_key_bits = sl.index_key_bits;
+    index.coarse_keys = sl.index_coarse_keys;
+    index.coarse_scales = sl.index_coarse_scales;
+    index.before = args.before;
+    index.after = args.after;
+    if (!ops::detail::qsa::qsa_tree16_stream_commit_index_tail(index, stream)) return false;
+    if (sl.tiered()) {
+        // Window slots were written by the commit kernels on `stream`; make later pin/evict wait
+        // for those writes before reusing the slots.
+        sl.host_tier->record_window_release(stream);
+    }
+    return true;
 }
 
 } // namespace ninfer::models::text_arch

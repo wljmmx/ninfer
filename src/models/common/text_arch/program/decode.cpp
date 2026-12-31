@@ -21,6 +21,11 @@
 #include "ninfer/ops/scatter.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+#include "ops/softmax_attention/qsa/qsa_tree16_ops.h"
+#include "models/common/text_arch/execution/tree16_state.h"
+#include "models/common/text_arch/execution/tree16_gdn.h"
+#include "ops/dflash2/dflash2_tree16.h"
+#include "core/controller_mode.h"
 #include "ops/loop/loop_adapter.hpp"
 
 #include <algorithm>
@@ -2952,8 +2957,125 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         // prepare while the draft pass runs on the GPU. The prepare's stream sync also publishes
         // the draft D2H copy, so the handoff wait below is already satisfied. Forward keeps the
         // exact frontier envelope; only Finish widens to the captured profile.
+        // ---- Tree-16 task-65: tree-eligible rounds bypass the Finish graph ---------------------
+        // With CUDA Graph on, DFlash2 Finish rounds are normally captured (capturing == true in
+        // draft.cpp), which forces the chain verifier. A tree-eligible round instead leaves
+        // `finish` null so verify + accept run eagerly (draft.cpp facts.env_on =
+        // tree16_enabled() && !capturing), while every other round keeps the captured Finish graph.
+        // NINFER_DF2_TREE16_CAPTURE=0 disables the bypass (old captured->chain gate).
+        bool tree16_eager_round = false;
+        if (use_cuda_graph && !decode_graphs_released &&
+            execution::tree16_capture_bypass_enabled() &&
+            strata::spec::df2_tree16_cal_enabled() && tree16_scratch_headroom_bytes != 0) {
+            const auto& tree_text = parameters.model.config().text;
+            execution::Tree16CaptureRoundFacts tree_facts;
+            tree_facts.capture_bypass_enabled = true;
+            tree_facts.tree_env_on = true;
+            tree_facts.all_rows_greedy = true;
+            tree_facts.any_grammar_masked = constrained;
+            tree_facts.full_extent = true;
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const auto& sampling = dflash_host_ingress->sampling[row];
+                if (sampling.temperature > 0.0f || sampling.presence_penalty != 0.0f ||
+                    sampling.frequency_penalty != 0.0f) {
+                    tree_facts.all_rows_greedy = false;
+                }
+                if (sampling.mask.words != nullptr) { tree_facts.any_grammar_masked = true; }
+                if (dflash_host_ingress->proposal_extents[row] < 0 ||
+                    static_cast<std::uint32_t>(dflash_host_ingress->proposal_extents[row]) + 1U !=
+                        width) {
+                    tree_facts.full_extent = false;
+                }
+            }
+            const bool qsa_streamed =
+                decoder->text_kv.has_qsa() &&
+                qsa_streamed_enabled(controller_mode(), decoder->text_kv.max_context());
+            bool dense_kv_bf16 = true;
+            bool indexed_kv_ok = true;
+            if (qsa_streamed) {
+                // T16 task-66: mirror draft.cpp's streamed eligibility (streamed device subset
+                // ready, all attention layers indexed, BF16/rk4v4 stream storage). Placeholder is
+                // false until the QSA streamed marker is declared.
+                bool all_indexed = tree_text.indexed_attention_layers != 0;
+                if (!tree_text.layer_types.empty()) {
+                    for (const MixerKind kind : tree_text.layer_types) {
+                        if (kind == MixerKind::LinearAttention) { continue; }
+                        if (kind != MixerKind::IndexedAttention) { all_indexed = false; }
+                    }
+                } else {
+                    all_indexed = false;
+                }
+                const bool streamed_storage_ok =
+                    ninfer::ops::detail::qsa::qsa_tree16_paged_storage_supported(
+                        decoder->text_kv.storage());
+                indexed_kv_ok = execution::tree16_streamed_qsa_tree_supported(
+                    execution::tree16_streamed_qsa_device_ready, all_indexed,
+                    streamed_storage_ok);
+                dense_kv_bf16 = indexed_kv_ok; // all-indexed layout: no dense layers to check
+            } else if (tree_text.layer_types.empty()) {
+                dense_kv_bf16 = decoder->text_kv.storage() == KvCacheStorage::BFloat16;
+                indexed_kv_ok = ninfer::ops::detail::qsa::qsa_tree16_paged_storage_supported(
+                    decoder->text_kv.storage());
+            } else {
+                std::uint32_t compact_attention = 0;
+                for (std::size_t layer = 0; layer < tree_text.layer_types.size(); ++layer) {
+                    const MixerKind kind = tree_text.layer_types[layer];
+                    if (kind == MixerKind::LinearAttention) { continue; }
+                    const KvCacheStorage layer_storage =
+                        decoder->text_kv.batch_layer_view(compact_attention++).storage;
+                    if (kind == MixerKind::IndexedAttention) {
+                        if (!ninfer::ops::detail::qsa::qsa_tree16_paged_storage_supported(
+                                layer_storage)) {
+                            indexed_kv_ok = false;
+                        }
+                    } else if (layer_storage != KvCacheStorage::BFloat16) {
+                        dense_kv_bf16 = false;
+                    }
+                }
+            }
+            tree_facts.attention_kv_supported = dense_kv_bf16 && indexed_kv_ok;
+            tree_facts.gdn_supported =
+                tree_text.linear_attention_layers == 0 ||
+                (tree_text.gdn.has_value() &&
+                 execution::tree16_gdn_geometry(*tree_text.gdn).valid);
+            tree_facts.ple_supported = true; // PLE per-node wired (task-51)
+            tree_facts.headroom_granted = true; // checked above (!= 0)
+            bool qsa_subset_ok = true;
+            if (tree_text.indexed_attention_layers != 0) {
+                const int selection_blocks =
+                    tree_text.indexer.has_value()
+                        ? static_cast<int>(tree_text.indexer->selection_blocks())
+                        : 0;
+                const std::int64_t limit =
+                    execution::tree16_qsa_dense_subset_visible_limit(selection_blocks);
+                qsa_subset_ok = limit > 0;
+                if (qsa_subset_ok) {
+                    for (std::size_t row = 0; row < lanes.size(); ++row) {
+                        const std::int64_t frontier =
+                            dflash_host_ingress->execution_frontiers[row];
+                        // Conservative worst case live_T = width (any tree plan has T <= width).
+                        if (frontier < 0 || frontier + static_cast<std::int64_t>(width) > limit) {
+                            qsa_subset_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            tree_facts.qsa_subset_ok = qsa_subset_ok;
+            tree16_eager_round = execution::tree16_capture_bypass_eligible(tree_facts);
+        }
         execution::DFlashEnvelopes finish_envelopes = envelopes;
-        if (use_cuda_graph && !decode_graphs_released) {
+        if (tree16_eager_round) {
+            static bool told_tree16 = false;
+            if (!told_tree16) {
+                told_tree16 = true;
+                std::fprintf(stderr,
+                             "[tree16] CUDA Graph on: tree-eligible DFlash2 round bypasses the "
+                             "Finish graph (eager verify/accept); other rounds keep the captured "
+                             "graph\n");
+                std::fflush(stderr);
+            }
+        } else if (use_cuda_graph && !decode_graphs_released) {
             const auto graph_batch = static_cast<std::uint32_t>(lanes.size());
             if (speculative_finish_graphs.covers(graph_batch, maximum_frontier) &&
                 execution::spec_verify_device_prepare(parameters, device.stream)) {
