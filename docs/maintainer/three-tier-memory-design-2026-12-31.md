@@ -1262,3 +1262,60 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 - **仍保留的边界**：0xC0000005 未定根因；Tree-16 与 chain 非逐位一致（已记录多提示词首差；
   `NINFER_DF2_TREE16_CAL=0` 可回退）；streamed QSA tree 未实现（35B 默认 streamed 仍 chain）；
   captured 树轮保持 chain；batch>1 树轮未 GPU 覆盖；质量样本为 8 条提示词。
+
+## 17. Round 8：DFlash2 + streamed QSA + Tree-16 + CUDA Graph（2027-01-01）
+
+- **用户要求**：解决 DFlash2 路径上的 Tree-16，并且开图（CUDA Graph 开启）。
+- **实现**（提交 `9d0955ee8157ef51f49c34dfe672a7352b591167`，详见
+  `dflash2-tree16-capture-t65.md` 与 `qsa-tree16-verify-2026-12-31.md` §6）：
+  - `draft.cpp` streamed QSA 预检：streamed 下不再调用 `PagedKVCache::batch_layer_view()`
+    （原启动抛 `Paged KV main planes are unavailable in streamed QSA mode`）。
+  - `decode.cpp`：开图时 DFlash2 tree-eligible 轮在安装 Finish 图前判定并保持 `finish=nullptr`
+    （eager verify/accept，`capturing=false`→tree 可用），其余轮（non-greedy / grammar / 长前缀 /
+    tail / warm）走 captured Finish 图回放；`NINFER_DF2_TREE16_CAPTURE` 默认 ON，显式 falsy 恢复
+    旧 captured→chain；DFlash2 捕获前 eager warm 以 `warm_dry_run()` 屏蔽 tree。
+  - `qsa_tree16_streamed_device_ready=true`：streamed QSA tree verify 用 QSA-owned shadow paged
+    cache（从 stream authority 按 chunk pin 复制前缀 `[0,base)`，`ops::qsa_prepare` stage
+    `base..base+width-1`，masked dense tree GQA，BF16/rk4v4）；accept 仅提交 accepted path：
+    `qsa_stream_tree_commit` 写 stream 4-token K/V block（host authority + device-slot
+    write-through）、leaf/coarse index plane 与 tail 状态；dense-equivalent 子集
+    `frontier+live_T <= 4*selection_blocks`（S=512 → ≤2048 tokens），超限回退 captured chain；
+    all-attention-layers-indexed（35B）布局；eager only。
+  - 新 serve 级门禁 `tools/gates/tree16_graph_serve_gate.py`；旧 CLI
+    `tree16_captured_chain_gate.py` 增加硬检查（`[qsa-tree16] layer=` 出现即失败），并更正第 7 轮
+    结论：CLI 单请求路径不捕获 DFlash2 Finish 图，`[pack-graph] captured` 只是 drafter 内部 pack
+    图，第 7 轮 captured_tree 实际已跑 tree。
+  - 既有测试构建修复：`test_config_bindings.cpp` `bind_text` 补第 4 参 `false`；
+    `core/decode_graph.cpp` 为 `ninfer_layer_gpu_report` 加 MSVC `/alternatename` / GNU weak 回退。
+- **验证**：
+  - 全量构建 `ninja -C build-win` 280/280 exit 0；host 测试 20/21（唯一失败
+    `ninfer_expert_pool_resize_test` 的 `shrink keeps two bank runs` / `a kept run still answers`
+    为既有、本轮未触及代码路径）；GPU 回归 7/7 PASS（qsa_stream_host_tier、qsa_streamed_prepare/
+    indexer/layer/gqa、hc_fused_wide、decode_graph）。
+  - serve 262K/C8/rk4v4/DFlash2 d12（262K recipe）：Finish family captured
+    `batch_profiles=1 profiles=6`；短 greedy 1 次 bypass + `[qsa-tree16] layer=0..9 columns=13
+    mode=rk4v4-streamed-dense-equivalent` ×20 + `stream_commit_kv` ×20 + `stream_commit_index_tail`
+    ×20，accept 11/8；`finish_queued` tree 轮 graph=0，其余轮 graph=1；长 greedy（2328 prompt
+    tokens）与短 non-greedy 均 captured chain、HTTP 200；0 error。新门禁在 build-win 与 release
+    二进制上均 PASS（`.temp/round8-gpu/tree16-graph-gate*`）。
+  - CLI 24-id 对照：非 streamed bf16 tree == chain 完全一致；rk4v4（非 streamed 与 streamed 262K）
+    首差 index 22（6558 vs 8722 near-tie 翻转；chain rk4v4 在不同 expert 池配置下同位置也会互换，
+    与第 7 轮 Tree-16 非逐位一致结论一致）。
+- **发布**：tag `v1.4.1-rtx4090` → `9d0955ee8157ef51f49c34dfe672a7352b591167`；release
+  `https://github.com/wljmmx/ninfer/releases/tag/v1.4.1-rtx4090`；release 目录
+  `R:\infer-a3b-release-20261224-final7` manifest **task217**（旧 task216 备份为
+  `manifest.task216.bak.json`），SHA256SUMS 142 行重新生成：
+  - `ninfer-serve.exe` `e8b8065f216fe969e2fddebe8425feabd5bde28284268ee11aa3921627a64666`
+  - `ninfer.exe` `f328742ab73cce3dca8ceac0a084ff5c25dccf72ac4e9a8bf06aef061f30e764`
+  - `ninfer-perplexity.exe` `7c8418c22d605945d47ddfb1ea149989f78a5cf09a211d780d42a8df54c4f21d`
+  - `ninfer_bench.exe` `d56bf58399613f7e872938e717843f523b90ab94c9f6545375833986f91d8ce1`
+- **live**：console `/api/launch` 启动 DFlash2 d12 + 262K/C8/rk4v4 + streamed QSA + 开图，pid
+  **83400**，`/health ok`；`/control/state.tiers` unobserved=0、policy.fallbacks=[]；console 日志
+  bypass=1、`mode=rk4v4-streamed-dense-equivalent`=20、`stream_commit_kv`=20、
+  `stream_commit_index_tail`=20、`[spec-finish] captured_batches=1 profiles=6`；短 greedy 42/32
+  0.98s、长 2328/16 1.68s、短 non-greedy 29/24 1.79s 均 HTTP 200。
+- **仍保留边界**：长上下文（frontier+width > 4*S，含 live 262K 大前缀）不在 streamed tree 子集，
+  保持 captured chain（完整 sparse tree-masked QSA 未实现）；真正 captured Tree-16（无 D2H）未
+  实现，开图下为 tree-eligible 轮 eager Finish bypass；streamed commit coarse superblock 跨 base
+  用 leaf-mean 回退；Tree-16 与 chain 非逐位一致；0xC0000005 仍未复现/未定根因；batch>1 streamed
+  tree 轮未 GPU 覆盖（引擎按 batch=1 轮次调度）。
