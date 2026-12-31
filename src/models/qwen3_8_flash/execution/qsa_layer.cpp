@@ -6,6 +6,8 @@
 #include "ops/softmax_attention/qsa/qsa_tier_policy.h"
 #include "ops/softmax_attention/qsa/qsa_tier_stats.h"
 #include "ops/softmax_attention/qsa/qsa_tree16.h"
+#include "ops/softmax_attention/qsa/qsa_tree16_ops.h"
+#include "ops/dflash2/strata/kernels/dflash2.hpp"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "core/controller_mode.h"
 #include <algorithm>
@@ -235,18 +237,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
         throw std::logic_error("QSA sequence batch binding does not match aggregate columns");
     }
     if (ph == Phase::Verify && tree16_attention_ != nullptr && active_sequence_batch_ != 0) {
-        // task-52 (Tree-16 QSA tree-aware verify): a tree verify binding from
+        // task-52/55 (Tree-16 QSA tree-aware verify): a tree verify binding from
         // TextContext::set_tree16_attention() (target_verification.cpp) is set for this pass.
-        // The host contract for the tree-aware QSA path (column-addressed staging cells, logical
-        // indexer selection -> ancestor staging cells, appended ancestors, masked GQA, accept
-        // path commit) is in ops/softmax_attention/qsa/qsa_tree16.h. The device tree-masked
-        // indexer-selection/GQA ops are not implemented yet (qsa_tree16_device_ready == false),
-        // so a bound QSA tree rectangle must fail loudly instead of falling through to the
-        // position-causal chain path: the chain path would write intermediate nodes into the
-        // persistent KV/index/tail authority and let same-depth siblings read each other. The
-        // Tree-16 gate keeps indexed-attention models on the chain verifier
-        // (Tree16VerifyGate::IndexedAttention), so this branch is unreachable while the gate is
-        // correct; it is the wiring point for the future QSA tree-aware path.
+        // Validate the binding shape here; the tree-aware path itself is entered after the
+        // projection/workspace setup below (the dense-equivalent BF16 non-streamed paged subset;
+        // other storages/streamed/longer prefixes throw a guarded std::logic_error there so the
+        // gate must keep them on the chain verifier).
         const Tree16AttentionBinding& tb = *tree16_attention_;
         if (tb.rows == nullptr || tb.batch != active_sequence_batch_ ||
             tb.columns != active_sequence_width_ ||
@@ -254,14 +250,6 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
             tb.columns > ops::detail::qsa::kQsaTree16MaxColumns) {
             throw std::logic_error("qsa_mix: tree verify binding does not match the verify rectangle");
         }
-        static_assert(!ops::detail::qsa::qsa_tree16_device_ready,
-                      "wire the QSA tree-aware verify path before enabling tree16 device readiness");
-        throw std::logic_error(
-            "qsa_mix: Tree-16 QSA tree-aware verify is not implemented on device yet (tree binding "
-            "is set). Keep indexed-attention models on the chain verifier "
-            "(Tree16VerifyGate::IndexedAttention); the host planner/reference and remaining device "
-            "interfaces are in ops/softmax_attention/qsa/qsa_tree16.h and "
-            "docs/maintainer/qsa-tree16-verify-2026-12-31.md");
     }
     // The prefill/decode host metadata mirrors are not bound for a verify rectangle
     // (target_verify_batch binds only the device tensors). The tier-event diagnostics must not
@@ -397,6 +385,259 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
     }
     Tensor prepared_query      = projected.query;
     Tensor prepared_index_query = projected.index_query;
+    // task-55 (Tree-16 QSA tree-aware verify, BF16 non-streamed paged dense-equivalent subset).
+    // When a tree verify binding is bound for this pass: stage the tree columns into QSA VRAM
+    // scratch with ops::qsa_prepare over a scratch paged cache (no persistent KV/index/tail
+    // write), gather the prepared K/V columns into the dense-tree per-lane column scratch
+    // (rows[b].kv_k/kv_v + fidx*stride), run the masked dense tree GQA over the persistent
+    // committed prefix [0, base) + visible ancestor columns, apply the output gate, and return
+    // through the normal output projection. The dense-equivalent subset requires every row
+    // base + live_T <= 4 * selection_blocks (the indexer then selects all blocks, so QSA chain
+    // sparse attention == dense masked attention). Longer prefixes, rk4v4/other storages and
+    // streamed host-tier QSA stay on the chain verifier (the gate keeps them there; a binding
+    // outside the subset throws here instead of silently corrupting persistent state).
+    if (ph == Phase::Verify && tree16_attention_ != nullptr && active_sequence_batch_ != 0) {
+        namespace qd = ops::detail::qsa;
+        if constexpr (!qd::qsa_tree16_device_ready) {
+            throw std::logic_error(
+                "qsa_mix: Tree-16 QSA tree-aware verify device path is not available");
+        } else {
+            const Tree16AttentionBinding& tb = *tree16_attention_;
+            if (streamed)
+                throw std::logic_error(
+                    "qsa_mix: QSA tree-aware verify does not support streamed QSA; keep chain");
+            if (main_cache.storage != KvCacheStorage::BFloat16)
+                throw std::logic_error(
+                    "qsa_mix: QSA tree-aware verify supports only BF16 non-streamed paged KV; "
+                    "keep chain");
+            if (state_only)
+                throw std::logic_error("qsa_mix: QSA tree-aware verify cannot run state_only");
+            const int head_dim_v = static_cast<int>(head_dim);
+            const int query_hd_v = static_cast<int>(query_hd);
+            const int kv_heads_v = static_cast<int>(kv_heads);
+            if (head_dim_v != 256 || (kv_heads_v != 1 && kv_heads_v != 2) ||
+                (query_hd_v != 12 && query_hd_v != 16 && query_hd_v != 24) || batch > 8 ||
+                width > 16) {
+                throw std::logic_error("qsa_mix: QSA tree-aware verify head geometry unsupported");
+            }
+            if (tb.kv_layer_stride_bytes == 0)
+                throw std::logic_error(
+                    "qsa_mix: QSA tree-aware verify needs per-lane KV column scratch");
+            int base_host[8] = {};
+            int live_host[8] = {};
+            int table_rows_host[8] = {};
+            for (int b = 0; b < batch; ++b) {
+                const Tree16AttentionRow& row = tb.rows[b];
+                if (row.cache_positions == nullptr || row.visible == nullptr ||
+                    row.valid_nodes == nullptr || row.kv_k == nullptr || row.kv_v == nullptr)
+                    throw std::logic_error(
+                        "qsa_mix: QSA tree-aware verify binding row is incomplete");
+                if (cudaMemcpyAsync(&base_host[b], row.cache_positions, sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                    cudaMemcpyAsync(&live_host[b], row.valid_nodes, sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                    throw std::runtime_error("qsa_mix tree verify: row metadata read failed");
+            }
+            if (cudaMemcpyAsync(table_rows_host, kv_table_rows.data,
+                                static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                                cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                throw std::runtime_error("qsa_mix tree verify: table-row metadata read failed");
+            if (cudaStreamSynchronize(s) != cudaSuccess)
+                throw std::runtime_error("qsa_mix tree verify: row metadata sync failed");
+            const int selection_blocks = static_cast<int>(config_.indexer->selection_blocks());
+            const int visible_limit = qd::qsa_tree16_dense_subset_visible_limit(selection_blocks);
+            int max_table_row = 0;
+            int max_logical_pages = 1;
+            for (int b = 0; b < batch; ++b) {
+                if (base_host[b] < 0 || live_host[b] < 1 || live_host[b] > width ||
+                    table_rows_host[b] < 0 || table_rows_host[b] >= 64 ||
+                    base_host[b] + live_host[b] > visible_limit) {
+                    throw std::logic_error(
+                        "qsa_mix: QSA tree-aware verify dense-equivalent subset needs every row "
+                        "base + live_T <= 4 * selection_blocks (and valid live/table-row "
+                        "metadata); keep this round on the chain verifier");
+                }
+                max_table_row = std::max(max_table_row, table_rows_host[b]);
+                max_logical_pages =
+                    std::max(max_logical_pages, (base_host[b] + width + 63) / 64);
+            }
+            const int layers_cap = static_cast<int>(config_.num_hidden_layers);
+            std::string scratch_error;
+            const auto scratch = qd::qsa_tree16_acquire_scratch(
+                layers_cap, static_cast<int>(width), static_cast<int>(batch), head_dim_v,
+                kv_heads_v, max_logical_pages, max_table_row + 1, &scratch_error);
+            if (scratch.raw_records == nullptr)
+                throw std::runtime_error("qsa_mix tree verify: QSA tree scratch unavailable: " +
+                                         scratch_error);
+            if (fidx < 0 || fidx >= scratch.layers)
+                throw std::runtime_error(
+                    "qsa_mix tree verify: layer index exceeds QSA tree scratch");
+            if (!qd::qsa_tree16_record_layer_meta(fidx, indexer.key_norm.data,
+                                                  prepare_parameters.rms_epsilon,
+                                                  prepare_parameters.rope_theta,
+                                                  prepare_parameters.norm_unit_offset))
+                throw std::runtime_error("qsa_mix tree verify: layer prepare metadata rejected");
+            // Host-built scratch block table: each lane's two physical pages (2*b, 2*b+1) cover
+            // the logical pages touched by [base, base+columns); every other entry stays -1.
+            std::vector<std::int32_t> block_table_host(
+                static_cast<std::size_t>(max_table_row + 1) * max_logical_pages, -1);
+            std::vector<std::int32_t> base_host4(static_cast<std::size_t>(batch));
+            std::vector<std::int32_t> stage_positions(static_cast<std::size_t>(width) * batch);
+            for (int b = 0; b < batch; ++b) {
+                const int table_row = table_rows_host[b];
+                const int first_page = base_host[b] >> 6;
+                for (int lp = first_page; lp * 64 < base_host[b] + width; ++lp) {
+                    const int rel = lp - first_page;
+                    if (rel < 0 || rel > 1)
+                        throw std::logic_error(
+                            "qsa_mix tree verify: staging window exceeds 2 pages");
+                    block_table_host[static_cast<std::size_t>(table_row) * max_logical_pages +
+                                      lp] = 2 * b + rel;
+                }
+                base_host4[static_cast<std::size_t>(b)] = base_host[b];
+                for (int col = 0; col < width; ++col)
+                    stage_positions[static_cast<std::size_t>(col) +
+                                    static_cast<std::size_t>(width) * b] = base_host[b] + col;
+            }
+            const auto upload = [&](void* destination, const void* source, std::size_t bytes) {
+                if (cudaMemcpyAsync(destination, source, bytes, cudaMemcpyHostToDevice, s) !=
+                    cudaSuccess)
+                    throw std::runtime_error("qsa_mix tree verify: scratch upload failed");
+            };
+            upload(scratch.block_tables, block_table_host.data(), block_table_host.size() * 4);
+            upload(scratch.stage_positions, stage_positions.data(), stage_positions.size() * 4);
+            upload(scratch.base_positions, base_host4.data(), base_host4.size() * 4);
+            if (cudaMemsetAsync(scratch.offsets_zero, 0,
+                                static_cast<std::size_t>(batch) * sizeof(std::int32_t), s) !=
+                cudaSuccess)
+                throw std::runtime_error("qsa_mix tree verify: scratch offsets clear failed");
+            const int pages = scratch.pages;
+            Tensor scratch_k(scratch.k_pages, DType::BF16,
+                             {head_dim_v, 64, kv_heads_v, pages});
+            Tensor scratch_v(scratch.v_pages, DType::FP16,
+                             {head_dim_v, 64, kv_heads_v, pages});
+            Tensor scratch_index(scratch.index_keys, DType::BF16, {128, 16, 1, pages});
+            Tensor scratch_table(scratch.block_tables, DType::I32,
+                                 {max_logical_pages, max_table_row + 1});
+            Tensor scratch_positions(scratch.stage_positions, DType::I32,
+                                     {static_cast<int>(width), static_cast<int>(batch)});
+            Tensor scratch_offsets(scratch.offsets_zero, DType::I32,
+                                   {static_cast<int>(batch)});
+            PagedKVBatchLayerView scratch_main{};
+            scratch_main.k_pages = scratch_k;
+            scratch_main.v_pages = scratch_v;
+            scratch_main.block_tables = scratch_table;
+            scratch_main.head_dim = head_dim_v;
+            scratch_main.num_kv_heads = kv_heads_v;
+            scratch_main.storage = KvCacheStorage::BFloat16;
+            const ops::QsaIndexCacheView scratch_index_cache{scratch_index, scratch_table};
+            const ops::QsaCacheView scratch_cache{scratch_main, scratch_index_cache};
+            const ops::QsaBatchView scratch_batch{scratch_positions, valid_columns,
+                                                  kv_table_rows};
+            auto* raw_layer = scratch.raw_records +
+                              static_cast<std::size_t>(fidx) * scratch.raw_layer_bytes;
+            auto* rope_layer = scratch.rope_records +
+                               static_cast<std::size_t>(fidx) * scratch.rope_layer_bytes;
+            Tensor scratch_records_raw(
+                raw_layer, DType::BF16,
+                {128, static_cast<int>(width), static_cast<int>(batch)});
+            Tensor scratch_records_rope(
+                rope_layer, DType::I32,
+                {3, static_cast<int>(width), static_cast<int>(batch)});
+            const ops::QsaRawRecordWriteView scratch_records{
+                scratch_records_raw, scratch_records_rope, scratch_offsets};
+            // Staging prepare: qsa_prepare over the scratch paged cache writes normed/RoPE K/V
+            // into scratch pages at physical staging cells base+column, plus scratch index
+            // leaves and the raw index-key records. Persistent main/index/tail authority is
+            // untouched (the persistent tail `before` is read-only input for a straddling block).
+            ops::qsa_prepare(projected, prepare_parameters, scratch_batch, rope, before,
+                             scratch_cache, scratch_records, prepared_query,
+                             prepared_index_query, execution);
+            // Gather the prepared K/V columns into the dense-tree per-lane column scratch
+            // (kv_k/kv_v + fidx * kv_layer_stride_bytes): K BF16 / V FP16.
+            qd::QsaTree16GatherArgs gather{};
+            gather.k_pages = scratch.k_pages;
+            gather.v_pages = scratch.v_pages;
+            gather.columns = static_cast<int>(width);
+            gather.batch = static_cast<int>(batch);
+            gather.head_dim = head_dim_v;
+            gather.kv_heads = kv_heads_v;
+            for (int b = 0; b < batch; ++b) {
+                const Tree16AttentionRow& row = tb.rows[b];
+                gather.base[b] = base_host[b];
+                gather.k_out[b] = static_cast<std::uint8_t*>(row.kv_k) +
+                                  static_cast<std::size_t>(fidx) * tb.kv_layer_stride_bytes;
+                gather.v_out[b] = static_cast<std::uint8_t*>(row.kv_v) +
+                                  static_cast<std::size_t>(fidx) * tb.kv_layer_stride_bytes;
+            }
+            qd::qsa_tree16_gather_kv_columns(gather, s);
+            qsa_timer.mark(1, s);
+            // Dense masked tree GQA over the committed BF16 paged main cache [0, base) + the
+            // visible ancestor columns. Matches the chain QSA sparse attention in the
+            // dense-equivalent subset.
+            Tensor attention = qsa.attention.view({head_dim, query_hd, width, batch});
+            const int persistent_logical_pages = main_cache.block_tables.ne[0];
+            const std::size_t q_row_elems = static_cast<std::size_t>(head_dim_v) *
+                                            static_cast<std::size_t>(query_hd_v) *
+                                            static_cast<std::size_t>(width);
+            const float attention_scale =
+                1.0f / std::sqrt(static_cast<double>(head_dim_v));
+            const auto* table_rows_ptr =
+                static_cast<const std::int32_t*>(kv_table_rows.data);
+            for (int row = 0; row < batch; ++row) {
+                const Tree16AttentionRow& tr = tb.rows[row];
+                auto* k_scratch = static_cast<std::uint8_t*>(tr.kv_k) +
+                                  static_cast<std::size_t>(fidx) * tb.kv_layer_stride_bytes;
+                auto* v_scratch = static_cast<std::uint8_t*>(tr.kv_v) +
+                                  static_cast<std::size_t>(fidx) * tb.kv_layer_stride_bytes;
+                const auto* q_row = static_cast<const std::uint16_t*>(prepared_query.data) +
+                                    static_cast<std::size_t>(row) * q_row_elems;
+                auto* out_row = static_cast<std::uint16_t*>(attention.data) +
+                                static_cast<std::size_t>(row) * q_row_elems;
+                strata::kernels::df2_tree16_attention_masked_bf16(
+                    q_row, k_scratch, v_scratch, tr.cache_positions, tr.visible,
+                    tr.valid_nodes, main_cache.k_pages.data, main_cache.v_pages.data,
+                    static_cast<const std::int32_t*>(main_cache.block_tables.data),
+                    table_rows_ptr + row, head_dim_v, query_hd_v, kv_heads_v,
+                    static_cast<int>(width), 1, persistent_logical_pages, attention_scale,
+                    out_row, s);
+            }
+            // Output gate (same as the dense reference arm).
+            {
+                Tensor gated_out = attention.view({head_dim, query_hd, T});
+                ops::sigmoid_mul(gate_flat.view({head_dim, query_hd, T}), gated_out, s);
+            }
+            qsa_timer.mark(2, s);
+            qsa_timer.mark(3, s);
+            qsa_timer.mark(4, s);
+            qsa_timer.end(s, fidx);
+            {
+                Tensor attn_out = qsa.attention.view({query_w, T});
+                if (normalized != nullptr) {
+                    ops::linear(attn_out, p.output.weight, x, p.output.policy, work_, s);
+                } else if (ops::w4a8_supported(p.output.weight, T)) {
+                    ops::w4a8_linear_add(attn_out, p.output.weight, x, work_, s);
+                } else {
+                    ops::linear_add(attn_out, p.output.weight, x, p.output.policy, work_, s);
+                }
+                if (loop_hook)
+                    ninfer::loop::loop_lora_add_bf16(
+                        attn_out.data, loop_QW, x.data, loop_N, loop_hook_pass_,
+                        loop_hook_layer_, ninfer::loop::LoopTarget::kQsaO, T, s);
+            }
+            static int tree16_log_count = 0;
+            if (tree16_log_count < 256) {
+                ++tree16_log_count;
+                std::fprintf(stderr,
+                             "[qsa-tree16] layer=%d columns=%d batch=%d base0=%d live0=%d "
+                             "mode=bf16-dense-equivalent\n",
+                             fidx, static_cast<int>(width), static_cast<int>(batch),
+                             base_host[0], live_host[0]);
+                std::fflush(stderr);
+            }
+            return;
+        }
+    }
     bool tier_window_direct = false;
     std::uint64_t tier_visible_blocks = 0;  // tiered prepare's host-visible prefix, in 4-token blocks
     ops::detail::qsa::QsaDirectDecision direct_decision{};

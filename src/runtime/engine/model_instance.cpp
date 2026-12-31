@@ -8163,29 +8163,72 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         tiered_mode && options.kv_capacity.mode == KvCapacityMode::Automatic &&
         strides.payload_bytes_per_resident_page_group != 0;
     bool kv_device_locked = false;
-    // task-48: Tree-16 scratch headroom request. The dense-only runtime plan is always bounded by
-    // the Qwen4-35B geometry cap (C8 x 16 columns = 74,096,640 B = 70.66 MiB; C1 8.83 MiB, C4
-    // 35.33 MiB). host_ram_bytes / ssd_bytes are zero: tree intermediates have no Host/SSD
-    // authority. The request is added to VramTierFacts::workspace_bytes (fixed, before KV/EC) for
-    // the candidate solve; if that would break the [1200, 1300] MiB band the baseline plan is kept
-    // and the runtime tree path stays on the chain verifier.
+    // task-48/task-58: Tree-16 scratch headroom request derived from the current pack geometry
+    // (task-48 fixed it to Qwen4-35B C8 x 16 = 74,096,640 B). Qwen4-35B indexed attention uses the
+    // rk4v4 streamed QSA KV layout (2176 B per 4-token block per indexed layer) + layer-local
+    // GDN/PLE, reproducing the previous 70.66 MiB upper bound exactly; other packs derive dense
+    // BF16 K+V over all text layers plus their GDN/PLE config. host_ram_bytes / ssd_bytes are
+    // zero: tree intermediates have no Host/SSD authority. The request is added to
+    // VramTierFacts::workspace_bytes (fixed, before KV/EC) for the candidate solve; if that would
+    // break the [1200, 1300] MiB band the baseline plan is kept and the runtime tree path stays
+    // on the chain verifier. Default OFF is still zero.
     std::uint64_t tree16_scratch_request_bytes = 0;
     if (strata::spec::df2_tree16_cal_enabled()) {
         using namespace models::text_arch::execution;
         // The runtime drafter always plans for PackDrafter::kMaxSequences (= 8) lanes and up to
         // kTree16VerifyColumns (16) columns, independent of the request concurrency, so the
-        // startup reservation covers that largest dense-only plan (C8 x 16 = 74,096,640 B =
-        // 70.66 MiB; the Qwen4-35B geometry is the only pack with the Tree-16 kernels). Default
-        // OFF is zero: no field or allocation is added and chain/T1/T2 stay byte-identical.
+        // startup reservation covers that largest plan.
         constexpr int kTree16StartupLanes = 8;
-        const Tree16StateGeometry tree16_geometry =
-            tree16_qwen4_35b_state_geometry(kTree16StartupLanes, kTree16VerifyColumns);
-        const Tree16StatePlan tree16_state_plan = plan_tree16_state(
-            tree16_geometry);
-        const Tree16TierRequest tree16_request = tree16_tier_request(tree16_state_plan);
-        if (tree16_request.valid && tree16_request.vram_workspace_bytes != 0 &&
-            tree16_request.host_ram_bytes == 0 && tree16_request.ssd_bytes == 0) {
-            tree16_scratch_request_bytes = tree16_request.vram_workspace_bytes;
+        const auto& tree_text = instance->model->config().text;
+        Tree16PackGeometryFacts tree16_facts;
+        tree16_facts.lanes   = kTree16StartupLanes;
+        tree16_facts.columns = static_cast<int>(kTree16VerifyColumns);
+        const bool streamed_qsa =
+            tree_text.architecture == models::Architecture::Qwen4_35B &&
+            tree_text.indexed_attention_layers != 0;
+        tree16_facts.streamed_qsa_kv = streamed_qsa;
+        tree16_facts.attention_layers =
+            streamed_qsa ? tree_text.indexed_attention_layers : tree_text.num_hidden_layers;
+        if (tree_text.attention) {
+            tree16_facts.attention_head_dim = tree_text.attention->head_dim;
+            tree16_facts.attention_kv_heads = tree_text.attention->num_key_value_heads;
+        }
+        if (tree_text.gdn && tree_text.linear_attention_layers != 0) {
+            tree16_facts.has_gdn             = true;
+            tree16_facts.gdn_key_heads       = tree_text.gdn->linear_num_key_heads;
+            tree16_facts.gdn_key_head_dim    = tree_text.gdn->linear_key_head_dim;
+            tree16_facts.gdn_value_heads     = tree_text.gdn->linear_num_value_heads;
+            tree16_facts.gdn_value_head_dim  = tree_text.gdn->linear_value_head_dim;
+            tree16_facts.gdn_conv_kernel_dim = tree_text.gdn->linear_conv_kernel_dim;
+        }
+        if (tree_text.ple && !tree_text.ple->layer_ids.empty()) {
+            tree16_facts.has_ple        = true;
+            tree16_facts.ple_embed_dim  = tree_text.ple->embed_dim;
+        }
+        tree16_scratch_request_bytes = tree16_scratch_bytes_for_pack(tree16_facts);
+        // Optional explicit override (MiB; 0 disables the scratch reservation while the tree env
+        // stays on) for layouts not yet derivable from the config. Invalid values are ignored.
+        if (const char* override_mb = std::getenv("NINFER_DF2_TREE16_SCRATCH_MB");
+            override_mb != nullptr && *override_mb != '\0') {
+            char* end = nullptr;
+            const unsigned long long mb = std::strtoull(override_mb, &end, 10);
+            if (end != override_mb && end != nullptr && *end == '\0' && mb <= (1ULL << 20)) {
+                const std::uint64_t derived = tree16_scratch_request_bytes;
+                tree16_scratch_request_bytes = static_cast<std::uint64_t>(mb) << 20;
+                std::fprintf(stderr,
+                             "[tier-plan] tree16 scratch request overridden by "
+                             "NINFER_DF2_TREE16_SCRATCH_MB=%llu MiB (derived=%llu MiB)\n",
+                             mb, static_cast<unsigned long long>(derived >> 20));
+                std::fflush(stderr);
+            } else {
+                std::fprintf(stderr,
+                             "[tier-plan] ignoring invalid NINFER_DF2_TREE16_SCRATCH_MB='%s'; "
+                             "using derived=%llu MiB\n",
+                             override_mb,
+                             static_cast<unsigned long long>(
+                                 tree16_scratch_request_bytes >> 20));
+                std::fflush(stderr);
+            }
         }
     }
     auto build_vram_facts = [&](bool include_tree16_scratch = false) -> VramTierFacts {

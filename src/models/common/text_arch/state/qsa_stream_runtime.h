@@ -211,7 +211,11 @@ public:
     // Idle graph-recapture helper: flush and drop every tiered layer's pinned window mappings so a
     // capture dry run never has to evict/synchronise inside capture. The caller must have
     // synchronized the device; the host backing stays authoritative and is re-pinned on demand.
-    void drop_host_tier_window_mappings();
+    // task-57: a sparse SSD backing growth refusal while flushing a layer keeps that layer's
+    // window mapping (dirty data preserved); the remaining layers are still processed. Returns
+    // false when any layer could not be dropped so callers can stay eager / decline the capture
+    // dry run instead of failing the worker.
+    [[nodiscard]] bool drop_host_tier_window_mappings();
 
     // Put every layer's streamed-QSA residency map back to the cold state. The map evolves on the
     // Device with every resolver call and is not part of StateImage; a restored map snapshot would

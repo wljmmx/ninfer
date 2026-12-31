@@ -99,6 +99,11 @@ ninfer_add_test(ninfer_mtp_cost_window_test
 ninfer_add_test(ninfer_checkpoint_backend_requirement_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_checkpoint_backend_requirement.cpp")
 
+# task-60: LMCache v2 restore / import + truncate reclaim page scan must stay within the mapped
+# backend pages; a pure header so the bounded-page arithmetic is pinned on host.
+ninfer_add_test(ninfer_checkpoint_mapping_bounds_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_checkpoint_mapping_bounds.cpp")
+
 # task-23: pure N5 repeatable-mode policy (opt-in default OFF; not wired into normalize yet).
 # Header only, so the env override list, draft clamp and conflict report are pinned on host.
 ninfer_add_test(ninfer_repeatable_mode_test

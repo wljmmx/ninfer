@@ -1,6 +1,7 @@
-# task-48: Tree-16 scratch budget in TierBudgetPlan + `tiers.policy.fallbacks` telemetry
+# task-48 / task-58: Tree-16 scratch budget in TierBudgetPlan + `tiers.policy.fallbacks` telemetry
 
-Baseline: `542d10ced` (worktree not committed by this task). Scope touched:
+Baseline: `542d10ced` for task-48; task-58 follow-up baseline `1630c2efb` (no commit by these
+tasks). Scope touched:
 `src/runtime/engine/tier_budget.h`, `src/runtime/engine/model_instance.h/.cpp`,
 `include/ninfer/engine.h`, `src/runtime/engine/engine.cpp`,
 `src/models/common/text_arch/program/program.h/.cpp` (getter + thread-local hand-off only),
@@ -10,6 +11,9 @@ Baseline: `542d10ced` (worktree not committed by this task). Scope touched:
 `tests/runtime/test_three_tier_telemetry.cpp`.
 Lead-authorized follow-up wiring for the grant consumer: `program_impl.h` (+1 field),
 `program.cpp` constructor body, `graphs.cpp` and `decode.cpp` (one argument each).
+task-58 adds the geometry generalization in `tier_budget.h`/`model_instance.cpp`, the event
+counters in `tier_budget.h` + `graphs.cpp` + `context_cache/resource_manager.h`, and the Engine
+aggregation of `graph_family_evicted` / `restore_skipped_low_vram`.
 
 No GPU run, no full build, no commit, no deployment.
 
@@ -24,17 +28,30 @@ No GPU run, no full build, no commit, no deployment.
   `tree16_scratch_request_bytes == 0`: no field is added to `VramTierFacts::workspace_bytes`,
   no candidate solve runs, the log is unchanged, and chain/T1/T2 stay byte-identical
   (t16d design section 3.1).
-- Geometry is the startup upper bound: `tree16_qwen4_35b_state_geometry(8, kTree16VerifyColumns)`
-  (8 = `PackDrafter::kMaxSequences`, 16 = `kTree16VerifyColumns`). The runtime drafter always
-  plans for 8 lanes and up to 16 columns, independent of request concurrency, so C8 x 16 covers
-  every per-round plan. `tree16_tier_request(plan)` gives:
+- Geometry is the startup upper bound, now derived from the loaded pack config
+  (`Model::config().text` -> `Tree16PackGeometryFacts` -> `tree16_scratch_bytes_for_pack()` in
+  `tier_budget.h`, task-58) instead of the fixed Qwen4-35B helper. Lanes = 8
+  (`PackDrafter::kMaxSequences`), columns = 16 (`kTree16VerifyColumns`); the runtime drafter
+  always plans for those maxima, independent of request concurrency.
+  - Qwen4-35B (architecture `Qwen4_35B`): indexed attention layers use the rk4v4 streamed QSA
+    KV layout (2176 B per 4-token block per indexed layer, 10 layers) + layer-local GDN
+    (16/32/128/128/conv 4 -> 2,146,304 B) + layer-local PLE (embed_dim 2048 -> 147,456 B).
+    This reproduces the previous `tree16_qwen4_35b_state_geometry(8, 16)` request **exactly**:
+  - Other packs: conservative dense BF16 K+V (head_dim x kv_heads x 4 B per token) over all
+    text layers, plus a GDN region when `config.gdn` and `linear_attention_layers > 0`, plus a
+    PLE region when `config.ple` has layer ids (9 history x 4 streams x BF16 per channel).
+  - Optional explicit override: `NINFER_DF2_TREE16_SCRATCH_MB=<MiB>` (0 disables the reservation
+    while the tree env stays on; invalid values are ignored with a log line). This exists for
+    layouts not yet derivable from the config.
+  - `tree16_tier_request(plan)` gives:
   - C8 x 16: **74,096,640 B = 70.66 MiB** (the request used at startup)
   - C4 x 16: 37,048,320 B = 35.33 MiB
   - C1 x 16: 9,262,080 B = 8.83 MiB
   - `host_ram_bytes == 0`, `ssd_bytes == 0` (VRAM-only request; verified before use).
-- Qwen4-35B is currently the only pack with Tree-16 kernels, so its geometry is used whenever
-  the env switch is on. If another pack later enables Tree-16, it must provide its own layer /
-  head / PLE geometry here (startup budget is an upper bound, not a per-round size).
+- Qwen4-35B is still the only pack with wired Tree-16 kernels; the generic derivation is a
+  conservative upper bound (startup budget, not a per-round size). The dense generic KV may
+  over-estimate a quantized streamed layout, which is intentional for packs without the exact
+  streamed QSA geometry.
 
 ### 1.2 Candidate solve and pure decision
 
@@ -66,7 +83,8 @@ Automatic EC is sized after the fixed scratch by the existing solver (fixed grow
 shrink, `free_after` must still be >= 1200 MiB); explicit EC is protected byte-for-byte.
 
 On grant: `vram_facts_final` / `vram_gate` become the candidate and
-`ModelInstance::tree16_scratch_headroom_bytes_ = 74,096,640`; `[tier-plan] tree16 scratch
+`ModelInstance::tree16_scratch_headroom_bytes_ = request_bytes` (74,096,640 for Qwen4-35B
+C8 x 16); `[tier-plan] tree16 scratch
 requested=70 MiB granted=70 MiB ...` is printed.
 On denial: baseline facts/gate stay authoritative, the field is 0, `[tier-plan] tree16 scratch
 requested=70 MiB granted=0 MiB reason=<reason> ...; chain verifier, band kept` is printed, and
@@ -152,17 +170,26 @@ Live events added in `engine.cpp` (`Engine::tier_policy_fallbacks()`):
 | `ssd_store_refused` | `SsdTierStats` qsa/spill refusal_count > 0 or refusal reason is a refusal |
 | `ssd_qsa_backing_grow_refused` / `ssd_spill_grow_refused` | `SsdTierStats::counters` grow refusals > 0 |
 | `qsa_pageable_tier_fallback` | process-wide `qsa_tier_counters().pageable_fallbacks > 0` (note: process-wide atomic, not per-engine) |
+| `graph_family_evicted` | **task-58**: `graphs.cpp::evict_graph_family_for_wddm()` clears a non-empty graph family (called by `wddm_graph_admission_gate()` when free < 192 MiB before instantiate; the active family is protected) |
+| `restore_skipped_low_vram` | **task-58**: `resource_manager.h::wddm_restore_admission_detail::allowed()` sees `wddm_restore_vram_ok()` false (Windows, any device free < 256 MiB) and `restore_from_cache` returns a cache miss |
 
-### 2.3 Explicitly NOT wired here (out of task-48 write scope)
+### 2.3 #8817 eviction / restore-skip wiring (task-58)
 
-- **#8817 graph eviction** happens inside `graphs.cpp` / `decode_graph.cpp`
-  (`evict_graph_family_for_wddm` / `wddm_graph_admission_gate`). Those files are not in this
-  task's write scope, so no `graph_evicted_for_wddm` token is published yet. The existing
-  `tier_vram_admission()` flags (`evict_graphs_before_instantiate`) are admission *decisions*,
-  not evidence an eviction ran, and are deliberately not exposed as fallback events.
-  Follow-up: record the token at the exact point `graphs.cpp` actually evicts a family and plumb
-  it to `ModelInstance`/`Program` (or `Engine`), without changing this schema.
-- **restore skip** lives in `resource_manager.h` (also outside scope) and is not published.
+- **#8817 graph eviction**: `tier_budget.h` now defines `tier_policy_events` (inline
+  function-local atomics, one object per program across TUs). `graphs.cpp::evict_graph_family_for_wddm()`
+  calls `note_graph_family_evicted()` only after a non-empty family was actually cleared and
+  logs the eviction; `wddm_graph_admission_gate()` is the only caller and protects the active
+  family. `Engine::tier_policy_fallbacks()` appends `graph_family_evicted` when the counter is
+  > 0. `tier_vram_admission()` flags (`evict_graphs_before_instantiate` / `allow_restore`) remain
+  admission *decisions* and are still not published as events.
+- **restore skip**: `context_cache/resource_manager.h::wddm_restore_admission_detail::allowed()`
+  calls `note_restore_skipped_low_vram()` at the `< 256 MiB` WDDM refusal point (before it
+  returns false; the caller then treats it as an ordinary cache miss and falls through to
+  prefill). `Engine::tier_policy_fallbacks()` appends `restore_skipped_low_vram` when the
+  counter is > 0.
+- Both counters are process-wide (like `qsa_tier_counters()`), start at 0, and are never
+  inferred from admission decisions. A multi-engine process can therefore see another engine's
+  actual event; no token is emitted while the count is 0.
 - `decode_graphs_enabled() && !has_captured_decode_graphs()` is an actual "graphs asked for,
   none installed" signal; if a recipe intentionally disables capture through a path that leaves
   `decode_graphs_enabled()` true, the token reports an eager outcome rather than a failed
@@ -182,6 +209,12 @@ Live events added in `engine.cpp` (`Engine::tier_policy_fallbacks()`):
     explicit EC at 1300 top -> `ec_reduced`, explicit EC at floor 1273 -> `reserve_lowered`,
     auto EC paid by auto cache while `free_after` stays >=1200, auto EC floor ->
     `reserve_lowered`, below-band baseline -> `baseline_below_band`.
+  - task-58 `test_tree16_geometry_from_pack`: pack-derived Qwen4-35B facts reproduce
+    74,096,640 B / C1 9,262,080 B / C4 37,048,320 B; synthetic dense (2,097,152 B), GDN
+    (52,363,264 B) and PLE (4,718,592 B) packs match the canonical `tree16_state` plan; empty
+    facts request 0.
+  - task-58 `test_tier_policy_process_event_counters`: counters start at 0, no token before an
+    event, actual increments append `graph_family_evicted` and `restore_skipped_low_vram`.
   - MSVC (`cl /std:c++latest /EHsc /W4`, independent compile): **ok**.
 - `tests/runtime/test_host_arena_budget.cpp` (independent MSVC): **ok**.
 - `tests/runtime/test_three_tier_telemetry.cpp`: added default `policy.fallbacks` empty-array
@@ -196,14 +229,17 @@ Live events added in `engine.cpp` (`Engine::tier_policy_fallbacks()`):
   - `src/runtime/engine/engine.cpp` -> exit 0
   - `src/serve/control.cpp` (adds `third_party/cpp-httplib` include) -> exit 0
   - warnings only pre-existing `C4996 getenv`/unused parameter.
-- `git diff --check`: exit 0 (only pre-existing CRLF warnings on other agents' files).
+- task-58 re-ran: `test_tier_budget` **ok**, `test_three_tier_telemetry.cpp` `/Zs` exit 0,
+  `model_instance.cpp`/`engine.cpp`/`graphs.cpp` `/Zs` exit 0; `git diff --check` exit 0.
 
 ## 4. Default / regression expectations and limitations
 
 - Default (tree env OFF): no Tree-16 workspace reservation; the startup `[tier-plan]` line and
   `policy.fallbacks` are unchanged (empty unless another real fallback occurred). The known
   default q4native 262K/C8 plan (`free_after=3116 MiB`) stays byte-identical.
-- Tree env ON: candidate adds 70.66 MiB fixed workspace, locks KV, and is granted only if the
+- Tree env ON: candidate adds the derived request as fixed workspace (70.66 MiB for Qwen4-35B
+  C8 x 16; a larger conservative value for other packs/GDN/PLE configs), locks KV, and is
+  granted only if the
   baseline is not below band, the candidate is not rejected, the reserve is not lowered, KV is
   not reduced, explicit EC is not reduced, and candidate `free_after >= 1200 MiB`. Typical
   explicit EC 12224 MiB/free_after 3116 MiB setup has enough headroom (granted, free_after
@@ -219,6 +255,10 @@ Live events added in `engine.cpp` (`Engine::tier_policy_fallbacks()`):
   EC trim). `attach_expert_cache()` later re-solves with actual free VRAM; this task did not add
   a second Tree-16 check inside `attach_expert_cache` or make it reserve tree scratch. That
   remains a follow-up risk if actual free VRAM is materially below the planning baseline.
+- Tree-16 geometry derivation is exact for Qwen4-35B and conservative (dense BF16 all-layer KV)
+  for other packs; the config is available at startup so no env is required, but
+  `NINFER_DF2_TREE16_SCRATCH_MB` remains as an explicit override for future layouts. The generic
+  path does not know a future pack's streamed QSA block size.
 - `policy.fallbacks` is an observed-event list, not a promise of every controller action; unknown
   or future fallback sites must record a token at the exact event site rather than being
   inferred.

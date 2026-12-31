@@ -1071,12 +1071,26 @@ QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_wind
     return after;
 }
 
-void QsaStreamRuntime::drop_host_tier_window_mappings() {
-    for (auto& layer : layers_) {
-        if (layer != nullptr && layer->host_tier != nullptr) {
-            layer->host_tier->drop_window_mappings();
+bool QsaStreamRuntime::drop_host_tier_window_mappings() {
+    bool dropped = true;
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        auto& layer = layers_[i];
+        if (layer == nullptr || layer->host_tier == nullptr) { continue; }
+        // task-57: per-layer non-throwing drop. A sparse SSD growth refusal (flush_all ->
+        // reserve_backing_growth) leaves this layer's mapped window and dirty blocks intact; the
+        // other layers still flush and drop their mappings. Report false so the graph recapture
+        // path stays eager instead of capturing against a window it could not empty.
+        if (!layer->host_tier->try_drop_window_mappings()) {
+            std::fprintf(stderr,
+                         "[qsa-stream] drop_host_tier_window_mappings refused layer=%zu: sparse "
+                         "SSD backing growth refused; window mapping kept, remaining layers "
+                         "continue\n",
+                         i);
+            std::fflush(stderr);
+            dropped = false;
         }
     }
+    return dropped;
 }
 
 

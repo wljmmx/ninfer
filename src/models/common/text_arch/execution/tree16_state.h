@@ -517,6 +517,42 @@ struct Tree16RoundReadiness {
     const char* reason = "unknown";
 };
 
+// T16 task-56 host precheck helper: every non-linear attention layer must use BF16 paged KV and
+// indexed (QSA) layers must use the non-streamed layout. draft.cpp maps a false dense-storage
+// result to dense_kv_bf16_supported and a false indexed result to indexed_tree_supported, so the
+// round stays on the chain verifier. (Layer enumeration itself happens in draft.cpp over
+// TextConfig::layer_types.)
+[[nodiscard]] inline constexpr bool tree16_attention_kv_supported(
+    bool all_attention_layers_bf16, bool qsa_streamed) noexcept {
+    return all_attention_layers_bf16 && !qsa_streamed;
+}
+
+// T16 task-55/56 QSA dense-equivalent subset: the tree path is valid only when every row's visible
+// prefix (frontier + live T) fits the selection cap of 4 tokens per selection block; the indexer
+// then selects all blocks, so the tree-masked dense-equivalent attention equals the chain sparse
+// attention. Longer prefixes stay on the chain verifier. Mirrors
+// qsa_tree16_dense_subset_visible_limit(selection_blocks) in ops/softmax_attention/qsa/qsa_tree16.h.
+[[nodiscard]] inline constexpr std::int64_t tree16_qsa_dense_subset_visible_limit(
+    int selection_blocks) noexcept {
+    return selection_blocks > 0 ? 4LL * static_cast<std::int64_t>(selection_blocks) : 0;
+}
+
+[[nodiscard]] inline bool tree16_qsa_dense_subset_supported(const std::int32_t* frontiers,
+                                                            const std::int32_t* live_nodes,
+                                                            int batch,
+                                                            int selection_blocks) noexcept {
+    if (frontiers == nullptr || live_nodes == nullptr || batch < 1 || selection_blocks < 1) {
+        return false;
+    }
+    const std::int64_t limit = tree16_qsa_dense_subset_visible_limit(selection_blocks);
+    for (int row = 0; row < batch; ++row) {
+        const std::int64_t frontier = frontiers[row];
+        const std::int64_t live = live_nodes[row];
+        if (frontier < 0 || live < 1 || frontier + live > limit) { return false; }
+    }
+    return true;
+}
+
 [[nodiscard]] inline Tree16RoundReadiness tree16_round_readiness(
     const Tree16VerifyModelFacts& facts, const Tree16StatePlan& plan,
     std::uint64_t headroom_above_band_bytes) noexcept {

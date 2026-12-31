@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -437,6 +438,14 @@ public:
             if (pages_->address_references(logical) == 1) { pages_->set_writer(logical, true); }
             pages_->retain_active_reference(logical);
         }
+        if (std::getenv("NINFER_KV_ACT_PROBE") != nullptr) {
+            std::fprintf(stderr,
+                         "[kv-act] activate handle=%u/%u pages=%u committed=%u ckpt=%u row_bound=%d\n",
+                         activation.address_.index(), activation.address_.generation(),
+                         address.page_count, address.committed_frontier,
+                         address.checkpoint_frontier, address.row.has_value() ? 1 : 0);
+            std::fflush(stderr);
+        }
     }
 
     void deactivate(KVAddressSpaceHandle handle) {
@@ -610,6 +619,13 @@ public:
         for (std::uint32_t page = 0; page < required_pages; ++page) {
             pages_->unpin_source(membership(source, page));
         }
+        if (std::getenv("NINFER_KV_ACT_PROBE") != nullptr) {
+            std::fprintf(stderr,
+                         "[kv-act] prefix-fork source=%u/%u destination=%u/%u frontier=%u\n",
+                         fork.source_.index(), fork.source_.generation(),
+                         fork.destination_.index(), fork.destination_.generation(), fork.frontier_);
+            std::fflush(stderr);
+        }
         fork.owner_ = nullptr;
     }
 
@@ -692,11 +708,35 @@ public:
                                KVAddressSpaceHandle destination_handle, std::uint32_t frontier) {
         const Address& source      = require_active(source_handle);
         const Address& destination = require(destination_handle);
+        if (std::getenv("NINFER_KV_ACT_PROBE") != nullptr) {
+            std::fprintf(stderr,
+                         "[kv-act] active-prefix-view source=%u/%u destination=%u/%u frontier=%u "
+                         "source_ckpt=%u source_committed=%u\n",
+                         source_handle.index(), source_handle.generation(),
+                         destination_handle.index(), destination_handle.generation(), frontier,
+                         source.checkpoint_frontier, source.committed_frontier);
+            std::fflush(stderr);
+        }
         if (destination.state != Address::State::Reserved ||
             destination.active || destination.row || destination.reservation.valid() ||
             destination.page_count != 0 || destination.committed_frontier != 0 || frontier == 0 ||
             frontier > source.checkpoint_frontier || frontier > source.committed_frontier) {
-            throw std::logic_error("active KV prefix-view endpoints are invalid");
+            throw std::logic_error(
+                "active KV prefix-view endpoints are invalid (frontier=" +
+                std::to_string(frontier) + " source checkpoint_frontier=" +
+                std::to_string(source.checkpoint_frontier) + " committed_frontier=" +
+                std::to_string(source.committed_frontier) + " source_page_count=" +
+                std::to_string(source.page_count) + " source_handle=" +
+                std::to_string(source_handle.index()) + "/" +
+                std::to_string(source_handle.generation()) + " destination_handle=" +
+                std::to_string(destination_handle.index()) + "/" +
+                std::to_string(destination_handle.generation()) + " destination state=" +
+                std::to_string(static_cast<int>(destination.state)) + " active=" +
+                std::to_string(destination.active ? 1 : 0) + " row=" +
+                std::to_string(destination.row ? 1 : 0) + " reserved=" +
+                std::to_string(destination.reservation.valid() ? 1 : 0) + " page_count=" +
+                std::to_string(destination.page_count) + " committed_frontier=" +
+                std::to_string(destination.committed_frontier) + ")");
         }
         const auto page_size    = static_cast<std::uint32_t>(kPagedKVPageSize);
         const auto full_pages   = frontier / page_size;

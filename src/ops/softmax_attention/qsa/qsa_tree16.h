@@ -3,12 +3,20 @@
 // task-52 (Tree-16 QSA tree-aware verify): host planner, reference attention and accept commit
 // plan for indexed (QSA) verify rectangles.
 //
-// STATUS: host-only / NOT device-ready. `qsa_tree16_device_ready == false`: the tree-masked QSA
-// indexer selection (per-node ancestor-chain candidate set + logical->physical remap) and the
-// tree-masked sparse GQA over QSA KV (paged BF16/rk4v4 + streamed host tier) need device ops that
-// do not exist in ninfer yet. QSA models therefore stay on the chain verifier
-// (Tree16VerifyGate::IndexedAttention). qsa_mix (Phase::Verify) checks a bound
-// Tree16AttentionBinding and throws a guarded std::logic_error until the device path is wired.
+// STATUS (task-55): the BF16 non-streamed paged **dense-equivalent** device subset is implemented
+// in qsa_tree16_ops.h/.cu and `qsa_tree16_device_ready == true`:
+//   * tree-masked staging prepare writes prepared K/V + index leaves + raw records into VRAM
+//     scratch via ops::qsa_prepare on a scratch paged cache (no persistent KV/index/tail write);
+//   * attention is the existing dense masked tree GQA over the persistent BF16 paged main cache
+//     [0, base) + visible ancestor columns in the dense-tree per-lane column scratch, followed by
+//     the output gate (sigmoid_mul);
+//   * accept commit writes only the accepted path: KV via the dense-tree commit kernel, index
+//     leaf blocks + raw tail state via qsa_tree16_commit_index_tail.
+// The subset is exact only when every complete 4-token block is selected by the QSA indexer,
+// i.e. base_position + live_T <= 4 * selection_blocks (2048 tokens for selection_blocks=512); see
+// qsa_tree16_dense_subset_visible_limit / qsa_tree16_plan_within_dense_subset. Longer prefixes,
+// rk4v4 / other storages and streamed host-tier QSA stay on the chain verifier (qsa_mix throws a
+// guarded std::logic_error if a tree binding arrives outside the subset).
 //
 // Contract (mirrors execution/tree16_verify.h):
 //   * column u is a live tree node (0 = anchor root); parent[u] < u (best-first selector order);
@@ -40,11 +48,12 @@
 
 namespace ninfer::ops::detail::qsa {
 
-// Compile-time availability marker for the gating layer (dflash-tree's Tree-16 gate can include
-// this header and keep `indexed_attention_present -> Tree16VerifyGate::IndexedAttention` while it
-// is false). Flip to true only together with the device ops listed in
-// docs/maintainer/qsa-tree16-verify-2026-12-31.md.
-inline constexpr bool qsa_tree16_device_ready = false;
+// Compile-time availability marker for the gating layer (dflash-tree's Tree-16 gate includes this
+// header). True since task-55 for the BF16 non-streamed paged **dense-equivalent** device subset
+// (requires every row base_position + live_T <= 4 * selection_blocks; see
+// qsa_tree16_dense_subset_visible_limit). rk4v4/other storages and streamed host-tier QSA stay on
+// the chain verifier; the gate must also keep longer prefixes on the chain verifier.
+inline constexpr bool qsa_tree16_device_ready = true;
 inline constexpr int kQsaTree16MaxColumns = 16;
 
 [[nodiscard]] inline int qsa_tree16_popcount(std::uint32_t v) noexcept {
@@ -54,6 +63,15 @@ inline constexpr int kQsaTree16MaxColumns = 16;
         ++count;
     }
     return count;
+}
+
+// task-55 dense-equivalent subset: the QSA indexer selects every candidate block when
+// floor((p+1)/4) <= selection_blocks, so the chain sparse attention reads every visible token
+// (all blocks + incomplete tail) and equals dense masked attention over the same cells. The
+// largest supported visible prefix is therefore 4 * selection_blocks tokens.
+[[nodiscard]] inline constexpr int
+qsa_tree16_dense_subset_visible_limit(int selection_blocks) noexcept {
+    return selection_blocks > 0 ? selection_blocks * 4 : 0;
 }
 
 // Host-side frame for one verify row. Same field contract as Tree16VerifyFrame in
@@ -161,6 +179,20 @@ struct QsaTree16Plan {
     int T = 0;
     QsaTree16QueryPlan node[kQsaTree16MaxColumns] = {};
 };
+
+// True when every live node's logical position lies within the dense-equivalent visible limit.
+// The gating layer must keep QSA models on the chain verifier for rounds whose frontier + live T
+// exceeds this limit (qsa_mix enforces the same condition and throws otherwise).
+[[nodiscard]] inline bool
+qsa_tree16_plan_within_dense_subset(const QsaTree16Plan& plan, int selection_blocks) noexcept {
+    const int limit = qsa_tree16_dense_subset_visible_limit(selection_blocks);
+    if (limit <= 0) return false;
+    for (int u = 0; u < plan.T; ++u) {
+        if (plan.node[u].logical_position < 0) return false;
+        if (plan.node[u].logical_position + 1 > limit) return false;
+    }
+    return true;
+}
 
 // Builds the per-node chain/staging plan. Returns false (and leaves `out` empty) when the frame
 // fails validation. `max_cache_tokens` is forwarded to qsa_tree16_validate_frame.

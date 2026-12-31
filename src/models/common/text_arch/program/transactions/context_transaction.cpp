@@ -2,6 +2,7 @@
 #include "core/checkpoint_fingerprint.h"
 #include "core/state_image_shards.h"
 #include "core/checkpoint_tier.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include <memory>
 #include <mutex>
 #include <string>
@@ -137,7 +138,20 @@ namespace {
 // prefetcher thread is the next step, and it changes where the cost lands (request path vs worker),
 // not what is stored.
 void store_checkpoint_in_tier(ProgramImpl& program, CheckpointHandle handle, const char* address) {
-    const auto out = program.export_checkpoint(handle);
+    // task-57: diagnostic tier store. export_checkpoint() flushes the streamed-QSA row block by
+    // block; a sparse SSD backing growth refusal is a skipped diagnostic, never a request or
+    // worker failure. This also holds when called outside a request/context transaction.
+    const auto out = [&]() -> std::optional<CheckpointExport> {
+        try {
+            return program.export_checkpoint(handle);
+        } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+            std::fprintf(stderr,
+                         "[ckpt] tier store skipped: sparse SSD backing growth refused (%s)\n",
+                         refusal.what());
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+    }();
     if (!out) { return; }
     static std::mutex mutex;
     static std::unique_ptr<core::CheckpointTier> tier;
@@ -161,7 +175,18 @@ void store_checkpoint_in_tier(ProgramImpl& program, CheckpointHandle handle, con
 std::vector<CheckpointHandle> g_dumped_checkpoints;
 void dump_exported_checkpoint(ProgramImpl& program, CheckpointHandle handle, const char* directory,
                               const char* tag) {
-    const auto out = program.export_checkpoint(handle);
+    // task-57: diagnostic dump; a typed SSD refusal during the QSA row export skips this dump
+    // instead of escaping to a worker/request caller.
+    const auto out = [&]() -> std::optional<CheckpointExport> {
+        try {
+            return program.export_checkpoint(handle);
+        } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+            std::fprintf(stderr, "[ckpt] export skipped: sparse SSD backing growth refused (%s)\n",
+                         refusal.what());
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+    }();
     if (!out) {
         std::fprintf(stderr, "[ckpt] export refused for checkpoint %u\n", handle.index);
         return;
@@ -498,6 +523,5 @@ bool ProgramImpl::abort_context_transaction() noexcept {
 }
 
 } // namespace ninfer::models::text_arch::detail
-
 
 

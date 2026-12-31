@@ -19,7 +19,7 @@
 | 同上 | `export_checkpoint`（`checkpoint_export.cpp:267`，经 `publish_to_cache`） | **active capture 的 poll 之后发布**：新 catch；**finish 发布**：既有 `try/catch(std::exception)` 跳过缓存导出；`store_checkpoint_in_tier`/`dump_exported_checkpoint` 诊断路径在 `poll_context`/`start_binding` 内，分别由 poll catch / admission catch 覆盖 |
 | `write_backing_block` | `copy_checkpoint_row_kv_from`（`binding.cpp` complete_binding 恢复） | `poll_context()` 内 → poll catch；`start_binding` 内的恢复走新 admission catch |
 | `evict` | `pin_blocks`（decode/prefill 等执行） | 既有 typed catch |
-| `flush_all` | `drop_window_mappings` | 未新增（idle resize 路径，见 §5 残余风险） |
+| `flush_all` | `drop_window_mappings` | task-57：每层 `try_drop_window_mappings()`，拒绝保留该层映射并返回 false；recapture 保持 eager（见 §7） |
 | `resize_window` | `QsaStreamRuntime::resize_window` | 未新增（idle resize 路径，见 §5） |
 
 ## 2. Engine 改动（`src/runtime/engine/engine_core.h`）
@@ -103,16 +103,16 @@ slot 已 reserved、state 已 freeze 且多持有一个 checkpoint reference，�
 
 ### 残余风险
 
-- idle QSA 窗口/槽位 resize（`apply_pending_qsa_resize()` / `resize_qsa_stream_capacity_checked()`
-  调 `QsaStreamRuntime::resize_window` → `reserve_backing_growth(..., "resize_window")`，以及
-  `drop_window_mappings` → `flush_all`）未包 typed catch；若稀疏 SSD 在 resize 时拒绝，仍会走
-  worker 主循环 fail-all。它不在本任务的 admission/capture/pause/adopt 列表内，阈值也会先在
-  执行路径触发，但建议后续在 idle resize 调用点补同类处理。
+- idle QSA 窗口/槽位 resize 与 recapture 的 typed refusal 已由 task-57 处理（见 §7）；旧窗口/映射
+  由 `KvStreamHostTier::resize_window` 的“先预留全部 evicted 增长、再改 live window”与
+  `QsaStreamRuntime::resize_capacity` 的逐层回滚保证。resize 失败时此前已释放的 graph 由
+  `resize_qsa_stream_capacity_checked` 在旧几何下重捕获；若 recapture 的 flush 也拒绝则保持 eager
+  并由既有 idle retry 路径重试（不会 fail-all，但 graph 路径会暂时退化为 eager）。
 - `try_admit_one` 候选 catch 依赖“进入候选循环时无 context 事务，且唯一可能在 throw 前打开的
   事务是本次 `start_binding` 的 Bind 事务”；若未来有代码在候选循环内为别的 lane 打开事务并在
   持有期间抛 typed refusal，会按 fail-all 处理（已用 lane 比对防误杀；不是请求级误归属）。
-- 诊断开关路径（`NINFER_KV_TIER`/`NINFER_CKPT_DUMP` 的 `store_checkpoint_in_tier` /
-  `dump_exported_checkpoint`）若在 `poll_context`/`start_binding` 之外被调用，仍需各自调用方处理。
+- 诊断开关路径 `store_checkpoint_in_tier` / `dump_exported_checkpoint` 已由 task-57 各自捕获 typed
+  refusal 并跳过该诊断（见 §7）。
 - `finish()` 内除 typed refusal 之外的其它异常依旧 fail-all（保持原行为）。
 - 本轮未跑 GPU，以上“预期行为”尚未在设备上实证。
 
@@ -139,3 +139,122 @@ slot 已 reserved、state 已 freeze 且多持有一个 checkpoint reference，�
 
 完整 PowerShell 片段见
 `docs/maintainer/ssd-tier-commit-refusal-and-checkpoint-accounting-2026-12-31.md` §4（端口、请求函数与日志检查一致）。
+
+## 7. task-57：idle QSA resize / 诊断导出 / graph recapture 的 SSD 拒绝收尾
+
+基线 `1630c2efb`（工作树干净）。写范围：`engine_core.h`、`engine.cpp`、`program/**`、
+`state/qsa_stream_runtime.*`、`docs/maintainer`。**未改** `kv_stream_host_tier.*`、`serve/**`、
+`include/**`；未跑 GPU / ninja / serve。
+
+### 7.1 复查结论：哪些原本已经安全、哪些是真缺口
+
+- `apply_pending_qsa_resize()`、`apply_state_profile_qsa_resize()`、WDDM recovery 的
+  `restore_qsa` 三处**已有 `catch (const std::exception&)`**。typed refusal 是 `std::runtime_error`
+  派生，所以 worker 的 idle 调用点本来就不会 fail-all；真正的缺口是语义：`resize_qsa_stream_capacity_checked()`
+  在 `Program::resize_qsa_stream_capacity()` 抛出后没有释放后状态收尾（graph 已释放、本次
+  resize 失败），调用方只能走通用异常日志/退避；公开 `Engine::resize_qsa_stream_capacity()`
+  则直接把异常抛给调用者而不是“返回原 geometry”。
+- `resize_window`（`KvStreamHostTier`）在稀疏模式下先对全部 evicted block 调
+  `reserve_backing_growth(..., "resize_window")`，拒绝时释放 replacement 对象并 rethrow，live window
+  未变；`QsaStreamRuntime::resize_capacity()` 对已改 window 的层逐层回滚（回滚方向 evicted 为空，
+  不会再次触发增长预留），slot state 在窗口全部成功后才替换。因此 typed refusal 时旧窗口/映射/
+  slot 数保持不变——底层已保证。
+- `Program::recapture_decode_graphs_for_memory()` 本身 `noexcept` 且内部 `catch (std::exception)`；
+  其 `qsa->drop_host_tier_window_mappings()`（`flush_all` → `reserve_backing_growth`）若抛 typed
+  refusal 原本会被通用 catch 转成 `recapture failed ... eager until restart`，worker 不退出但归因
+  不清，且 `prepare_graphs()` 里的 drop 也走抛异常路径。
+- `verify_import_round_trip/rollback` 里 `export_checkpoint` 的调用在 `context_transaction.cpp:280`
+  已有 `try/catch (std::exception)` 包裹，安全；`import_checkpoint_current_layout` 在 admission 的
+  `prepare_source`/candidates 内，由 task-47 的候选循环 typed catch 覆盖。
+- 其余抛点复查：`qsa_layer`/`decode.cpp` 的 `pin_blocks`/`flush_block` 在执行路径（任务 44/47 的
+  typed catch）；`copy_checkpoint_row_kv_to/from` 的导出/恢复调用方已由任务 44/47 覆盖。
+
+### 7.2 修改
+
+- `engine_core.h` `resize_qsa_stream_capacity_checked()`（`:2722` 起，catch 在 `:2726`）：`Program::resize_qsa_stream_capacity()`
+  包 `catch (const KvStreamHostSsdRefused& refusal)`：
+  - `++qsa_resize_ssd_refusals_`（新原子计数，`:9620`；公开快照
+    `qsa_resize_ssd_refusal_snapshot()` 在 `:6058` 附近）；
+  - 日志 `[qsa-tier] resize refused: sparse SSD backing growth refused (...); keeping previous QSA
+    geometry slots=<old> window=<old> (target slots=<target> window=<target>)`；
+  - 在旧几何下调用 `recapture_decode_graphs_for_memory()` 并 `note_recapture_pending_if_released()`、
+    `refresh_device_free_sample_after_resize()`（recapture 内部已 noexcept，若其 flush 也被拒绝则
+    记录 `decode graph recapture deferred ...` 并保持 eager+重试）；
+  - 返回 `program.qsa_stream_capacity()` 的 before==after 原 geometry，并置新字段
+    `QsaStreamResizeReport::refused_ssd = true`（`program.h:608`）。不更新
+    `qsa_baseline_slots_/window`。
+- 三个 idle 调用方识别 `report.refused_ssd`：
+  - `apply_pending_qsa_resize()`（`:2907`）：设置既有 backoff（`max(5000, wddm_sample_ms_*25)`）并打
+    `[ctl] qsa host tier resize deferred/refused: sparse SSD backing refused growth ...`；
+  - `apply_state_profile_qsa_resize()`（`:3356`）：`++state_profile_qsa_failures_`、按既有
+    `qsa_state_profile_retry_delay_ms()` 指数退避并打 `[state-profile] QSA resize refused ...`；
+  - WDDM recovery `restore_qsa`（`:5601`）：`wddm_note_recovery_failure("restore QSA host tier",
+    "sparse SSD backing refused growth; previous QSA geometry kept ...")`。
+- `engine.cpp` `Engine::tier_policy_fallbacks()`（`:1168-1176`）：当
+  `core->qsa_resize_ssd_refusal_snapshot() > 0` 时追加去重 token `qsa_resize_ssd_refused`（只在真实
+  发生拒绝后出现；`/control/state.tiers.policy.fallbacks` 可见）。原 `ssd_qsa_backing_grow_refused`
+  仍由 host tier 的 growth refusal 计数触发。
+- `qsa_stream_runtime.h/.cpp` `QsaStreamRuntime::drop_host_tier_window_mappings()` 改为
+  `[[nodiscard]] bool`：逐层调用非抛的 `KvStreamHostTier::try_drop_window_mappings()`；某层因稀疏
+  SSD 增长拒绝而 flush 失败时保留该层 window mapping（dirty 数据不动），继续处理其余层，返回
+  false，并打 `[qsa-stream] drop_host_tier_window_mappings refused layer=<i>: ...`。
+- `program.cpp` `recapture_decode_graphs_impl()`（`:755` 起）：drop 返回 false 时 `clear_all()`、
+  `decode_graphs_released = true`、清 CUDA last error、打
+  `[<tag>] decode graph recapture deferred: QSA host-tier flush refused ... window mappings kept (eager
+  until headroom returns)` 并返回 false（不再落入通用 recapture failed 日志）。
+- `graphs.cpp` `prepare_graphs()`（`:319`）：drop 返回 false 时直接 return（拒绝 capture dry run，
+  保持 eager）；启动构造时 window 为空，不触发。
+- `context_transaction.cpp`：`store_checkpoint_in_tier` / `dump_exported_checkpoint` 的
+  `export_checkpoint(handle)` 各自包 `try/catch (const KvStreamHostSsdRefused&)`：打
+  `[ckpt] tier store skipped: sparse SSD backing growth refused (...)` /
+  `[ckpt] export skipped: sparse SSD backing growth refused (...)` 并返回 `nullopt`（跳过该诊断），
+  新增 include `ops/softmax_attention/qsa/kv_stream_host_tier.h`。
+
+### 7.3 编译 / 测试
+
+- g++ `-std=c++20 -Wall -Wextra -fsyntax-only -I src -I include -I third_party -I <CUDA 13.5 include>`：
+  `engine.cpp`、`qsa_stream_runtime.cpp`、`program.cpp`、`graphs.cpp`、`context_transaction.cpp` 全部 exit 0。
+- MSVC `cl /std:c++20 /utf-8 /W4 /EHsc /Zs /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS`：
+  上述 5 个 TU 无 error。
+- host 测试重跑：`test_checkpoint_accounting` → `ALL PASS`；`test_checkpoint_backend_requirement` → `ALL PASS`。
+- 未新增独立 host 单测（resize/recapture 需要真实 QSA stream runtime + 稀疏 SSD 文件）；
+  `tests/ops/softmax_attention/qsa/test_qsa_stream_host_tier.cpp` 未在无 GPU 环境运行。
+- **未做**：GPU 运行、ninja 全量构建、serve 联调（由 lead 执行）。
+
+### 7.4 残余风险
+
+- resize 失败发生在 `qsa_geometry_change` / `drop_retained_context` 之后时，retained context/prefix
+  已被 `resources_.release_all()` 丢弃（不可逆的缓存损失，不影响正确性）；随后 resize 被拒绝、旧
+  geometry 保留。日志能区分该顺序。
+- 失败路径上的 recapture 若因同一稀疏 SSD 拒绝（drop window 的 flush）再次失败，会进入
+  “eager until headroom returns + idle retry”，不再是 graph 模式；这是有意的安全退化。
+- `QsaStreamRuntime::drop_host_tier_window_mappings()` 只对 typed refusal 非抛；其它异常
+  （CUDA sync/分配失败）仍抛出，recapture 的通用 `catch (std::exception)` 照旧兜底。
+- `resize_capacity` 在回滚某层失败（非 typed，如 bad_alloc/cuda 错误）时仅打印
+  `resize rollback failed`，与改动前一致，不在本轮范围。
+
+### 7.5 lead 的 GPU 验证命令
+
+1) 回归主验证（与 §6 相同，确认本次改动未破坏 503/200 行为）：
+   `cmake --build build-win --target ninfer-serve -j 4`；env
+   `NINFER_QSA_HOST_TIER_SPARSE=1`、`NINFER_QSA_SSD_GROW_REFUSE_AFTER=64`、
+   `NINFER_QSA_HOST_TIER_WINDOW=4096`；serve 参数同 §6；长 prompt 首请求 503（body 含
+   `SSD backing growth refused`），短请求 200，stderr 无 `NInfer worker failed:`。
+2) resize 拒绝观察：resize 没有 serve 控制端点（`Engine::resize_qsa_stream_capacity()` 是公开 API，
+   仅由 state-profile / WDDM pressure-recovery 在 idle 时自动触发）。在 C4/C8 state-profile 或
+   WDDM 压力恢复会触发 QSA 窗口缩放的运行下（`--controller-mode auto`，先让请求把 window 映射
+   满 dirty 块，且 hook `N=64` 使 flush 超阈值），在 server.err 中查找：
+   - `[qsa-tier] resize refused: sparse SSD backing growth refused`（旧 geometry 保留），以及
+     `[ctl] qsa host tier resize deferred/refused: sparse SSD backing refused growth` /
+     `[state-profile] QSA resize refused` / `[wddm-governor] recovery ... sparse SSD backing refused`；
+   - `GET /control/state` → `tiers.policy.fallbacks` 含 `ssd_qsa_backing_grow_refused` 和
+     `qsa_resize_ssd_refused`；
+   - 随后短请求 200，stderr 无 `NInfer worker failed:`；`/control/state.tiers.qsa_slots` 保持旧值。
+   若需要确定性直接触发，可在 GPU 测试进程里构造 `ninfer::Engine`（参考
+   `tests/models/qwen3_5/test_engine_resize_under_load.cpp` 的 options 写法），在一条请求映射过
+   window 后调用 `engine.resize_qsa_stream_capacity(<缩小后的 slots>, <缩小后的 window>)`，预期返回
+   before==after 的原 geometry（不抛异常），日志同上，之后 `engine.qsa_stream_capacity()` 与请求
+   继续可用。
+3) graph recapture 拒绝观察：失败/成功 resize 后的 recapture 在 server.err 打出
+   `[<tag>] decode graph recapture deferred: QSA host-tier flush refused ...` 或
+   `[qsa-stream] drop_host_tier_window_mappings refused layer=`；不应出现 `NInfer worker failed:`。

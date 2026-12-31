@@ -240,7 +240,7 @@ model_instance 构造路径触发，未在 host 测试执行）。
 | `policy.source` | repeatable 激活时 `"repeatable"`，否则 `"controller"` | 与 resolver 当前请求一致 |
 | `policy.repeatable` | `resolve_repeatable_policy(false, 0).active` | NINFER_REPEATABLE 的请求状态（接线前也反映 env 请求） |
 | `policy.explicit` | repeatable 激活时 20 个 override 的 env 名 | 未激活为空数组 |
-| `policy.fallbacks` | 空数组 | 待 TierBudgetPlan/controller 提供 |
+| `policy.fallbacks` | `Engine::tier_policy_fallbacks()`（ModelInstance 启动事件 + 实时 Program/QSA/进程事件） | task-48/58：只发布实际发生的事件；无事件时为空数组；token 见 §2.4 |
 | `counters.kv_restored` | `memory.kv_fetched_pages` | 现有 live fetch 计数，作为 restore 页数的等价代理 |
 | `counters.kv_fetched_pages/spilled_pages/fetched_bytes/spilled_bytes` | `MemorySummary` 同名字段 | 真实 live 计数（扩展字段） |
 | `vram.target_free_mib` | `Engine::tier_memory_observation()` ← `kTierVramBandHighBytes`（`tier_budget.h`） | task-39：VRAM gate 的 facts 始终把 target_free 留 0，solver 用默认高带 1300 MiB；这是 plan 的真实 target |
@@ -259,13 +259,12 @@ model_instance 构造路径触发，未在 host 测试执行）。
 
 task-43 之后，仍未观测（JSON null + `unobserved`）的只剩：
 
-- `policy.fallbacks`：TierBudgetPlan/controller 尚未发布 fallback 列表（仍为空数组）。
 - 无 SSD store 时 `ssd.*` 字节字段（`free/headroom/qsa_*/spill_*/stale_files`）与无 graph 时的
   `vram.graphs_mib`：确实没有对象/来源，保持 null；ssd counters 只要 Program 存在仍可观测。
 - `vram.used_mib`：仅当 `device_memory_snapshot()` 抛错（`cudaMemGetInfo` 失败）或瞬时 `total < free`
   时保持 null。不存在“未测却报 0”的路径。
 
-### 2.3 剩余字段的引擎侧精确 patch（task-43 已应用前四项；`policy.fallbacks` 仍待后续）
+### 2.3 剩余字段的引擎侧精确 patch（task-43 已应用前四项；`policy.fallbacks` 由 task-48/58 应用）
 
 | 目标字段 | 引擎侧来源/改法 |
 |---|---|
@@ -273,7 +272,41 @@ task-43 之后，仍未观测（JSON null + `unobserved`）的只剩：
 | `vram.reserve_mib` | **已由 task-43 应用**：`construct_model_once()` 最终 solve 后写 `ModelInstance::tier_vram_reserve_bytes_`，getter `tier_vram_reserve_bytes()`；Engine 读取并转 MiB |
 | `ram.expert_pinned_mib` / `expert_pageable_mib` | **已由 task-43 应用**：`HostExpertResidency` 新增 `arena_bytes()`/`pinned_bytes()` 只读 getter；`Engine::tier_memory_observation()` 计算 `pinned` 与 `arena-pinned` |
 | `counters.kv_spill_need` | **已由 task-43 应用**：`HostKVExtentStore` 新增 `spill_need_count()`（`spill_redundant` 持有 spill 文件时每次 need 事件 +1）；`Program::ssd_tier_stats()` 覆盖 `SsdCounters.spill_need`/`spill_freed`；Engine 设 `kv_spill_need_observed=true`。注意：这是 need **事件次数**，不是字节数 |
-| `policy.fallbacks` | TierBudgetPlan/controller 的 fallback 列表（task-33/controller），直接映射到该数组 |
+| `policy.fallbacks` | **已由 task-48/58 应用**：`Engine::tier_policy_fallbacks()` 汇总启动期 `ModelInstance::tier_policy_fallbacks_`、实时 Program/QSA 信号和进程级 `tier_policy_events` 计数；`control.cpp` 每帧转发到 `TierStateObservation::policy_fallbacks`。无实际事件时为空数组，不造假 |
+
+### 2.4 `policy.fallbacks` 实际事件来源（task-48 / task-58）
+
+#### 启动期（ModelInstance，`model_instance.cpp`）
+
+`construct_model()` 在入口清空 thread-local 事件缓冲，`record_tier_policy_fallback()` 去重并保序，
+成功返回时由 `finish_with_fallbacks` 写入 `ModelInstance::tier_policy_fallbacks_`。只在事件真实
+发生时记录：`vram_fixed_tight_baseline`、`vram_tight_baseline`、`kv_device_lowered`、`ec_reduced`、
+`vram_reserve_lowered`、`vram_below_band`、`tree16_scratch_blocked_chain`、`ssd_store_capped`、
+`ssd_store_refused`、`ssd_qsa_backing_grow_refused`、`ssd_spill_grow_refused`、
+`f14_expert_cache_shrink`、`f19_expert_cache_regrow`、`graph_capture_skipped`、
+`program_kv_min_capacity_recovery`、`qsa_non_streamed_paged_kv`、`routed_experts_streamed`、
+`routed_experts_host_ram`、`routed_experts_artifact`。
+
+#### 实时与进程级（`Engine::tier_policy_fallbacks()`）
+
+| token | 实际来源 |
+|---|---|
+| `graph_released_for_memory` | `Program::decode_graphs_released()`（内存释放后 decode 永久走 eager，或重捕获失败） |
+| `graph_eager_fallback` | `Program::decode_graphs_enabled() && !has_captured_decode_graphs()`（graphs 可用但没有安装任何 family） |
+| `ssd_store_refused` | `Program::ssd_tier_stats()` 的 QSA/spill refusal_count>0 或 refusal 为拒绝原因 |
+| `ssd_qsa_backing_grow_refused` / `ssd_spill_grow_refused` | 对应 grow-refusal 计数 > 0 |
+| `qsa_pageable_tier_fallback` | 进程级 `qsa_tier_counters().pageable_fallbacks > 0` |
+| `qsa_resize_ssd_refused` | engine-core 的 QSA resize SSD 拒绝快照 > 0（task-57） |
+| `graph_family_evicted` | **task-58**：`graphs.cpp::evict_graph_family_for_wddm()` 实际清空一个非空 graph family（由 `wddm_graph_admission_gate()` 在 instantiate 前 free < 192 MiB 时触发；正在实例化的 active family 受保护） |
+| `restore_skipped_low_vram` | **task-58**：`context_cache/resource_manager.h::wddm_restore_admission_detail::allowed()` 中 `wddm_restore_vram_ok()` 返回 false（Windows 任一设备 free < 256 MiB）时，`restore_from_cache` 返回 cache miss 并回退 prefill |
+
+`graph_family_evicted` / `restore_skipped_low_vram` 的计数定义在 `tier_budget.h` 的
+`tier_policy_events` 命名空间（inline 函数内 static atomic，跨 TU 单实例、进程级、事件发生前为 0），
+由事件现场立即 `fetch_add(1)`；`Engine::tier_policy_fallbacks()` 末尾调用
+`append_process_fallbacks()` 追加 token。`tier_vram_admission()` 的
+`evict_graphs_before_instantiate` / `allow_restore` 只是准入决策，不是已发生的事件，不能单独作为
+fallback 发布。计数是进程级（与 QSA 计数同语义），多 engine 进程里可能反映其他 engine 的实际事件；
+没有回退时 `fallbacks` 保持空数组 `[]`。
 
 ---
 

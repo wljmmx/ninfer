@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/storage/checkpoint_backend_requirement.h"
+#include "models/common/text_arch/program/storage/checkpoint_mapping_bounds.h"
 
 #include <algorithm>
 #include <iterator>
@@ -302,6 +303,10 @@ std::vector<PhysicalOwners> physical_owner_sets(const ProgramImpl& program, Phys
             const auto& history = facts.histories[index];
             const auto address  = pool.histories[index].address;
             if (!address.valid()) { continue; }
+            // task-60: the history's implied coverage can name pages the address has not mapped
+            // yet (an imported record's backend address between binding and its first prefill
+            // step). Only mapped pages exist physically, so the walk is bounded by them.
+            const std::uint32_t mapped = pool.addresses->mapped_pages(address);
             boundaries.clear();
             boundaries.push_back(0);
             for (const auto owner : history.checkpoints) {
@@ -314,7 +319,10 @@ std::vector<PhysicalOwners> physical_owner_sets(const ProgramImpl& program, Phys
             std::sort(boundaries.begin(), boundaries.end());
             boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
             for (std::size_t interval = 1; interval < boundaries.size(); ++interval) {
-                const auto begin = boundaries[interval - 1], end = boundaries[interval];
+                const auto span =
+                    bounded_page_span(boundaries[interval - 1], boundaries[interval], mapped);
+                if (span.first == span.second) { continue; }
+                const auto begin = span.first, end = span.second;
                 std::vector<std::uint32_t> holders;
                 for (const auto owner : history.checkpoints) {
                     const auto& record = *program.checkpoints[owner].value;
@@ -1119,11 +1127,17 @@ bool ProgramImpl::start_demote(const ContextDemotion& quote) {
             const auto& slot = checkpoints[index];
             if (!slot.value || (!main && !slot.value->kv->backend)) { continue; }
             const auto& record = *slot.value;
+            const auto address = main ? record.kv->text : *record.kv->backend;
             holders.push_back(
                 {{this, index, slot.generation},
-                 main ? record.kv->text : *record.kv->backend,
-                 kv_pages_for_frontier(
-                     main ? record.frontier : reclaim_record_backend_frontier(*this, record))});
+                 address,
+                 // task-60: a holder only names pages its address has mapped; an imported
+                 // record's backend address can still be unmapped while the first prefill step
+                 // has not materialized it. Indexing it in the revalidation loop below threw.
+                 bounded_page_count(
+                     kv_pages_for_frontier(main ? record.frontier
+                                                : reclaim_record_backend_frontier(*this, record)),
+                     addresses->mapped_pages(address))});
         }
         const auto stride      = main ? text_host_kv_page_stride : backend_host_kv_page_stride;
         std::size_t host_bytes = 0;

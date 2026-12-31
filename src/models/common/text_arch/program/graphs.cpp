@@ -15,6 +15,7 @@
 #include "core/nvtx.h"
 #include "core/device.h"
 #include "runtime/engine/host_arena_budget.h"
+#include "runtime/engine/tier_budget.h"
 
 #include <algorithm>
 #include <array>
@@ -119,6 +120,8 @@ bool evict_graph_family_for_wddm(DecodeGraphFamily& family, const char* name,
                  "[graph] wddm admission: evicted older %s graph family; free=%llu MiB\n", name,
                  static_cast<unsigned long long>(free_bytes >> 20));
     std::fflush(stderr);
+    // task-58: actual eviction event for /control/state.tiers.policy.fallbacks.
+    ninfer::runtime::tier_policy_events::note_graph_family_evicted();
     return true;
 }
 
@@ -310,7 +313,10 @@ void ProgramImpl::prepare_graphs() {
     // in program.cpp already dropped them before calling here).
     if (decoder != nullptr) {
         if (auto* qsa = decoder->text_kv.qsa_stream_runtime(); qsa != nullptr && qsa->enabled()) {
-            qsa->drop_host_tier_window_mappings();
+            // task-57: if the sparse SSD backing refuses the flush of mapped window blocks, decline
+            // the capture dry run here (the mappings and their dirty data stay in place; eager
+            // execution continues and the idle recapture path retries later).
+            if (!qsa->drop_host_tier_window_mappings()) { return; }
         }
     }
     // The host-leg recipe is chosen from environment flags at construction time, but whether a

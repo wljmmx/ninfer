@@ -12,9 +12,141 @@
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::models::text_arch::execution {
+namespace {
+
+constexpr std::int32_t kExactHiddenRows = 2048;
+constexpr std::int32_t kExactQkvRows    = 8192;
+constexpr std::int32_t kExactValueRows  = 4096;
+constexpr std::int32_t kExactZRows      = 4096;
+
+// NINFER_MTP_EXACT_VERIFY=1 (opt-in, default OFF; task-59): a shared GDN input-projection
+// numeric contract for decode (gdn_projection_snapshot) and speculative verify
+// (gdn_projection_record). Default decode runs the fused Q8 decode route (DecodeFused: T=1 GEMV
+// feeding FP32 projection accumulators into a fused conv epilogue) while verify/RecordForReplay
+// runs compose_record (T=8 SplitK-MMA projection materialised to BF16 + generic conv). Those two
+// contracts cannot agree bitwise even for one token: the projection kernel differs by T and the
+// conv consumes FP32 accumulators on one side and a BF16 plane on the other. Under this switch
+// BOTH sides use the composed contract with the T=1 projection kernel per column: project every
+// physical column with the plain single-parent Q8 op (the same DecodeR8Direct GEMV a T=1 decode
+// uses, writing BF16), then run the generic projected conv (gdn_projected_conv_kernel) with the
+// same BF16 plane. The conv epilogue still reads the BF16 plane (compose_record's contract), so
+// the record plane is exactly the projection plane and fold's published history equals the
+// history the snapshot writes. The switch must be set for BOTH `--spec none` and `--spec mtp`
+// runs being compared; it changes decode's GDN numerics and costs one projection launch per
+// column, so it is a verification/diagnostic mode, never a default.
+bool mtp_exact_verify_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_MTP_EXACT_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+// Only the released Qwen4-35B-A3B geometry (hidden 2048, q/k 2048, v/z 4096, conv width 4,
+// single row-split Q8 parent) takes the exact route; every other artifact keeps its default.
+const LinearParameters* exact_q8_projection(const GdnParameters& parameters,
+                                            const GdnConfig& config) {
+    if (!mtp_exact_verify_enabled()) { return nullptr; }
+    const auto* single = std::get_if<LinearParameters>(&parameters.projection);
+    if (single == nullptr || single->weight.qtype != QType::Q8_G32_FP16) { return nullptr; }
+    if (single->weight.n != kExactQkvRows + kExactZRows || single->weight.k != kExactHiddenRows) {
+        return nullptr;
+    }
+    if (config.key_width() != kExactHiddenRows || config.value_width() != kExactZRows ||
+        config.linear_conv_kernel_dim != 4) {
+        return nullptr;
+    }
+    return single;
+}
+
+bool exact_aligned16(const void* data) {
+    return data != nullptr && (reinterpret_cast<std::uintptr_t>(data) & 15U) == 0;
+}
+
+bool exact_bf16_layer(const Tensor& tensor, std::int32_t rows, std::int32_t width,
+                      std::int32_t batch) {
+    return tensor.dtype == DType::BF16 && tensor.ne[0] == rows && tensor.ne[1] == width &&
+           tensor.ne[2] == batch && tensor.ne[3] == 1 && tensor.is_contiguous() &&
+           exact_aligned16(tensor.data);
+}
+
+bool exact_selector(const Tensor& tensor, std::int32_t batch) {
+    return tensor.dtype == DType::I32 && tensor.ne[0] == batch && tensor.ne[1] == 1 &&
+           tensor.ne[2] == 1 && tensor.ne[3] == 1 && tensor.is_contiguous() &&
+           tensor.data != nullptr;
+}
+
+bool exact_conv_weight(const Tensor& tensor) {
+    return tensor.dtype == DType::BF16 && tensor.ne[0] == kExactQkvRows && tensor.ne[1] == 4 &&
+           tensor.ne[2] == 1 && tensor.ne[3] == 1 && tensor.is_contiguous() &&
+           exact_aligned16(tensor.data);
+}
+
+bool exact_conv_states(const Tensor& tensor, std::int32_t min_slots) {
+    return tensor.dtype == DType::BF16 && tensor.ne[0] == kExactQkvRows && tensor.ne[1] == 3 &&
+           tensor.ne[2] >= min_slots && tensor.ne[3] == 1 && tensor.is_contiguous() &&
+           exact_aligned16(tensor.data);
+}
+
+bool exact_snapshot_domain(const GdnParameters& parameters, const Tensor& hidden,
+                           const Tensor& conv_states, const Tensor& valid_columns,
+                           const Tensor& initial_slots, const Tensor& destination_slots,
+                           const Tensor& query, const Tensor& key, const Tensor& value,
+                           const Tensor& z) {
+    const std::int32_t width = hidden.ne[1];
+    const std::int32_t batch = hidden.ne[2];
+    if (width <= 0 || batch <= 0 || batch > 8 ||
+        static_cast<std::int64_t>(width) * batch > 8192) {
+        return false;
+    }
+    if (!exact_bf16_layer(hidden, kExactHiddenRows, width, batch) ||
+        !exact_bf16_layer(query, kExactHiddenRows, width, batch) ||
+        !exact_bf16_layer(key, kExactHiddenRows, width, batch) ||
+        !exact_bf16_layer(value, kExactValueRows, width, batch) ||
+        !exact_bf16_layer(z, kExactZRows, width, batch)) {
+        return false;
+    }
+    if (!exact_conv_weight(parameters.convolution) ||
+        !exact_conv_states(conv_states, width * batch)) {
+        return false;
+    }
+    if (!exact_selector(initial_slots, batch) || !exact_selector(destination_slots, batch)) {
+        return false;
+    }
+    if (valid_columns.data != nullptr && !exact_selector(valid_columns, batch)) { return false; }
+    return true;
+}
+
+bool exact_record_domain(const GdnParameters& parameters, const Tensor& hidden,
+                         const Tensor& conv_states, const Tensor& valid_columns,
+                         const Tensor& initial_slots, const Tensor& conv_record,
+                         const Tensor& query, const Tensor& key, const Tensor& value,
+                         const Tensor& z) {
+    const std::int32_t width = hidden.ne[1];
+    const std::int32_t batch = hidden.ne[2];
+    if (width < 2 || width > 16 || batch <= 0 || batch > 8) { return false; }
+    if (!exact_bf16_layer(hidden, kExactHiddenRows, width, batch) ||
+        !exact_bf16_layer(conv_record, kExactQkvRows, width, batch) ||
+        !exact_bf16_layer(query, kExactHiddenRows, width, batch) ||
+        !exact_bf16_layer(key, kExactHiddenRows, width, batch) ||
+        !exact_bf16_layer(value, kExactValueRows, width, batch) ||
+        !exact_bf16_layer(z, kExactZRows, width, batch)) {
+        return false;
+    }
+    if (!exact_conv_weight(parameters.convolution) || !exact_conv_states(conv_states, 1)) {
+        return false;
+    }
+    if (!exact_selector(initial_slots, batch)) { return false; }
+    if (valid_columns.data != nullptr && !exact_selector(valid_columns, batch)) { return false; }
+    return true;
+}
+
+} // namespace
 
 std::size_t gdn_projection_workspace_bytes(const GdnParameters& parameters, std::int32_t first,
                                            std::int32_t last) {
@@ -77,6 +209,15 @@ std::size_t gdn_snapshot_workspace_bytes(const GdnParameters& parameters, const 
             static_cast<std::int32_t>(config.key_width()),
             static_cast<std::int32_t>(config.key_width()),
             static_cast<std::int32_t>(config.value_width()), batch, first_width, last_width);
+    }
+    // Exact mode materialises the [channels, width*batch] BF16 projection plane in the caller
+    // arena before the generic projected conv (the default fused routes need no such plane).
+    if (batch > 0 && last_width > 0 && exact_q8_projection(parameters, config) != nullptr) {
+        const std::size_t columns =
+            static_cast<std::size_t>(batch) * static_cast<std::size_t>(last_width);
+        const std::size_t plane = static_cast<std::size_t>(config.conv_channels()) * columns *
+                                  sizeof(std::uint16_t);
+        bytes = std::max(bytes, plane + 256);
     }
     // The native overlap contract takes a disjoint span even for a zero-scratch fused route.
     return std::max(std::size_t{1}, bytes);
@@ -152,6 +293,39 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
                              const Tensor& destination_slots, Tensor& query, Tensor& key,
                              Tensor& value, Tensor& z, WorkspaceArena& workspace,
                              cudaStream_t stream, std::int64_t conv_slot_stride) {
+    const bool exact =
+        exact_q8_projection(parameters, config) != nullptr &&
+        exact_snapshot_domain(parameters, hidden, conv_states, valid_columns, initial_slots,
+                              destination_slots, query, key, value, z);
+    if (exact) {
+        const std::int32_t width   = hidden.ne[1];
+        const std::int32_t batch   = hidden.ne[2];
+        const std::int32_t columns = width * batch;
+        auto scope                 = workspace.scope();
+        WorkspaceArena scratch(workspace.alloc_bytes(gdn_snapshot_workspace_bytes(
+            parameters, config, batch, width, width)));
+        Tensor projected = scratch.alloc(DType::BF16, {kExactQkvRows, columns});
+        for (std::int32_t col = 0; col < columns; ++col) {
+            auto* hidden_col_data = static_cast<char*>(hidden.data) +
+                                    static_cast<std::size_t>(col) * kExactHiddenRows *
+                                        sizeof(std::uint16_t);
+            auto* projected_col_data = static_cast<char*>(projected.data) +
+                                       static_cast<std::size_t>(col) * kExactQkvRows *
+                                           sizeof(std::uint16_t);
+            auto* z_col_data = static_cast<char*>(z.data) +
+                               static_cast<std::size_t>(col) * kExactZRows *
+                                   sizeof(std::uint16_t);
+            const Tensor hidden_col(hidden_col_data, DType::BF16, {kExactHiddenRows, 1});
+            Tensor projected_col(projected_col_data, DType::BF16, {kExactQkvRows, 1});
+            Tensor z_col(z_col_data, DType::BF16, {kExactZRows, 1});
+            gdn_projection(hidden_col, parameters, projected_col, z_col, scratch, stream);
+        }
+        Tensor projected_layer(projected.data, DType::BF16, {kExactQkvRows, width, batch});
+        ops::detail::gdn_projected_conv_snapshot_launch(
+            projected_layer, parameters.convolution, conv_states, valid_columns, initial_slots,
+            destination_slots, query, key, value, stream, conv_slot_stride);
+        return;
+    }
     auto scope = workspace.scope();
     WorkspaceArena scratch(workspace.alloc_bytes(gdn_snapshot_workspace_bytes(
         parameters, config, hidden.ne[2], hidden.ne[1], hidden.ne[1])));
@@ -189,6 +363,37 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                            Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
                            std::int64_t conv_slot_stride) {
+    const bool exact =
+        exact_q8_projection(parameters, config) != nullptr &&
+        exact_record_domain(parameters, hidden, conv_states, valid_columns, initial_slots,
+                            conv_record, query, key, value, z);
+    if (exact) {
+        const std::int32_t width   = hidden.ne[1];
+        const std::int32_t batch   = hidden.ne[2];
+        const std::int32_t columns = width * batch;
+        auto scope                 = workspace.scope();
+        WorkspaceArena scratch(workspace.alloc_bytes(
+            gdn_record_workspace_bytes(parameters, config, batch, width, width)));
+        for (std::int32_t col = 0; col < columns; ++col) {
+            auto* hidden_col_data = static_cast<char*>(hidden.data) +
+                                    static_cast<std::size_t>(col) * kExactHiddenRows *
+                                        sizeof(std::uint16_t);
+            auto* record_col_data = static_cast<char*>(conv_record.data) +
+                                    static_cast<std::size_t>(col) * kExactQkvRows *
+                                        sizeof(std::uint16_t);
+            auto* z_col_data = static_cast<char*>(z.data) +
+                               static_cast<std::size_t>(col) * kExactZRows *
+                                   sizeof(std::uint16_t);
+            const Tensor hidden_col(hidden_col_data, DType::BF16, {kExactHiddenRows, 1});
+            Tensor record_col(record_col_data, DType::BF16, {kExactQkvRows, 1});
+            Tensor z_col(z_col_data, DType::BF16, {kExactZRows, 1});
+            gdn_projection(hidden_col, parameters, record_col, z_col, scratch, stream);
+        }
+        ops::detail::gdn_projected_conv_record_launch(
+            conv_record, parameters.convolution, conv_states, valid_columns, initial_slots,
+            query, key, value, stream, conv_slot_stride);
+        return;
+    }
     auto scope = workspace.scope();
     WorkspaceArena scratch(workspace.alloc_bytes(
         gdn_record_workspace_bytes(parameters, config, hidden.ne[2], hidden.ne[1], hidden.ne[1])));

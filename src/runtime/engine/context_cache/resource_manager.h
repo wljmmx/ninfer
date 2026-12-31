@@ -12,6 +12,7 @@
 #include "runtime/engine/context_cache/prefix_index.h"
 #include "runtime/engine/context_cache/types.h"
 #include "runtime/engine/host_arena_budget.h"
+#include "runtime/engine/tier_budget.h"
 
 #include <cuda_runtime.h>
 
@@ -64,6 +65,8 @@ inline bool allowed(const char* reason_tag) {
             continue;
         }
         if (!wddm_restore_vram_ok(static_cast<std::uint64_t>(free_bytes), true)) {
+            // task-58: actual restore-skip event for /control/state.tiers.policy.fallbacks.
+            tier_policy_events::note_restore_skipped_low_vram();
             std::fprintf(stderr,
                          "[lmcache] restore declined: WDDM admission %s (device=%d free=%llu MiB "
                          "< %llu MiB)\n",

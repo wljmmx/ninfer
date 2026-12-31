@@ -12,4 +12,5 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa_launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kv_stream.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kv_stream_host_tier.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/qsa_tree16_ops.cu"
 )

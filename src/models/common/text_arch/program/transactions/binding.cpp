@@ -943,6 +943,14 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
 }
 
 void ProgramImpl::prepare_binding(ContextTransaction& tx) {
+    // The source checkpoint's shared KV history may have gained committed coverage since its
+    // checkpoint requirement was last computed (task-60: an LMCache-imported record gains its
+    // backend address on the first binding; once that active backend looks like a target/active
+    // prefix source, its checkpoint requirement must reflect the committed coverage or
+    // prepare_active_prefix_view refuses the prefix as unprotected). refresh_history_requirements
+    // clamps the implied MTP backend coverage to the current committed frontier and is the same
+    // invariant maintainer used after publish/capture.
+    if (tx.source) { refresh_history_requirements(checkpoint(*tx.source).kv); }
     const auto prepare = [&](KVAddressSpaceStore& addresses, LogicalKVPageStore& pages,
                              KVAddressSpaceHandle destination,
                              std::optional<KVAddressSpaceHandle> source, std::uint32_t prefix,

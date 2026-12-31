@@ -2719,8 +2719,35 @@ public:
                     "still reference the old window/slots)");
             }
             models::text_arch::execution::discard_layer_graph_captures();
-            const auto report =
-                instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks);
+            models::text_arch::QsaStreamResizeReport report;
+            try {
+                report =
+                    instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks);
+            } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
+                // task-57: the sparse SSD backing refused the growth the window rebuild needed.
+                // KvStreamHostTier::resize_window reserves every evicted block before mutating its
+                // live window, and QsaStreamRuntime::resize_capacity rolls the already-resized
+                // layers back, so the old window/mappings and slot count are still in place.
+                // Rebuild the graphs released above under that old geometry and report the refusal
+                // to the caller (unchanged geometry + refused_ssd); never let it reach the
+                // worker's fail-all catch.
+                ++qsa_resize_ssd_refusals_;
+                std::fprintf(stderr,
+                             "[qsa-tier] resize refused: sparse SSD backing growth refused (%s); "
+                             "keeping previous QSA geometry slots=%d window=%llu-%llu "
+                             "(target slots=%d window=%llu)\n",
+                             refusal.what(), current_qsa.slots_after,
+                             static_cast<unsigned long long>(current_qsa.window_blocks_after_min),
+                             static_cast<unsigned long long>(current_qsa.window_blocks_after_max),
+                             target_slots, static_cast<unsigned long long>(target_window_blocks));
+                std::fflush(stderr);
+                const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+                note_recapture_pending_if_released(graphed);
+                refresh_device_free_sample_after_resize();
+                report = instance_.program->qsa_stream_capacity();
+                report.refused_ssd = report.enabled;
+                return report;
+            }
             if (report.enabled) {
                 // The runtime's last applied geometry is the settled baseline: a later mode
                 // change or pressure target starts from what is actually allocated, not from a
@@ -2877,6 +2904,20 @@ public:
             const auto report = resize_qsa_stream_capacity_checked(
                 target_slots, target_window, /*drop_retained_context=*/wddm_governor_active_);
             if (!report.enabled) return;
+            if (report.refused_ssd) {
+                // task-57: sparse SSD backing refused the resize growth; old geometry kept.
+                qsa_resize_backoff_until_ms_ =
+                    monotonic_ms() + std::max<std::uint64_t>(5000, wddm_sample_ms_ * 25);
+                std::fprintf(stderr,
+                             "[ctl] qsa host tier resize deferred/refused: sparse SSD backing "
+                             "refused growth (target slots=%d window=%llu; keeping slots=%d "
+                             "window=%llu; retry after backoff while pressure persists)\n",
+                             target_slots, static_cast<unsigned long long>(target_window),
+                             report.slots_after,
+                             static_cast<unsigned long long>(report.window_blocks_after_min));
+                std::fflush(stderr);
+                return;
+            }
             qsa_resize_backoff_until_ms_ = 0;
             std::size_t qsa_free_bytes = 0, qsa_total_bytes = 0;
             if (cudaMemGetInfo(&qsa_free_bytes, &qsa_total_bytes) == cudaSuccess) {
@@ -3312,6 +3353,24 @@ public:
             const auto report = resize_qsa_stream_capacity_checked(
                 target_slots, target_window, /*drop_retained_context=*/false);
             if (!report.enabled) return;
+            if (report.refused_ssd) {
+                // task-57: sparse SSD backing refused growth; old geometry kept, count a failure
+                // so the state-profile retry backoff grows like any other failed resize.
+                ++state_profile_qsa_failures_;
+                const std::uint64_t delay =
+                    ninfer::qsa_state_profile_retry_delay_ms(state_profile_qsa_failures_);
+                state_profile_qsa_retry_at_ms_ = now + delay;
+                std::fprintf(stderr,
+                             "[state-profile] QSA resize refused: sparse SSD backing growth "
+                             "refused (keeping slots=%d window=%llu; target slots=%d window=%llu; "
+                             "backoff %llu ms, failure=%u)\n",
+                             report.slots_after,
+                             static_cast<unsigned long long>(report.window_blocks_after_min),
+                             target_slots, static_cast<unsigned long long>(target_window),
+                             static_cast<unsigned long long>(delay), state_profile_qsa_failures_);
+                std::fflush(stderr);
+                return;
+            }
             state_profile_qsa_retry_at_ms_ = 0;
             state_profile_qsa_failures_ = 0;
             // The applied geometry is the settled runtime baseline for later live mode changes
@@ -5539,6 +5598,14 @@ public:
                         "the model no longer reports an enabled streamed QSA tensor tier");
                     return;
                 }
+                if (report.refused_ssd) {
+                    wddm_note_recovery_failure(
+                        "restore QSA host tier",
+                        "sparse SSD backing refused growth; previous QSA geometry kept slots=" +
+                            std::to_string(report.slots_after) + " window=" +
+                            std::to_string(report.window_blocks_after_min));
+                    return;
+                }
                 if (report.slots_after != plan.qsa_slots ||
                     report.window_blocks_after_min != plan.qsa_window_blocks) {
                     wddm_note_recovery_failure(
@@ -5986,6 +6053,10 @@ public:
     // penetration). It must stay zero.
     [[nodiscard]] std::uint64_t resize_accepted_inflight_snapshot() const {
         return resize_accepted_inflight_.load(std::memory_order_relaxed);
+    }
+    // task-57: how many idle QSA host-tier resizes were refused by the sparse SSD backing.
+    [[nodiscard]] std::uint64_t qsa_resize_ssd_refusal_snapshot() const noexcept {
+        return qsa_resize_ssd_refusals_.load(std::memory_order_relaxed);
     }
 
 private:
@@ -9544,6 +9615,9 @@ private:
     // already holds that lock (see outstanding_snapshot).
     std::atomic<std::size_t> outstanding_{0};
     std::atomic<std::uint64_t> resize_accepted_inflight_{0};
+    // task-57: idle QSA host-tier resizes refused because the sparse SSD backing could not grow.
+    // Read lock-free by Engine::tier_policy_fallbacks() ("qsa_resize_ssd_refused").
+    std::atomic<std::uint64_t> qsa_resize_ssd_refusals_{0};
     // Task-60: a vision-triggered pool shrink released whole-step graphs during binding; the
     // actual recapture is deferred to the worker's real idle scheduling point (recapture resets
     // PLE/KV/state tables that require no active request).

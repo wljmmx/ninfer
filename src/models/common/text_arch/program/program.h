@@ -602,6 +602,10 @@ struct PhysicalUsageSnapshot {
 // the per-layer pinned windows (the constructor's allocation fallback can leave them different).
 struct QsaStreamResizeReport {
     bool          enabled                    = false;
+    // task-57: true when the resize was NOT applied because the sparse QSA SSD backing refused
+    // the growth the window rebuild needed. All before/after geometry fields then carry the
+    // unchanged (current) geometry; callers treat the resize as failed and back off.
+    bool          refused_ssd                = false;
     std::int32_t  slots_before               = 0;
     std::int32_t  slots_after                = 0;
     std::uint64_t window_blocks_before_min   = 0;

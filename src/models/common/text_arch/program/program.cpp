@@ -752,7 +752,24 @@ bool Program::recapture_decode_graphs_impl(const char* owner_tag) noexcept {
                 // blocks. A QSA resize replaces that map with a cold one; a tier-0 refresh
                 // does not resize QSA, so make the map cold explicitly before the eager warm
                 // walks the resolver again.
-                qsa->drop_host_tier_window_mappings();
+                if (!qsa->drop_host_tier_window_mappings()) {
+                    // task-57: sparse SSD backing refused to flush some layer's mapped window
+                    // blocks. Keep the mappings (dirty data stays in the window), clear the graph
+                    // families and stay eager; the idle recapture path retries when headroom
+                    // returns. Never fail the worker for this.
+                    clear_all();
+                    impl_->decode_graphs_released = true;
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr,
+                                 "[%s] decode graph recapture deferred: QSA host-tier flush "
+                                 "refused (sparse SSD backing growth); window mappings kept (eager "
+                                 "until headroom returns)\n",
+                                 owner_tag);
+                    std::fflush(stderr);
+                    trim_cuda_graph_memory_and_log(impl_->device.device,
+                                                   "after recapture defer (QSA flush refused)");
+                    return false;
+                }
                 qsa->reset_replay_state(impl_->device.stream);
                 if (cudaStreamSynchronize(impl_->device.stream) != cudaSuccess) {
                     throw std::runtime_error("QSA replay-state reset before graph recapture failed");

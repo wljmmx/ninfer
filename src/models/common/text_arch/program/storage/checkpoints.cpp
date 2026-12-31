@@ -2,6 +2,7 @@
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/storage/checkpoint_accounting.h"
 #include "models/common/text_arch/program/storage/checkpoint_backend_requirement.h"
+#include "models/common/text_arch/program/storage/checkpoint_mapping_bounds.h"
 #include "core/device.h"
 
 #include <algorithm>
@@ -593,7 +594,14 @@ ProgramImpl::checkpoint_footprint(std::span<const CheckpointHandle> handles) con
     const auto count = [&](const KVAddressSpaceStore& addresses, const LogicalKVPageStore& pages,
                            KVAddressSpaceHandle address, std::uint32_t frontier,
                            std::vector<std::uint8_t>& seen, std::uint32_t& device_pages) {
-        for (std::uint32_t index = 0; index < kv_pages_for_frontier(frontier); ++index) {
+        // task-60: an imported (LMCache) record's history gains a backend address on its first
+        // binding; that address is only reserved at commit and its pages are materialized at
+        // the first prefill step, so before that step the implied coverage (frontier - 1) names
+        // pages the address has not mapped. A page that is not mapped has no replica to count,
+        // and logical_page() past the mapping would throw out_of_range.
+        const std::uint32_t count =
+            bounded_page_count(kv_pages_for_frontier(frontier), addresses.mapped_pages(address));
+        for (std::uint32_t index = 0; index < count; ++index) {
             const auto page = addresses.logical_page(address, index);
             auto& visited   = seen[pages.descriptor_index(page)];
             if (visited) { continue; }
@@ -663,7 +671,10 @@ CheckpointSummary ProgramImpl::checkpoint_summary(CheckpointHandle handle) const
                           std::uint32_t& evictable, std::uint32_t& spilled_pages) {
         const std::size_t stride = &pages == text_kv_pages.get() ? text_host_kv_page_stride
                                                                  : backend_host_kv_page_stride;
-        for (std::uint32_t index = 0; index < kv_pages_for_frontier(frontier); ++index) {
+        // task-60: see checkpoint_footprint(); bound the walk by the address's mapped pages.
+        const std::uint32_t count =
+            bounded_page_count(kv_pages_for_frontier(frontier), addresses.mapped_pages(address));
+        for (std::uint32_t index = 0; index < count; ++index) {
             const auto page = addresses.logical_page(address, index);
             if (unpinned && page_evictable(pages, page)) { ++evictable; }
             const bool spilled = pages.spilled(page);

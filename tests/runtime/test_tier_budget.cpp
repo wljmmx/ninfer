@@ -791,6 +791,112 @@ void test_tree16_headroom_solver_band() {
           "below-band baseline never grants optional tree scratch");
 }
 
+// task-58: Tree-16 scratch geometry derived from the current pack config.
+void test_tree16_geometry_from_pack() {
+    using namespace ninfer::models::text_arch::execution;
+    Tree16PackGeometryFacts qwen;
+    qwen.lanes = 8;
+    qwen.columns = 16;
+    qwen.streamed_qsa_kv = true;
+    qwen.attention_layers = 10;
+    qwen.attention_head_dim = 256;
+    qwen.attention_kv_heads = 2;
+    qwen.has_gdn = true;
+    qwen.gdn_key_heads = 16;
+    qwen.gdn_key_head_dim = 128;
+    qwen.gdn_value_heads = 32;
+    qwen.gdn_value_head_dim = 128;
+    qwen.gdn_conv_kernel_dim = 4;
+    qwen.has_ple = true;
+    qwen.ple_embed_dim = 2048;
+
+    const auto qwen_legacy = tree16_tier_request(
+        plan_tree16_state(tree16_qwen4_35b_state_geometry(8, kTree16VerifyColumns)));
+    check(qwen_legacy.valid && qwen_legacy.vram_workspace_bytes == 74096640ULL,
+          "Qwen4-35B legacy geometry still requests 74,096,640 B");
+    check(tree16_scratch_bytes_for_pack(qwen) == qwen_legacy.vram_workspace_bytes,
+          "pack-derived Qwen4-35B facts reproduce the legacy C8 x 16 upper bound");
+    auto qwen_c1 = qwen;
+    qwen_c1.lanes = 1;
+    auto qwen_c4 = qwen;
+    qwen_c4.lanes = 4;
+    check(tree16_scratch_bytes_for_pack(qwen_c1) == 9262080ULL,
+          "pack-derived Qwen4-35B C1 x 16 request is 8.83 MiB");
+    check(tree16_scratch_bytes_for_pack(qwen_c4) == 37048320ULL,
+          "pack-derived Qwen4-35B C4 x 16 request is 35.33 MiB");
+
+    // Non-Qwen4 pack: dense BF16 K+V over all text layers, no GDN/PLE region.
+    Tree16PackGeometryFacts dense;
+    dense.lanes = 8;
+    dense.columns = 16;
+    dense.attention_layers = 8;
+    dense.attention_head_dim = 128;
+    dense.attention_kv_heads = 4;
+    check(dense.attention_head_dim * dense.attention_kv_heads * 4 == 2048ULL,
+          "dense BF16 KV block is head_dim * kv_heads * 4 B per token");
+    check(tree16_scratch_bytes_for_pack(dense) == 2097152ULL,
+          "dense 8-layer pack request is 8*16*2048*8 = 2,097,152 B");
+    Tree16StateGeometry dense_geometry;
+    dense_geometry.kv_block_bytes = 2048;
+    dense_geometry.kv_block_tokens = 1;
+    dense_geometry.kv_layers_budgeted = 8;
+    dense_geometry.gdn_layers_budgeted = 0;
+    dense_geometry.ple_layers_budgeted = 0;
+    dense_geometry.lanes = 8;
+    dense_geometry.columns = 16;
+    check(plan_tree16_state(dense_geometry).total_scratch_bytes == 2097152ULL,
+          "derived dense pack request equals the canonical tree16_state plan");
+
+    // GDN region derived from the pack's linear attention config.
+    Tree16PackGeometryFacts gdn;
+    gdn.lanes = 8;
+    gdn.columns = 16;
+    gdn.attention_layers = 4;
+    gdn.attention_head_dim = 256;
+    gdn.attention_kv_heads = 2;
+    gdn.has_gdn = true;
+    gdn.gdn_key_heads = 8;
+    gdn.gdn_key_head_dim = 128;
+    gdn.gdn_value_heads = 24;
+    gdn.gdn_value_head_dim = 128;
+    gdn.gdn_conv_kernel_dim = 4;
+    // GDN layer: (2*8*128 + 24*128)*3*2 + 128*128*24*4 = 30,720 + 1,572,864 = 1,603,584 B.
+    // KV: 8*16*2048*4 = 1,048,576 B; GDN region: 8*4*1,603,584 = 51,314,688 B.
+    check(tree16_scratch_bytes_for_pack(gdn) == 52363264ULL,
+          "GDN pack request adds the derived conv + recurrent layer-local region");
+
+    // PLE-only region derived from ple.embed_dim (2048 channels x 4 streams x 9 history x BF16).
+    Tree16PackGeometryFacts ple;
+    ple.lanes = 8;
+    ple.columns = 16;
+    ple.has_ple = true;
+    ple.ple_embed_dim = 2048;
+    check(tree16_scratch_bytes_for_pack(ple) == 4718592ULL,
+          "PLE pack request is 8 lanes * 4 copies * 147,456 B");
+
+    check(tree16_scratch_bytes_for_pack(Tree16PackGeometryFacts{}) == 0,
+          "empty geometry facts request zero scratch");
+}
+
+// task-58: process-wide actual-event counters for graph eviction and restore skip.
+void test_tier_policy_process_event_counters() {
+    using namespace tier_policy_events;
+    check(graph_family_evictions().load() == 0 && restore_skips_low_vram().load() == 0,
+          "process event counters start at zero");
+    std::vector<std::string> tokens;
+    append_process_fallbacks(tokens);
+    check(tokens.empty(), "no policy token is emitted before an actual event");
+    note_graph_family_evicted();
+    note_graph_family_evicted();
+    note_restore_skipped_low_vram();
+    check(graph_family_evictions().load() == 2 && restore_skips_low_vram().load() == 1,
+          "event site increments the process-wide counters");
+    append_process_fallbacks(tokens);
+    check(tokens.size() == 2 && tokens[0] == "graph_family_evicted" &&
+              tokens[1] == "restore_skipped_low_vram",
+          "actual events append the graph/restore policy tokens");
+}
+
 } // namespace
 
 int main() {
@@ -822,6 +928,8 @@ int main() {
     test_tree16_scratch_request_sizes();
     test_tree16_headroom_decision_branches();
     test_tree16_headroom_solver_band();
+    test_tree16_geometry_from_pack();
+    test_tier_policy_process_event_counters();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

@@ -1,4 +1,4 @@
-# Tree-16 QSA tree-aware verify（indexed attention）— task-52
+# Tree-16 QSA tree-aware verify（indexed attention）— task-52 / task-55
 
 - 日期：2026-12-31。基线 HEAD `542d10ced`（工作树干净；执行期间其他 agent 正在改
   `execution/tree16_state.h`/`tree16_verify.h`/`text.cpp`/`draft.cpp` 等 task-53/50/51 文件，本任务未碰它们）。
@@ -12,16 +12,106 @@
   `tree16_attention_ != nullptr` 且 `Phase::Verify` 时进入守卫分支并抛 `std::logic_error`。链路径
   （binding == nullptr）逐位不变。
 
+## task-55 更新（2026-12-31）：BF16 非 streamed paged 设备子集（dense-equivalent）
+
+**状态**：`qsa_tree16_device_ready = true`。实现的是 **BF16 非 streamed 64-token paged QSA KV** 的
+**dense-equivalent** 子集，默认仍 OFF（`NINFER_DF2_TREE16_CAL` / tree readiness 门控）、eager-only：
+
+- **生效条件**：每行 `base_position + live_T <= 4 * selection_blocks`（S=512 → 可见前缀 ≤ 2048
+  token）。此时 QSA indexer 对每个节点 `C = floor((p+1)/4) <= S`，选中全部完整块且 sparse GQA 的
+  tail `[4C,p+1)` 补齐剩余 token ⇒ QSA chain sparse attention 读取全部可见 token，与 dense masked
+  tree attention（持久前缀 `[0,base)` + 可见祖先列）数学等价。更长前缀、rk4v4/其他 storage、
+  streamed host-tier QSA 继续 chain 拒绝；`qsa_mix` 对越界 tree binding 抛 `std::logic_error`。
+  **dflash-tree 的 gate 必须按轮检查 frontier + live_T ≤ 4*S 并让更长轮走 chain**（若暂不能检查，
+  `indexed_tree_supported` 保持 false）。
+  **集成状态（dflash-tree task-56 确认）**：draft.cpp 已加入 `tree16_qsa_dense_subset_supported`
+  按轮检查（`frontier + live_T <= 4*selection_blocks`，2048/2049 边界 host 测试；超限时
+  `indexed_tree_supported=false` → `IndexedAttention` chain），并接线 attention-layer BF16 预检、
+  含 indexed layer 的 KV commit 循环、accept 后逐 indexed layer 的
+  `qsa_tree16_commit_index_tail`（`if constexpr (qsa_tree16_device_ready)`）；draft.cpp MSVC 编译通过、
+  tree16 host 测试 1,078,412 checks 通过。
+- **新文件**：`src/ops/softmax_attention/qsa/qsa_tree16_ops.h/.cu`（已加入 `qsa/sources.cmake`）。
+  QSA 自有 VRAM scratch（lazy `cudaMalloc`，8 lanes / 40 layers / 16 cols / kv_heads=2 ≈ 3.5 MiB：
+  K/V 2×16 pages ≈2 MiB、index 64 KiB、block table ~2 KiB、raw records 1.25 MiB、rope 60 KiB；
+  上限 <8 MiB；未改 Tree16AttentionBinding 或 PackDrafter scratch plan，可选在 TierBudgetPlan 预留 8 MiB）。
+- **verify（qsa_mix，qsa_layer.cpp）**：当 `ph==Phase::Verify && tree16_attention_!=nullptr &&
+  active_sequence_batch_!=0`：D2H 读取每行 `cache_positions[0]`(base)、`valid_nodes`(live T)、
+  `kv_table_rows`；检查 streamed=false、`main_cache.storage==BFloat16`、head geometry、dense 子集条件；
+  获取 scratch；每行 base..base+width-1 映射到物理 scratch pages `2*b,2*b+1`（≤2 个 logical page），
+  构建 scratch block table/`stage_positions`(=base+col)/`base_positions`/zero offsets；构造 scratch
+  paged cache（K `{256,64,kv_heads,pages}` BF16、V FP16、index leaves `{128,16,1,pages}` BF16、
+  block table I32 `{logical_pages,table_rows}`）；调用 **`ops::qsa_prepare`**（输出 prepared Q/index Q
+  别名写回 projected.query/index_query；raw records + rope 写到 per-layer scratch；
+  persistent tail `before` 只读）——**不写持久 KV/index/tail**；用
+  `qsa_tree16_gather_kv_columns`（新 kernel）把每层 prepared K/V 列从 scratch pages 抓到
+  `rows[b].kv_k/kv_v + fidx*kv_layer_stride_bytes`（dense-tree 列布局 `[D,kv_heads,columns,batch]`，
+  K BF16/V FP16）；对每行/层调用既有 **`strata::kernels::df2_tree16_attention_masked_bf16`**（读持久
+  `main_cache` `[0,base)` + 可见祖先列，K BF16/V FP16 与 QSA BF16 paged 一致）；用既有
+  `ops::sigmoid_mul` 施加 output gate；执行原有 output projection/loop hook；打印
+  `[qsa-tree16] layer=.. columns=.. batch=.. base0=.. live0=.. mode=bf16-dense-equivalent`（前 256 行），
+  然后 return（跳过正常 prepare/indexer/GQA/tail 持久写入）。`state_only` 不适用（抛错）。
+- **accept commit**：
+  - KV：dflash-tree 既有 per-layer `df2_tree16_commit_kv_bf16` 循环覆盖 indexed layer 即可——它把
+    `tr.kv_k/kv_v` 的列（K BF16 / V FP16）按 accepted path 写到持久 `state.text_cache` BF16 paged
+    cache 的 `base+k`；同层不要重复提交。
+  - index leaf + raw tail：新增 **`ops::detail::qsa::qsa_tree16_commit_index_tail(args, stream)`**
+    （`qsa_tree16_ops.h`）。`QsaTree16CommitIndexTailArgs { layer, path(device [batch][columns]),
+    licensed_counts(device [batch]), table_rows(device [batch]), index={qsa_index_layer(layer),
+    cache.block_tables}, before={slot.raw_keys, slot.first_rope, verify.state_source_slots},
+    after={slot.raw_keys, slot.first_rope, verify.state_destination_slots} }`（slot =
+    `state.text_cache.qsa_tail_layer(layer)`）。在 KV/GDN/PLE commit 之后对每个 indexed layer 调用一次。
+    内部两个 kernel：`index_commit_kernel` 对 accepted path 完成的每个 4-token block 复刻
+    `prepare_raw` 的 4-record 平均（0.25×和→BF16 round）+ `norm_rotate<128>` + 首 token RoPE（跨 base
+    块从持久 before tail 取已提交 raw records/rope），写持久 index leaf；`tail_commit_kernel`
+    等价 `qsa_tail_extract`（accepted path 最后 ≤3 条 raw records + first_rope 写 destination slot）。
+    仅 accepted path；非 streamed BF16 无 coarse 平面（N/A）；成功时打印
+    `[qsa-tree16] commit layer=.. columns=.. batch=.. index_tail=1`（前 256 行），scratch 未 staged 或
+    参数不齐返回 false（不 launch）。
+- **已编译/测试（host-only，未跑 GPU）**：nvcc 13.5.37 `-std=c++20 -arch=sm_89 -Xcompiler /w -I src
+  -I include -I third_party -c qsa_tree16_ops.cu` → exit 0（产物 `qsa_tree16_ops.obj`）；
+  g++ `-std=c++20 -fsyntax-only -Wall -Wextra`（-I src/include/third_party/CUDA include）on
+  `qsa_layer.cpp` → exit 0；`test_qsa_tree16` 更新为 `device_ready=true` + dense-subset helper 断言，
+  运行 `OK qsa_tree16 (… dense-subset visible limit; device_ready=true)` exit 0；其余 QSA host 测试复跑
+  通过（见 §5）。
+- **残余**：完整 tree-aware sparse 路径（逻辑 indexer 在 staged chain index leaves 上选块 +
+  `qsa_tree16_remap_selection` 的显式 committed/staging cell 列表 + 显式 cell sparse GQA）未实现——本子集
+  用 dense masked GQA 覆盖 `base+T ≤ 4S` 的精确定价场景，长上下文仍 chain；streamed/rk4v4/其他 storage
+  仍 chain；coarse superblock commit N/A；dense 路径在 output gate 前对 attention 有一次 BF16 round，
+  而 QSA sparse kernel 在 gate 后 round（数学等价、数值有微小差异），且 online-softmax 与 sparse kernel
+  累加顺序不同——24-id/PPL 对比需注意偶发 tie；QSA scratch 为 QSA 自有 lazy cudaMalloc（未进
+  TierBudgetPlan，可选预留 8 MiB）；GPU 端到端未验证。
+- **lead GPU 验证命令（建议，基于 task-56 集成后）**：
+  ```
+  $env:NINFER_DF2_TREE16_CAL = "1"
+  $env:NINFER_QSA_STREAMED   = "0"     # non-streamed paged QSA
+  $env:NINFER_QSA_HOST_TIER  = "0"
+  $env:NINFER_QSA_TIER_STATS = "1"     # optional
+  # qwen4_35b_a3b_abliterated_q4native.ninfer（或 task-56 指定的 qwen3_8_flash_next/qwen3_6_35b）+ DFlash2
+  & 'R:\infer-a3b-release-YYYYMMDD-...\ninfer-serve.exe' `
+    'R:\model\qwen4_35b_a3b_abliterated_q4native\qwen4_35b_a3b_abliterated_q4native.ninfer' `
+    --host 127.0.0.1 --port 11438 --max-context 262144 --max-concurrency 1 `
+    --max-pending-requests 4 --prefill-chunk 1024 --kv-dtype bf16 --no-cuda-graph `
+    --controller-mode auto --kv-capacity auto --kv-residency-slack-mib auto --kv-evict auto `
+    --preserve-thinking --spec dflash2 --draft-tokens 7 --default-max-tokens 64
+  ```
+  发送**短 prompt（frontier + 16 ≤ 2048，例如 24-id/≤256 token）且 greedy**请求；预期日志：
+  `[qsa-tree16] layer=<idx> columns=16 batch=1 base0=<frontier> live0=.. mode=bf16-dense-equivalent`
+  （每个 indexed layer 一次/轮）、accept 后 `[qsa-tree16] commit layer=<idx> columns=16 batch=1
+  index_tail=1`；无 streamed `[qsa-stream]` 行。对照：不设 `NINFER_DF2_TREE16_CAL`（chain）同 prompt
+  对比 24-id / PPL / acceptance。若出现 `qsa_mix: QSA tree-aware verify …` 错误说明 gate 未把该轮
+  留在 chain（非 BF16/streamed/前缀 >4S）。注意若 tree readiness 因 GDN/PLE 等未 Ready，binding 不会
+  设置，日志也不会出现（仍走 chain）。
+
 ## 0. 结论（诚实状态）
 
 | 项 | 状态 |
 |---|---|
 | QSA tree-aware 的 host 规划/参考/接受路径提交计划（祖先链、物理 staging cell、逻辑选择→物理 cell 重映射、append ancestors、dense/sparse 参考 attention、accept commit plan） | **已实现并有 host 测试**：`src/ops/softmax_attention/qsa/qsa_tree16.h` + `tests/.../test_qsa_tree16.cpp`（`ninfer_qsa_tree16_test`，PASS） |
-| `qsa_mix` Verify 阶段的 tree binding 守卫/接口点 | **已实现**：绑定不匹配抛 `logic_error`；绑定合法但设备路径未就绪时抛明确的 `logic_error`（`qsa_tree16_device_ready == false`）。见 §2 |
-| QSA tree-masked indexer selection / sparse GQA 的**设备 kernel** | **未实现**（本轮最大缺口）。ninfer 现有 `qsa_indexer*` / `qsa_sparse_gqa*` 都是 position-causal、block-id 寻址，无法表达“每个节点只看祖先 cell”；`strata/kernels/tree_verify_kernels.hpp` 的 `qsa_tree_*` 声明在 ninfer 没有实现。见 §3.1 |
-| 中间节点只写 QSA 临时 slots/scratch、不写持久 KV/index/tail | **规划/契约已定**（物理 cell = base+column 的 scratch 布局）；设备 staging/scratch 分配与写入未实现，见 §3.2 |
-| accept 后只提交 accepted path 的 QSA KV/index leaf/coarse/tail | **host commit plan + 原地 apply 参考已实现**（`qsa_tree16_build_commit_plan` / `qsa_tree16_apply_commit`）；dflash-tree 确认本轮不需 draft.cpp 接 QSA commit；设备路径提交 op 未实现，见 §3.3 |
-| Gate `IndexedAttention` | **保持 chain 回退**（`qsa_tree16_device_ready == false`）；直到设备 ops 落地才可改 gate |
+| `qsa_mix` Verify 阶段的 tree binding 守卫/接口点 | **task-55 已实现设备子集路径**（BF16 非 streamed paged dense-equivalent，§task-55）：staging prepare → gathered K/V → 既有 masked dense tree GQA → sigmoid gate → output projection；越界/streamed/rk4v4 仍抛 `logic_error`。见 §2 |
+| QSA tree-masked indexer selection / sparse GQA 的**设备 kernel** | **完整版未实现**（长上下文仍 chain）；task-55 用 dense masked GQA 实现 `base+live_T ≤ 4*selection_blocks` 的精确等价子集（§task-55）。完整逻辑 indexer 选块/remap/显式 cell sparse GQA 为残余接口，见 §3.1 |
+| 中间节点只写 QSA 临时 slots/scratch、不写持久 KV/index/tail | **task-55 已实现子集**：`ops::qsa_prepare` 写到 QSA 自有 scratch paged cache + scratch raw records，verify 期间不触碰持久 authority（§task-55） |
+| accept 后只提交 accepted path 的 QSA KV/index leaf/coarse/tail | **task-55 已实现子集**：KV 由既有 dense commit 循环（BF16 K/FP16 V 列）；index leaf + raw tail 由 `qsa_tree16_commit_index_tail`；coarse 在非 streamed BF16 不存在（N/A）；见 §task-55 |
+| Gate `IndexedAttention` | `qsa_tree16_device_ready = true`（task-55 子集）；dflash-tree 的 gate 还需按轮检查 `frontier+live_T ≤ 4*selection_blocks`，否则 chain；streamed/rk4v4 保持 chain |
 
 ## 1. Host 契约（`qsa_tree16.h`）
 

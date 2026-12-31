@@ -8,7 +8,8 @@
 //   * host reference attention: single-path tree == chain (dense and sparse; exact same token
 //     order), sibling isolation, output gate, empty selection;
 //   * accept commit plan (accepted path only, in-place ascending, rejected columns excluded);
-//   * qsa_tree16_device_ready stays false (gating marker).
+//   * the dense-equivalent visible limit helpers and the device_ready marker (task-55: the BF16
+//     non-streamed paged dense-equivalent subset is implemented, so device_ready is true).
 
 #include "ops/softmax_attention/qsa/qsa_tree16.h"
 
@@ -173,6 +174,13 @@ void plan_cases() {
     check(qsa_tree16_physical_cell(plan, 4, 9) == 11, "physical logical token base+1 -> col 3");
     check(qsa_tree16_physical_cell(plan, 4, 10) == 12, "physical logical token base+2 -> col 4");
     check(qsa_tree16_physical_cell(plan, 4, 11) == -1, "physical token past logical position");
+    // task-55 dense-equivalent subset: every node's logical position + 1 must be <= 4*S.
+    check(qsa_tree16_dense_subset_visible_limit(512) == 2048,
+          "dense subset limit = 4 * selection_blocks");
+    check(qsa_tree16_dense_subset_visible_limit(0) == 0, "degenerate selection limit");
+    check(qsa_tree16_plan_within_dense_subset(plan, 3), "plan within dense subset (11 <= 12)");
+    check(!qsa_tree16_plan_within_dense_subset(plan, 2), "plan outside dense subset (11 > 8)");
+    check(qsa_tree16_plan_within_dense_subset(plan, 512), "plan within default dense subset");
     check(!qsa_tree16_build_plan(make_frame({-1, 0}, 1, 8), 8, plan),
           "build plan rejects bad frame (T > columns)");
 }
@@ -460,8 +468,8 @@ void commit_cases() {
 } // namespace
 
 int main() {
-    static_assert(!qsa_tree16_device_ready,
-                  "QSA tree-aware device path is not implemented yet; the gate must stay blocked");
+    static_assert(qsa_tree16_device_ready,
+                  "task-55: the BF16 non-streamed paged dense-equivalent device subset is ready");
     frame_validation();
     plan_cases();
     selection_remap();
@@ -474,6 +482,6 @@ int main() {
     std::printf(
         "OK qsa_tree16 (frame validation; chain/staging plan; selection remap + ancestor append; "
         "dense/sparse chain-consistency + sibling isolation; accept commit plan in place; "
-        "device_ready=false)\n");
+        "dense-subset visible limit; device_ready=true)\n");
     return 0;
 }

@@ -40,6 +40,9 @@ using ninfer::models::text_arch::execution::tree16_build_dfs_schedule;
 using ninfer::models::text_arch::execution::tree16_dense_key_plan;
 using ninfer::models::text_arch::execution::tree16_dfs_stack_bound;
 using ninfer::models::text_arch::execution::tree16_greedy_accept;
+using ninfer::models::text_arch::execution::tree16_attention_kv_supported;
+using ninfer::models::text_arch::execution::tree16_qsa_dense_subset_supported;
+using ninfer::models::text_arch::execution::tree16_qsa_dense_subset_visible_limit;
 using ninfer::models::text_arch::execution::tree16_ple_history_sources;
 using ninfer::models::text_arch::execution::tree16_qwen4_35b_state_geometry;
 using ninfer::models::text_arch::execution::tree16_round_readiness;
@@ -767,6 +770,43 @@ void test_readiness() {
     check(tree16_round_readiness(facts, Tree16StatePlan{}, kEnough).state ==
               Tree16StateGate::InvalidPlan,
           "readiness: invalid plan");
+    // T16 task-56 host precheck: attention-layer KV storage must be BF16, QSA must be non-streamed.
+    check(tree16_attention_kv_supported(true, false), "precheck: BF16 non-streamed supported");
+    check(!tree16_attention_kv_supported(true, true), "precheck: streamed QSA refused");
+    check(!tree16_attention_kv_supported(false, false), "precheck: non-BF16 refused");
+    check(!tree16_attention_kv_supported(false, true), "precheck: non-BF16 streamed refused");
+    Tree16VerifyModelFacts bad_kv = facts;
+    bad_kv.dense_kv_bf16_supported = false;
+    check(tree16_round_readiness(bad_kv, c8, kEnough).policy ==
+              Tree16VerifyGate::KvStorageUnsupported,
+          "readiness: non-BF16 attention KV stays chain");
+    Tree16VerifyModelFacts qsa_streamed = qsa;
+    qsa_streamed.indexed_tree_supported = false;
+    check(tree16_round_readiness(qsa_streamed, c8, kEnough).policy ==
+              Tree16VerifyGate::IndexedAttention,
+          "readiness: streamed QSA (device gate false) stays chain");
+    // T16 task-55/56 QSA dense-equivalent subset: frontier + live T <= 4 * selection_blocks.
+    check(tree16_qsa_dense_subset_visible_limit(512) == 2048,
+          "qsa subset: 512 selection blocks -> 2048 visible tokens");
+    check(tree16_qsa_dense_subset_visible_limit(0) == 0, "qsa subset: zero selection blocks");
+    const std::int32_t frontier_ok[3] = {0, 100, 2000};
+    const std::int32_t live_ok[3] = {16, 16, 48}; // 2000 + 48 = 2048 exactly
+    check(tree16_qsa_dense_subset_supported(frontier_ok, live_ok, 3, 512),
+          "qsa subset: rows at or below the selection cap supported");
+    const std::int32_t live_over[3] = {16, 16, 49};
+    check(!tree16_qsa_dense_subset_supported(frontier_ok, live_over, 3, 512),
+          "qsa subset: one row over the cap stays chain");
+    const std::int32_t frontier_neg[1] = {-1};
+    const std::int32_t live_one[1] = {1};
+    check(!tree16_qsa_dense_subset_supported(frontier_neg, live_one, 1, 512),
+          "qsa subset: negative frontier refused");
+    check(!tree16_qsa_dense_subset_supported(frontier_ok, live_ok, 3, 0),
+          "qsa subset: no selection cap refused");
+    Tree16VerifyModelFacts qsa_subset = full;
+    qsa_subset.indexed_tree_supported = false; // what draft.cpp computes when the subset fails
+    check(tree16_round_readiness(qsa_subset, c8, kEnough).policy ==
+              Tree16VerifyGate::IndexedAttention,
+          "readiness: QSA prefix over the dense-subset cap stays chain");
 }
 
 } // namespace

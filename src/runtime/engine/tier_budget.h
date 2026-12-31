@@ -32,10 +32,14 @@
 // This header is pure arithmetic (no CUDA, no OS calls) so every boundary can be host-tested.
 
 #include "host_arena_budget.h"
+#include "models/common/text_arch/execution/tree16_state.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -62,6 +66,45 @@ inline constexpr std::uint64_t kTierSsdHeadroomBytes     = 2ULL << 30;
 // 4-token block per layer. Integration uses this only for the pre-construction RAM estimate; the
 // exact geometry is printed by [qsa-stream]/[qsa-tier] once Program owns the runtime.
 inline constexpr std::uint64_t kTierQsaBlockBytesDefault = 2176ULL;
+
+// task-58: process-wide counters for fallback events that happen outside the startup plan: the
+// WDDM graph-family eviction in graphs.cpp and the conversation-cache restore skip below 256 MiB
+// in context_cache/resource_manager.h. They are recorded at the exact event site and read by
+// Engine::tier_policy_fallbacks(). The inline-function-local atomics are one object per program
+// even though this header is included by several translation units. Like qsa_tier_counters(),
+// these counts are process-wide and are never fabricated: zero until the event happens.
+namespace tier_policy_events {
+
+inline std::atomic<std::uint64_t>& graph_family_evictions() noexcept {
+    static std::atomic<std::uint64_t> count{0};
+    return count;
+}
+
+inline std::atomic<std::uint64_t>& restore_skips_low_vram() noexcept {
+    static std::atomic<std::uint64_t> count{0};
+    return count;
+}
+
+inline void note_graph_family_evicted() noexcept {
+    graph_family_evictions().fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void note_restore_skipped_low_vram() noexcept {
+    restore_skips_low_vram().fetch_add(1, std::memory_order_relaxed);
+}
+
+// The tokens follow the same spelling as the other policy.fallbacks entries. Both are emitted
+// only after a real event counter moved.
+inline void append_process_fallbacks(std::vector<std::string>& out) {
+    if (graph_family_evictions().load(std::memory_order_relaxed) > 0) {
+        out.emplace_back("graph_family_evicted");
+    }
+    if (restore_skips_low_vram().load(std::memory_order_relaxed) > 0) {
+        out.emplace_back("restore_skipped_low_vram");
+    }
+}
+
+} // namespace tier_policy_events
 
 enum class TierPolicyMode { automatic, stable, performance, repeatable };
 
@@ -393,6 +436,84 @@ inline Tree16HeadroomDecision decide_tree16_headroom(const VramTierGrant& baseli
     out.granted_bytes = request_bytes;
     out.reason        = "granted";
     return out;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// task-58: Tree-16 scratch request derived from the current pack's geometry.
+//
+// The caller maps the loaded TextConfig (attention/GDN/PLE) into these facts. For Qwen4-35B the
+// indexed attention layers use the rk4v4 streamed QSA KV layout (2176 B per 4-token block per
+// layer) and GDN/PLE are budgeted as layer-local working sets; this reproduces the previous
+// Qwen4-35B C8 x 16 upper bound of 74,096,640 B exactly. Other packs use dense BF16 K+V over all
+// text layers (a conservative upper bound) plus the GDN/PLE regions their config declares. The
+// helper delegates the layout arithmetic to tree16_state.h (KV | GDN | PLE, 256 B aligned) and
+// returns 0 when the geometry is invalid or the request is zero.
+struct Tree16PackGeometryFacts {
+    int lanes = 8;
+    int columns = 16;
+    bool streamed_qsa_kv = false; // Qwen4-35B rk4v4 streamed QSA KV layout
+    std::uint32_t attention_layers = 0;
+    std::uint64_t attention_head_dim = 0;
+    std::uint64_t attention_kv_heads = 0;
+    bool has_gdn = false;
+    std::uint64_t gdn_key_heads = 0;
+    std::uint64_t gdn_key_head_dim = 0;
+    std::uint64_t gdn_value_heads = 0;
+    std::uint64_t gdn_value_head_dim = 0;
+    std::uint64_t gdn_conv_kernel_dim = 0;
+    bool has_ple = false;
+    std::uint64_t ple_embed_dim = 0;
+};
+
+[[nodiscard]] inline std::uint64_t
+tree16_scratch_bytes_for_pack(const Tree16PackGeometryFacts& facts) noexcept {
+    using namespace models::text_arch::execution;
+    Tree16StateGeometry geometry;
+    geometry.lanes   = facts.lanes;
+    geometry.columns = facts.columns;
+    // Tree16StateGeometry defaults the GDN/PLE budgets to one layer-local set; only enable a
+    // region when the pack actually declares that layer family (an enabled region with a zero
+    // size makes plan_tree16_state() invalid).
+    geometry.gdn_layers_budgeted = 0;
+    geometry.ple_layers_budgeted = 0;
+    if (facts.streamed_qsa_kv) {
+        geometry.kv_block_bytes    = kTree16Qwen435BKvBlockBytes;
+        geometry.kv_block_tokens   = kTree16Qwen435BKvBlockTokens;
+        geometry.kv_layers_budgeted = facts.attention_layers > 0
+                                          ? static_cast<int>(facts.attention_layers)
+                                          : 0;
+    } else if (facts.attention_head_dim != 0 && facts.attention_kv_heads != 0 &&
+               facts.attention_layers > 0) {
+        // Dense BF16 K+V per token: head_dim * kv_heads * (2 bytes K + 2 bytes V).
+        geometry.kv_block_bytes     = facts.attention_head_dim * facts.attention_kv_heads * 4ULL;
+        geometry.kv_block_tokens    = 1;
+        geometry.kv_layers_budgeted = static_cast<int>(facts.attention_layers);
+    }
+    if (facts.has_gdn && facts.gdn_key_heads != 0 && facts.gdn_value_heads != 0 &&
+        facts.gdn_key_head_dim != 0 && facts.gdn_value_head_dim != 0 &&
+        facts.gdn_conv_kernel_dim > 1) {
+        // GDN layer state: BF16 conv history [conv_channels, conv_kernel_dim - 1] plus FP32
+        // recurrent [key_head_dim, value_head_dim, value_heads].
+        const std::uint64_t key_width   = facts.gdn_key_heads * facts.gdn_key_head_dim;
+        const std::uint64_t value_width = facts.gdn_value_heads * facts.gdn_value_head_dim;
+        const std::uint64_t conv_width  = facts.gdn_conv_kernel_dim - 1;
+        geometry.gdn_layer_state_bytes =
+            (2 * key_width + value_width) * conv_width * 2ULL +
+            facts.gdn_key_head_dim * facts.gdn_value_head_dim * facts.gdn_value_heads * 4ULL;
+        geometry.gdn_layers_budgeted = 1;
+    }
+    if (facts.has_ple && facts.ple_embed_dim != 0) {
+        // PLE history: 9 columns x 4 hyper-connection streams x BF16 per channel (ple.h).
+        geometry.ple_history_bytes   = facts.ple_embed_dim * 4ULL * 9ULL * 2ULL;
+        geometry.ple_layers_budgeted = 1;
+    }
+    const Tree16StatePlan plan = plan_tree16_state(geometry);
+    const Tree16TierRequest request = tree16_tier_request(plan);
+    if (!request.valid || request.vram_workspace_bytes == 0 ||
+        request.host_ram_bytes != 0 || request.ssd_bytes != 0) {
+        return 0;
+    }
+    return request.vram_workspace_bytes;
 }
 
 // ---------------------------------------------------------------------------------------------------

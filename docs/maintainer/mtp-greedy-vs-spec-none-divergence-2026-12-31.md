@@ -114,8 +114,11 @@ Concrete, code-level T-dependent numeric paths in the target forward:
    (`src/models/qwen3_8_flash/execution/hc.cpp:117-130,151-222`); the T=1-only `hc_fused_pair`
    (`hc.cpp:97-116`) needs opt-in `NINFER_HC_FUSED`, and the wide BF16-TC pair starts at T>=9 and
    needs opt-in `NINFER_HC_BF16TC` (`hc.cpp:29-38,68-96,138-149`). Neither opt-in is in the
-   default run; HC's own ops still choose T-dependent tiles but it is not a default T=1 special
-   case like the GDN projection contract or the head.
+   default run. However the default unfused `hc_mix` itself is T-dependent:
+   `src/ops/gated_residual/mix/plan.cpp:20-36,69-101` routes `Down` by `columns = tokens` (T=1
+   `Gemv`, T=2..4 `Simt`, T=5..32 `Split8x16` on sm_89) — see task-59
+   (`docs/maintainer/mtp-numeric-contract-exact-verify-2026-12-31.md` §3 item 5). `hc_combine_norm`
+   uses the same `Pairs256` schedule for tokens<=32.
 
 **What is NOT the cause.** The MTP draft head, proposal head, acceptance bookkeeping and KV/state
 commit are not why token 26 differs. For greedy sampling the verifier takes the target argmax per
@@ -226,9 +229,22 @@ Check in `d_none.log`/`d_mtp.log` that the first `[res-dump]` pass really is the
 at the same anchor (the MTP warm-up must not run a different frontier first); if in doubt add
 `NINFER_SPEC_TRACE=1` (round-in/round-out lines, `decode.cpp`/`mtp.cpp`) to confirm the frontier.
 
+**Correction (task-59):** the residual-dump call sites in `text.cpp:4704-4717,4790-4843` hardcode
+the 10240/2560 row counts of the hidden-2560 geometry, and `residual_dump` drops a plane whose
+`ne[0]` does not match (`text.cpp:3430`). The abliterated Qwen4-35B artifact is hidden 2048
+(`[loop] geometry layers=40 embd=2048 hc=4` in the round-4 logs), so on this artifact only the
+4-row `mixer-inject` stages are written and the `dump-diff` stage comparison above has nothing to
+compare. Use instead `NINFER_VERIFY_DUMP` (`stem-embedding`, `hc-normalized`, `hc-input`,
+`layer-normed`, `moe-entry`, `shared-coeff`) and `NINFER_GDN_DUMP` (`h/g/beta/qc/kc/vc/z/o/on`),
+both sized from the runtime geometry; the task-59 doc §7 gives the exact commands and the
+`verify-diff` / `gdn-diff` helper subcommands. `dump-diff` remains valid for hidden-2560
+artifacts.
+
 Optional dense-linear experiment (code added, default OFF, not built/run here):
 `NINFER_VERIFY_DECODE_ARITH=1` in `src/ops/linear/linear.cpp` (`dispatch_linear`) slices a
-`T>1, T<=8` dense Q4/Q5/Q6/Q8/BF16 `ops::linear` call into T single-column `T=1` dispatches with
+(task-59 widened it to `T>1, T<=16`; `NINFER_MTP_EXACT_VERIFY=1` also enables it — see
+`docs/maintainer/mtp-numeric-contract-exact-verify-2026-12-31.md`) dense Q4/Q5/Q6/Q8/BF16
+`ops::linear` call into T single-column `T=1` dispatches with
 the same weight. With it, QKV/attention projections and the Q6 output head use the single-row
 decode kernels per column; if MTP greedy then matches `--spec none`, the dense-linear schedules
 are the whole story, if it still diverges the remaining contributors are outside `ops::linear`

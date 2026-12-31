@@ -1,6 +1,7 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/storage/kv_restore_estimate.h"
+#include "models/common/text_arch/program/storage/checkpoint_mapping_bounds.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "core/device.h"
 
@@ -142,6 +143,24 @@ ProgramImpl::inspect_source(const RequestBasePlan& base, std::optional<Checkpoin
     }
     if (!handle) { return candidate; }
     const auto& record       = checkpoint(*handle);
+    // task-60: an imported (LMCache) record's history gains a backend address on its first
+    // binding, and that address is only materialized at the first prefill step. A record whose
+    // address has not mapped the pages its frontier claims cannot be inspected or bound; decline
+    // it as a miss instead of indexing logical_page() past the mapping (out_of_range).
+    if (text_kv_addresses->mapped_pages(record.kv->text) <
+        kv_pages_for_frontier(record.frontier)) {
+        return std::nullopt;
+    }
+    if (record.kv->backend) {
+        const std::uint32_t backend_frontier =
+            speculative_backend == SpeculativeBackend::Mtp && record.frontier
+                ? record.frontier - 1U
+                : record.backend_frontier;
+        if (backend_kv_addresses->mapped_pages(*record.kv->backend) <
+            kv_pages_for_frontier(backend_frontier)) {
+            return std::nullopt;
+        }
+    }
     candidate.consume_source = consume_source;
     candidate.take_private   = consume_source;
     for (const auto point : retired_points) {
@@ -270,7 +289,11 @@ ProgramImpl::inspect_source(const RequestBasePlan& base, std::optional<Checkpoin
     const auto scan = [&](const KVAddressSpaceStore& addresses, const LogicalKVPageStore& pages,
                           KVAddressSpaceHandle address, std::uint32_t frontier,
                           runtime::ContextResourceClass resource) {
-        const auto count      = kv_pages_for_frontier(frontier);
+        // task-60: bounded by the address's mapped pages (the guard above declines a record
+        // whose address has not mapped its claimed frontier; the import tail may add a backend
+        // that is still unmaterialized when the first binding happens).
+        const auto count =
+            bounded_page_count(kv_pages_for_frontier(frontier), addresses.mapped_pages(address));
         const auto& physical  = pages.physical_pool();
         std::uint32_t missing = 0;
         std::vector<MissingPageFact> missing_pages;

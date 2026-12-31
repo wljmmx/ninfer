@@ -1165,11 +1165,22 @@ std::vector<std::string> Engine::tier_policy_fallbacks() const {
                         add("ssd_qsa_backing_grow_refused");
                     }
                 }
+                // task-57: an idle QSA host-tier resize refused by the sparse SSD backing (the
+                // previous geometry was kept). Live signal: the engine-core counter only moves on
+                // an actual refusal.
+                if constexpr (requires { core->qsa_resize_ssd_refusal_snapshot(); }) {
+                    if (core->qsa_resize_ssd_refusal_snapshot() > 0) {
+                        add("qsa_resize_ssd_refused");
+                    }
+                }
                 // Process-wide QSA tier atomic: real zero until a pageable fallback runs.
                 const auto& counters = ninfer::ops::detail::qsa::qsa_tier_counters();
                 if (counters.pageable_fallbacks.load(std::memory_order_relaxed) > 0) {
                     add("qsa_pageable_tier_fallback");
                 }
+                // task-58: process-wide actual-event counters recorded by graphs.cpp (WDDM graph
+                // family eviction) and context_cache/resource_manager.h (restore skip < 256 MiB).
+                runtime::tier_policy_events::append_process_fallbacks(out);
                 return out;
             }
         },
