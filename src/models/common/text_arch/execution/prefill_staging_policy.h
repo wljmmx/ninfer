@@ -151,4 +151,88 @@ inline constexpr std::size_t kArenaAlignBytes = std::size_t{8} << 20;
     return saturating_add(saturating_add(delta, old_layer), keep_bytes);
 }
 
+// task-84: whether the staging contract still holds back the small-state QSA grow, once the
+// round-10/11 arena (232 MiB / 216 MiB observed) is already granted and covers the worst-case
+// per-layer staging need (208 MiB in the live scene). Env NINFER_STATE_PROFILE_QSA_STAGING_GUARD:
+//   unset / auto       -> kDefaultStateProfileStagingGuard (round 12: ArenaCovered, selected by the
+//                         lead GPU A/B; see docs/maintainer/one-state-config-round12.md)
+//   1 / on / full      -> Full: always require the staging keep (reserve+arena+margin)
+//   0 / off / false    -> Off (option a): no staging keep; device reserve falls back to
+//                         wddm_low + device_margin (100) = 950 MiB -> 16384->32768 needs 1324 MiB
+//   granted/arena/b/2  -> ArenaCovered (option b): keep only while the granted arena does NOT
+//                         cover NINFER_STATE_PROFILE_QSA_STAGING_ARENA_COVER_MIB (default 208);
+//                         once covered, staging does not reallocate/check free (need 208<=232),
+//                         so the 1-state grow is allowed at free>=1324 MiB.
+enum class StateProfileStagingGuard : std::uint8_t { Full = 0, Off = 1, ArenaCovered = 2 };
+
+// Round 12 GPU A/B (STATE_IMAGE_DEVICE_SLOTS=1 + QSA_STREAM_SLOTS=16384 + EXPERT_CACHE_MB=13700,
+// live-like free 1549-1568 MiB): Full defers the 1-state grow (keep 1514, need 1888 > free) and the
+// geometry stays 16384/32768; ArenaCovered sees arena 216 >= cover 208 -> keep 0, effective reserve
+// 950, need 1324 -> grow applies (32768/131072, free_after 1229), cold 59,538-token prefill 3.99k
+// and short greedy 129.7 tok/s / 45.7% (identical to Full 130.7 / 4.00k, denied=0). The boundary
+// arm (slack 0 -> arena 184/200 < 208) still defers (covers=0, keep 1482, need 1856 > free 1661).
+// ArenaCovered therefore keeps the staging protection when the arena cannot cover the worst layer
+// and lets the C1/C2-equivalent 1-state profile apply once the round-10 arena already covers it.
+inline constexpr StateProfileStagingGuard kDefaultStateProfileStagingGuard =
+    StateProfileStagingGuard::ArenaCovered;
+
+[[nodiscard]] inline constexpr const char* state_profile_staging_guard_name(
+    StateProfileStagingGuard mode) noexcept {
+    switch (mode) {
+    case StateProfileStagingGuard::Off: return "off";
+    case StateProfileStagingGuard::ArenaCovered: return "arena-covered";
+    default: break;
+    }
+    return "full";
+}
+
+[[nodiscard]] inline constexpr bool staging_text_equals(const char* a, const char* b) noexcept {
+    if (a == nullptr || b == nullptr) return false;
+    while (*a != '\0' && *b != '\0') {
+        if (*a != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+[[nodiscard]] inline constexpr StateProfileStagingGuard parse_state_profile_staging_guard(
+    const char* value) noexcept {
+    if (value == nullptr || *value == '\0' || staging_text_equals(value, "auto")) {
+        return kDefaultStateProfileStagingGuard;
+    }
+    if (staging_text_equals(value, "1") || staging_text_equals(value, "on") ||
+        staging_text_equals(value, "full")) {
+        return StateProfileStagingGuard::Full;
+    }
+    if (staging_text_equals(value, "0") || staging_text_equals(value, "off") ||
+        staging_text_equals(value, "false")) {
+        return StateProfileStagingGuard::Off;
+    }
+    if (staging_text_equals(value, "granted") || staging_text_equals(value, "arena") ||
+        staging_text_equals(value, "b") || staging_text_equals(value, "2")) {
+        return StateProfileStagingGuard::ArenaCovered;
+    }
+    return kDefaultStateProfileStagingGuard;
+}
+
+// The sticky-refused state (cudaMalloc/table failure) never counts as covered, so option b keeps
+// protecting the grow until staging is healthy again. cover_mib == 0 means any granted arena.
+[[nodiscard]] inline constexpr bool state_profile_staging_arena_covers(
+    std::uint64_t observed_arena_mib, std::uint64_t cover_mib, bool sticky_refused) noexcept {
+    if (sticky_refused) return false;
+    if (cover_mib == 0) return observed_arena_mib > 0;
+    return observed_arena_mib >= cover_mib;
+}
+
+[[nodiscard]] inline constexpr bool state_profile_staging_keep_applies(
+    StateProfileStagingGuard mode, bool arena_covers) noexcept {
+    switch (mode) {
+    case StateProfileStagingGuard::Off: return false;
+    case StateProfileStagingGuard::ArenaCovered: return !arena_covers;
+    default: break;
+    }
+    return true;
+}
+
 } // namespace ninfer::prefill_staging

@@ -4378,6 +4378,16 @@ std::int32_t host_leg_decode_batch_limit() noexcept {
 }
 } // namespace
 
+bool verify_host_leg_enabled() noexcept {
+    const char* const text = std::getenv("NINFER_VERIFY_HOST_LEG");
+    if (text == nullptr || *text == '\0') { return false; }
+    std::string lowered(text);
+    for (char& ch : lowered) {
+        if (ch >= 'A' && ch <= 'Z') { ch = static_cast<char>(ch - 'A' + 'a'); }
+    }
+    return !(lowered == "0" || lowered == "false" || lowered == "off" || lowered == "no");
+}
+
 bool ExpertStream::host_leg_decode(int columns) const noexcept {
   if (draft_block_) { return false; }
   // One token per decode step is the shape this form is measured for. A prefill chunk (or a wider
@@ -4385,11 +4395,15 @@ bool ExpertStream::host_leg_decode(int columns) const noexcept {
   // first columns==1 step, after the prefill's last chunk has been announced.
   //
   // P0 (task-57): a wide verify rectangle (or the MTP alignment block) must not take the fixed
-  // host-leg partition. Its sparse routes hit the PCIe host alias much more often than a single
-  // token's top-k, and this branch skips ensure()'s dynamic seat update; measured ~3x decode
-  // regression. Refuse >1 column while the verification phase is active; columns==1 draft AR
-  // steps and ordinary C=4 decode keep the host-leg path (the latter never sets the flag).
-  if (columns > 1 && ::verification_pass()) { return false; }
+  // host-leg partition by default. Its sparse routes hit the PCIe host alias much more often than
+  // a single token's top-k, and this branch skips ensure()'s dynamic seat update; measured ~3x
+  // decode regression. Refuse >1 column while the verification phase is active; columns==1 draft
+  // AR steps and ordinary C=4 decode keep the host-leg path (the latter never sets the flag).
+  // task-85: NINFER_VERIFY_HOST_LEG opts wide verification into the static partition so the
+  // captured Finish body can read the mapped host alias directly instead of uploading the
+  // host-complement experts every layer through the device seat-upload service.
+  const bool verification_wide = columns > 1 && ::verification_pass();
+  if (verification_wide && !verify_host_leg_enabled()) { return false; }
   // task-57 P0: the fused MTP draft block (extra expert banks 120-122 on q4native) must not use
   // the fixed host-leg partition at all. Its one-token step takes the same host-leg branch that
   // works for the 40 text layers but fails at the first MTP round with 123 banks seated.
@@ -4404,7 +4418,8 @@ bool ExpertStream::host_leg_decode(int columns) const noexcept {
             std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr && columns > 1 && host_leg_built_;
         const bool graph_batch =
             columns > 1 && columns <= host_leg_decode_batch_limit();
-        if (!prefill_alias && !graph_batch) {
+        const bool verify_alias = verification_wide && verify_host_leg_enabled();
+        if (!prefill_alias && !graph_batch && !verify_alias) {
             return false;
         }
     }

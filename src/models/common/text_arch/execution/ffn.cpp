@@ -3624,8 +3624,9 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // materialised every pool expert once, so ensure() would re-stream bytes that are already
             // resident. The resident prefill skips it and reads the published partition.
             const bool static_partition =
-                std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr &&
-                moe.stream->host_leg_decode(columns);
+                moe.stream->host_leg_decode(columns) &&
+                (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr ||
+                 (::verification_pass() && columns > 1 && verify_host_leg_enabled()));
             if (streaming && !static_partition &&
                 !moe.stream->ensure(routes.ids.data, top_k, columns, stream)) {
                 throw std::runtime_error(moe.split->parameter +
@@ -3633,6 +3634,19 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          "(gate/up/down form)");
             }
             const bool host_leg_form = streaming && moe.stream->host_leg_decode(columns);
+            if (host_leg_form && ::verification_pass() && columns > 1 &&
+                verify_host_leg_enabled()) {
+                static bool told_verify_host_leg = false;
+                if (!told_verify_host_leg) {
+                    told_verify_host_leg = true;
+                    std::fprintf(stderr,
+                                 "[verify-host-leg] wide verify uses the permanent host-leg "
+                                 "partition (columns=%d top_k=%d; mapped host alias for complement "
+                                 "experts, no ensure/admit/seat/upload)\n",
+                                 columns, top_k);
+                    std::fflush(stderr);
+                }
+            }
             // Task-11 adaptive route counts for the resident decode forms whose ensure() path does
             // not reach ensure_split's host-side route loop: NINFER_HOST_LEG_PREFILL plus
             // host_leg_decode makes static_partition true (the K-quant / GGML precision path), and

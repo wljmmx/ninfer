@@ -1453,3 +1453,36 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   （同 env 无 EC 覆盖，free 2211）growth 放行 32768/131072、冷 prefill **3.84k**、denied=0。
   见 `prefill-growth-defer-verify-round11.md`。
 - **Round 11 总览**：`round11-captured-finish-tree16-ev-256k-growth-2027-01-01.md`。
+
+## 21. Round 12：1-state 配置切换与最快默认（ArenaCovered）、captured Finish host-leg 负结果（2027-01-01）
+
+- **为什么 state=1 没切 1-state 配置**：state-slot-major idle shrink 约 60s/步（8→1 需 ~6–7min）；
+  lanes≤2 时 target 计算正确（C1/C2-equivalent：slots 32768、window 131072）；但 staging-keep
+  守卫 keep=978+arena(232/216)+320=1530/1514 → device reserve keep → 16384→32768 need=1904/1888
+  MiB，而 live 空闲 free 1373–1600（EC pool 已涨到 13590–13632）→ 必然 `QSA preflight refused
+  ... staging_keep_mib=1530 need_device=1996488704 ... state_lanes=1`，几何保持 16384/32768。
+  round 10/11 后 arena 已 232/216≥worst 208 且不再重建/查 free（denied=0），旧守卫过度保护。
+- **1-state 几何实测**（d7 clean env）：fresh_default / s1_geom16k / s1_geom32k / s1_auto 短 greedy
+  128 均约 125–127 tok/s / 45.7%（无差异）；长 59,538 cold prefill：16k 3.56k vs 32k/131072
+  3.84k、s1_auto 3.90k → 1-state 目标几何对长 prefill 更优。s1_auto（启动即 state=1，free 高）自动
+  growth 4096→32768 生效。
+- **Guard A/B（live-like：state=1 + QSA 16384 + EC 13700，free≈1570）**：Full → refused keep1514
+  need1888，短 130.7/45.7%、长 prefill 4.00k、denied0；**ArenaCovered** → `guard=arena-covered
+  arena=216 cover=208 covers=1 keep=0 eff=950 need=1324` → growth 放行（free 1568→1229，32768/131072，
+  floor→1400），短 129.7/45.7%、长 prefill 3.99k、denied0、无 WDDM enter；Off 同 b；边界
+  `guard=b + slack0`（arena 184/200<208）→ covers=0 keep1482 need1856 > free 1661 → 仍 defer。
+  → **默认 `kDefaultStateProfileStagingGuard = ArenaCovered`**（`NINFER_STATE_PROFILE_QSA_STAGING_GUARD`
+  可覆盖 Full/Off/granted）。1-state 配置现在会在 lanes≤2 且 free≥1324 时自动切换。
+- **最优速度默认**：draft tokens 7、Tree-16 off、hybrid off（T=1 eager + device index）、prefill
+  staging on（232/216 arena + slack/重试/保留旧 arena）、guard ArenaCovered、wide on、controller
+  auto；free band [1200,1300]/WDDM [850,1100]/19000MiB 不变。1-state 配置下 short greedy ≈125–131
+  tok/s（live 暖机 130.7–153.9），长 prefill ≈4.0k。
+- **captured Finish 修复尝试（task-85，负结果）**：新增 opt-in `NINFER_VERIFY_HOST_LEG`（默认 off）
+  让 wide verify 走永久 host-leg 分区（kernel 经 mapped pinned host alias UVA 读 host-complement
+  专家、不走 seat 上传/doorbell）；graphs.cpp 加 T=1 host-complement 自动门禁（未开 VHL 且
+  complement>0 拒捕 + 日志，`ALLOW_HOST_COMPLEMENT=1` override）。GPU：eager+host-leg short
+  46.4/7K 47.9/64K 25.1 tok/s vs eager CPU-half 122.1/77.5/59.1（慢 2.6×）；captured+VHL short
+  45.2/27.4%、7K 48.1/19.9%（wait 42–43ms）仍 < eager；B gate 触发后 0 profiles/eager（119.0/29.7%,
+  63.3/15.2%, 56.8/12.7%）。→ hybrid 默认保持 off、VERIFY_HOST_LEG 仅诊断（非收益项）、门禁保留；
+  真正图内快路径需 graph-safe CPU-half/多段 launch 或全驻留池。见 `captured-finish-fix-round12.md`。
+- **Round 12 总览**：`round12-one-state-config-hostleg-2027-01-01.md`；`one-state-config-round12.md`。

@@ -1292,6 +1292,7 @@ void ProgramImpl::prepare_graphs() {
             }
         };
         std::uint32_t dflash_captured_batches = 0;
+        bool dflash_finish_host_complement_gated = false;
         speculative_round_tier0_source = nullptr;
         speculative_round_tier0_rows = 0;
         if (mtp) {
@@ -1402,6 +1403,49 @@ void ProgramImpl::prepare_graphs() {
                             tell_skip("speculative finish", batch);
                             break;
                         }
+                        // task-85 fallback gate: a T=1 captured Finish using the device-only
+                        // verify placement re-seats and uploads the host-complement experts every
+                        // layer (measured +30-40 ms/round). Unless the operator opts into the
+                        // mapped host-alias form (NINFER_VERIFY_HOST_LEG=1), decline the capture
+                        // while any routed stream still holds experts in the host tier. The
+                        // static partition was armed by spec_verify_device_prepare above, so
+                        // host_leg_host_experts() is current here. Fully resident pools (no host
+                        // complement) keep the device-placement capture path unchanged.
+                        if (!dflash_finish_host_complement_gated &&
+                            loop_schedule_passes <= 1U &&
+                            !execution::verify_host_leg_enabled()) {
+                            static const bool allow_host_complement = [] {
+                                const char* const value =
+                                    std::getenv("NINFER_DFLASH2_FINISH_GRAPH_ALLOW_HOST_COMPLEMENT");
+                                return value != nullptr && *value != '\0' && value[0] != '0';
+                            }();
+                            if (!allow_host_complement) {
+                                std::uint64_t host_complement = 0;
+                                for (const auto& layer : parameters.text.layers) {
+                                    if (const auto* moe =
+                                            std::get_if<execution::RoutedMoeParameters>(
+                                                &layer.ffn)) {
+                                        if (moe->stream != nullptr) {
+                                            host_complement +=
+                                                moe->stream->host_leg_host_experts();
+                                        }
+                                    }
+                                }
+                                if (host_complement != 0) {
+                                    dflash_finish_host_complement_gated = true;
+                                    std::fprintf(
+                                        stderr,
+                                        "[spec-finish] host-complement gate: T=1 captured Finish "
+                                        "disabled (host complement=%llu experts; set "
+                                        "NINFER_VERIFY_HOST_LEG=1 for the mapped host-alias path or "
+                                        "NINFER_DFLASH2_FINISH_GRAPH_ALLOW_HOST_COMPLEMENT=1 to "
+                                        "override)\n",
+                                        static_cast<unsigned long long>(host_complement));
+                                    std::fflush(stderr);
+                                }
+                            }
+                        }
+                        if (dflash_finish_host_complement_gated) { break; }
                         family.profiles.emplace_back();
                         auto& profile                  = family.profiles.back();
                         profile.batch_size             = batch;
@@ -1419,6 +1463,7 @@ void ProgramImpl::prepare_graphs() {
                         capture(SpeculativePhase::Finish, profile);
                         release_spec_ple_window();
                     }
+                    if (dflash_finish_host_complement_gated) { break; }
                 }
             }
             if (!family.profiles.empty()) {
@@ -1513,6 +1558,14 @@ void ProgramImpl::prepare_graphs() {
                         std::fflush(stderr);
                     }
                 }
+            } else if (!mtp && dflash_finish_host_complement_gated) {
+                std::fprintf(stderr,
+                             "[graph] speculative family NOT captured: backend=dflash2 loop_T=%u "
+                             "bypass=%d (host-complement gate: set NINFER_VERIFY_HOST_LEG=1 for "
+                             "mapped host-alias verify or "
+                             "NINFER_DFLASH2_FINISH_GRAPH_ALLOW_HOST_COMPLEMENT=1 to override)\n",
+                             loop_schedule_passes, loop_bypass ? 1 : 0);
+                std::fflush(stderr);
             } else if (!mtp && dflash2_hybrid_no_capture) {
                 std::fprintf(stderr,
                              "[graph] speculative family NOT captured: backend=dflash2 loop_T=%u "

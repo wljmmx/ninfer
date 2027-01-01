@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <span>
@@ -19,6 +20,16 @@
 namespace ninfer::models::text_arch::execution {
 
 class HostExpertResidency;
+
+// task-85: opt-in wide-verification form. When truthy, a verification rectangle with columns>1
+// may use the permanent host-leg partition (pool core in VRAM, complement experts read through
+// the mapped pinned host alias by the GPU kernel) instead of the device-only admit/seat/upload
+// path that re-seats and uploads changed experts every layer. The static partition tables are
+// published by the host pre-stage before the graph launch and read as UVA pointers inside the
+// captured body, so no ensure()/D2H/host doorbell runs inside capture. Default off preserves the
+// task-57 P0 refusal for wide verification, and hybrid Finish capture remains opt-in.
+//   NINFER_VERIFY_HOST_LEG: unset/empty/0/false/off/no -> off; any other value -> on.
+[[nodiscard]] bool verify_host_leg_enabled() noexcept;
 
 // port (sm_89): one routed-expert matrix stored as its own artifact bank, with one object per
 // expert. Qwen4Exp keeps gate, up and down in three objects per expert (q4, q4, q6, RowSplit), so
@@ -330,6 +341,11 @@ public:
     // residency decision or set update happens. Prefill (columns > kSplitSetUpdateTokens) is false by
     // form, which keeps the upload-turn prefill exactly on today's path.
     [[nodiscard]] bool host_leg_decode(int columns) const noexcept;
+    // task-85 fallback gate: number of routed experts the permanent host-leg partition holds in
+    // the mapped host tier (set by pivot_partition; 0 before the pivot or when the pool holds
+    // every expert). Graphs uses this to decline T=1 Finish capture while host-complement experts
+    // would force the slow device seat/upload path unless NINFER_VERIFY_HOST_LEG is enabled.
+    [[nodiscard]] std::uint64_t host_leg_host_experts() const noexcept { return host_leg_host_; }
     // The first host-leg ensure() of a round validates the permanent partition for EVERY registered
     // stream (pivot_partition walks the whole registry). Later streams in the same
     // spec_verify_device_prepare loop only need the cheap view rebase, not another O(all streams)

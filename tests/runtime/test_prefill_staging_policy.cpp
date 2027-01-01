@@ -147,6 +147,57 @@ int main() {
     expect(ninfer::qsa_state_profile_retry_delay_ms(6) == 60000, "refusal 6 stays capped at 60 s");
     expect(ninfer::qsa_state_profile_retry_delay_ms(100) == 60000, "large count capped at 60 s");
 
+    // --- task-84: staging-guard A/B modes (NINFER_STATE_PROFILE_QSA_STAGING_GUARD) ---
+    using Guard = StateProfileStagingGuard;
+    expect(parse_state_profile_staging_guard(nullptr) == kDefaultStateProfileStagingGuard,
+           "unset guard follows the default constant");
+    expect(parse_state_profile_staging_guard("auto") == kDefaultStateProfileStagingGuard,
+           "auto guard follows the default constant");
+    expect(parse_state_profile_staging_guard("") == kDefaultStateProfileStagingGuard,
+           "empty guard follows the default constant");
+    expect(parse_state_profile_staging_guard("1") == Guard::Full, "1 = full guard");
+    expect(parse_state_profile_staging_guard("on") == Guard::Full, "on = full guard");
+    expect(parse_state_profile_staging_guard("full") == Guard::Full, "full = full guard");
+    expect(parse_state_profile_staging_guard("0") == Guard::Off, "0 = guard off (option a)");
+    expect(parse_state_profile_staging_guard("off") == Guard::Off, "off = guard off (option a)");
+    expect(parse_state_profile_staging_guard("granted") == Guard::ArenaCovered,
+           "granted = arena-covered guard (option b)");
+    expect(parse_state_profile_staging_guard("arena") == Guard::ArenaCovered,
+           "arena alias = option b");
+    expect(parse_state_profile_staging_guard("b") == Guard::ArenaCovered, "b = option b");
+    expect(parse_state_profile_staging_guard("2") == Guard::ArenaCovered, "2 = option b");
+    expect(parse_state_profile_staging_guard("bogus") == kDefaultStateProfileStagingGuard,
+           "unknown guard falls back to the default");
+
+    expect(state_profile_staging_arena_covers(232, 208, false), "232 MiB arena covers 208 MiB need");
+    expect(state_profile_staging_arena_covers(216, 208, false), "216 MiB arena covers 208 MiB need");
+    expect(!state_profile_staging_arena_covers(200, 208, false),
+           "legacy 200 MiB arena does not cover 208 MiB need");
+    expect(!state_profile_staging_arena_covers(0, 208, false), "ungranted arena does not cover");
+    expect(!state_profile_staging_arena_covers(232, 300, false),
+           "cover override 300 MiB is not met by the 232 MiB arena");
+    expect(state_profile_staging_arena_covers(200, 0, false),
+           "cover 0 means any granted arena covers");
+    expect(!state_profile_staging_arena_covers(232, 0, true),
+           "sticky refused staging never counts as covered");
+
+    expect(state_profile_staging_keep_applies(Guard::Full, true), "full guard applies (covered)");
+    expect(state_profile_staging_keep_applies(Guard::Full, false),
+           "full guard applies (uncovered)");
+    expect(!state_profile_staging_keep_applies(Guard::Off, true), "off never applies (covered)");
+    expect(!state_profile_staging_keep_applies(Guard::Off, false), "off never applies (uncovered)");
+    expect(!state_profile_staging_keep_applies(Guard::ArenaCovered, true),
+           "option b: covered arena => no staging keep");
+    expect(state_profile_staging_keep_applies(Guard::ArenaCovered, false),
+           "option b: uncovered arena => full staging keep");
+
+    // Relaxed grow (guard off / option-b covered): keep_mib = wddm_low(850)+margin(100) = 950.
+    // Live 16384->32768 then needs delta 340 + old layer 34 + 950 = 1324 MiB (1388314624 B).
+    expect(qsa_growth_need_device_bytes(16384, 32768, 21760, 10, 950) == 1388314624ULL,
+           "relaxed live grow need = 1324 MiB (1388314624 B)");
+    expect(1388314624ULL < 1373ULL * MiB,
+           "relaxed need 1324 MiB is below the live free range 1373-1600 MiB");
+
     if (failures != 0) {
         std::fprintf(stderr, "prefill_staging_policy: %d failure(s)\n", failures);
         return 1;

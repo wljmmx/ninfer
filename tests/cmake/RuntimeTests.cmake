@@ -171,3 +171,8 @@ ninfer_add_test(ninfer_dflash2_finish_graph_hybrid_test
 # one transient free-VRAM denial must not permanently downgrade prefill to the host alias.
 ninfer_add_test(ninfer_prefill_staging_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefill_staging_policy.cpp")
+
+# task-85: NINFER_VERIFY_HOST_LEG switch for the opt-in mapped host-alias wide-verify body.
+ninfer_add_test(ninfer_verify_host_leg_switch_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_verify_host_leg_switch.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core)

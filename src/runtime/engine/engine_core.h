@@ -3066,6 +3066,23 @@ public:
         const char* stage = std::getenv("NINFER_PREFILL_HOST_STAGE");
         if (stage == nullptr || *stage == '\0' || std::strcmp(stage, "0") == 0) return 0;
         const auto obs = ninfer::prefill_stage_observation();
+        // task-84: env-gated staging-guard policy (see prefill_staging_policy.h):
+        //   unset/auto -> default (Full until lead selects from GPU A/B)
+        //   0/off      -> option a: no staging keep; device reserve = wddm_low+100 = 950 MiB
+        //   granted/b  -> option b: keep only until the granted arena covers the worst-case
+        //                 layer need (cover default 208 MiB via
+        //                 NINFER_STATE_PROFILE_QSA_STAGING_ARENA_COVER_MIB)
+        const auto guard_mode = ninfer::prefill_staging::parse_state_profile_staging_guard(
+            std::getenv("NINFER_STATE_PROFILE_QSA_STAGING_GUARD"));
+        const std::uint64_t observed =
+            std::max<std::uint64_t>(obs.arena_bytes, obs.peak_arena_bytes) >> 20;
+        const std::uint64_t cover_mib = state_profile_qsa_env_u64(
+            "NINFER_STATE_PROFILE_QSA_STAGING_ARENA_COVER_MIB", 208U);
+        const bool arena_covers = ninfer::prefill_staging::state_profile_staging_arena_covers(
+            observed, cover_mib, obs.status == "refused");
+        if (!ninfer::prefill_staging::state_profile_staging_keep_applies(guard_mode, arena_covers)) {
+            return 0;
+        }
         std::uint64_t reserve = obs.reserve_mib;
         std::uint64_t budget = obs.budget_bytes >> 20;
         if (reserve == 0) {
@@ -3082,8 +3099,6 @@ public:
         //   4096->32768 armA: need 595+8.5+1530 = 2133.5 MiB <= free~2170 -> growth allowed.
         // Before the first staging observation (or with an unbounded budget and no observation)
         // fall back to the budget cap / 384 MiB default, reproducing the conservative 1682.
-        const std::uint64_t observed =
-            std::max<std::uint64_t>(obs.arena_bytes, obs.peak_arena_bytes) >> 20;
         const std::uint64_t margin =
             state_profile_qsa_env_u64("NINFER_STATE_PROFILE_QSA_PREFILL_MARGIN_MIB", 320U);
         return ninfer::prefill_staging::prefill_keep_mib(reserve, observed, budget, margin);
@@ -3219,6 +3234,29 @@ public:
                 current_slots, static_cast<std::uint64_t>(target_slots), unit,
                 static_cast<std::uint64_t>(capacity.layers), keep_mib);
             device_ok = have_free && free_bytes >= need_device_bytes;
+            if (!state_profile_qsa_guard_logged_) {
+                state_profile_qsa_guard_logged_ = true;
+                const auto obs = ninfer::prefill_stage_observation();
+                const std::uint64_t observed =
+                    std::max<std::uint64_t>(obs.arena_bytes, obs.peak_arena_bytes) >> 20;
+                const std::uint64_t cover_mib = state_profile_qsa_env_u64(
+                    "NINFER_STATE_PROFILE_QSA_STAGING_ARENA_COVER_MIB", 208U);
+                const auto guard_mode = ninfer::prefill_staging::parse_state_profile_staging_guard(
+                    std::getenv("NINFER_STATE_PROFILE_QSA_STAGING_GUARD"));
+                const bool covers = ninfer::prefill_staging::state_profile_staging_arena_covers(
+                    observed, cover_mib, obs.status == "refused");
+                std::fprintf(stderr,
+                             "[state-profile] QSA staging guard=%s arena=%llu MiB cover=%llu MiB "
+                             "covers=%d staging_keep_mib=%llu effective_keep_mib=%llu "
+                             "need_device=%llu\n",
+                             ninfer::prefill_staging::state_profile_staging_guard_name(guard_mode),
+                             static_cast<unsigned long long>(observed),
+                             static_cast<unsigned long long>(cover_mib), covers ? 1 : 0,
+                             static_cast<unsigned long long>(state_profile_qsa_prefill_keep_mib()),
+                             static_cast<unsigned long long>(keep_mib),
+                             static_cast<unsigned long long>(need_device_bytes));
+                std::fflush(stderr);
+            }
         }
         if (window_growth) {
             const std::uint64_t delta = (target_window - current_window) * unit;
@@ -9665,6 +9703,7 @@ private:
     std::uint32_t state_profile_qsa_last_logged_lanes_ = 0;
     std::uint32_t state_profile_qsa_failures_ = 0;
     std::uint32_t state_profile_qsa_headroom_refusals_ = 0;
+    bool state_profile_qsa_guard_logged_ = false;
     bool state_profile_qsa_hold_headroom_ = false;
     std::uint64_t state_profile_qsa_hold_since_ms_ = 0;
     bool state_profile_qsa_wddm_suspend_ = false;
