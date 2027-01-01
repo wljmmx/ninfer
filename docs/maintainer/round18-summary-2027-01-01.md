@@ -384,3 +384,13 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
 - **release 更新到 `593e4739d`**（`release_update5.py`，备份 `manifest.task229.bak.json`，新增 `task230`，SHA256SUMS 140 行）：serve `1007b7a3c276500b…`、ninfer `b01a35c58078c3a7…`、perplexity `b2d3d8bc9dab5e0e…`、bench `bbc224b02bc87672…`。
 - **live 已重启**：pid **82056**（console pid 85568，release exe 03:03），free 2145.6MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；DFlash2 k5 短 chat（2.5s 间隔）req#2–5 decode **131.3 / 140.5 / 178.0 / 181.7 tok/s**（accept 96/153=62.7%、90/179=50.3%、94/158=59.5%、95/158=60.1%），热集 generation 5、coverage 0.9892。manifest task230 livePid/liveNotes 已更新。
 - **仍未达/下一步**：无投机 state1 >130 已到边界（host 不再是瓶颈；device_wait 7.1–7.7ms = GPU kernel/MoE host-seat 读取）。要稳定 >130 需再省 ~0.3ms GPU 时间（HC up/down 或 GDN/Q8 投影 kernel 优化）或降低偶发 eager 回退；R4b 1M/C8×1M GPU 门禁仍待（opt-in 默认关）。
+
+## 26. Round 17：GPU 时钟爬坡发现与无投机 state1 >130 收口（2026-01-02 03:16）
+
+- **排除实验**：`NINFER_HC_FUSED=1`（hc_fused_pair 实验路径）在 C8 no-spec 下严重变慢（decode 33.9–43.8 tok/s，device 22.8ms/token）且输出不等价（77 vs 135 字节），不可用，保留默认未启用。`NINFER_DEC_HC_UP8` 仅作用于 columns 5–8（decode batch 5–8），单 lane columns=1 不适用。HC down 的 `Bf16A16GemvSchedule<2,1,1,16,4,...>` 只有 260 warps（~2 warps/SM）；HC up `Folded16x16` 128 blocks（1/SM），均 ~635–687GB/s，若要继续压 GPU 时间可换更宽 schedule 或 Tokens=1 folded 变体（需新实例化/数值验证）。
+- **关键新发现（`[tphase]` 全窗口，v63）**：C8 no-spec 稳态每个 2.5s idle 后的前 ~16 个 token 平均 sync **15–17ms**（GPU 空闲时钟 240–285MHz 爬升到 boost），随后稳态窗口 sync **5.9–6.9ms/token**；而 `decode tok/s` 是整条请求平均，128-token 请求把冷启动段平均进来（v65 128-token 稳态请求 129.6–134.8，device_wait 均值 7.1–7.7ms 含前段爬坡），导致此前"边界"误判。`device_wait_exposed` 的 `begin_wait→end_wait` 含 sync 后记账（~0.02ms）与 sync 本身（tphase book=0.02）；`NINFER_TOKEN_PHASE` 是纯 CPU 时钟，可安全用于图 decode。
+- **收口测量（最终 release `593e4739d`，受控隔离 11439，无投机 state1，计数 prompt，idle 2.5s，4×256 tokens）**：
+  - C8 recipe（max_concurrency=8）：req#1 45.0（启动/重捕+爬坡），req#2–4 **145.0 / 141.0 / 145.2 tok/s**；request-log device_wait 6.59/6.78/6.58 ms，host 0.32/0.33/0.32 ms（合计 ~6.9ms/token）。v65 同构建 128-token 5 请求稳态 129.6/134.8/134.7/125.0（含冷启动段，平均 131.0）。
+  - C1 recipe（max_concurrency=1）：req#1 启动停顿，req#2–4 **133.0 / 146.3 / 148.3 tok/s**；device_wait 7.18/6.51/6.41 ms，host 0.36/0.35/0.36 ms。
+  - 结论：无投机 state1 decode 稳态 **~6.4–6.9ms/token ≈ 140–155 tok/s**，**>130 目标达成**（此前 119–129 平台是 host 1.0ms/token + 请求内 GPU 时钟爬坡平均所致）；state8 无投机 105.7 tok/s（v64_s8 req#3）；DFlash2 k12 state1 197.1/197.2/220.2（accept 58.2/54.2/54.2%）、k12 state8 203.2/279.5（accept 58.2%）、MTP accept 92/213 不变；贪心输出与旧 release 逐字一致。
+- 本轮无代码改动（release/代码保持 `593e4739d`，文档提交随后记录）。live 恢复由 console API 重启（见 manifest task230 livePid/liveNotes）。
