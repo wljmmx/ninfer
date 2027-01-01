@@ -335,3 +335,10 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - `NINFER_MOE_TOKEN_FAST=2`（depth-2 软件流水）：req#3–5 = 119.0/123.1/120.0，更慢。
 - GPU 层计时（r11/r12）：`[layer-gpu]` 40 层合计 **9.41ms**（在 `NINFER_DECODE_GPU_GRAPH=1` 每步 sync 降频下；step mean 初始 8.4–8.9ms），QSA 类层 ~0.32–0.35ms、GDN 类 ~0.16–0.18ms；稳态 token 墙 ~8.0ms。无投机 state1 已达 config/host 层极限（host 提交 5.3ms 可与 GPU 重叠），>130 需要把 token GPU 时间从 ~8.0ms 降到 ≤7.69ms（−0.4~0.5ms，约 −5%），属 QSA attention / MoE GEMV kernel 级优化（如降低 QSA 层 ~0.15ms/层的额外开销）。
 - 本轮无代码改动。live 已恢复 pid **32576**（free 2132.7MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
+
+## 22. Round 13：QSA Op GPU 拆分与 warmed C1 无投机复测（2027-01-02 02:02）
+
+- **QSA Op GPU 计时**（C1 no-spec，`NINFER_QSA_OP_TIMING=1`，计数 prompt，32 token，v36）：QSA 层 `[qsa-t]` gpu 拆分 prep≈0.01ms、indexer≈0.01–0.02ms、**gqa 0.05–0.19ms**、tail≈0.02ms；host 侧 prep/idx/gqa 各 0.02–0.04ms。indexer 开销极小，短上下文裁 indexer 无收益；layer-gpu 中高值层（0.32–0.35ms）部分反映首个请求时 hot-set coverage 0.78 的 host-alias 专家读取与 gqa 波动，而非单纯 QSA 额外开销。
+- **warmed C1 no-spec**（v38：warmup 8 tok + 8s idle 后 4×128，计数 prompt，C1 recipe 无 extra tokenfast 开关）：warmup req decode 123.2；随后 req#2/#3 仍出现 `devwait 2.0s`（whole-step graph capture/recapture + 首次 hot-set round1），decode 58.4/55.2；round1 coverage 0.7927→0.9993；req#4/#5 稳态 **129.1 / 122.9**（与之前 C1+tokenfast 6 请求的 125.7/118.5/127.3/126.1 及单次 130.4 一致）。
+- 结论：无投机 state1 所有可用配置开关（C1/C8 recipe、token_fast=1/2、host-leg layer graph、whole-step graph、QSA 16K/32K vs 32K/131K、compact+EC14500、cooldown 3000/60000、warmup/空闲）均试过；稳态平台 **~119–129 tok/s**，单次最高 130.4（±4% 波动）。与 >130 目标差约 0–5%，根因是 token GPU 时间 ~8.0ms（要求 ≤7.69ms），需要 MoE GEMV / QSA gqa kernel 级优化，不是配置/调度/host 提交问题。
+- 本轮无代码改动；live 已恢复 pid **91560**（free 2133MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
