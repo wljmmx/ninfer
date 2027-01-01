@@ -364,3 +364,23 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - 无实质差异；此前 TIGHT 单次 129.2/130.4 属 run-to-run 噪声（约 ±4–5%）。
 - 结论：无投机 state1 稳态平台 **~120–129 tok/s**；所有配置/recipe/kernel 开关与 cooldown/预热变体均已试尽，确认瓶颈为 GPU token 计算（MoE GEMV + QSA gqa + GDN/mixer，每 token ~8.0ms vs >130 需 ≤7.69ms）。超过 130 需要真正的 kernel 级优化（例如将 routed expert GEMV 或 QSA gqa 削 5–8%），属独立内核工程，不是本轮可完成的开关/调度调整。
 - 本轮无代码改动；live 已恢复 pid **83332**（free 2134MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
+
+## 25. Round 16：graph decode 主机侧定位与优化（commit `593e4739d`；host 1.0→0.34ms/token，无投机 state1 稳态 125–135）
+
+- **内核级剖析（nsys profile，eager 模式 `NINFER_ORDINARY_GRAPH=0`，两次 32/64 token 运行）**：稳态干净 token kernel 合计 ~5.8ms（eager 观测）；其中 MoE `token_gate_up` 仅在全驻留时 ~0.014ms/层（10MB/层→~714GB/s）、`token_down` ~0.0085ms/层（~765GB/s），HC `up_mma_mix`/`bf16_a16_gemv` ~6.6/6.2µs/次（~650GB/s）、LM head `q5_rowsplit_gemm_simt` 0.357ms（~940GB/s）——大量 kernel 已贴近带宽；慢 token 的 gate_up/down 从 0.014→0.07–0.26ms 是 **host/静态 seat 外的 MoE 专家（PCIe 读取）** 所致。nsys graph-node 模式不记录图回放 kernel 时长。`NINFER_STAGE_TIMING` 每轮 cudaEvent 会破坏整步图（v51 decode 降到 60），不能用于稳态；`NINFER_TOKEN_PHASE` 仅 CPU 时钟安全。
+- **`[tphase]`（v52/v53，C8 no-spec 稳态图 decode）**：outside 0.07ms、ple 0.06ms、**launch 0.92ms**（其中 `refresh`=0.74ms、`batch`=0.17ms）、sync 5.9–6.5ms、book 0.02ms。request JSON 的 `decode.host_exposed_seconds` 优化前 **1.02ms/token**（device_wait 6.6–7.4ms）。
+- **根因**：(1) `decode.cpp` 每步对 40 个 split MoE 流调用 `refresh_split_placement`，后者对 120 个 run（40 层×3 bank）各做 256 专家 pool slot 扫描 + host tier 快照 + 掩码表构建，即使静态 seat 下集合没有变化，仍耗 0.74ms/token；(2) `graph_doorbell` 循环内每层调用 `std::getenv("NINFER_MASK_COUNT")`，Windows `getenv` 遍历环境块 ~4µs/次 ×40 ≈0.16ms/token；另外 `decode_ordinary_batch` 还有 ~20 处每 token 的 `std::getenv`。
+- **代码改动（commit `593e4739d`，通用无模型特判）**：
+  - `expert_stream.{h,cpp}`：`Run` 记录上次发布的 host 代际（`pub_host_slot/pub_host_layout/pub_placement_host/pub_ring_active`）；`publish_split_run` 末尾记录 host 代际并 `refresh_all_fast_=false`（任何显式发布——prefill/非 placement/ring——都会使缓存失效）；`refresh_split_placement` 增加 per-run 代际 fast path（cache hot/step/prefetch + host bank slot/layout + placement_mode/ring/cpu_only 条件；dev 模式仍重新 hold slots）和 stream 级 all-fast 缓存（永久静态 host seats + 无 prefetch + 无 ring + host slot/layout 与 cache layout 全局代际未变时整段跳过）。
+  - `program/decode.cpp`：`decode_ordinary_batch` 中的每 token 诊断 `std::getenv` 全部提升为 `static const`（`NINFER_MASK_COUNT` 从 40 次/token → 1 次，O1/GRAPH_TRACE/STAGE_TIMING/DEBUG_LATCH/TOKEN_PHASE/POOL_*/STATE_DUMP 等同样只读一次）。
+- **实测效果（同一 release/构建、受控隔离 11439）**：
+  - `[tphase]` launch 0.92→**0.25ms**（refresh 0.74→**0.08ms**，batch 0.16ms），host_exposed 1.02→**0.33–0.35ms/token**。
+  - C8 no-spec state1（counting prompt，max-concurrency=8，state-slots=1，5×128，v65）：req#1 51.4（启动/图重捕），稳态 **129.6 / 134.8 / 134.7 / 125.0 tok/s（平均 131.0）**，device_wait 7.09–7.69ms/token；v54（优化中间版）稳态 134.7/129.6/133.7；v63 129.7/127.9/126.9/123.2。**已首次出现多个稳态 >134 的受控测量，但 GPU device_wait 存在 ~0.5ms run-to-run 波动，>130 仍非每次必达**。
+  - 偶发 `[wddm-governor] decode graph recapture failed: bad allocation (eager until restart)` 会使该 run 后续请求走 eager（host ~7.5ms/token，decode 60–70），v64 命中一次；v65 同样出现该日志但 deferred recapture 成功、host 0.34ms。该问题为既有重捕时序风险，非本次改动引入。
+  - state8 无投机（v64_s8，3×96）：req#3 **105.7 tok/s**（>60）。
+  - DFlash2 k12 state1（3×128）：**197.1 / 197.2 / 220.2 tok/s**，accept 110/189=58.2%、109/201=54.2%、109/201=54.2%；k12 state8 单 lane（2×128）：**203.2 / 279.5 tok/s**，accept 110/189=58.2%（>22%）。
+  - MTP k12（计数 prompt，2×128）：decode 115.0/144.2，accept 92/213=43.2% 与之前一致。
+  - 等价性：贪心输出与旧 release（727c29943）**逐字一致**——no-spec 计数 96 token 内容 sha256 `85ea3b72ef23…` 相同；DFlash2 k5 128 token 内容 sha256 `6f4c10c59f5c…` 相同且 accept 105/110、103/115 不变；v57 DFlash2 k5 新/旧均一致。
+- **release 更新到 `593e4739d`**（`release_update5.py`，备份 `manifest.task229.bak.json`，新增 `task230`，SHA256SUMS 140 行）：serve `1007b7a3c276500b…`、ninfer `b01a35c58078c3a7…`、perplexity `b2d3d8bc9dab5e0e…`、bench `bbc224b02bc87672…`。
+- **live 已重启**：pid **82056**（console pid 85568，release exe 03:03），free 2145.6MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；DFlash2 k5 短 chat（2.5s 间隔）req#2–5 decode **131.3 / 140.5 / 178.0 / 181.7 tok/s**（accept 96/153=62.7%、90/179=50.3%、94/158=59.5%、95/158=60.1%），热集 generation 5、coverage 0.9892。manifest task230 livePid/liveNotes 已更新。
+- **仍未达/下一步**：无投机 state1 >130 已到边界（host 不再是瓶颈；device_wait 7.1–7.7ms = GPU kernel/MoE host-seat 读取）。要稳定 >130 需再省 ~0.3ms GPU 时间（HC up/down 或 GDN/Q8 投影 kernel 优化）或降低偶发 eager 回退；R4b 1M/C8×1M GPU 门禁仍待（opt-in 默认关）。
