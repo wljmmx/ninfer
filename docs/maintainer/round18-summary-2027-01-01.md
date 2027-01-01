@@ -271,3 +271,15 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - state8 no-spec（v18_s8_nospec_cool1s，`cooldown=1000`，6×128）：热集前 64.2/63.7；round1 后 96.5，active shrink 8→7；round2（coverage 0.9824→0.9908）后 **99.5/100.2/101.8**（此前默认 cooldown 为 96.4/98.4/95.1/97.8）。
   - 观察：cooldown=1s 时每次 idle 间隙触发一次 hot-set（2ms swap 左右，未见 decode graph release/recapture 行）；是否下调通用默认 cooldown（例如 10-15s）或采用“启动后首次 decode 适配提前、之后保持 60s 节流”的通用策略，需要下一轮在 state1/state8/C1-C8/捕获图/长 prefill 上完整 A/B 后再决定；本轮未改默认。
 - 仍未达：state1 k12 180–220（当前最好 149.7 在 cooldown=1s 下；默认 127–135）；主要剩余是每层 blocking route ids 等待 GPU router/attention（≈0.27ms/层）与 mixer 提交（≈0.2ms/层）。下一步：通用热集初始适配提前策略（安全的 cooldown/触发条件，避免捕获图反复释放）+ 继续寻找 verify 路由等待与 host 提交重叠/消除的可行路径（devroute 需重新设计 mask/verdict 路径才可再考虑）。
+
+## 16. Round 7：RouteIdsPipeline 用于 verify 的两次实验（均回退）与 block_passes（2027-01-02 01:15）
+
+- **实验 A：`NINFER_PREFILL_PLAN=1`（现成 env，无代码改动，state1 k12，cooldown=1000，4×128/2.5s 间隔）**：
+  - `ids_pipeline` 门禁被 `(predict_next==nullptr || prefill_plan_enabled())` 绕过，verify 真正走 `RouteIdsPipeline`：`[ffn] route split` columns=13 `ids 0.004 | wait 0.122-0.185 | pre 0.023-0.026`，total **0.152–0.212ms/层**（默认 blocking 为 ids 0.26/wait 0.001/total ~0.29-0.36）。
+  - 但该 env 同时让 `predict_enabled()==false && prefill_plan_enabled()==true` 生效，`predict_next_layer` 在 verify 每层也执行预测 router 额外 GPU 工作；decode 降到 **118.2 / 131.9 / 140.5 / 98.2**（cooldown=1s 基线同 prompt 为 143.8/149.7/104.6），launch 尾部更高。**未采用**（不能仅凭 route split 变短判断整体收益）。
+- **实验 B：窄化 `ids_pipeline` 门禁（改 `ffn.cpp`：`predict_next` 非空但预测/预测环实际未启用时允许 pipeline，prefill_plan 语义不变）**，build 01:11:19，GPU 后已完整回滚（当前仓库 clean at `f839bdd3f`/code `78e57495e`）：
+  - 默认臂（2×128）：route split columns=13 `ids 0.004-0.006 | wait 0.336-0.344 | total 0.375-0.378`，比原 blocking（ids 0.26+wait 0.001≈0.29）**更差 ~0.09ms/层**；decode 121.6/128.3（原 127.4/129.7），launch tail 26.1–28.2 为主但平均略升。
+  - cooldown=1s 臂（4×128）：decode 137.3/143.0/99.5（基线 143.8/149.7/104.6），route wait 0.167-0.183。原因：`RouteIdsPipeline::consume_now` 的 `cudaEventSynchronize` 等的是 compute stream 上的 router+copy，GPU attention/router 执行时间并不会被 event 替代消除，event 等待反而比 pageable D2H 阻塞 + bounce 略贵；本质是 GPU 依赖而非 API 成本。
+  - 结论：`RouteIdsPipeline` 不适合作为 verify 的加速路径（其原本用途是 prefill/非预测 decode 的跨层重叠）。
+- **实验 C：`NINFER_DFLASH2_BLOCK_PASSES=2`（cooldown=1s，4×128）**：accept 计数与基线逐项相同（100/319、99/326、101/303、90/423），decode 140.9/147.5/105.6（基线 143.8/149.7/104.6），launch last10 22.4–47.4ms → **无收益**，未采用。
+- **Round 7 结论与限制**：covered 生效后 k12 round≈33ms、launch 后段 20–29ms；tokens/round = 1 + k×accept（accept 30–33% → 4.6–5.0）；要达到 180–220 需 round ≤21–27ms 或更高接受率。每层 ~0.27ms 的 route 读回等待是 GPU attention+router 串行时间，无法靠换 D2H/event 形式消除；下一步需要 GPU kernel/attention 提速、可用的整步图/捕获执行形式，或提高 tokens/round（drafter/tree/接受率），以及把热集初始 decode 适配提前的通用策略（需先做多配置/捕获图安全 A/B）。本轮无代码改动（仅文档），live 保持 release 二进制运行。
