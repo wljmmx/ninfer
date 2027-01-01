@@ -31,6 +31,19 @@ class HostExpertResidency;
 //   NINFER_VERIFY_HOST_LEG: unset/empty/0/false/off/no -> off; any other value -> on.
 [[nodiscard]] bool verify_host_leg_enabled() noexcept;
 
+// task-108: adaptive route-note weight for ensure_split's single host-side count loop. The split
+// form's ffn caller used to note the same host_ids once itself and once in ensure_split (two
+// notes/route) on the normal path, while a host-leg/pinned early return only had the caller's one
+// note because ensure_split returned before its loop. The caller now passes caller_weight=2 and
+// stops counting; ensure_split applies 2 on the normal path and 1 on early returns, preserving
+// the exact total sample counts (heat table and adaptive thresholds). caller_weight=0 keeps the
+// old ensure-side weight 1 for every other caller and never adds an early-return count.
+[[nodiscard]] constexpr std::uint32_t ensure_split_adaptive_note_weight(
+    bool early_return_path, std::uint32_t caller_weight) noexcept {
+    if (caller_weight == 0U) { return early_return_path ? 0U : 1U; }
+    return early_return_path ? 1U : caller_weight;
+}
+
 // port (sm_89): one routed-expert matrix stored as its own artifact bank, with one object per
 // expert. Qwen4Exp keeps gate, up and down in three objects per expert (q4, q4, q6, RowSplit), so
 // the fused [2I,H] bank cannot describe it: row I of the gate object is the next expert's first
@@ -135,7 +148,7 @@ public:
     // work that would make it pay is a device-side residency decision, not a step-level guess.
     bool ensure(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
                 cudaStream_t stream, const std::int32_t* host_ids = nullptr,
-                bool assume_covered = false);
+                bool assume_covered = false, std::uint32_t adaptive_count_weight = 0U);
 
     // Graph-doorbell: re-run the split-form publication (the placement_mode block of ensure_split,
     // per run) from the current host-tier snapshot and pool WITHOUT route ids. The captured body
@@ -941,7 +954,8 @@ private:
     // The three-run layer: placement, per-run publication, one batched upload and the staleness
     // check. Called from ensure() when split_banks() holds; the fused path never enters it.
     bool ensure_split(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
-                      cudaStream_t stream, const std::int32_t* host_ids);
+                      cudaStream_t stream, const std::int32_t* host_ids,
+                      std::uint32_t adaptive_count_weight = 0U);
     // port (sm_89): one run of the three-run layer: its pool set is installed, the tier is asked to
     // hold what the pool will not, and the placement word is expanded into this run's four tables.
     void publish_split_run(std::size_t index, cudaStream_t stream, bool placement_mode);

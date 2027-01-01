@@ -5217,7 +5217,55 @@ void ExpertStream::stage_prefill_host_layer(const std::int32_t* route_ids, std::
 }
 
 bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
-                                cudaStream_t stream, const std::int32_t* host_ids) {
+                                cudaStream_t stream, const std::int32_t* host_ids,
+                                std::uint32_t adaptive_count_weight) {
+    // task-108: fine-grained phase0 probe, enabled only by NINFER_ENSURE_SPLIT (same switch as the
+    // [spl] probe). Zero default overhead: constructor/marks/destructor read no clock when off.
+    // Buckets: entry setup (validation/wide flags/decode_step/legacy env) -> seat partition +
+    // pivot_reset/static-set clear -> capacity/ring/window/gh1 -> host_leg/pinned/freeze paths ->
+    // route ids setup/D2H-or-host_ids -> route validation + adaptive/prefill count (fused loop) ->
+    // rest of ensure_split (layout/fill/install/upload/tail).
+    struct Phase0Probe {
+        bool on = [] {
+            static const bool v = std::getenv("NINFER_ENSURE_SPLIT") != nullptr;
+            return v;
+        }();
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point t0{}, tl{};
+        double acc[8] = {};
+        int cur = 0;
+        Phase0Probe() {
+            if (on) { t0 = tl = Clock::now(); }
+        }
+        void mark(int next) {
+            if (!on) { return; }
+            const auto now = Clock::now();
+            acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count();
+            tl = now;
+            cur = next;
+        }
+        ~Phase0Probe() {
+            if (!on) { return; }
+            const auto now = Clock::now();
+            acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count();
+            const double total = std::chrono::duration<double, std::milli>(now - t0).count();
+            static std::uint64_t layers = 0;
+            static double s[8] = {};
+            static double s_total = 0.0;
+            for (int k = 0; k < 8; ++k) { s[k] += acc[k]; }
+            s_total += total;
+            if (++layers % 8 != 0) { return; }
+            constexpr double d = 8.0;
+            std::fprintf(stderr,
+                         "[spl-p0] total=%.3f ms/layer | entry=%.3f seats=%.3f capacity=%.3f "
+                         "paths=%.3f route=%.3f count=%.3f other=%.3f\n",
+                         s_total / d, s[0] / d, s[1] / d, s[2] / d, s[3] / d, s[4] / d,
+                         s[5] / d, s[6] / d);
+            std::fflush(stderr);
+            for (int k = 0; k < 8; ++k) { s[k] = 0.0; }
+            s_total = 0.0;
+        }
+    } phase0_probe;
     if (top_k <= 0 || tokens <= 0) {
         throw std::invalid_argument("expert stream needs a positive route grid");
     }
@@ -5230,6 +5278,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // their existing width thresholds.
     const bool verification_wide = ::verification_pass() && tokens > 1;
     const bool wide_step = tokens > kSplitSetUpdateTokens || verification_wide;
+    const bool model_decode_step = (tokens <= kSplitSetUpdateTokens && !verification_wide) ||
+                                   verification_wide;
+    const bool adaptive_enabled = ninfer::expert_route_adaptive_enabled();
+    const bool adaptive_count = model_decode_step && adaptive_enabled;
     // task-70 candidate A (env NINFER_AHEAD_BARRIER): before a small step, drain host fill-ahead jobs
     // a big prefill chunk's last layer left behind (see fill_barrier_all). Cheap when none are
     // outstanding (one atomic load); default-off so the A/B is an env switch.
@@ -5260,11 +5312,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // The family defaults set NINFER_QWEN4EXP_LEGACY_STATIC_SEATS only for Qwen4Exp: keying this on
     // the mere absence of the freeze/host-leg envs also caught q4native C4 (its controller recipe
     // has neither), changing its T1 outcome. Do not widen this to Qwen4-35B.
-    const char* legacy_seats_env = std::getenv("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS");
+    static const bool legacy_seats_env = [] {
+        const char* value = std::getenv("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    static const bool host_leg_prefill_env_set = std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr;
     const bool legacy_static_seats =
-        legacy_seats_env != nullptr && legacy_seats_env[0] != '\0' &&
-        legacy_seats_env[0] != '0' && !freeze_mode_ &&
-        std::getenv("NINFER_HOST_LEG_PREFILL") == nullptr;
+        legacy_seats_env && !freeze_mode_ && !host_leg_prefill_env_set;
+    phase0_probe.mark(1);
     if (host_ != nullptr && static_host_seats_ && host_->seat_plan_installed()) {
         host_->set_seat_partition(decode_step_ || legacy_static_seats);
     }
@@ -5286,6 +5341,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             for (auto& set : static_set_) { set.clear(); }
         }
     }
+    phase0_probe.mark(2);
     // ledger 134: observation only, in the body the gate/up/down artifact actually runs. Insertions
     // only - no order, no brace, no return value is touched. NINFER_ENSURE_SPLIT=1.
     struct SplProbe {
@@ -5293,29 +5349,35 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             static const bool v = std::getenv("NINFER_ENSURE_SPLIT") != nullptr;
             return v;
         }();
-        std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
-        std::chrono::steady_clock::time_point tl{t0};
-        std::chrono::steady_clock::time_point ti{t0};
+        // task-108: zero default overhead; timestamps are taken only while NINFER_ENSURE_SPLIT=1.
+        std::chrono::steady_clock::time_point t0{};
+        std::chrono::steady_clock::time_point tl{};
+        std::chrono::steady_clock::time_point ti{};
         double acc[16] = {};
         int    cur     = 0;
         std::uint64_t n = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0;
         double sum_us = 0.0, max_us = 0.0;
+        SplProbe() {
+            if (on) {
+                t0 = tl = ti = std::chrono::steady_clock::now();
+            }
+        }
         void mark(int next) {
+            if (!on) { return; }
             const auto now = std::chrono::steady_clock::now();
-            if (on) { acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count(); }
+            acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count();
             tl  = now;
             cur = next;
         }
         void iter() {
+            if (!on) { return; }
             const auto now = std::chrono::steady_clock::now();
-            if (on) {
-                const double us = std::chrono::duration<double, std::micro>(now - ti).count();
-                ++n;
-                sum_us += us;
-                if (us > max_us) { max_us = us; }
-                if (us < 1.0) { ++b0; } else if (us < 5.0) { ++b1; } else if (us < 20.0) { ++b2; }
-                else if (us < 100.0) { ++b3; } else { ++b4; }
-            }
+            const double us = std::chrono::duration<double, std::micro>(now - ti).count();
+            ++n;
+            sum_us += us;
+            if (us > max_us) { max_us = us; }
+            if (us < 1.0) { ++b0; } else if (us < 5.0) { ++b1; } else if (us < 20.0) { ++b2; }
+            else if (us < 100.0) { ++b3; } else { ++b4; }
             ti = now;
         }
         ~SplProbe() {
@@ -5357,7 +5419,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         }
     } probe;
     auto values = static_cast<std::size_t>(top_k) * static_cast<std::size_t>(tokens);
-    const bool timing = std::getenv("NINFER_SPLIT_TIMING") != nullptr;
+    static const bool split_timing_env = std::getenv("NINFER_SPLIT_TIMING") != nullptr;
+    static const bool skip_placement_env = std::getenv("NINFER_SKIP_PLACEMENT") != nullptr;
+    static const bool layer_window_env_on = [] {
+        const char* value = std::getenv("NINFER_EXPERT_LAYER_WINDOW");
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
+    }();
+    const bool timing = split_timing_env;
     // The model's routing width, for the prefetch port (see prefetch_plan): recorded here because this
     // is the one place that is told it, and the port runs outside the layer.
     top_k_ = top_k;
@@ -5424,12 +5492,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // the alias form there is the 41.3 -> 27.0 tok/s regression Slice A measured. `decode_step_` is
     // the same predicate the static placement path uses for a decode step.
     const bool tier_alias = decode_step_ && host_ != nullptr &&
-                            host_->arena_device_base() != nullptr &&
-                            std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
+                            host_->arena_device_base() != nullptr && !skip_placement_env;
     // V13-AV: on by default, to match the cache's window. `NINFER_EXPERT_LAYER_WINDOW=0` turns
     // both off; the tier alias keeps the argument below (ledger 110) either way.
-    const char* window_env = std::getenv("NINFER_EXPERT_LAYER_WINDOW");
-    const bool window_on   = window_env == nullptr || window_env[0] == '\0' || window_env[0] != '0';
+    const bool window_on = layer_window_env_on;
     const bool seat_window = window_on && wide_step && !tier_alias;
     if (seat_window) {
         for (std::size_t index = 0; index < split_.size(); ++index) {
@@ -5444,6 +5510,25 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         ++gh1_no_miss_calls_;
         ++gh1_static_calls_;
     }
+    phase0_probe.mark(3);
+    const std::uint32_t adaptive_layer = static_cast<std::uint32_t>(
+        split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size()));
+    // task-108: a host-leg/pinned early return used to skip ensure_split's count loop, while the
+    // ffn caller had already noted the same routes once. With adaptive_count_weight=2 the caller
+    // stops counting and these early returns apply weight 1 (the old caller-only total). Default
+    // weight 0 keeps every other caller's historical behavior (no early count).
+    const auto note_adaptive_early = [&](std::uint32_t weight) {
+        if (weight == 0U || !adaptive_count || host_ids == nullptr) { return; }
+        for (std::size_t i = 0; i < values; ++i) {
+            const auto expert = host_ids[i];
+            if (expert >= 0 && static_cast<std::uint32_t>(expert) < count_) {
+                for (std::uint32_t w = 0; w < weight; ++w) {
+                    ninfer::expert_route_adaptive_note(adaptive_layer,
+                                                       static_cast<std::uint32_t>(expert));
+                }
+            }
+        }
+    };
 
     // P4.2a: the permanent partition. The first decode step of the process pivots every stream once -
     // install the pool sets, hold the tier complement, materialise the pool, publish one table per
@@ -5454,6 +5539,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // through to the ordinary split path (`host_leg_refused_` then keeps every later step there too).
     if (host_leg_decode(tokens)) {
         if (pivot_partition(stream)) {
+            note_adaptive_early(ensure_split_adaptive_note_weight(true, adaptive_count_weight));
             rebase_split();
             last_cost_ = StepCost{};
             return true;
@@ -5471,6 +5557,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             if (!cache_->window_resident(run.bank)) { resident = false; break; }
         }
         if (resident) {
+            note_adaptive_early(ensure_split_adaptive_note_weight(true, adaptive_count_weight));
             rebase_split();
             last_cost_ = StepCost{};
             ++gh1_no_miss_calls_;
@@ -5498,6 +5585,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             freeze_split(stream);
         }
     }
+    phase0_probe.mark(4);
 
     double route_ms               = 0.0;
     const std::int32_t* route_ids = host_ids;
@@ -5551,40 +5639,45 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // unapplied (a placement that arrives with a later layer's routes would read as a hit it never
         // earned).
     }
+    phase0_probe.mark(5);
     // Count every model-decoded route, including a speculative verification rectangle. DFlash2's
     // k12 verify arrives as 13 columns (wide_step), and the old `decode_step_`-only gate excluded
     // it, so a 2048-token request contributed only ~640 samples (two non-verify token rows)
     // instead of all decoded rows. The ids are already host-visible here in both cases (host_ids
     // from the caller or route_staging_ above), so this adds no copy and no synchronise. Prefill
     // chunks remain excluded from the decode heat table.
-    const bool model_decode_step = decode_step_ || verification_wide;
-    const bool adaptive_count =
-        model_decode_step && ninfer::expert_route_adaptive_enabled();
     // R1 prompt-warm: prefill route ids are already host-visible here (ensure_split's existing
     // route loop). Count them in the separate prefill table only; no extra D2H and no decode
     // route_samples inflation. This is the single authoritative prefill route loop.
     const bool prefill_count =
-        !model_decode_step && ninfer::expert_route_adaptive_enabled() &&
-        ninfer::expert_prompt_warm_enabled() &&
+        !model_decode_step && adaptive_enabled && ninfer::expert_prompt_warm_enabled() &&
         !ninfer::expert_prompt_warm_warmup_active();
-    const std::uint32_t adaptive_layer = static_cast<std::uint32_t>(
-        split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size()));
+    // Single authoritative adaptive/prefill count loop. ffn's split path passes weight 2 because
+    // it used to note the same routes once itself plus once here; 2 notes in this one scan equal
+    // the old two-scan total (heat/adaptive sample totals unchanged). Other callers keep weight 1.
+    const std::uint32_t route_note_weight =
+        ensure_split_adaptive_note_weight(false, adaptive_count_weight);
     for (std::size_t i = 0; i < values; ++i) {
         const auto expert = route_ids[i];
         if (expert < 0 || static_cast<std::uint32_t>(expert) >= count_) {
             throw std::out_of_range("expert stream received a route outside its bank");
         }
         if (adaptive_count) {
-            ninfer::expert_route_adaptive_note(adaptive_layer, static_cast<std::uint32_t>(expert));
+            for (std::uint32_t w = 0; w < route_note_weight; ++w) {
+                ninfer::expert_route_adaptive_note(adaptive_layer,
+                                                   static_cast<std::uint32_t>(expert));
+            }
         } else if (prefill_count) {
             ninfer::expert_route_prefill_note(adaptive_layer,
                                               static_cast<std::uint32_t>(expert));
         }
     }
+    phase0_probe.mark(6);
     probe.mark(1);
     // ledger 103, step one: what a chunk's expert union costs, in pairs and in bytes at each bank's own
     // stride. Accounting only - it reads the ids, prints once a chunk, and touches nothing else.
-    if (std::getenv("NINFER_EXPERT_UNION") != nullptr) {
+    static const bool expert_union_env = std::getenv("NINFER_EXPERT_UNION") != nullptr;
+    if (expert_union_env) {
         static ChunkExpertUnion union_accounting;
         std::uint64_t stride_sum = 0;
         for (const auto& run : split_) { stride_sum += cache_->slot_stride(run.bank); }
@@ -5594,7 +5687,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // ledger 128, step one: keep the chunk's union as a LIST of (bank, expert) pairs so the
     // non-resident set can be enqueued ahead of any router (the router decides what is USED, not what
     // must be resident). Observation only: sorts at the chunk boundary and prints once.
-    if (std::getenv("NINFER_UNION_LIST") != nullptr) {
+    static const bool union_list_env = std::getenv("NINFER_UNION_LIST") != nullptr;
+    if (union_list_env) {
         static std::vector<std::pair<std::uint32_t, std::uint32_t>> union_pairs;
         if (bank_ == 0 && !union_pairs.empty()) {
             std::sort(union_pairs.begin(), union_pairs.end());
@@ -5630,7 +5724,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // its frozen set as the set decays, and the first measurement of that (unconditional) form cost
     // 33.0 -> 30.8 tok/s on this box. The switch exists to LEARN a profile offline
     // (NINFER_SPLIT_HOT_SCORE=1 with NINFER_EXPERT_PROFILE_DUMP), not to run every decode with it.
-    const bool score_split_routes = [] {
+    static const bool score_split_routes = [] {
         const char* value = std::getenv("NINFER_SPLIT_HOT_SCORE");
         return value != nullptr && std::strcmp(value, "1") == 0;
     }();
@@ -5706,8 +5800,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // port (sm_89): the three-run form has no route trace of its own, so a divergence between two
     // artifacts that carry identical weights cannot be attributed to routing at all. Same shape as
     // the fused trace: one line per (bank, token) with the experts that token routed to.
-    if (const char* dump = std::getenv("NINFER_EXPERT_ROUTE_DUMP")) {
-        static std::FILE* trace = std::fopen(dump, "wb");
+    static const char* const route_dump_env = std::getenv("NINFER_EXPERT_ROUTE_DUMP");
+    if (route_dump_env != nullptr) {
+        static std::FILE* trace = std::fopen(route_dump_env, "wb");
         if (trace != nullptr) {
             for (std::size_t token = 0; token < static_cast<std::size_t>(tokens); ++token) {
                 for (std::size_t index = 0; index < split_.size(); ++index) {
@@ -5760,14 +5855,30 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }();
     const bool prefill_alias = prefill_alias_env && !decode_step_ && wide_step;
     const bool placement_mode = (decode_step_ || prefill_alias) && host_ != nullptr &&
-                                host_->arena_device_base() != nullptr &&
-                                std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
+                                host_->arena_device_base() != nullptr && !skip_placement_env;
 
-    // A layer needs nothing when every route already has a ready image in every run - and, with a
-    // live second leg, only when the placement it published is still true, which is a per-layer
-    // property of the tier and not of the pool. So the covered shortcut is taken on the pool-only
-    // path and nowhere else.
-    bool covered = !placement_mode;
+    // A layer needs nothing when every route already has a ready image in every run AND the pool
+    // tables published for that set are current. task-108: the old rule disabled the shortcut
+    // whenever placement_mode was true (prefill alias / decode), so the wide verification form
+    // (decode_step_=false, NINFER_PREFILL_HOST_ALIAS=1 => prefill_alias=true) never took it even
+    // when all routed experts were pool-resident and host_routes=0. With placement_mode we now
+    // require each run's placement table to have been published once and its hot/step/prefetch
+    // generations to match the cache: when every routed expert is pool-resident and no install
+    // runs (covered shortcut), pool slots and the published pool addresses are unchanged, so a
+    // skipped publish cannot stale a routed entry. Host-tier churn only affects experts that are
+    // not routed this layer (all routed ones are pool-resident).
+    bool covered = true;
+    if (placement_mode) {
+        for (const auto& run : split_) {
+            if (!run.placement_published_once ||
+                run.table_step != cache_->step_generation(run.bank) ||
+                run.table_hot != cache_->hot_generation(run.bank) ||
+                run.table_prefetch != cache_->prefetch_generation(run.bank)) {
+                covered = false;
+                break;
+            }
+        }
+    }
     // A predicted ensure is fed another layer's route set. The shortcut below only asks whether
     // every route it was given is resident; with a prediction that question is about the wrong
     // set, and it can hold while the placement this bank published last describes a different
@@ -5810,14 +5921,82 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         probe.iter();
     }
     probe.mark(5);
+    static const bool covered_debug_env =
+        std::getenv("NINFER_ENSURE_COVERED_DEBUG") != nullptr;
+    bool covered_miss_seen = false;
+    std::size_t covered_miss_run = 0, covered_miss_i = 0;
+    std::uint32_t covered_miss_bank = 0, covered_miss_expert = 0;
+    bool covered_miss_slot = false, covered_miss_offset = false;
     for (std::size_t index = 0; index < split_.size() && covered; ++index) {
         const auto bank = split_[index].bank;
         for (std::size_t i = 0; i < values; ++i) {
             const auto expert = static_cast<std::uint32_t>(route_ids[i]);
-            if (!cache_->expert_slot(bank, expert) || !cache_->offset(ExpertCacheKey{bank, expert})) {
+            const bool has_slot = cache_->expert_slot(bank, expert).has_value();
+            const bool has_offset = cache_->offset(ExpertCacheKey{bank, expert}).has_value();
+            if (!has_slot || !has_offset) {
+                if (covered_debug_env && !covered_miss_seen) {
+                    covered_miss_seen = true;
+                    covered_miss_run = index;
+                    covered_miss_i = i;
+                    covered_miss_bank = bank;
+                    covered_miss_expert = expert;
+                    covered_miss_slot = has_slot;
+                    covered_miss_offset = has_offset;
+                }
                 covered = false;
                 break;
             }
+        }
+    }
+    if (covered_debug_env) {
+        static std::uint64_t covered_debug_calls = 0;
+        const auto call = ++covered_debug_calls;
+        if (call <= 12 || call % 40 == 0) {
+            bool published_current = !split_.empty();
+            for (const auto& run : split_) {
+                published_current =
+                    published_current && run.placement_published_once &&
+                    run.table_step == cache_->step_generation(run.bank) &&
+                    run.table_hot == cache_->hot_generation(run.bank) &&
+                    run.table_prefetch == cache_->prefetch_generation(run.bank);
+            }
+            std::size_t ready_runs[3] = {0, 0, 0};
+            for (std::size_t r = 0; r < split_.size() && r < 3; ++r) {
+                for (std::size_t i = 0; i < values; ++i) {
+                    const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+                    if (cache_->expert_slot(split_[r].bank, expert) &&
+                        cache_->offset(ExpertCacheKey{split_[r].bank, expert})) {
+                        ++ready_runs[r];
+                    }
+                }
+            }
+            const bool in_prev =
+                covered_miss_seen && covered_miss_run < split_prev_.size() &&
+                std::find(split_prev_[covered_miss_run].begin(),
+                          split_prev_[covered_miss_run].end(),
+                          covered_miss_expert) != split_prev_[covered_miss_run].end();
+            const bool in_static =
+                covered_miss_seen && covered_miss_run < static_set_.size() &&
+                std::find(static_set_[covered_miss_run].begin(),
+                          static_set_[covered_miss_run].end(),
+                          covered_miss_expert) != static_set_[covered_miss_run].end();
+            const std::uint32_t b0 = split_.size() > 0 ? split_[0].bank : 0U;
+            const std::uint32_t b1 = split_.size() > 1 ? split_[1].bank : 0U;
+            const std::uint32_t b2 = split_.size() > 2 ? split_[2].bank : 0U;
+            std::fprintf(stderr,
+                         "[ensure-covered] call=%llu covered=%d placement_mode=%d prefill_alias=%d "
+                         "decode_step=%d verification_wide=%d runs=%zu banks=%u/%u/%u "
+                         "published_current=%d ready=%zu/%zu/%zu of %zu | miss_run=%zu/%zu "
+                         "bank=%u i=%zu expert=%u has_slot=%d has_offset=%d in_prev=%d "
+                         "in_static=%d\n",
+                         static_cast<unsigned long long>(call), covered ? 1 : 0,
+                         placement_mode ? 1 : 0, prefill_alias ? 1 : 0, decode_step_ ? 1 : 0,
+                         verification_wide ? 1 : 0, split_.size(), b0, b1, b2,
+                         published_current ? 1 : 0, ready_runs[0], ready_runs[1], ready_runs[2],
+                         values, covered_miss_run, split_.size(), covered_miss_bank,
+                         covered_miss_i, covered_miss_expert, covered_miss_slot ? 1 : 0,
+                         covered_miss_offset ? 1 : 0, in_prev ? 1 : 0, in_static ? 1 : 0);
+            std::fflush(stderr);
         }
     }
     if (covered) {
@@ -6404,8 +6583,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // router wants it again. The core is built once per layer and held for the whole run.
         // Prefill is deliberately not on this branch: the seat partition is decode-only (its tier is
         // switched to the plain window cache for a prefill chunk), so a chunk keeps its own set.
-        if (planned_tier && !frozen_ && decode_step_ &&
-            ring_slots[index] == 0 && !devroute_pred) {
+        if (planned_tier && !frozen_ && decode_step_ && ring_slots[index] == 0 && !devroute_pred) {
             auto& fixed = static_set_[index];
             if (fixed.empty()) {
                 if (ranked.empty()) {
@@ -6688,8 +6866,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         const char* value = std::getenv("NINFER_PREFILL_SKIP_HOST_FILL");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    const bool skip_host_fill = std::getenv("NINFER_SKIP_HOST_FILL") != nullptr ||
-                                (prefill_skip_host_fill && wide_step);
+    static const bool skip_host_fill_env = std::getenv("NINFER_SKIP_HOST_FILL") != nullptr;
+    const bool skip_host_fill = skip_host_fill_env || (prefill_skip_host_fill && wide_step);
     if (host_ != nullptr && fill_this_step && !skip_host_fill) {
         static thread_local std::vector<std::uint8_t> in_wanted;
         // Ledger 113: the targets are the union of this step's routes and the set the pool installs.
@@ -6997,8 +7175,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     //
     // Decode only, for the reason the set loop above gives: 8 seats a bank cannot serve a prefill
     // chunk's routes, so the snapshot and the three launches there would buy nothing.
-    if (host_ != nullptr && device_ids != nullptr && placement_mode &&
-        decode_step_ && std::getenv("NINFER_SKIP_RING") == nullptr) {
+    static const bool skip_ring_env = std::getenv("NINFER_SKIP_RING") != nullptr;
+    if (host_ != nullptr && device_ids != nullptr && placement_mode && decode_step_ &&
+        !skip_ring_env) {
         for (std::size_t index = 0; index < split_.size(); ++index) {
             if (ring_slots[index] == 0) { continue; }
             auto& run        = split_[index];
@@ -7110,7 +7289,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // address, and the only thing that can save the layer is a demand re-upload. `gone` keys were
     // evicted by the install (the demand front has to fetch them). `unseated` counts the wanted keys
     // the prediction did not name at all.
-    if (std::getenv("NINFER_PLAN_CHK") != nullptr && !plan_frozen_keys_.empty()) {
+    static const bool plan_chk_env = std::getenv("NINFER_PLAN_CHK") != nullptr;
+    if (plan_chk_env && !plan_frozen_keys_.empty()) {
         std::size_t moved = 0, gone = 0, unready = 0, landed = 0;
         std::array<std::vector<std::uint8_t>, 3> predicted;
         for (std::size_t index = 0; index < split_.size(); ++index) {
@@ -7181,9 +7361,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }();
     const bool ring_complement = complement_override >= 0 ? complement_override != 0
                                                           : tokens > kRingComplementMinTokens;
+    static const bool ring_debug_env = std::getenv("NINFER_RING_DEBUG") != nullptr;
     if (ring_layer_active_) {
         const bool fed = cache_->ring_layer_fed(ring_layer);
-        if (std::getenv("NINFER_RING_DEBUG") != nullptr) {
+        if (ring_debug_env) {
             std::fprintf(stderr, "[ring-dbg] ensure layer=%u fed=%d layers=%u bank=%u\n",
                          ring_layer, fed ? 1 : 0,
                          static_cast<unsigned>(cache_->ring_layers()), split_.front().bank);
@@ -7217,10 +7398,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             !cache_->ring_layer_fed(ring_layer + 1U)) {
             cache_->ring_feed_layer_async(ring_layer + 1U, stream);
             cache_->mark_ring_layer_fed(ring_layer + 1U);
-            if (std::getenv("NINFER_RING_DEBUG") != nullptr) {
+            if (ring_debug_env) {
                 std::fprintf(stderr, "[ring-dbg] ahead issued layer=%u\n", ring_layer + 1U);
             }
-        } else if (std::getenv("NINFER_RING_DEBUG") != nullptr) {
+        } else if (ring_debug_env) {
             std::fprintf(stderr, "[ring-dbg] ahead skipped layer=%u comp=%d next=%u\n",
                          ring_layer, ring_complement ? 1 : 0, ring_layer + 1U);
         }
@@ -7232,7 +7413,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // route has an address only if every run names it), `cap` is the bank's slot count and `wanted`
     // is what this call asked the pool to seat. Nothing reads these back, so the switch never changes
     // a number.
-    if (std::getenv("NINFER_SPLIT_LAYER_TRACE") != nullptr) {
+    static const bool split_layer_trace_env =
+        std::getenv("NINFER_SPLIT_LAYER_TRACE") != nullptr;
+    if (split_layer_trace_env) {
         std::uint64_t addr = 0;
         for (std::size_t i = 0; i < values; ++i) {
             const auto expert = static_cast<std::size_t>(route_ids[i]);
@@ -7583,7 +7766,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // whether the stream can prepare one more segment ahead (V13-03) or whether the host arena has
     // to grow first (V13-05). It is read from the fill side because 242's refusal ("every slot is in
     // flight") is that side's budget, not the staging ring's depth.
-    if (host_ != nullptr && std::getenv("NINFER_SLOT_BUDGET") != nullptr) {
+    static const bool slot_budget_env = std::getenv("NINFER_SLOT_BUDGET") != nullptr;
+    if (host_ != nullptr && slot_budget_env) {
         static std::uint64_t budget_layers = 0;
         const auto budget = host_->slot_budget();
         const double cap  = static_cast<double>(budget.routed_capacity);
@@ -7687,7 +7871,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             // route list too. The actual miss kernel still verifies only this step's real routes;
             // the extra candidates just spend seats from the same bank pool and raise coverage.
             std::vector<std::int32_t> prediction(route_ids, route_ids + values);
-            const char* union_n_env = std::getenv("NINFER_DEVROUTE_UNION_N");
+            static const char* const union_n_env = std::getenv("NINFER_DEVROUTE_UNION_N");
+            static const bool devroute_union_env =
+                std::getenv("NINFER_DEVROUTE_UNION") != nullptr;
             if (union_n_env != nullptr && *union_n_env != '\0') {
                 const int union_n = std::max(1, std::atoi(union_n_env));
                 devroute_history_.emplace_back(route_ids, route_ids + values);
@@ -7701,8 +7887,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 std::sort(prediction.begin(), prediction.end());
                 prediction.erase(std::unique(prediction.begin(), prediction.end()),
                                  prediction.end());
-            } else if (std::getenv("NINFER_DEVROUTE_UNION") != nullptr &&
-                       !devroute_previous_.empty()) {
+            } else if (devroute_union_env && !devroute_previous_.empty()) {
                 prediction.insert(prediction.end(), devroute_previous_.begin(),
                                   devroute_previous_.end());
                 std::sort(prediction.begin(), prediction.end());
@@ -7718,14 +7903,17 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // trigger the gate/up/down form never wrote a snapshot at all, so NINFER_EXPERT_PROFILE_DUMP was
     // silent on the only form that needs a fixed set to be capture-ready. Same cadence and the same
     // gate as there: every eighth layer, only when asked for.
-    if (std::getenv("NINFER_EXPERT_PROFILE_DUMP") != nullptr && ++coverage_dumps_ % 8 == 0) {
+    static const bool profile_dump_env =
+        std::getenv("NINFER_EXPERT_PROFILE_DUMP") != nullptr;
+    if (profile_dump_env && ++coverage_dumps_ % 8 == 0) {
         dump_profiles();
     }
     return true;
 }
 
 bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
-                          cudaStream_t stream, const std::int32_t* host_ids, bool assume_covered) {
+                          cudaStream_t stream, const std::int32_t* host_ids, bool assume_covered,
+                          std::uint32_t adaptive_count_weight) {
     if (cache_ == nullptr) { throw std::logic_error("expert stream is not attached"); }
     // ledger 134: observation only. One guard for the whole call and one clock per phase, all
     // insertions - no order, no brace and no return value is touched. NINFER_ENSURE_SPLIT=1.
@@ -7734,29 +7922,37 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             static const bool v = std::getenv("NINFER_ENSURE_SPLIT") != nullptr;
             return v;
         }();
-        std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
-        std::chrono::steady_clock::time_point tl{t0};
-        std::chrono::steady_clock::time_point ti{t0};
+        // task-108: zero default overhead. When NINFER_ENSURE_SPLIT is unset, no clock is read:
+        // mark()/iter()/the destructor return immediately and the constructor leaves the stamps
+        // default-initialized. Only the enabled probe pays for steady_clock::now().
+        std::chrono::steady_clock::time_point t0{};
+        std::chrono::steady_clock::time_point tl{};
+        std::chrono::steady_clock::time_point ti{};
         double acc[12] = {};
         int    cur     = 0;
         std::uint64_t n = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0;
         double sum_us = 0.0, max_us = 0.0;
+        EnsureProbe() {
+            if (on) {
+                t0 = tl = ti = std::chrono::steady_clock::now();
+            }
+        }
         void mark(int next) {
+            if (!on) { return; }
             const auto now = std::chrono::steady_clock::now();
-            if (on) { acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count(); }
+            acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count();
             tl  = now;
             cur = next;
         }
         void iter() {
+            if (!on) { return; }
             const auto now = std::chrono::steady_clock::now();
-            if (on) {
-                const double us = std::chrono::duration<double, std::micro>(now - ti).count();
-                ++n;
-                sum_us += us;
-                if (us > max_us) { max_us = us; }
-                if (us < 1.0) { ++b0; } else if (us < 5.0) { ++b1; } else if (us < 20.0) { ++b2; }
-                else if (us < 100.0) { ++b3; } else { ++b4; }
-            }
+            const double us = std::chrono::duration<double, std::micro>(now - ti).count();
+            ++n;
+            sum_us += us;
+            if (us > max_us) { max_us = us; }
+            if (us < 1.0) { ++b0; } else if (us < 5.0) { ++b1; } else if (us < 20.0) { ++b2; }
+            else if (us < 100.0) { ++b3; } else { ++b4; }
             ti = now;
         }
         ~EnsureProbe() {
@@ -7807,7 +8003,9 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
     // THIS bank is resident", and a layer here has three sets whose answers can differ, so the claim
     // would have to be made per run. The routes are therefore always taken there; the arm only ever
     // removed a read-back, so ignoring it costs time, never correctness.
-    if (split_banks_) { return ensure_split(device_ids, top_k, tokens, stream, host_ids); }
+    if (split_banks_) {
+        return ensure_split(device_ids, top_k, tokens, stream, host_ids, adaptive_count_weight);
+    }
     // port (sm_89): Q20's measurement. Three separate booleans rather than one "did the host do
     // anything": when capt_free stays at zero the fix depends on WHICH of the three fired - a route
     // read-back is removed by device-side coverage, a publication by a static table, an upload by a

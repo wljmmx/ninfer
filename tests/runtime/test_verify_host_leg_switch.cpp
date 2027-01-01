@@ -33,6 +33,7 @@ void set_env(const char* name, const char* value) {
 
 int main() {
     using ninfer::models::text_arch::execution::verify_host_leg_enabled;
+    using ninfer::models::text_arch::execution::ensure_split_adaptive_note_weight;
 
     set_env("NINFER_VERIFY_HOST_LEG", nullptr);
     check(!verify_host_leg_enabled(),
@@ -50,6 +51,20 @@ int main() {
     }
 
     set_env("NINFER_VERIFY_HOST_LEG", nullptr);
+    // task-108: the split form's adaptive route count has one scan in ensure_split; the ffn
+    // caller passes weight 2 to reproduce the previous ffn(1)+ensure_split(1) totals, while a
+    // host-leg/pinned early return applies weight 1 (the previous ffn-only total). Every other
+    // caller keeps weight 0 -> ensure-side weight 1 and no early-return count.
+    check(ensure_split_adaptive_note_weight(false, 0) == 1 &&
+              ensure_split_adaptive_note_weight(true, 0) == 0,
+          "default caller weight 0 keeps ensure weight 1 and adds no early-return count");
+    check(ensure_split_adaptive_note_weight(false, 2) == 2,
+          "caller weight 2 keeps the normal-path two-note total in one ensure scan");
+    check(ensure_split_adaptive_note_weight(true, 2) == 1,
+          "caller weight 2 keeps the early-return one-note total");
+    check(ensure_split_adaptive_note_weight(false, 1) == 1 &&
+              ensure_split_adaptive_note_weight(true, 1) == 1,
+          "caller weight 1 stays one note on both paths");
     if (failures == 0) {
         std::printf("verify host leg switch: ok\n");
         return 0;
