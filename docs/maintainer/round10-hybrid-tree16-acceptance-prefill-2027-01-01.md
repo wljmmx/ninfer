@@ -331,3 +331,25 @@ greedy；`p50k_temp1` 为 temperature 1.0）。测试工具：`.temp/perf/perf_r
 - GDN counts / `qsa_stream_tree_commit` host mirror 合并、`select_tree16` 共享投影 GEMM、
   Strata EV 宽度与 tree verify+commit 捕获、Ada sm_89 DFlash2 Q4/Q8 GEMM 调度表（+0.5%）留待
   下一轮。
+
+## 7. 最终默认与 live 验证（2027-01-01，v1.4.3-rtx4090）
+
+- 默认：`--draft-tokens 7`（console recipe 自动补，显式值优先）；hybrid Finish capture off
+  （T=1 eager，device index；`NINFER_DFLASH2_FINISH_GRAPH_HYBRID=1` opt-in，阈值默认 2047）；
+  Tree-16 off（`NINFER_DF2_TREE16_CAL=1` opt-in；SINK 默认 off）；prefill staging arena 232 MiB
+  （slack 32 + 重试 + 保留旧 arena + 1682 MiB staging-keep 守卫）；`[adaptive-seat-policy]`
+  每次进程 2–3 行。
+- 最终默认烟测（build-win 同源二进制，clean env，d7）：短 greedy 42/128 **131.4 tok/s /
+  45.7%**；7K 7,129 **86.4 / 26.5%**；64K 64,555 **67.0 / 20.9%**（prefill 3.96k；temp1 70.8 /
+  21.1%，prefill 4.29k）；64K 续写 cache 命中 TTFT 737 ms。对比 round 9 默认（d12, tree ON）：
+  90.6/24.7%、70.9/19.9%、57.8/12.7%。
+- live（新 console 94096 + release v1.4.3 引擎 79888，`--draft-tokens 7`）：短 greedy 42/128
+  **131.0 tok/s / 45.7%**；冷长 prompt 55,940 tokens **prefill 3.89k / TTFT 15.1s**（cache 0%，
+  `[stage] prefill host staging arena on: 232 MiB`，`[stage] denied` 0 次）；续写 55,953 cache
+  55,934 (100.0%, checkpoint) TTFT 632 ms；`[graph] skipped`、`index_planes leaf=device
+  coarse=device`；adaptive-seat-policy 3 行。
+- 发布：commit `a61f46290255920d5b824b6fe60d113325f3792d`（master）、tag
+  `v1.4.3-rtx4090`、GitHub release
+  https://github.com/wljmmx/ninfer/releases/tag/v1.4.3-rtx4090 （manifest task219、
+  SHA256SUMS 140 行、console 脚本已同步 k7 默认）；`ninfer-serve.exe`
+  `a21bd602c49485047d301dde4def4e3c3762699a4219bca86db9079f118bbc1e`。
