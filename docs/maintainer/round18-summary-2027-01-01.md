@@ -326,3 +326,12 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - 四个 release 目标已重建并更新 release（commit `727c29943`：serve sha256 `b5765f4a66c6dc85…`、ninfer `05b73169b898dca8…`、perplexity `94acd57b5733da84…`、bench `d514a4bbf1cef718…`；备份 manifest.task228.bak.json；新增 task229；SHA256SUMS 更新）。
   - live 已重启（pid **82236**，console 85568，release exe 01:53），实测短 chat（2.5s 间隔）：req#2–5 decode **127.3 / 138.4 / 174.7 / 190.3 tok/s**（accept 96/153=62.7%、90/179=50.3%、94/158=59.5%、95/158=60.1%），热集 generation 5、coverage 0.9892，free 2152.3MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；live 已稳定进入 180–220（k5）。
 - **仍未达**：无投机 state1 >130（稳态 122–127）；R4b 1M/C8×1M GPU 门禁（opt-in 默认关）。
+
+## 21. Round 12：无投机 state1 decode 快路径开关 A/B（未稳定过 130）
+
+- C8 recipe 比 C1 多三个 decode 快路径 env（`NINFER_MOE_TOKEN_FAST=1`、`NINFER_Q5_C8=1`、`NINFER_DEC_Q8_SHARED=1`，仅 batch/token_fast profile 下发）。在 C1(EC14900)+whole-step graph 上显式开启三项，计数 prompt 128 token：
+  - 4 请求：req#1/#2 55.0/54.6（启动图捕获/重捕 2s 停顿）；req#3 118.0；req#4 **130.4**。
+  - 6 请求重复：req#1–6 = 57.3/56.8（启动停顿）、125.7/118.5/127.3/126.1（稳态 ~118–127，未稳定 >130）。
+  - `NINFER_MOE_TOKEN_FAST=2`（depth-2 软件流水）：req#3–5 = 119.0/123.1/120.0，更慢。
+- GPU 层计时（r11/r12）：`[layer-gpu]` 40 层合计 **9.41ms**（在 `NINFER_DECODE_GPU_GRAPH=1` 每步 sync 降频下；step mean 初始 8.4–8.9ms），QSA 类层 ~0.32–0.35ms、GDN 类 ~0.16–0.18ms；稳态 token 墙 ~8.0ms。无投机 state1 已达 config/host 层极限（host 提交 5.3ms 可与 GPU 重叠），>130 需要把 token GPU 时间从 ~8.0ms 降到 ≤7.69ms（−0.4~0.5ms，约 −5%），属 QSA attention / MoE GEMV kernel 级优化（如降低 QSA 层 ~0.15ms/层的额外开销）。
+- 本轮无代码改动。live 已恢复 pid **32576**（free 2132.7MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
