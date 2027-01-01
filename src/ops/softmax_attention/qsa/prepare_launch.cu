@@ -174,6 +174,8 @@ PrepareArguments prepare_stream_arguments(const QsaProjectionView& p,
     a.stream_coarse_index_keys_q8 = reinterpret_cast<std::int8_t*>(cache.index_coarse_keys);
     a.stream_coarse_index_scales = cache.index_coarse_scales;
     a.stream_blocks_per_row = cache.blocks_per_row;
+    a.index_max_concurrency = cache.index_max_concurrency;
+    a.index_active_lanes = cache.index_active_lanes;
     a.stream_layout = sparse_gqa_stream_layout(cache.storage, cache.num_kv_heads);
     return a;
 }

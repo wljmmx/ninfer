@@ -488,3 +488,163 @@ resize_index_rows(new_active_lanes):
 - 历史实测：round18 `runs_round18/s1_nospec_short/serve.log`（`index_total_mib=1320.0`，`n_blocks=1048576`，`table_rows=16`，
   `max_concurrency=8×loop2`）；`c1_histcfg_*`（`n_blocks=65536`/`131072` 对应 C1/passes 几何，`index_total_mib=82.5/165.0`、coarse 20.6/41.2）；
   `round18-qsa-compact-index` 相关 task-102/R3 遥测字段 `index_leaf/index_coarse/index_device/index_host`（`[tier-plan] qsa memory` 行）。
+
+---
+
+## 9. task-105 实现修订（R4b：bucket 量化 + StateImage lane 变化同路径 + 1M/W3）
+
+> 本节是 task-104 设计在实现时按 lead/用户口径修正后的落地记录；上文 §3.2/§3.4/§3.6 中“active_lanes 精确行数”“只在
+> state-profile/idle 调用 resize_index_rows”的旧建议以本节为准。源码只做 R4b compact index 的行数与寻址、对应预检/账目和
+> bucket 变化时的 retained cache 失效；不改 QSA slots/window、host-tier pinned window、pageable slot table、backing file、
+> SSD spill/GC/page-in、KV host residency、host RAM budget 公式与 retained checkpoint quota 语义。
+
+### 9.1 bucket 策略（`qsa_index_layout.h`）
+
+- 纯函数 `qsa_index_bucket_lanes(active_lanes, max_concurrency) = min(next_power_of_two(active), max_concurrency)`：
+  C8 下真实 lanes 1..8 → mapped lanes（bucket）1,2,4,4,8,8,8,8；`qsa_index_bucket_rows(table_rows, max, active)` 给出
+  `passes * bucket`。**所有 kernel/cache/checkpoint 的 `index_active_lanes` 参数都用 bucket，不用瞬时 lane 数**，因此
+  8→7/6/5 不迁移，5→4、3→2、2→1 各迁移一次；1→8 一次按目标 bucket 分配。
+- C8 T=2、q8（10 个 indexed layer）的分配与迁移触发：
+
+  | 真实 state lanes | bucket | index_rows(262k / 1M) | 262k leaf+coarse | 1M leaf+coarse |
+  |---:|---:|---:|---:|---:|
+  | 1 | 1 | 2 / 2 | 165+41.25 = **206.25 MiB** | 660+165 = **825 MiB** |
+  | 2 | 2 | 4 / 4 | 330+82.5 = 412.5 MiB | 1320+330 = 1650 MiB |
+  | 3–4 | 4 | 8 / 8 | 660+165 = 825 MiB | 2640+660 = 3300 MiB |
+  | 5–8 | 8 | 16 / 16 | 1320+330 = 1650 MiB | 5280+1320 = 6600 MiB |
+
+  （1M = `max_context=1M`、`blocks_per_row=262144`，是 262k 的 4 倍；state1 的 leaf 660 + coarse 165 = 825 MiB，
+  state1→8 的 index 净增 **5775 MiB**，加一层旧 index 迁移峰值 82.5 MiB → 预检需 **5857.5 MiB**。）
+- `QsaStreamRuntime` 构造与 `resize_index_rows(active_lanes)` 均在内部调用 bucket；同 bucket 直接 no-op（不迁移、不改指针），
+  跨 bucket 才逐层 allocate new → copy `p*old_bucket+lane → p*new_bucket+lane`（lane < min(old,new)）→ swap/free old；
+  新 bucket 的行清零，回滚/失败语义沿用 §3.2。snapshot/日志的 `index_active_lanes` 字段是 bucket（映射参数），
+  `active_table_rows` 仍是真实 StateImage 行数。
+
+### 9.2 StateImage lane 变化的三条受控路径（不是只靠 idle）
+
+- 用户口径：StateImage lane 的 admission-pre grow、active shrink（20s+60s 冷却、quiescent、可带 resident decode-ready
+  lanes）并不等待 full idle；只有 QSA slots/window 的 state-profile resize 仍由 idle 门控。
+- `Program::resize_state_image_slots(target_base_slots)` 现在在 StateImage resize 成功后调用
+  `runtime->resize_index_rows(target_base_slots)`（bucket 相同则 no-op；bucket 变化才迁移）；若 index 迁移失败，
+  Program 尽力把 StateImage rollback 到旧 active lanes 后再抛错，保证 lanes 与 index 平面不撕裂。
+- 三条路径都已在 execution+queue（以及 resize mutex）锁内、`device_.synchronize()` 后执行：
+  1. **admission-pre grow** (`try_resize_state_images_before_admission`)：现有路径在最终 grow 前
+     `release_decode_graphs_for_memory()+discard_layer_graph_captures()`，随后 `resize_state_image_slots`（内含 index），
+     成功后 `recapture_decode_graphs_for_memory()`；index 迁移因此发生在同一 graph-release 窗口内。失败 catch 会重新
+     recapture 或转 deferred 并释放 grow priority。
+  2. **active shrink** (`try_active_state_ec_shrink`)：若 `qsa_index_rows_would_change_for_lanes(target)` 为假，沿用原有
+     “graphs=preserved”；若跨 bucket，则先 `release_decode_graphs_for_memory()` + `discard_layer_graph_captures()` 并令
+     `expert_pool_pinned=false`，再执行 StateImage+index resize；因为 resident lanes 必须保留 StateImage，**不在本窗口
+     recapture**，而是设置 `pool_graph_recapture_pending_` 交给 full-idle 的 `try_recapture_deferred_pool_graphs_idle()`
+     重建在途前先 eager decode（与 active headroom growth 同一机制）。loop-active（T>1）的 active shrink 仍按原逻辑要求
+     idle 路径（该路径已有 release+recapture）。
+  3. **idle shrink / manual / WDDM** (`resize_state_image_slots_checked`)：原有 release_decode_graphs/discard→resize→
+     recapture 窗口不变，只把 index resize 纳入 Program 的 resize；catch 时重新 recapture 或转 deferred。
+- `qsa_index_rows_would_change_for_lanes()` 是 Program 的只读查询（bucket 与当前 runtime bucket 比较），供 active shrink
+  在改动前决定是否需要释放/延后 recapture。kernel 侧参数重建：prepare/indexer cache 与 tree16 stream commit 每次调用从
+  runtime 读取当前 `index_max_concurrency()/index_active_lanes()`（bucket）；图释放保证旧 baked args 不再执行。
+
+### 9.3 bucket 变化的 QSA geometry epoch 与 checkpoint/LMCache/SSD
+
+- 新增 `ResourceManager::release_retained_cache_for_geometry()`：仅在 bucket 变化的三个受控路径（idle/admission-pre/
+  active shrink）调用，释放 retained owners/shared 的 checkpoint 句柄并清 index；**active owner token 保留（points 清空）**，
+  `waiting_` 仍持有的句柄保留，避免破坏尚未绑定的请求；active owner 后续 capture 会在新几何发布新点。
+  idle 与 admission-pre 若之后失败，缓存已按 epoch 失效是安全方向（宁可重算，不复用旧几何）。
+- 外部 checkpoint / LMCache / SSD sidecar 文件格式与 logical row 不变：`copy_checkpoint_row_index_to/from` 仍在内部用
+  `qsa_compact_index_row(row, max, bucket)` 映射、仅允许 bucket 内有效 lane（越界/非 bucket lane 抛 out_of_range）；
+  不同 state bucket 之间恢复同一 logical row 时只写当前 bucket 的 allocated row，文件字节不变。`checkpoint_index_layer_bytes`、
+  `checkpoint_row_kv_*`、SSD backing/GC 占账都不按 compact 行改尺寸（KV/SSD 仍 full n_blocks），故 SSD GC/占账不会错算。
+
+### 9.4 1M 增长与 W3 显存预算/预检
+
+- **admission-pre grow 预检**：新增 `state_ec_index_growth_need_device_bytes(target_lanes)`（按 bucket；返回 index 净 delta
+  + 一层旧 index = 迁移峰值；同 bucket 为 0），并入该路径的 `need_bytes`（EC reclaim 目标）与 `plan_reserve`（给
+  `plan_state_image_elastic` 的固定预留）；`state_ec_index_growth_need_host_bytes()` 对 leaf/coarse host 的 R4a 标志
+  按同一公式检查 `available_physical >= need + 1 GiB`，不足 defer。C8 T=2 q8 的 index 迁移峰值（不含 StateImage/图）：
+  - 262k：1→2(bucket1→2) 226.875 MiB；2→3/4(bucket2→4) 453.75 MiB；4→5..8(bucket4→8) 907.5 MiB；1→8 直接 1464.375 MiB。
+  - 1M：1→2 907.5 MiB；2→3/4 1815 MiB；4→5..8 3630 MiB；1→8 直接 **5857.5 MiB**（5775 delta + 82.5 old layer）。
+- **state-profile headroom**：`state_profile_qsa_headroom` 的 `target_index_rows` 也按 bucket 计算；slots 与 index 同次
+  grow 时 `need_device = slot_need + index_need`，仅 index grow 时 `need_device = index_need + keep`；index shrink 要求
+  free ≥ 新 geometry 的单层 index device 字节（262k 约 20.6/82.5 MiB，1M 相应 4 倍）。host 侧 `window_delta +
+  index_host_delta + 1 GiB`。
+- **W3 planner**：`[tier-plan] qsa memory` 已按 compact bucket 计算 leaf/coarse/device/host 字节；compact 启用时把
+  `compact index_device_bytes`（含 1M 的 825..6600 MiB）作为固定项加入 `VramTierFacts.other_fixed_bytes`（`[tier-plan]
+  qsa compact index priced into VRAM fixed: ...`），由 `solve_vram_tier` 的 EC/KV/reversed-band 顺序统一扣减/定价；
+  **不会**因为 compact 释放 VRAM 而绕开 solver 抬高 EC，也不会改 QSA slots/window 或 KV/QSA staging/WDDM reserve 的
+  控制器语义（显式 EC 仍可能被既定 `tier-gate` 规则降到 ceiling，自动 EC 只拿 solver 剩余）。host
+  `tier_input.ram.qsa_host_index_bytes` 按 compact `qsa_index_blocks` 计（leaf/coarse host 时 262k state1 206.25 MiB、
+  1M state1 825 MiB），slot_table/window/backing 仍按 logical full `qsa_n_blocks`。默认 full（env 关）的路径保持既有
+  accounting/行为，不变。
+- 1M 下 runtime 的所有尺寸（leaf 128B+scale、coarse 128B+scale、index_rows/bytes、growth peak）由 `blocks_per_row`
+  线性推导，host 纯函数已断言 825/1650/3300/6600 MiB 与 5857.5 MiB 峰值；不依赖 262k 常量。
+
+### 9.5 实现文件与开关
+
+- 开关：`NINFER_QSA_INDEX_COMPACT_ROWS=1`（默认未设/`0` = full rows，零行为变化；构造时读取 runtime/startup/model_instance
+  同一 helper）。运行时与 startup 的 bucket、日志、planner 账目都 gate 在同一开关；coarse 要求 `blocks_per_row % 4 == 0`，
+  不满足时 runtime/model_instance 都回退 full 并打印 `compact_index=0`。
+- 主要改动：
+  - 新 `src/ops/softmax_attention/qsa/qsa_index_layout.h`（bucket/映射/valid/base/scaled/growth need + env helper）。
+  - `qsa_stream_runtime.{h,cpp}`：构造 bucket 几何、`resize_index_rows`（逐层迁移/回滚）、snapshot/log/checkpoint/snapshot/bytes。
+  - prepare/indexer/tree16/qsa.h/qsa_layer.cpp：index 平面 compact block；KV stream/pin/tree prefix/paged commit 保持 logical。
+  - `program.{h,cpp}`：`resize_state_image_slots` 联动 index；`qsa_index_rows_would_change_for_lanes`；report/before-after 字段；
+    `qsa_host_tier_bytes` compact。
+  - `engine_core.h`：admission-pre grow 预检/EC reclaim/index host 检查；active shrink 跨 bucket 释放图+延后 recapture；
+    idle checked 的失败 recapture；state-profile targets/at_target/growth/headroom bucket；日志 index_rows。
+  - `resource_manager.h`：`release_retained_cache_for_geometry`（active/waiting 保留）。
+  - `model_instance.cpp`：`[tier-plan] qsa memory` compact 行/字节、host index budget、compact device index 计入 VRAM fixed。
+  - tests：新 `tests/ops/softmax_attention/qsa/test_qsa_index_layout.cpp`（host-only，262k+1M 数值、bucket ladder、checkpoint
+    base/越界、cache 默认字段、headroom/growth 公式；已 PASS）；现有 host 测试全部 PASS。
+
+### 9.6 task-105 GPU 门禁（本轮不跑 GPU，由 lead 统一 A/B）
+
+- C8 262k：state1 **1→8 admission-pre grow（有排队请求，不等 full idle；含 resident 请求若现有状态机允许）**：
+  观察 `admission-pre grow`、`runtime index resize rows 2→16`、无 OOM/WDDM、queue 等待、bit-exact index/output、
+  free/EC planner 结果；8→1 **active shrink（resident/low-demand、20s+60s 冷却）** 在跨 bucket 点（8→5→4、3→2、2→1）
+  观察 `graphs=released(recapture deferred)`、`index_rows 16→8→4→2`、下一次 idle `deferred pool-graph recapture completed`、
+  eager 期间 decode 正确；idle shrink/manual 8→1 走 release+recapture，`index_rows 16→2`、retained checkpoint/prefix 已失效。
+- 运行中带 resident lanes：1→8、8→1、以及 5↔4/4↔3/3↔2/2↔1 各跨/不跨 bucket 边界；每步 `index_rows=passes*bucket`、
+  `mapped_lanes` 正确、无越界/冲突、24-id/PPL bit-exact、prefill 3.8–4.1k、decode 不退化、队列等待可接受。
+- C8×1M：启动（compact 825 MiB at state1 / 6600 at state8）、state 1→8 grow（index 峰值 5857.5 MiB + StateImage/图/工作区）、
+  长 prefill/长上下文不退化、无 WDDM/OOM；`[tier-plan] qsa memory index_rows=...` 与 `index_device=`/`priced into VRAM fixed`
+  对账；EC 由 controller/tier plan 决定，不盲目抬高。
+- checkpoint/LMCache：同 logical row 在 state1/2/4/8 bucket 间保存再恢复（有效 lane 正确、无效 lane 拒绝）、外部文件不变；
+  bucket 变化后旧 retained prefix 不命中、prefix cache 重算正确；SSD backing log/page-in/GC 账目与 full 几何一致。
+
+### 9.7 首次 GPU 实测后的修复（compact=1）与自查
+
+- **DFlash2 投机 capture 崩溃（P0）根因**：capture/warm 的 representative KV 行由
+  `reserve_capture_rows` 从 execution `free_rows()` 取；state1 compact bucket=1 时 index 仅 2 行
+  （pass0 lane0 + pass1 lane0），但 DFlash2 eager warm 按 `batch=1..max_concurrency` 运行 Forward/Finish
+  （pack drafter 每个 batch 绑定新 seq），Finish 的 representative `text_kv_table_rows=0..7` 使 width>1
+  batch 的 prepare/indexer 用 `qsa_compact_index_row(row,8,1)` 写到 compact row 2..7（越过 2 行 index 分配）；
+  `slots=32768/window=131072` 时该越界落到未映射页 → `cudaErrorIllegalAddress`。小 window 首次启动可能
+  未落在未映射页（或未触达越界 batch），slots growth 后 recapture 的地址布局变化使其必现。
+  - 修复：当 text PagedKVCache 的 streamed QSA compact 开启时，`reserve_capture_rows` 只保留
+    pass0 且 lane < bucket 的空闲 execution row（`row < index_max_concurrency && row < index_bucket_lanes`），
+    并定义 `capture_batch_limit = min(max_concurrency, text_capture_rows.size())`；ordinary capture 循环、
+    DFlash2 Forward/Finish eager warm、MTP Round capture、DFlash2 Finish capture 循环全部以
+    `capture_batch_limit` 为上界（DFlash Finish 另受 `finish_batch_limit` 限制）。state lane grow 跨
+    bucket 时走既有 release/recapture（admission-pre/idle）或 active shrink 的 deferred recapture，新 bucket 下
+    再捕获更大 batch；bucket 未变的 6→8 由 admission-pre grow 的既有无条件 recapture 重新捕获（可用 free 行
+    不足时该 batch 保持 eager 直到 idle recapture，不触碰 live row）。state1 启动只捕获 batch1 graphs，
+    后续 state bucket 变大时自动补捕；pack drafter 未预热 sequence 仍支持首次使用时 lazy capture。
+- **compact 路径开销**：把 `qsa_compact_index_row` 对 C1..C16 的 stride 改成移位/掩码（其他 stride 保留
+  通用除法），并在 indexer score/refine 把 `index_row_base(table_row)` 提到 job/column 级，内层每个 key
+  block/candidate 只做 `row_base + g/leaf` 加法（BF16 streamed score 的 `key_at` 也改用 hoisted base）。
+  因此 compact 内层循环比 full 的 `table_row * blocks_per_row + g` 还少一次乘法；5–8% 的 prefill/decode
+  差异更可能是 run 噪声，需同 build A/B 复测确认。
+- **state grow preflight 对账（v8b grow 日志）**：active=2→8、C8 T=2 q8 时
+  `need = 2022.75 MiB = StateImage 6×124 MiB (744) + index bucket2→8 峰值 1278.75 (delta 1237.5 + 一层旧
+  index 41.25)`，对应日志 `need=2121007104`；`reserve=1414 MiB` 是 StateImage grow reserve（plan_reserve），
+  index 峰值已计入 need 而非 reserve。S1 的 pool floor=12782 MiB（startup baseline，既有 policy）不允许把 EC
+  再回收，因此当 `free(3272.5) < need(2022.75)+reserve(1414)` 时约 164 MiB 的缺口会使 8 并发 grow defer；
+  降至 target=6 时 need=1774.75 MiB 即可通过，并完成 index rows 4→16（bucket 2→8）与 recapture。这是
+  S1 固定基线 + 安全 reserve 的预期安全侧行为（不 OOM/WDDM，最终 lanes/bucket 一致）；没有改 S1 floor 或
+  EC/QSA 控制器语义，延迟评估留给 lead 结合 A/B 决定是否另开策略任务。
+- **1M 自查**：`blocks_per_row=262144` 且 `blocks_per_row % 4 == 0`，prepare 的
+  `block = compact_row*262144 + g`、coarse `block>>2`、indexer score/refine 的 `row_base+g`、tree16 stream
+  commit/coarse fixup 全部 64-bit 计算；compact rows/bucket 线性扩展为 state1 825 / state2 1650 /
+  state3-4 3300 / state5-8 6600 MiB，state grow 峰值 helper 在 host 测试断言 5857.5 MiB（1→8）与
+  3630 MiB（state4→8），预检公式与 262k 共用同一函数；merged prefill 的 table_rows 仍是 logical row
+  （lane<actual<=bucket），tree16 stream commit/coarse fixup 用 runtime bucket，KV/prefix/paged 保持 logical。

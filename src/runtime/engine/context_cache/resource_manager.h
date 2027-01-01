@@ -2064,6 +2064,40 @@ public:
         }
     }
 
+    // R4b: a StateImage lane change that crosses a QSA compact-index bucket changes the physical
+    // index-row geometry. Retained prefix checkpoints from the old geometry must not be reused;
+    // release the cache entries while keeping active owner tokens and any handle still held by a
+    // waiting (not yet bound) request. Active owners lose their retained points and will publish
+    // fresh ones under the new geometry; finished owners and shared entries are removed.
+    void release_retained_cache_for_geometry(Program& program) noexcept {
+        const auto held_by_waiting = [&](Handle handle) {
+            for (const auto& waiting : waiting_) {
+                if (contains(std::span<const Handle>(waiting.held), handle)) return true;
+            }
+            return false;
+        };
+        std::vector<Handle> handles;
+        const auto add = [&](Handle handle) {
+            if (held_by_waiting(handle)) return;
+            if (std::find(handles.begin(), handles.end(), handle) == handles.end()) {
+                handles.push_back(handle);
+            }
+        };
+        for (const auto& owner : owners_) {
+            for (const auto& point : owner.points) add(point.handle);
+        }
+        for (const auto& shared : shared_) add(shared.handle);
+        for (const auto handle : handles) {
+            index_.erase(handle);
+            if (program.valid_checkpoint(handle)) { (void)program.release_checkpoint(handle); }
+        }
+        std::erase_if(owners_, [](const Owner& owner) { return !owner.active; });
+        for (auto& owner : owners_) owner.points.clear();
+        std::erase_if(shared_, [&](const Shared& shared) {
+            return !held_by_waiting(shared.handle);
+        });
+    }
+
     // task-62: idle state-tail cleanup needs to know whether retained context checkpoint handles
     // exist (owners/shared prefixes or waiting leases). release_all() drops exactly these
     // handles; the caller holds the full idle contract and has already tried dropping host-backed

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/softmax_attention/qsa/indexer_select.cuh"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -24,6 +25,18 @@ struct IndexerRefineArguments {
     std::int32_t* counts;
     int tokens, batch, selected;
     std::int64_t blocks_per_row;
+    // R4b: compact active-row mapping for the leaf index plane (0 = identity/full rows).
+    int index_max_concurrency = 0;
+    int index_active_lanes = 0;
+
+    __device__ std::int64_t index_row_base(int table_row) const {
+        return qsa_index_block_id(table_row, 0, blocks_per_row, index_max_concurrency,
+                                  index_active_lanes);
+    }
+
+    __device__ std::int64_t index_block(int table_row, int leaf) const {
+        return index_row_base(table_row) + leaf;
+    }
 };
 
 template <int Threads>
@@ -34,6 +47,7 @@ __global__ __launch_bounds__(256) void indexer_refine_kernel(
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int column = blockIdx.x;
     const int b = column / a.tokens, t = column % a.tokens;
+    const std::int64_t index_row_base = a.index_row_base(a.table_rows[b]);
     auto* out = a.out_ids + std::int64_t(column) * a.selected;
     const int leaf_visible =
         t < a.valid[b] ? (a.positions[column] + 1) / 4 : 0;
@@ -63,8 +77,7 @@ __global__ __launch_bounds__(256) void indexer_refine_kernel(
             if (lane == 0) scores[index] = 0.0F;
             continue;
         }
-        const std::int64_t block =
-            std::int64_t(a.table_rows[b]) * a.blocks_per_row + leaf;
+        const std::int64_t block = index_row_base + leaf;
         const float scale = a.key_scales[block];
         const std::int8_t* key =
             reinterpret_cast<const std::int8_t*>(a.keys) + block * 128;
@@ -113,6 +126,7 @@ __global__ __launch_bounds__(256) void indexer_refine_split_score_kernel(
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int column = blockIdx.x;
     const int b = column / a.tokens, t = column % a.tokens;
+    const std::int64_t index_row_base = a.index_row_base(a.table_rows[b]);
     const int leaf_visible = t < a.valid[b] ? (a.positions[column] + 1) / 4 : 0;
     const int coarse_count = a.counts[column];
     const int count = coarse_count * 4;
@@ -132,8 +146,7 @@ __global__ __launch_bounds__(256) void indexer_refine_split_score_kernel(
         const int leaf = candidates[index];
         float score = 0.0F;
         if (leaf != INT_MAX) {
-            const std::int64_t block =
-                std::int64_t(a.table_rows[b]) * a.blocks_per_row + leaf;
+            const std::int64_t block = index_row_base + leaf;
             const float scale = a.key_scales[block];
             const std::int8_t* key =
                 reinterpret_cast<const std::int8_t*>(a.keys) + block * 128;

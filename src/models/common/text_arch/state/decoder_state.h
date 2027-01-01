@@ -58,6 +58,10 @@ struct DecoderStateSpec {
     // uses device-paged index planes (never the streamed host tier); see qsa_streamed_enabled
     // gating in decoder_state.cpp.
     std::optional<QsaCacheSpec> mtp_qsa;
+    // R4b: streamed-QSA compact active-row index geometry from the startup plan. 0 keeps the
+    // historical full-table index allocation (the runtime's opt-in env also remains required).
+    std::uint32_t qsa_index_max_concurrency = 0;
+    std::uint32_t qsa_index_active_lanes    = 0;
 };
 
 struct PagedKVCacheLayout {
@@ -71,6 +75,9 @@ struct PagedKVCacheLayout {
     // Streamed QSA uses a small dummy main-cache plane inventory: page handles/table capacity stay
     // available to the sequence engine, while K/V live in the 4-token-block stream authority.
     bool streamed_qsa = false;
+    // R4b: forwarded to QsaStreamRuntime's compact index-row geometry.
+    std::uint32_t qsa_index_max_concurrency = 0;
+    std::uint32_t qsa_index_active_lanes    = 0;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept {
         return pages.payload_bytes() + (qsa ? qsa->payload_bytes() : 0);

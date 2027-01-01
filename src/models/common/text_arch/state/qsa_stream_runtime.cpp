@@ -5,6 +5,7 @@
 #include "ops/softmax_attention/qsa/kv_stream.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 #include "ops/softmax_attention/qsa/qsa_tree16_ops.h"
 #include "ops/softmax_attention/qsa/qsa_tier_policy.h"
 #include "ops/softmax_attention/qsa/qsa_tier_stats.h"
@@ -158,6 +159,229 @@ bool qsa_stream_tree_commit_timing_enabled() {
     return on;
 }
 
+struct QsaIndexPlaneSet {
+    std::uint8_t* keys = nullptr;
+    float* scales = nullptr;
+    std::uint8_t* coarse_keys = nullptr;
+    float* coarse_scales = nullptr;
+    bool keys_host = false;
+    bool scales_host = false;
+    bool coarse_host = false;
+};
+
+void release_index_plane_set(QsaIndexPlaneSet& planes) noexcept {
+    if (planes.keys != nullptr) {
+        (void)(planes.keys_host ? cudaFreeHost(planes.keys) : cudaFree(planes.keys));
+        planes.keys = nullptr;
+    }
+    if (planes.scales != nullptr) {
+        (void)(planes.scales_host ? cudaFreeHost(planes.scales) : cudaFree(planes.scales));
+        planes.scales = nullptr;
+    }
+    if (planes.coarse_keys != nullptr) {
+        (void)(planes.coarse_host ? cudaFreeHost(planes.coarse_keys) : cudaFree(planes.coarse_keys));
+        planes.coarse_keys = nullptr;
+    }
+    if (planes.coarse_scales != nullptr) {
+        (void)(planes.coarse_host ? cudaFreeHost(planes.coarse_scales)
+                                  : cudaFree(planes.coarse_scales));
+        planes.coarse_scales = nullptr;
+    }
+}
+
+struct QsaIndexPlaneGuard {
+    QsaIndexPlaneSet* planes = nullptr;
+    explicit QsaIndexPlaneGuard(QsaIndexPlaneSet* set) noexcept : planes(set) {}
+    ~QsaIndexPlaneGuard() {
+        if (planes != nullptr) release_index_plane_set(*planes);
+    }
+    QsaIndexPlaneGuard(const QsaIndexPlaneGuard&) = delete;
+    QsaIndexPlaneGuard& operator=(const QsaIndexPlaneGuard&) = delete;
+};
+
+// R4b: allocate one layer's leaf/coarse index planes for `blocks` physical index blocks. The
+// placement flags mirror the constructor: leaf keys+scales share one host/device flag; coarse
+// keys+scales share the independent coarse-host flag. Every plane is zero-filled so newly active
+// rows after an index resize start cold.
+QsaIndexPlaneSet allocate_index_plane_set(std::uint64_t blocks, int bits, bool leaf_host,
+                                          bool coarse_enabled, bool coarse_host) {
+    if (blocks == 0) {
+        throw std::invalid_argument("QSA stream runtime: zero index block geometry");
+    }
+    QsaIndexPlaneSet planes;
+    QsaIndexPlaneGuard guard{&planes};
+    planes.keys_host = leaf_host;
+    planes.scales_host = leaf_host;
+    planes.coarse_host = coarse_host;
+    const std::size_t per_block = bits == 0 ? (128U * 2U) : (bits == 4 ? 64U : 128U);
+    if (blocks > std::numeric_limits<std::size_t>::max() / per_block)
+        throw std::overflow_error("QSA stream runtime: index-key plane is too large");
+    const std::size_t bytes = static_cast<std::size_t>(blocks) * per_block;
+    if (leaf_host) {
+        void* mapped = nullptr;
+        if (cudaHostAlloc(&mapped, bytes, cudaHostAllocMapped) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: host index-key allocation failed");
+        planes.keys = static_cast<std::uint8_t*>(mapped);
+        std::memset(planes.keys, 0, bytes);
+    } else {
+        if (cudaMalloc(reinterpret_cast<void**>(&planes.keys), bytes) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: index-key allocation failed");
+        if (cudaMemset(planes.keys, 0, bytes) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: index-key clear failed");
+    }
+    if (bits != 0) {
+        if (blocks > std::numeric_limits<std::size_t>::max() / sizeof(float))
+            throw std::overflow_error("QSA stream runtime: index-key scales are too large");
+        const std::size_t scale_count =
+            static_cast<std::size_t>(blocks) * (bits == 4 ? 4U : 1U);
+        const std::size_t scale_bytes = scale_count * sizeof(float);
+        if (leaf_host) {
+            void* mapped = nullptr;
+            if (cudaHostAlloc(&mapped, scale_bytes, cudaHostAllocMapped) != cudaSuccess)
+                throw std::runtime_error(
+                    "QSA stream runtime: host index-key scale allocation failed");
+            planes.scales = static_cast<float*>(mapped);
+            std::memset(planes.scales, 0, scale_bytes);
+        } else {
+            if (cudaMalloc(reinterpret_cast<void**>(&planes.scales), scale_bytes) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: index-key scale allocation failed");
+            if (cudaMemset(planes.scales, 0, scale_bytes) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: index-key scale clear failed");
+        }
+    }
+    if (coarse_enabled) {
+        if (bits != 8 || (blocks & 3U) != 0)
+            throw std::invalid_argument(
+                "QSA stream runtime: coarse index needs int8 keys and blocks_per_row % 4 == 0");
+        const std::uint64_t coarse_blocks = blocks / 4;
+        if (coarse_blocks > std::numeric_limits<std::size_t>::max() / 128U)
+            throw std::overflow_error("QSA stream runtime: coarse index plane is too large");
+        const std::size_t coarse_bytes = static_cast<std::size_t>(coarse_blocks) * 128U;
+        if (coarse_host) {
+            void* mapped = nullptr;
+            if (cudaHostAlloc(&mapped, coarse_bytes, cudaHostAllocMapped) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index host allocation failed");
+            planes.coarse_keys = static_cast<std::uint8_t*>(mapped);
+            std::memset(planes.coarse_keys, 0, coarse_bytes);
+        } else {
+            if (cudaMalloc(reinterpret_cast<void**>(&planes.coarse_keys), coarse_bytes) !=
+                cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index allocation failed");
+            if (cudaMemset(planes.coarse_keys, 0, coarse_bytes) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index clear failed");
+        }
+        const std::size_t coarse_scale_bytes =
+            static_cast<std::size_t>(coarse_blocks) * sizeof(float);
+        if (coarse_host) {
+            void* mapped = nullptr;
+            if (cudaHostAlloc(&mapped, coarse_scale_bytes, cudaHostAllocMapped) != cudaSuccess)
+                throw std::runtime_error(
+                    "QSA stream runtime: coarse index scale host allocation failed");
+            planes.coarse_scales = static_cast<float*>(mapped);
+            std::memset(planes.coarse_scales, 0, coarse_scale_bytes);
+        } else {
+            if (cudaMalloc(reinterpret_cast<void**>(&planes.coarse_scales), coarse_scale_bytes) !=
+                cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index scale allocation failed");
+            if (cudaMemset(planes.coarse_scales, 0, coarse_scale_bytes) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index scale clear failed");
+        }
+    }
+    guard.planes = nullptr;
+    return planes;
+}
+
+struct QsaIndexPlanePointers {
+    std::uint8_t* keys = nullptr;
+    float* scales = nullptr;
+    std::uint8_t* coarse_keys = nullptr;
+    float* coarse_scales = nullptr;
+};
+
+QsaIndexPlanePointers index_plane_pointers(const QsaStreamLayerRuntime& layer) noexcept {
+    return {layer.index_keys, layer.index_key_scales, layer.index_coarse_keys,
+            layer.index_coarse_scales};
+}
+
+QsaIndexPlanePointers index_plane_pointers(QsaIndexPlaneSet& planes) noexcept {
+    return {planes.keys, planes.scales, planes.coarse_keys, planes.coarse_scales};
+}
+
+// One physical index row's worth of every plane a layer owns. Both sides are CUDA-visible, so a
+// single cudaMemcpyDefault covers device->device and mapped-host<->device moves.
+void copy_index_row_planes(int bits, std::int64_t blocks_per_row,
+                           const QsaIndexPlanePointers& src, const QsaIndexPlanePointers& dst,
+                           std::uint64_t src_row, std::uint64_t dst_row) {
+    if (blocks_per_row <= 0) throw std::logic_error("QSA stream runtime: invalid index row stride");
+    const std::uint64_t row_blocks = static_cast<std::uint64_t>(blocks_per_row);
+    const std::size_t per_block = bits == 0 ? 256U : (bits == 4 ? 64U : 128U);
+    const std::size_t scales_per_block = bits == 4 ? 4U : 1U;
+    const auto copy = [](void* destination, const void* source, std::size_t bytes) {
+        if (bytes == 0) return;
+        if (cudaMemcpy(destination, source, bytes, cudaMemcpyDefault) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: index row migration copy failed");
+    };
+    if (src.keys != nullptr) {
+        if (dst.keys == nullptr) throw std::logic_error("QSA stream runtime: missing leaf plane");
+        copy(dst.keys + dst_row * row_blocks * per_block,
+             src.keys + src_row * row_blocks * per_block,
+             static_cast<std::size_t>(row_blocks) * per_block);
+    }
+    if (src.scales != nullptr) {
+        if (dst.scales == nullptr)
+            throw std::logic_error("QSA stream runtime: missing leaf scale plane");
+        copy(dst.scales + dst_row * row_blocks * scales_per_block,
+             src.scales + src_row * row_blocks * scales_per_block,
+             static_cast<std::size_t>(row_blocks) * scales_per_block * sizeof(float));
+    }
+    if (src.coarse_keys != nullptr || src.coarse_scales != nullptr) {
+        if ((row_blocks & 3U) != 0U)
+            throw std::logic_error("QSA stream runtime: coarse index row is not 4-block aligned");
+        const std::uint64_t coarse_blocks = row_blocks / 4U;
+        if (src.coarse_keys != nullptr) {
+            if (dst.coarse_keys == nullptr)
+                throw std::logic_error("QSA stream runtime: missing coarse key plane");
+            copy(dst.coarse_keys + dst_row * coarse_blocks * 128U,
+                 src.coarse_keys + src_row * coarse_blocks * 128U,
+                 static_cast<std::size_t>(coarse_blocks) * 128U);
+        }
+        if (src.coarse_scales != nullptr) {
+            if (dst.coarse_scales == nullptr)
+                throw std::logic_error("QSA stream runtime: missing coarse scale plane");
+            copy(dst.coarse_scales + dst_row * coarse_blocks,
+                 src.coarse_scales + src_row * coarse_blocks,
+                 static_cast<std::size_t>(coarse_blocks) * sizeof(float));
+        }
+    }
+}
+
+void replace_index_planes(QsaStreamLayerRuntime& layer, QsaIndexPlaneSet& fresh) noexcept {
+    // The fresh planes were allocated and migrated before this call; releasing the old planes is
+    // the only remaining step. Placement flags are re-derived from the fresh allocation.
+    if (layer.index_keys != nullptr)
+        (void)(layer.index_keys_host ? cudaFreeHost(layer.index_keys) : cudaFree(layer.index_keys));
+    if (layer.index_key_scales != nullptr)
+        (void)(layer.index_key_scales_host ? cudaFreeHost(layer.index_key_scales)
+                                           : cudaFree(layer.index_key_scales));
+    if (layer.index_coarse_keys != nullptr)
+        (void)(layer.index_coarse_host ? cudaFreeHost(layer.index_coarse_keys)
+                                       : cudaFree(layer.index_coarse_keys));
+    if (layer.index_coarse_scales != nullptr)
+        (void)(layer.index_coarse_host ? cudaFreeHost(layer.index_coarse_scales)
+                                       : cudaFree(layer.index_coarse_scales));
+    layer.index_keys = fresh.keys;
+    layer.index_key_scales = fresh.scales;
+    layer.index_coarse_keys = fresh.coarse_keys;
+    layer.index_coarse_scales = fresh.coarse_scales;
+    layer.index_keys_host = fresh.keys_host;
+    layer.index_key_scales_host = fresh.scales_host;
+    layer.index_coarse_host = fresh.coarse_host;
+    fresh.keys = nullptr;
+    fresh.scales = nullptr;
+    fresh.coarse_keys = nullptr;
+    fresh.coarse_scales = nullptr;
+}
+
 } // namespace
 
 QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
@@ -165,7 +389,8 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
                                              std::uint64_t tier_window_blocks,
                                              bool device_resident_mode,
                                              const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd,
-                                             bool pageable_window)
+                                             bool pageable_window,
+                                             std::uint64_t index_n_blocks)
     : host(device_resident_mode || tiered
                ? nullptr
                : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
@@ -181,104 +406,29 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
       device_resident(device_resident_mode) {
     const int bits = index_key_bits_enabled();
     index_key_bits = static_cast<std::uint8_t>(bits);
+    const std::uint64_t index_blocks = index_n_blocks == 0 ? n_blocks : index_n_blocks;
     // The hierarchical path keeps only the superblock plane on the device; the full-resolution
     // leaf keys and their scales live in mapped host memory and are read by the refinement only
     // for its candidate blocks.
     const bool host_leaf = index_coarse_enabled() && index_leaf_host_enabled();
-    const std::size_t per_block = bits == 0 ? (128U * 2U) : (bits == 4 ? 64U : 128U);
-    if (n_blocks > std::numeric_limits<std::size_t>::max() / per_block)
-        throw std::overflow_error("QSA stream runtime: index-key plane is too large");
-    const std::size_t bytes = static_cast<std::size_t>(n_blocks) * per_block;
-    if (host_leaf) {
-        void* mapped = nullptr;
-        if (cudaHostAlloc(&mapped, bytes, cudaHostAllocMapped) != cudaSuccess)
-            throw std::runtime_error("QSA stream runtime: host index-key allocation failed");
-        index_keys = static_cast<std::uint8_t*>(mapped);
-        index_keys_host = true;
-        std::memset(index_keys, 0, bytes);
-    } else {
-        if (cudaMalloc(reinterpret_cast<void**>(&index_keys), bytes) != cudaSuccess)
-            throw std::runtime_error("QSA stream runtime: index-key allocation failed");
-        if (cudaMemset(index_keys, 0, bytes) != cudaSuccess) {
-            (void)cudaFree(index_keys);
-            index_keys = nullptr;
-            throw std::runtime_error("QSA stream runtime: index-key clear failed");
-        }
-    }
-    if (bits != 0) {
-        if (n_blocks > std::numeric_limits<std::size_t>::max() / sizeof(float))
-            throw std::overflow_error("QSA stream runtime: index-key scales are too large");
-        const std::size_t scale_count =
-            static_cast<std::size_t>(n_blocks) * (bits == 4 ? 4U : 1U);
-        const std::size_t scale_bytes = scale_count * sizeof(float);
-        if (host_leaf) {
-            void* mapped = nullptr;
-            if (cudaHostAlloc(&mapped, scale_bytes, cudaHostAllocMapped) != cudaSuccess)
-                throw std::runtime_error("QSA stream runtime: host index-key scale allocation failed");
-            index_key_scales = static_cast<float*>(mapped);
-            index_key_scales_host = true;
-            std::memset(index_key_scales, 0, scale_bytes);
-        } else {
-            if (cudaMalloc(reinterpret_cast<void**>(&index_key_scales), scale_bytes) != cudaSuccess)
-                throw std::runtime_error("QSA stream runtime: index-key scale allocation failed");
-            if (cudaMemset(index_key_scales, 0, scale_bytes) != cudaSuccess) {
-                (void)cudaFree(index_key_scales);
-                index_key_scales = nullptr;
-                throw std::runtime_error("QSA stream runtime: index-key scale clear failed");
-            }
-        }
-    }
-    if (index_coarse_enabled()) {
-        if (bits != 8 || (n_blocks & 3U) != 0)
-            throw std::invalid_argument(
-                "QSA stream runtime: coarse index needs int8 keys and blocks_per_row % 4 == 0");
-        const std::uint64_t coarse_blocks = n_blocks / 4;
-        if (coarse_blocks > std::numeric_limits<std::size_t>::max() / 128U)
-            throw std::overflow_error("QSA stream runtime: coarse index plane is too large");
-        const std::size_t coarse_bytes = static_cast<std::size_t>(coarse_blocks) * 128U;
-        index_coarse_host = index_coarse_host_enabled();
-        if (index_coarse_host) {
-            void* mapped = nullptr;
-            if (cudaHostAlloc(&mapped, coarse_bytes, cudaHostAllocMapped) != cudaSuccess)
-                throw std::runtime_error("QSA stream runtime: coarse index host allocation failed");
-            index_coarse_keys = static_cast<std::uint8_t*>(mapped);
-            std::memset(index_coarse_keys, 0, coarse_bytes);
-        } else {
-            if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_keys), coarse_bytes) !=
-                cudaSuccess)
-                throw std::runtime_error("QSA stream runtime: coarse index allocation failed");
-            if (cudaMemset(index_coarse_keys, 0, coarse_bytes) != cudaSuccess) {
-                (void)cudaFree(index_coarse_keys);
-                index_coarse_keys = nullptr;
-                throw std::runtime_error("QSA stream runtime: coarse index clear failed");
-            }
-        }
-        const std::size_t coarse_scale_bytes =
-            static_cast<std::size_t>(coarse_blocks) * sizeof(float);
-        if (index_coarse_host) {
-            void* mapped = nullptr;
-            if (cudaHostAlloc(&mapped, coarse_scale_bytes, cudaHostAllocMapped) != cudaSuccess) {
-                (void)cudaFreeHost(index_coarse_keys);
-                index_coarse_keys = nullptr;
-                throw std::runtime_error(
-                    "QSA stream runtime: coarse index scale host allocation failed");
-            }
-            index_coarse_scales = static_cast<float*>(mapped);
-            std::memset(index_coarse_scales, 0, coarse_scale_bytes);
-        } else {
-            if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_scales), coarse_scale_bytes) !=
-                cudaSuccess)
-                throw std::runtime_error("QSA stream runtime: coarse index scale allocation failed");
-            if (cudaMemset(index_coarse_scales, 0, coarse_scale_bytes) != cudaSuccess) {
-                (void)cudaFree(index_coarse_scales);
-                index_coarse_scales = nullptr;
-                throw std::runtime_error("QSA stream runtime: coarse index scale clear failed");
-            }
-        }
-        if (index_coarse_host) {
-            std::fprintf(stderr, "[qsa-stream] coarse_index_host=1 (mapped pinned host memory)\n");
-            std::fflush(stderr);
-        }
+    const bool coarse_enabled = index_coarse_enabled();
+    const bool coarse_host = coarse_enabled && index_coarse_host_enabled();
+    QsaIndexPlaneSet planes =
+        allocate_index_plane_set(index_blocks, bits, host_leaf, coarse_enabled, coarse_host);
+    index_keys = planes.keys;
+    index_key_scales = planes.scales;
+    index_coarse_keys = planes.coarse_keys;
+    index_coarse_scales = planes.coarse_scales;
+    index_keys_host = planes.keys_host;
+    index_key_scales_host = planes.scales_host;
+    index_coarse_host = planes.coarse_host;
+    planes.keys = nullptr;
+    planes.scales = nullptr;
+    planes.coarse_keys = nullptr;
+    planes.coarse_scales = nullptr;
+    if (index_coarse_host) {
+        std::fprintf(stderr, "[qsa-stream] coarse_index_host=1 (mapped pinned host memory)\n");
+        std::fflush(stderr);
     }
     if (device_resident) {
         // task-22 (A7 fallback): every 4-token block already owns its device slot; publish the
@@ -304,7 +454,9 @@ QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
 
 QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t max_context,
                                    std::int32_t kv_heads, KvCacheStorage storage,
-                                   std::int32_t table_rows) {
+                                   std::int32_t table_rows,
+                                   std::uint32_t index_max_concurrency,
+                                   std::uint32_t index_active_lanes) {
     if (!qsa_streamed_enabled(controller_mode(), max_context) || indexed_layers == 0) return;
     if (max_context == 0 || kv_heads <= 0 || table_rows <= 0)
         throw std::invalid_argument("QSA stream runtime: invalid cache geometry");
@@ -337,6 +489,50 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     n_blocks_ = static_cast<std::int64_t>(table_rows) * blocks_per_row_;
     if (n_blocks_ > std::numeric_limits<std::int32_t>::max())
         throw std::overflow_error("QSA stream runtime: block-id capacity overflows I32");
+    // R4b: physical index-plane geometry. index_rows_/index_blocks_ default to the historical full
+    // table; the opt-in compact path derives them from the startup StateImage active base lanes.
+    // The logical n_blocks_ (KV ids, slot tables, window/backing) is never reduced.
+    index_rows_ = static_cast<std::uint64_t>(table_rows);
+    index_blocks_ = static_cast<std::uint64_t>(n_blocks_);
+    if (index_max_concurrency > 0 &&
+        index_max_concurrency <= static_cast<std::uint32_t>(table_rows) &&
+        table_rows % static_cast<std::int32_t>(index_max_concurrency) == 0) {
+        index_max_concurrency_ = index_max_concurrency;
+    }
+    if (ops::detail::qsa::qsa_index_compact_rows_requested()) {
+        // Coarse superblocks are addressed as compact_block >> 2; that row-local mapping only
+        // holds when every row's block stride is itself a multiple of four.
+        const bool coarse_alignment_ok =
+            !(index_coarse_enabled() && index_key_bits_enabled() == 8 &&
+              (static_cast<std::uint64_t>(blocks_per_row_) & 3ULL) != 0ULL);
+        if (index_max_concurrency_ == 0 || index_active_lanes == 0 || !coarse_alignment_ok) {
+            std::fprintf(stderr,
+                         "[qsa-stream] compact_index=0 reason=no_valid_startup_lane_geometry "
+                         "(index_max_concurrency=%u index_active_lanes=%u table_rows=%d "
+                         "blocks_per_row=%lld coarse_alignment_ok=%d); "
+                         "keeping full index rows\n",
+                         index_max_concurrency, index_active_lanes, table_rows,
+                         static_cast<long long>(blocks_per_row_), coarse_alignment_ok ? 1 : 0);
+            std::fflush(stderr);
+        } else {
+            index_active_lanes_ = ops::detail::qsa::qsa_index_bucket_lanes(
+                std::min(index_active_lanes, index_max_concurrency_), index_max_concurrency_);
+            index_loop_passes_ =
+                static_cast<std::uint32_t>(table_rows / index_max_concurrency_);
+            index_rows_ = static_cast<std::uint64_t>(index_loop_passes_) * index_active_lanes_;
+            index_blocks_ = index_rows_ * static_cast<std::uint64_t>(blocks_per_row_);
+        }
+    }
+    if (index_compact_enabled()) {
+        std::fprintf(stderr,
+                     "[qsa-stream] compact_index=1 physical index rows=%llu/%llu "
+                     "mapped_lanes(bucket)=%u max_concurrency=%u loop_passes=%u (state lane "
+                     "changes resize the index rows through their own controlled paths)\n",
+                     static_cast<unsigned long long>(index_rows_),
+                     static_cast<unsigned long long>(static_cast<std::uint64_t>(table_rows)),
+                     index_active_lanes_, index_max_concurrency_, index_loop_passes_);
+        std::fflush(stderr);
+    }
 
     // task-28 (three-tier design §3.1/§4): budget-aware residency selection. Explicit operator
     // envs win; per-mode policy caps the pinned window (performance may raise it within an
@@ -490,7 +686,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
             for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
                 layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
                     static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered,
-                    window, false, ssd_config_ptr, true));
+                    window, false, ssd_config_ptr, true, index_blocks_));
             }
             return true;
         } catch (const std::exception& e) {
@@ -526,7 +722,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                 try {
                     layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
                         static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered,
-                        attempt_window, false, ssd_config_ptr));
+                        attempt_window, false, ssd_config_ptr, false, index_blocks_));
                     break;
                 } catch (const std::exception& error) {
                     // A smaller pinned window cannot fix a backing-store (directory/free-space) or
@@ -679,7 +875,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
             for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
                 layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
                     static_cast<std::uint64_t>(n_blocks_),
-                    static_cast<std::int32_t>(n_blocks_), block_bytes_, false, 0, true));
+                    static_cast<std::int32_t>(n_blocks_), block_bytes_, false, 0, true, nullptr,
+                    false, index_blocks_));
             }
         } catch (const std::exception& error) {
             layers_.clear();
@@ -704,26 +901,30 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     std::fprintf(stderr,
                  "[qsa-stream] layers=%u blocks_per_row=%lld n_blocks=%lld n_slots=%d "
                  "block_bytes=%llu host_tiered=%d host_total_mib=%.1f slots_total_mib=%.1f "
-                 "index_total_mib=%.1f window_mode=%s\n",
+                 "index_total_mib=%.1f index_rows=%llu/%llu mapped_lanes=%u max_concurrency=%u "
+                 "compact=%d window_mode=%s\n",
                  indexed_layers, static_cast<long long>(blocks_per_row_),
                  static_cast<long long>(n_blocks_), n_slots_,
                  static_cast<unsigned long long>(block_bytes_),
                  (host_tiered && !device_resident_) ? 1 : 0,
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
-                 double(indexed_layers) * double(n_blocks_) *
+                 double(indexed_layers) * double(index_blocks_) *
                      (index_bits == 0 ? 256.0 : (index_bits == 4 ? 80.0 : 132.0)) /
                      1048576.0,
+                 static_cast<unsigned long long>(index_rows_),
+                 static_cast<unsigned long long>(static_cast<std::uint64_t>(table_rows)),
+                 index_active_lanes_, index_max_concurrency_, index_compact_enabled() ? 1 : 0,
                  pageable_host_tier_ ? "pageable" : (device_resident_ ? "device-resident" : "default"));
     const bool coarse_index = index_coarse_enabled() && index_bits == 8;
     if (coarse_index)
         std::fprintf(stderr,
                      "[qsa-stream] coarse_index_total_mib=%.1f superblock_leaf_blocks=4\n",
-                     double(indexed_layers) * double(n_blocks_ / 4) * 132.0 / 1048576.0);
+                     double(indexed_layers) * double(index_blocks_ / 4) * 132.0 / 1048576.0);
     if (coarse_index && index_leaf_host_enabled())
         std::fprintf(stderr,
                      "[qsa-stream] leaf_index_host=1 mapped_pinned_leaf_mib=%.1f\n",
-                     double(indexed_layers) * double(n_blocks_) * 132.0 / 1048576.0);
+                     double(indexed_layers) * double(index_blocks_) * 132.0 / 1048576.0);
     if (coarse_index) {
         // task-68 diagnostics: make the index-plane placement explicit for prefill/decode
         // attribution. Host-mapped leaf/coarse planes are read by the streamed indexer/refine
@@ -765,11 +966,11 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                 coarse_index && index_leaf_host_enabled();
             const double leaf_host_mib =
                 leaf_host_planes
-                    ? double(indexed_layers) * double(n_blocks_) * 132.0 / 1048576.0
+                    ? double(indexed_layers) * double(index_blocks_) * 132.0 / 1048576.0
                     : 0.0;
             const double coarse_host_mib =
                 coarse_host_planes
-                    ? double(indexed_layers) * double(n_blocks_ / 4) * 132.0 / 1048576.0
+                    ? double(indexed_layers) * double(index_blocks_ / 4) * 132.0 / 1048576.0
                     : 0.0;
             // Pinned host authority is bounded: working window + mapped slot table + optional
             // host index planes (the 42.5 GiB backing is a disk mapping whose resident pages are
@@ -829,9 +1030,11 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                                                  ? (128ULL * 2ULL)
                                                  : (index_bits == 4 ? (64ULL + 16ULL)
                                                                     : (128ULL + 4ULL));
-            const std::uint64_t coarse_unit = coarse_index ? (nb / 4ULL) * (128ULL + 4ULL) : 0ULL;
+            const std::uint64_t index_nb = index_blocks_;
+            const std::uint64_t coarse_unit =
+                coarse_index ? (index_nb / 4ULL) * (128ULL + 4ULL) : 0ULL;
             const std::uint64_t leaf_unit =
-                (coarse_index && index_leaf_host_enabled()) ? 0ULL : nb * index_unit;
+                (coarse_index && index_leaf_host_enabled()) ? 0ULL : index_nb * index_unit;
             const std::uint64_t per_layer = leaf_unit + coarse_unit + ns * block_bytes_ +
                                             nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
             const std::uint64_t streamed_bytes = per_layer * indexed_layers;
@@ -915,13 +1118,17 @@ QsaStreamRuntime::CapacitySnapshot QsaStreamRuntime::qsa_stream_capacity(
     out.layers = static_cast<std::uint32_t>(layers_.size());
     out.window_blocks_min = std::numeric_limits<std::uint64_t>::max();
     out.window_blocks_max = 0;
+    out.index_rows = index_rows_;
+    out.index_active_lanes = index_active_lanes_;
+    out.index_max_concurrency = index_max_concurrency_;
+    out.index_loop_passes = index_loop_passes_;
     for (const auto& layer : layers_) {
         if (layer == nullptr) continue;
-        // task-102/R3: index plane bytes per layer (full table geometry; not resized by
-        // resize_capacity today). Leaf and coarse planes each carry keys+scales and share their
-        // host/device placement flag.
+        // task-102/R3/R4b: index plane bytes per layer from the ACTUAL allocated index blocks
+        // (compact active rows when enabled, full table otherwise). Leaf and coarse planes each
+        // carry keys+scales and share their host/device placement flag.
         const auto& l = *layer;
-        const std::size_t blocks = static_cast<std::size_t>(n_blocks_);
+        const std::size_t blocks = static_cast<std::size_t>(index_blocks_);
         const std::size_t per_block =
             l.index_key_bits == 0 ? 256U : (l.index_key_bits == 4 ? 64U : 128U);
         std::size_t leaf_bytes = 0;
@@ -1159,6 +1366,123 @@ QsaStreamRuntime::resize_capacity(std::int32_t new_slots, std::uint64_t new_wind
     return after;
 }
 
+QsaStreamRuntime::CapacitySnapshot
+QsaStreamRuntime::resize_index_rows(std::uint32_t active_lanes) {
+    if (!enabled())
+        throw std::logic_error("QSA stream runtime: index resize on a disabled runtime");
+    if (!index_compact_enabled()) return qsa_stream_capacity();
+    if (index_max_concurrency_ == 0 || index_active_lanes_ == 0 || active_lanes == 0 ||
+        active_lanes > index_max_concurrency_) {
+        throw std::invalid_argument(
+            "QSA stream runtime: index active lane target out of range");
+    }
+    // R4b bucket policy: the mapped lane capacity is next_power_of_two(active) clamped to
+    // max_concurrency. Same bucket => identical row geometry, mapping and pointers: no work.
+    const std::uint32_t requested_active_lanes = active_lanes;
+    const std::uint32_t target_bucket = ops::detail::qsa::qsa_index_bucket_lanes(
+        active_lanes, index_max_concurrency_);
+    if (target_bucket == index_active_lanes_) return qsa_stream_capacity();
+
+    const std::uint32_t old_active = index_active_lanes_;
+    const std::uint32_t new_active = target_bucket;
+    const std::uint64_t passes = static_cast<std::uint64_t>(index_loop_passes_);
+    const std::uint64_t old_rows = index_rows_;
+    const std::uint64_t new_rows = passes * static_cast<std::uint64_t>(new_active);
+    const std::uint64_t old_blocks = index_blocks_;
+    const std::uint64_t new_blocks =
+        new_rows * static_cast<std::uint64_t>(blocks_per_row_);
+    if (new_blocks > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+        throw std::overflow_error("QSA stream runtime: compact index block id overflows I32");
+
+    // Controlled-window contract: StateImage lane changes call this from their own
+    // execution/queue-locked quiescent or idle window with captured graphs released; drain anything
+    // still queued so no kernel can observe a freed index page during the per-layer swaps.
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("QSA stream runtime: index resize synchronize failed");
+
+    const std::uint32_t common_lanes = std::min(old_active, new_active);
+    const auto migrate = [&](int bits, const QsaIndexPlanePointers& src,
+                             const QsaIndexPlanePointers& dst, std::uint32_t src_active,
+                             std::uint32_t dst_active) {
+        for (std::uint64_t pass = 0; pass < passes; ++pass) {
+            for (std::uint32_t lane = 0; lane < common_lanes; ++lane) {
+                const std::uint64_t src_row =
+                    pass * static_cast<std::uint64_t>(src_active) + lane;
+                const std::uint64_t dst_row =
+                    pass * static_cast<std::uint64_t>(dst_active) + lane;
+                copy_index_row_planes(bits, blocks_per_row_, src, dst, src_row, dst_row);
+            }
+        }
+    };
+
+    std::vector<std::uint32_t> swapped;
+    swapped.reserve(layers_.size());
+    try {
+        for (std::uint32_t i = 0; i < layers_.size(); ++i) {
+            auto& layer = *layers_[i];
+            const bool coarse_enabled =
+                layer.index_coarse_keys != nullptr || layer.index_coarse_scales != nullptr;
+            // Allocate the replacement first (old planes stay live), migrate the overlap, then
+            // swap and free the old layer immediately: the peak is T(new) + one old layer.
+            QsaIndexPlaneSet fresh = allocate_index_plane_set(
+                new_blocks, layer.index_key_bits, layer.index_keys_host, coarse_enabled,
+                layer.index_coarse_host);
+            QsaIndexPlaneGuard guard{&fresh};
+            migrate(layer.index_key_bits, index_plane_pointers(layer), index_plane_pointers(fresh),
+                    old_active, new_active);
+            replace_index_planes(layer, fresh);
+            guard.planes = nullptr;
+            swapped.push_back(i);
+        }
+    } catch (...) {
+        // Best-effort reverse migration for the layers already swapped to the new geometry. The
+        // failing layer never swapped (its fresh planes are freed by the guard), and the runtime's
+        // published index geometry below is not updated on this path.
+        for (auto it = swapped.rbegin(); it != swapped.rend(); ++it) {
+            const std::uint32_t i = *it;
+            auto& layer = *layers_[i];
+            try {
+                const bool coarse_enabled =
+                    layer.index_coarse_keys != nullptr || layer.index_coarse_scales != nullptr;
+                QsaIndexPlaneSet restored = allocate_index_plane_set(
+                    old_blocks, layer.index_key_bits, layer.index_keys_host, coarse_enabled,
+                    layer.index_coarse_host);
+                QsaIndexPlaneGuard guard{&restored};
+                migrate(layer.index_key_bits, index_plane_pointers(layer),
+                        index_plane_pointers(restored), new_active, old_active);
+                replace_index_planes(layer, restored);
+                guard.planes = nullptr;
+            } catch (const std::exception& rollback_error) {
+                std::fprintf(stderr,
+                             "[qsa-stream] index resize rollback failed on layer=%u to rows=%llu: "
+                             "%s\n",
+                             i, static_cast<unsigned long long>(old_rows),
+                             rollback_error.what());
+            } catch (...) {
+                std::fprintf(stderr,
+                             "[qsa-stream] index resize rollback failed on layer=%u to rows=%llu\n",
+                             i, static_cast<unsigned long long>(old_rows));
+            }
+        }
+        std::fflush(stderr);
+        throw;
+    }
+    index_rows_ = new_rows;
+    index_blocks_ = new_blocks;
+    index_active_lanes_ = new_active;
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("QSA stream runtime: post-index-resize synchronize failed");
+    std::fprintf(stderr,
+                 "[qsa-stream] runtime index resize: rows %llu -> %llu, mapped_lanes(bucket) %u -> "
+                 "%u (requested_active_lanes=%u max_concurrency=%u loop_passes=%llu layers=%zu)\n",
+                 static_cast<unsigned long long>(old_rows),
+                 static_cast<unsigned long long>(new_rows), old_active, new_active,
+                 requested_active_lanes, index_max_concurrency_,
+                 static_cast<unsigned long long>(passes), layers_.size());
+    std::fflush(stderr);
+    return qsa_stream_capacity(index_active_lanes_, index_loop_passes_);
+}
+
 bool QsaStreamRuntime::drop_host_tier_window_mappings() {
     bool dropped = true;
     for (std::size_t i = 0; i < layers_.size(); ++i) {
@@ -1287,7 +1611,9 @@ struct IndexPlane {
 };
 template <class Fn>
 void visit_index_planes(const QsaStreamRuntime& runtime, Fn&& visit) {
-    const auto blocks = static_cast<std::size_t>(runtime.n_blocks());
+    // R4b: debug snapshots cover the ACTUAL allocated index planes (compact rows when enabled), so a
+    // snapshot buffer created under one active-lane geometry must not be restored into another.
+    const auto blocks = static_cast<std::size_t>(runtime.index_blocks());
     for (std::uint32_t index = 0; index < runtime.layers(); ++index) {
         const auto& layer = runtime.layer(index);
         const int bits = layer.index_key_bits;
@@ -1475,8 +1801,15 @@ void QsaStreamRuntime::copy_checkpoint_row_index_to(std::uint32_t row, std::uint
         throw std::out_of_range("QSA checkpoint row: block count or row is out of range");
     }
     auto* out = static_cast<std::byte*>(destination);
-    const std::size_t base =
-        static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row_);
+    std::uint64_t base64 = 0;
+    if (!ops::detail::qsa::qsa_index_row_base(row, table_rows(), index_max_concurrency_,
+                                              index_active_lanes_, blocks_per_row_, base64)) {
+        throw std::out_of_range(
+            "QSA checkpoint row: logical row names an inactive compact-index lane");
+    }
+    // Checkpoint rows stay in the logical external format; only the runtime-internal plane offset
+    // uses the compact physical row.
+    const std::size_t base = static_cast<std::size_t>(base64);
     if ((base & 3U) != 0U) {
         throw std::logic_error("QSA checkpoint row: coarse index base is not 4-block aligned");
     }
@@ -1520,8 +1853,13 @@ void QsaStreamRuntime::copy_checkpoint_row_index_from(std::uint32_t row, std::ui
         throw std::out_of_range("QSA checkpoint row: block count or row is out of range");
     }
     const auto* in = static_cast<const std::byte*>(source);
-    const std::size_t base =
-        static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row_);
+    std::uint64_t base64 = 0;
+    if (!ops::detail::qsa::qsa_index_row_base(row, table_rows(), index_max_concurrency_,
+                                              index_active_lanes_, blocks_per_row_, base64)) {
+        throw std::out_of_range(
+            "QSA checkpoint row: logical row names an inactive compact-index lane");
+    }
+    const std::size_t base = static_cast<std::size_t>(base64);
     if ((base & 3U) != 0U) {
         throw std::logic_error("QSA checkpoint row: coarse index base is not 4-block aligned");
     }
@@ -1696,6 +2034,10 @@ bool qsa_stream_tree_commit(QsaStreamRuntime& runtime, int layer,
     index.index_key_bits = sl.index_key_bits;
     index.coarse_keys = sl.index_coarse_keys;
     index.coarse_scales = sl.index_coarse_scales;
+    // R4b: only the index planes use the compact mapping; the KV commit/pin targets above stay on
+    // the logical table row.
+    index.index_max_concurrency = runtime.index_max_concurrency();
+    index.index_active_lanes = runtime.index_active_lanes();
     index.before = args.before;
     index.after = args.after;
     if (!ops::detail::qsa::qsa_tree16_stream_commit_index_tail(index, stream)) return false;

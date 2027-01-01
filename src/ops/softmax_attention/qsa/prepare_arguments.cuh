@@ -85,6 +85,10 @@ struct PrepareArguments {
     std::int8_t* stream_coarse_index_keys_q8 = nullptr;
     float* stream_coarse_index_scales = nullptr;
     std::int64_t stream_blocks_per_row = 0;
+    // R4b: compact index-plane row mapping (0 = identity/full). These apply ONLY to the index
+    // writes below; the streamed KV write in prepare_cache.cuh keeps the logical table row.
+    int index_max_concurrency = 0;
+    int index_active_lanes = 0;
     SparseGqaStreamLayout stream_layout{};
     // true: folded gain-1 weights, effective gain = 1 + weight (Qwen3.8 text QSA artifacts).
     // false: raw checkpoint gammas, effective gain = weight (Qwen4 MTP sidecar).

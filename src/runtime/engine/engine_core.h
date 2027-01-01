@@ -27,6 +27,7 @@
 #include "models/common/text_arch/program/program.h"
 #include "models/common/text_arch/program/planning/startup.h"
 #include "ops/loop/loop_adapter.hpp"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "text/grammar.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
@@ -2706,12 +2707,36 @@ public:
                 }
             }
             log_resize_verdict("state image slots", "accepted", verdict.why);
+            const bool index_rows_change =
+                instance_.program->qsa_index_rows_would_change_for_lanes(target_base_slots);
+            if (index_rows_change) {
+                // R4b: a compact-index bucket crossing is a QSA geometry epoch change. Retained
+                // checkpoints/prefix entries from the old bucket must not be reused.
+                resources_.release_retained_cache_for_geometry(*instance_.program);
+                std::fprintf(stderr,
+                             "[state-slot-major] idle state resize: QSA compact index geometry "
+                             "epoch change target_lanes=%u; retained checkpoint/prefix cache "
+                             "entries invalidated\n",
+                             target_base_slots);
+                std::fflush(stderr);
+            }
             if (!instance_.program->release_decode_graphs_for_memory()) {
                 throw std::runtime_error(
                     "decode graph release failed; refusing state image slot resize");
             }
             models::text_arch::execution::discard_layer_graph_captures();
-            const bool resized = instance_.program->resize_state_image_slots(target_base_slots);
+            bool resized = false;
+            try {
+                resized = instance_.program->resize_state_image_slots(target_base_slots);
+            } catch (...) {
+                // R4b: the StateImage resize now also owns the streamed-QSA compact index rows.
+                // If either step fails (after Program's own StateImage rollback), rebuild the
+                // released graphs under the unchanged geometry or hand the retry to the idle
+                // deferred-recapture path; never leave the engine silently eager forever.
+                const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+                note_recapture_pending_if_released(graphed);
+                throw;
+            }
             if (resized) {
                 const bool graphed =
                     instance_.program->recapture_decode_graphs_for_memory();
@@ -2719,6 +2744,9 @@ public:
                 // task-90: the StateImage shrink/grow changed device occupancy (144 MiB per base
                 // slot); publish the post-recapture control free to the slow dial immediately.
                 refresh_device_free_sample_after_resize();
+            } else {
+                const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+                note_recapture_pending_if_released(graphed);
             }
             return resized;
         }
@@ -2732,7 +2760,7 @@ public:
     // (no whole-step graphs) simply keep decoding eagerly.
     [[nodiscard]] models::text_arch::QsaStreamResizeReport resize_qsa_stream_capacity_checked(
         std::int32_t target_slots, std::uint64_t target_window_blocks,
-        bool drop_retained_context) {
+        bool drop_retained_context, std::uint32_t target_active_lanes = 0) {
         std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
         if (!execution.try_lock_for(std::chrono::milliseconds(80))) {
@@ -2762,6 +2790,22 @@ public:
                 resize_accepted_inflight_.fetch_add(1, std::memory_order_relaxed);
             }
             const auto current_qsa = instance_.program->qsa_stream_capacity();
+            // R4b: compact index rows follow the current active StateImage base lanes (the same
+            // source the state-profile target uses). A caller that computed the target from a
+            // specific lane count passes it explicitly; otherwise the live lane count is used.
+            const std::uint32_t effective_active_lanes =
+                target_active_lanes != 0
+                    ? target_active_lanes
+                    : instance_.program->state_image_active_base_slots();
+            std::uint64_t target_index_rows = current_qsa.index_rows_after;
+            if (current_qsa.index_loop_passes != 0 && current_qsa.index_max_concurrency != 0 &&
+                effective_active_lanes != 0) {
+                const std::uint64_t lanes = ops::detail::qsa::qsa_index_bucket_lanes(
+                    std::min(effective_active_lanes, current_qsa.index_max_concurrency),
+                    current_qsa.index_max_concurrency);
+                target_index_rows =
+                    static_cast<std::uint64_t>(current_qsa.index_loop_passes) * lanes;
+            }
             const std::uint64_t clamped_window =
                 current_qsa.n_blocks != 0
                     ? std::min<std::uint64_t>(target_window_blocks, current_qsa.n_blocks)
@@ -2770,7 +2814,8 @@ public:
                 current_qsa.enabled &&
                 ninfer::qsa_geometry_changed(
                     current_qsa.slots_after, current_qsa.window_blocks_after_min,
-                    current_qsa.window_blocks_after_max, target_slots, clamped_window);
+                    current_qsa.window_blocks_after_max, target_slots, clamped_window,
+                    current_qsa.index_rows_after, target_index_rows);
             if (drop_retained_context || qsa_geometry_change) {
                 // A prefix captured under the old graph execution must not be resumed by the
                 // eager path after this transition; dropping it mirrors the expert-pool shrink.
@@ -2784,13 +2829,16 @@ public:
                 if (qsa_geometry_change) {
                     std::fprintf(stderr,
                                  "[wddm-governor] retained context/prefix cache released at idle "
-                                 "before QSA geometry change (slots %d -> %d, window %llu -> %llu; "
+                                 "before QSA geometry change (slots %d -> %d, window %llu -> %llu, "
+                                 "index_rows %llu -> %llu; "
                                  "retained checkpoint epoch invalidated, LMCache row records remain "
                                  "restorable)\n",
                                  current_qsa.slots_after, target_slots,
                                  static_cast<unsigned long long>(
                                      current_qsa.window_blocks_after_min),
-                                 static_cast<unsigned long long>(clamped_window));
+                                 static_cast<unsigned long long>(clamped_window),
+                                 static_cast<unsigned long long>(current_qsa.index_rows_after),
+                                 static_cast<unsigned long long>(target_index_rows));
                 } else {
                     std::fprintf(stderr,
                                  "[wddm-governor] retained context/prefix cache released at idle "
@@ -2807,7 +2855,8 @@ public:
             models::text_arch::QsaStreamResizeReport report;
             try {
                 report =
-                    instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks);
+                    instance_.program->resize_qsa_stream_capacity(target_slots, target_window_blocks,
+                                                                  effective_active_lanes);
             } catch (const ops::detail::qsa::KvStreamHostSsdRefused& refusal) {
                 // task-57: the sparse SSD backing refused the growth the window rebuild needed.
                 // KvStreamHostTier::resize_window reserves every evicted block before mutating its
@@ -3022,11 +3071,14 @@ public:
             }
             std::fprintf(stderr,
                          "[ctl] qsa host tier slots %d -> %d, window %llu -> %llu, "
+                         "index_rows %llu -> %llu, "
                          "slot_bytes %llu -> %llu (controller pressure/mode dial, idle window; "
                          "free=%.1f MiB)\n",
                          report.slots_before, report.slots_after,
                          static_cast<unsigned long long>(report.window_blocks_before_min),
                          static_cast<unsigned long long>(report.window_blocks_after_min),
+                         static_cast<unsigned long long>(report.index_rows_before),
+                         static_cast<unsigned long long>(report.index_rows_after),
                          static_cast<unsigned long long>(report.slot_bytes_before),
                          static_cast<unsigned long long>(report.slot_bytes_after), wddm_free_mib_);
             std::fflush(stderr);
@@ -3165,7 +3217,9 @@ public:
     }
 
     [[nodiscard]] bool state_profile_qsa_targets(std::int32_t& target_slots,
-                                                 std::uint64_t& target_window) const noexcept {
+                                                 std::uint64_t& target_window,
+                                                 std::uint64_t* target_index_rows =
+                                                     nullptr) const noexcept {
         if (instance_.program == nullptr) return false;
         const auto capacity = instance_.program->qsa_stream_capacity();
         if (!capacity.enabled || capacity.table_rows == 0 || capacity.n_blocks == 0) return false;
@@ -3185,6 +3239,18 @@ public:
             canonical_slots);
         target_slots = target.slots;
         target_window = target.window_blocks;
+        if (target_index_rows != nullptr) {
+            // R4b: compact index rows for the target state lanes; full table when the compact path
+            // is off (index_loop_passes == 0). Matches the runtime's passes * active formula.
+            std::uint64_t rows = capacity.index_rows_after;
+            if (capacity.index_loop_passes != 0 && capacity.index_max_concurrency != 0) {
+                const std::uint64_t lanes = ops::detail::qsa::qsa_index_bucket_lanes(
+                    std::min(active, capacity.index_max_concurrency),
+                    capacity.index_max_concurrency);
+                rows = static_cast<std::uint64_t>(capacity.index_loop_passes) * lanes;
+            }
+            *target_index_rows = rows;
+        }
         return target_slots > 0 && target_window > 0;
     }
 
@@ -3213,8 +3279,11 @@ public:
 
     [[nodiscard]] bool state_profile_qsa_growth_required(
         const std::int32_t target_slots, const std::uint64_t target_window,
-        const std::int32_t current_slots, const std::uint64_t current_window) const noexcept {
-        return target_slots > current_slots || target_window > current_window;
+        const std::int32_t current_slots, const std::uint64_t current_window,
+        const std::uint64_t target_index_rows = 0,
+        const std::uint64_t current_index_rows = 0) const noexcept {
+        return target_slots > current_slots || target_window > current_window ||
+               target_index_rows > current_index_rows;
     }
 
     // task-87/88: free/host preflight, measured immediately before the idle-contract resize.
@@ -3222,12 +3291,15 @@ public:
     // the net device delta plus one old layer (not the whole new slot pool). The device reserve is
     // wddm_low + margin (default 100 MiB; NINFER_STATE_PROFILE_QSA_DEVICE_MARGIN_MIB overrides);
     // window growth is pinned host and requires
-    // available_physical >= window_delta + 1 GiB. Shrink/restore needs no headroom preflight.
+    // available_physical >= window_delta + 1 GiB. Slot/window shrink/restore needs no headroom
+    // preflight; an index shrink only needs the new layer's device bytes (the runtime allocates the
+    // replacement layer before freeing the old one).
     // task-76: while prefill host staging is enabled the device reserve also covers the staging
     // contract (reserve + bounded arena + first-chunk workspace) so the grow cannot strand the
     // staging arena below its allocation threshold.
     void state_profile_qsa_headroom(const models::text_arch::QsaStreamResizeReport& capacity,
                                     std::int32_t target_slots, std::uint64_t target_window,
+                                    std::uint64_t target_index_rows,
                                     bool& device_ok, bool& host_ok, double& free_mib_out,
                                     std::uint64_t& need_device_bytes,
                                     std::uint64_t& need_host_bytes) noexcept {
@@ -3242,19 +3314,40 @@ public:
         const std::uint64_t current_window = capacity.window_blocks_after_min;
         const bool slots_growth = static_cast<std::uint64_t>(target_slots) > current_slots;
         const bool window_growth = target_window > current_window;
+        const std::uint64_t current_index_rows = capacity.index_rows_after;
+        const bool index_growth = target_index_rows > current_index_rows;
+        const bool index_shrink =
+            current_index_rows != 0 && target_index_rows != 0 &&
+            target_index_rows < current_index_rows;
+        const std::uint64_t target_index_host =
+            ops::detail::qsa::qsa_index_scaled_bytes(capacity.index_host_bytes,
+                                                     current_index_rows, target_index_rows);
+        const bool index_host_growth = target_index_host > capacity.index_host_bytes;
         std::size_t free_bytes = 0, total_bytes = 0;
         const bool have_free = cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
         if (have_free) free_mib_out = static_cast<double>(free_bytes) / 1048576.0;
-        if (slots_growth) {
+        if (slots_growth || index_growth) {
             const std::uint64_t margin_mib = state_profile_qsa_env_u64(
                 "NINFER_STATE_PROFILE_QSA_DEVICE_MARGIN_MIB", 100U);
             const std::uint64_t wddm_floor_mib = static_cast<std::uint64_t>(
                 std::max(0.0, wddm_low_mib_ + static_cast<double>(margin_mib)));
             const std::uint64_t keep_mib = std::max<std::uint64_t>(
                 wddm_floor_mib, state_profile_qsa_prefill_keep_mib());
-            need_device_bytes = ninfer::prefill_staging::qsa_growth_need_device_bytes(
-                current_slots, static_cast<std::uint64_t>(target_slots), unit,
-                static_cast<std::uint64_t>(capacity.layers), keep_mib);
+            // R4b: the two rebuilds run sequentially in one idle transaction. Slot growth already
+            // carries the keep reserve; index growth adds its net delta plus the old layer (the
+            // index resize peak). An index-only growth carries the same keep reserve.
+            const std::uint64_t slot_need =
+                slots_growth ? ninfer::prefill_staging::qsa_growth_need_device_bytes(
+                                   current_slots, static_cast<std::uint64_t>(target_slots), unit,
+                                   static_cast<std::uint64_t>(capacity.layers), keep_mib)
+                             : 0;
+            const std::uint64_t index_need =
+                index_growth ? ops::detail::qsa::qsa_index_growth_need_device_bytes(
+                                   capacity.index_device_bytes, current_index_rows,
+                                   target_index_rows, capacity.layers)
+                             : 0;
+            need_device_bytes =
+                slots_growth ? slot_need + index_need : index_need + keep_mib * 1024ULL * 1024ULL;
             device_ok = have_free && free_bytes >= need_device_bytes;
             if (!state_profile_qsa_guard_logged_) {
                 state_profile_qsa_guard_logged_ = true;
@@ -3279,17 +3372,29 @@ public:
                              static_cast<unsigned long long>(need_device_bytes));
                 std::fflush(stderr);
             }
+        } else if (index_shrink) {
+            // The runtime allocates each new (smaller) layer before freeing the old one; require
+            // room for one new layer (state8->4: 82.5 MiB, small band: ~20.6 MiB at C8 T=2).
+            const std::uint64_t target_device = ops::detail::qsa::qsa_index_scaled_bytes(
+                capacity.index_device_bytes, current_index_rows, target_index_rows);
+            need_device_bytes =
+                capacity.layers == 0 ? 0 : target_device / std::uint64_t(capacity.layers);
+            device_ok = have_free && free_bytes >= need_device_bytes;
         }
-        if (window_growth) {
-            const std::uint64_t delta = (target_window - current_window) * unit;
-            need_host_bytes = delta + 1024ULL * 1024ULL * 1024ULL; // +1 GiB host safety
+        if (window_growth || index_host_growth) {
+            const std::uint64_t window_delta =
+                window_growth ? (target_window - current_window) * unit : 0ULL;
+            const std::uint64_t index_host_delta =
+                index_host_growth ? target_index_host - capacity.index_host_bytes : 0ULL;
+            need_host_bytes = window_delta + index_host_delta + 1024ULL * 1024ULL * 1024ULL;
             const std::uint64_t available = available_physical_bytes();
             host_ok = available == UINT64_MAX || available >= need_host_bytes;
         }
     }
 
     void state_profile_qsa_log_defer(ninfer::QsaStateProfileDefer reason, std::uint32_t lanes,
-                                     std::int32_t target_slots, std::uint64_t target_window) {
+                                     std::int32_t target_slots, std::uint64_t target_window,
+                                     std::uint64_t target_index_rows) {
         const std::uint64_t now = monotonic_ms();
         if (reason == state_profile_qsa_last_defer_) {
             // task-83: RetryBackoff is logged once per backoff episode; the next actual retry
@@ -3306,15 +3411,17 @@ public:
         state_profile_qsa_last_defer_log_ms_ = now;
         std::fprintf(stderr,
                      "[state-profile] QSA resize deferred: reason=%s state_lanes=%u band=%s "
-                     "target(slots=%d window=%llu)\n",
+                     "target(slots=%d window=%llu index_rows=%llu)\n",
                      ninfer::qsa_state_profile_defer_name(reason), lanes,
                      ninfer::qsa_state_profile_band_name(ninfer::qsa_state_profile_band(lanes)),
-                     target_slots, static_cast<unsigned long long>(target_window));
+                     target_slots, static_cast<unsigned long long>(target_window),
+                     static_cast<unsigned long long>(target_index_rows));
         std::fflush(stderr);
     }
 
     void state_profile_qsa_log_at_target(std::uint32_t lanes, std::int32_t target_slots,
-                                         std::uint64_t target_window) {
+                                         std::uint64_t target_window,
+                                         std::uint64_t target_index_rows) {
         if (lanes == state_profile_qsa_last_logged_lanes_) return;
         state_profile_qsa_last_logged_lanes_ = lanes;
         const auto band = ninfer::qsa_state_profile_band(lanes);
@@ -3324,9 +3431,10 @@ public:
                 : "; construction profile (C4/C8 QSA16K knee)";
         std::fprintf(stderr,
                      "[state-profile] QSA state_lanes=%u band=%s: geometry already at target "
-                     "slots=%d window=%llu (no resize needed%s)\n",
+                     "slots=%d window=%llu index_rows=%llu (no resize needed%s)\n",
                      lanes, ninfer::qsa_state_profile_band_name(band), target_slots,
-                     static_cast<unsigned long long>(target_window), note);
+                     static_cast<unsigned long long>(target_window),
+                     static_cast<unsigned long long>(target_index_rows), note);
         std::fflush(stderr);
     }
 
@@ -3417,14 +3525,16 @@ public:
         }
         std::int32_t target_slots = 0;
         std::uint64_t target_window = 0;
-        if (!state_profile_qsa_targets(target_slots, target_window)) return;
+        std::uint64_t target_index_rows = 0;
+        if (!state_profile_qsa_targets(target_slots, target_window, &target_index_rows)) return;
         const auto capacity = instance_.program->qsa_stream_capacity();
         const bool at_target = capacity.slots_after == target_slots &&
                                capacity.window_blocks_after_min == target_window &&
-                               capacity.window_blocks_after_max == target_window;
+                               capacity.window_blocks_after_max == target_window &&
+                               capacity.index_rows_after == target_index_rows;
         if (at_target) {
             state_profile_qsa_pending_.store(false, std::memory_order_release);
-            state_profile_qsa_log_at_target(lanes, target_slots, target_window);
+            state_profile_qsa_log_at_target(lanes, target_slots, target_window, target_index_rows);
             state_profile_qsa_hold_since_ms_ = 0;
             state_profile_qsa_headroom_refusals_ = 0;
             state_profile_qsa_retry_at_ms_ = 0;
@@ -3438,7 +3548,7 @@ public:
         }
         const bool growth = state_profile_qsa_growth_required(
             target_slots, target_window, capacity.slots_after,
-            capacity.window_blocks_after_min);
+            capacity.window_blocks_after_min, target_index_rows, capacity.index_rows_after);
         if (growth) {
             // task-87/88: reserve the free bytes for this one-time profile grow instead of
             // letting discretionary EC headroom consume them first. Never shrink EC to fund it;
@@ -3470,7 +3580,8 @@ public:
         gate.idle = state_profile_qsa_engine_idle();
         const auto defer = ninfer::qsa_state_profile_gate(gate);
         if (defer != ninfer::QsaStateProfileDefer::None) {
-            state_profile_qsa_log_defer(defer, lanes, target_slots, target_window);
+            state_profile_qsa_log_defer(defer, lanes, target_slots, target_window,
+                                        target_index_rows);
             return;
         }
         if (state_profile_qsa_pending_.exchange(true, std::memory_order_acq_rel)) return;
@@ -3492,26 +3603,28 @@ public:
         const std::uint64_t now = monotonic_ms();
         std::int32_t target_slots = 0;
         std::uint64_t target_window = 0;
-        if (!state_profile_qsa_targets(target_slots, target_window)) return;
+        std::uint64_t target_index_rows = 0;
+        if (!state_profile_qsa_targets(target_slots, target_window, &target_index_rows)) return;
         const auto capacity = instance_.program->qsa_stream_capacity();
         if (capacity.slots_after == target_slots &&
             capacity.window_blocks_after_min == target_window &&
-            capacity.window_blocks_after_max == target_window) {
-            state_profile_qsa_log_at_target(lanes, target_slots, target_window);
+            capacity.window_blocks_after_max == target_window &&
+            capacity.index_rows_after == target_index_rows) {
+            state_profile_qsa_log_at_target(lanes, target_slots, target_window, target_index_rows);
             return;
         }
         const bool growth = state_profile_qsa_growth_required(
             target_slots, target_window, capacity.slots_after,
-            capacity.window_blocks_after_min);
+            capacity.window_blocks_after_min, target_index_rows, capacity.index_rows_after);
         const bool wddm_suspended = wddm_governor_active_ || wddm_recovery_.recovery_pending();
         const bool other_qsa_pending =
             pending_qsa_resize_.load(std::memory_order_acquire) != 0;
         bool device_ok = true, host_ok = true;
         double free_mib = -1.0;
         std::uint64_t need_device = 0, need_host = 0;
-        if (growth && !wddm_suspended && !other_qsa_pending) {
-            state_profile_qsa_headroom(capacity, target_slots, target_window, device_ok, host_ok,
-                                       free_mib, need_device, need_host);
+        if (!wddm_suspended && !other_qsa_pending) {
+            state_profile_qsa_headroom(capacity, target_slots, target_window, target_index_rows,
+                                       device_ok, host_ok, free_mib, need_device, need_host);
         }
         ninfer::QsaStateProfileGate gate;
         gate.enabled = true;
@@ -3530,7 +3643,8 @@ public:
         gate.host_headroom_ok = host_ok;
         const auto defer = ninfer::qsa_state_profile_gate(gate);
         if (defer != ninfer::QsaStateProfileDefer::None) {
-            state_profile_qsa_log_defer(defer, lanes, target_slots, target_window);
+            state_profile_qsa_log_defer(defer, lanes, target_slots, target_window,
+                                        target_index_rows);
             if (defer == ninfer::QsaStateProfileDefer::DeviceHeadroom ||
                 defer == ninfer::QsaStateProfileDefer::HostHeadroom) {
                 // task-83: exponential backoff for repeated headroom refusals, reusing the
@@ -3544,12 +3658,14 @@ public:
                 std::fprintf(stderr,
                              "[state-profile] QSA preflight refused: free=%.1f MiB "
                              "need_device=%llu need_host=%llu staging_keep_mib=%llu state_lanes=%u "
-                             "target(slots=%d window=%llu) backoff=%llu ms refusals=%u\n",
+                             "target(slots=%d window=%llu index_rows=%llu) backoff=%llu ms "
+                             "refusals=%u\n",
                              free_mib, static_cast<unsigned long long>(need_device),
                              static_cast<unsigned long long>(need_host),
                              static_cast<unsigned long long>(state_profile_qsa_prefill_keep_mib()),
                              lanes, target_slots,
                              static_cast<unsigned long long>(target_window),
+                             static_cast<unsigned long long>(target_index_rows),
                              static_cast<unsigned long long>(backoff_ms),
                              state_profile_qsa_headroom_refusals_);
                 std::fflush(stderr);
@@ -3558,7 +3674,7 @@ public:
         }
         try {
             const auto report = resize_qsa_stream_capacity_checked(
-                target_slots, target_window, /*drop_retained_context=*/false);
+                target_slots, target_window, /*drop_retained_context=*/false, lanes);
             if (!report.enabled) return;
             if (report.refused_ssd) {
                 // task-57: sparse SSD backing refused growth; old geometry kept, count a failure
@@ -3616,13 +3732,16 @@ public:
             }
             std::fprintf(stderr,
                          "[state-profile] QSA %s state_lanes=%u band=%s%s: slots %d -> %d, "
-                         "window %llu -> %llu (idle window; free_before=%.1f MiB "
+                         "window %llu -> %llu, index_rows %llu -> %llu (idle window; "
+                         "free_before=%.1f MiB "
                          "free_after=%.1f MiB; mode=%s; forced=%d)\n",
                          kind, lanes,
                          ninfer::qsa_state_profile_band_name(ninfer::qsa_state_profile_band(lanes)),
                          parked_note.c_str(), report.slots_before, report.slots_after,
                          static_cast<unsigned long long>(report.window_blocks_before_min),
                          static_cast<unsigned long long>(report.window_blocks_after_min),
+                         static_cast<unsigned long long>(report.index_rows_before),
+                         static_cast<unsigned long long>(report.index_rows_after),
                          free_mib, post_free_mib,
                          ninfer::controller_mode_name(mode),
                          state_profile_qsa_env_override() > 0 ? 1 : 0);
@@ -4519,6 +4638,12 @@ public:
             true, active, max_slots, state_ec_peak_demand_, sustained_low_ms,
             since_last_change);
         if (target >= active) { return false; }
+        // R4b: a StateImage lane change that crosses a compact-index bucket changes the index
+        // plane pointers and the mapping baked into prepare/indexer/tree16 graphs even for the
+        // active-safe (loop-bypass) shrink path. Release those graphs first; recapture is deferred
+        // to the next full-idle window because resident lanes must keep their StateImages.
+        const bool index_rows_change =
+            instance_.program->qsa_index_rows_would_change_for_lanes(target);
         // A tail slot is only releasable when every pass slot it represents is free and
         // unpinned. Host-backed checkpoint Device replicas are evicted first (Host remains);
         // retained context handles are only released at a genuine idle point.
@@ -4578,6 +4703,7 @@ public:
             std::fflush(stderr);
             return false;
         }
+        bool released_graphs = false;
         try {
             device_.synchronize();
             if (!models::text_arch::execution::state_ec_quiescent_for_active_resize(
@@ -4587,7 +4713,32 @@ public:
                 return false;
             }
             state_ec_high_water_slots_ = std::max(state_ec_high_water_slots_, active);
+            if (index_rows_change) {
+                // R4b: crossing to a smaller compact-index bucket is a QSA geometry epoch change.
+                // Invalidate retained checkpoint/prefix entries (active/waiting tokens preserved)
+                // before the index migration changes the physical row geometry.
+                resources_.release_retained_cache_for_geometry(*instance_.program);
+                std::fprintf(stderr,
+                             "[state-slot-major] active shrink: QSA compact index geometry epoch "
+                             "change active=%u target=%u; retained checkpoint/prefix cache entries "
+                             "invalidated\n",
+                             active, target);
+                std::fflush(stderr);
+                if (!instance_.program->release_decode_graphs_for_memory()) {
+                    state_ec_idle_retry_at_ms_ = now + 1000;
+                    std::fprintf(stderr,
+                                 "[state-slot-major] active shrink deferred: decode graph release "
+                                 "failed (index geometry change active=%u target=%u)\n",
+                                 active, target);
+                    std::fflush(stderr);
+                    return false;
+                }
+                instance_.expert_pool_pinned = false;
+                models::text_arch::execution::discard_layer_graph_captures();
+                released_graphs = true;
+            }
             if (!instance_.program->resize_state_image_slots(target)) { return false; }
+            if (released_graphs) { note_recapture_pending_if_released(false); }
             const auto observed_peak = state_ec_peak_demand_;
             state_ec_last_state_change_ms_ = now;
             state_ec_peak_window_start_ms_ = now;
@@ -4600,7 +4751,7 @@ public:
             std::fprintf(stderr,
                          "[state-slot-major] active shrink base=%u->%u (state<->EC dynamic, "
                          "mode=%s, sustained_low=%llu ms, peak=%u, resident=%s, released=%.1f "
-                         "MiB, graphs=preserved)\n",
+                         "MiB, index_rows_change=%d, graphs=%s)\n",
                          active, after,
                          ninfer::controller_mode_name(
                              models::text_arch::execution::policy_controller().mode),
@@ -4610,14 +4761,22 @@ public:
                          static_cast<double>(active > after ? active - after : 0) *
                              static_cast<double>(
                                  instance_.program->state_image_bytes_per_base_slot()) /
-                             1048576.0);
+                             1048576.0,
+                         index_rows_change ? 1 : 0,
+                         released_graphs ? "released(recapture deferred)" : "preserved");
             std::fflush(stderr);
             return true;
         } catch (const std::exception& error) {
             state_ec_idle_retry_at_ms_ = now + 1000;
+            if (released_graphs) {
+                instance_.expert_pool_pinned = false;
+                note_recapture_pending_if_released(false);
+            }
             std::fprintf(stderr,
-                         "[state-slot-major] active shrink deferred: %s (active=%u target=%u)\n",
-                         error.what(), active, target);
+                         "[state-slot-major] active shrink deferred: %s (active=%u target=%u "
+                         "graphs=%s)\n",
+                         error.what(), active, target,
+                         released_graphs ? "released(recapture deferred)" : "preserved");
             std::fflush(stderr);
             return false;
         }
@@ -5234,6 +5393,50 @@ public:
         return true;
     }
 
+    // R4b: device bytes the streamed-QSA compact index needs for a StateImage grow to
+    // `target_lanes`. Uses the same bucket policy as the runtime; 0 when compact rows are off or
+    // the lane change stays in the current bucket.
+    [[nodiscard]] std::uint64_t
+    state_ec_index_growth_need_device_bytes(std::uint32_t target_lanes) const noexcept {
+        if (instance_.program == nullptr) return 0;
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        if (!capacity.enabled || capacity.index_loop_passes == 0 ||
+            capacity.index_max_concurrency == 0 || capacity.index_rows_after == 0) {
+            return 0;
+        }
+        const std::uint32_t bucket = ops::detail::qsa::qsa_index_bucket_lanes(
+            std::min(target_lanes, capacity.index_max_concurrency),
+            capacity.index_max_concurrency);
+        const std::uint64_t target_rows =
+            static_cast<std::uint64_t>(capacity.index_loop_passes) * bucket;
+        if (target_rows <= capacity.index_rows_after) return 0;
+        return ops::detail::qsa::qsa_index_growth_need_device_bytes(
+            capacity.index_device_bytes, capacity.index_rows_after, target_rows,
+            capacity.layers);
+    }
+
+    // R4b: the mapped-host leaf/coarse index (R4a flags) follows the same bucket growth and
+    // allocate-before-free peak. Used only to defer an admission-pre grow when host physical
+    // memory (plus the standard 1 GiB safety reserve) cannot cover it.
+    [[nodiscard]] std::uint64_t
+    state_ec_index_growth_need_host_bytes(std::uint32_t target_lanes) const noexcept {
+        if (instance_.program == nullptr) return 0;
+        const auto capacity = instance_.program->qsa_stream_capacity();
+        if (!capacity.enabled || capacity.index_loop_passes == 0 ||
+            capacity.index_max_concurrency == 0 || capacity.index_rows_after == 0 ||
+            capacity.index_host_bytes == 0) {
+            return 0;
+        }
+        const std::uint32_t bucket = ops::detail::qsa::qsa_index_bucket_lanes(
+            std::min(target_lanes, capacity.index_max_concurrency),
+            capacity.index_max_concurrency);
+        const std::uint64_t target_rows =
+            static_cast<std::uint64_t>(capacity.index_loop_passes) * bucket;
+        if (target_rows <= capacity.index_rows_after) return 0;
+        return ops::detail::qsa::qsa_index_growth_need_device_bytes(
+            capacity.index_host_bytes, capacity.index_rows_after, target_rows, capacity.layers);
+    }
+
     // task-39: quiescent admission-pre window (no executing unit, no resident/context
     // transaction, pending queue allowed). Compute demand from the actual queue, grow the opt-in
     // state image slots before admitting, then let the normal scheduler probe admission.
@@ -5345,6 +5548,32 @@ public:
             state_grow_priority_ = false;
             return false;
         }
+        // R4b: a compact index bucket crossing needs its own peak allocation (net delta + one old
+        // layer) in addition to the StateImage tail. Reserve it in the same need/EC reclaim so
+        // the grow never runs the device out of memory mid-migration.
+        const std::uint64_t index_grow_need =
+            state_ec_index_growth_need_device_bytes(target_slots);
+        const bool index_rows_change =
+            instance_.program->qsa_index_rows_would_change_for_lanes(target_slots);
+        const std::uint64_t index_host_grow_need =
+            state_ec_index_growth_need_host_bytes(target_slots);
+        if (index_host_grow_need != 0) {
+            const std::uint64_t host_available = available_physical_bytes();
+            const std::uint64_t host_need = index_host_grow_need + (1024ULL << 20);
+            if (host_available != UINT64_MAX && host_available < host_need) {
+                state_grow_priority_ = false;
+                std::fprintf(stderr,
+                             "[state-slot-major] admission-pre grow deferred: mapped-host QSA "
+                             "index needs %llu MiB (incl. 1 GiB reserve), host_available=%llu "
+                             "MiB (active=%u target=%u queued=%zu)\n",
+                             static_cast<unsigned long long>(host_need >> 20),
+                             static_cast<unsigned long long>(
+                                 host_available == UINT64_MAX ? ~0ULL : host_available >> 20),
+                             active, target_slots, pending_.size());
+                std::fflush(stderr);
+                return false;
+            }
+        }
         if (state_ec_dynamic) {
             // Protect the post-grow free budget for the demand that triggered this grow until
             // it drains. Low-concurrency idle samples clear this and can still grow EC.
@@ -5378,7 +5607,7 @@ public:
             plan = models::text_arch::execution::plan_state_image_elastic(
                 demand, mode, instance_.program->state_image_bytes_per_base_slot(),
                 free_bytes, /*qsa_releasable_bytes=*/0U, /*expert_releasable_bytes=*/0U,
-                plan_reserve);
+                plan_reserve + index_grow_need);
             if (!plan.grow) {
                 state_grow_priority_ = false;
                 return false;
@@ -5405,7 +5634,8 @@ public:
             const std::uint64_t slot_bytes =
                 instance_.program->state_image_bytes_per_base_slot();
             const std::uint64_t need_bytes =
-                static_cast<std::uint64_t>(target_slots - active) * slot_bytes;
+                static_cast<std::uint64_t>(target_slots - active) * slot_bytes +
+                index_grow_need;
             state_ec_pool_floor_mb = std::max(
                 wddm_pool_floor_mib_, instance_.adaptive_pool_floor_mib());
             const std::uint64_t floor_bytes = static_cast<std::uint64_t>(
@@ -5540,7 +5770,7 @@ public:
             }
             plan = models::text_arch::execution::plan_state_image_elastic(
                 demand, mode, slot_bytes, free_bytes, /*qsa_releasable_bytes=*/0U,
-                /*expert_releasable_bytes=*/0U, plan_reserve);
+                /*expert_releasable_bytes=*/0U, plan_reserve + index_grow_need);
             if (!plan.grow) {
                 if (graphs_released_for_reclaim &&
                     instance_.program->decode_graphs_released()) {
@@ -5575,13 +5805,42 @@ public:
             state_grow_priority_ = false;
             return false;
         }
+        if (index_rows_change) {
+            // R4b: entering a larger compact-index bucket is a QSA geometry epoch change.
+            // Invalidate retained checkpoints/prefix entries before the graph release/migration.
+            resources_.release_retained_cache_for_geometry(*instance_.program);
+            std::fprintf(stderr,
+                         "[state-slot-major] admission-pre grow: QSA compact index geometry epoch "
+                         "change active=%u target=%u; retained checkpoint/prefix cache entries "
+                         "invalidated\n",
+                         active, target_slots);
+            std::fflush(stderr);
+        }
         device_.synchronize();
         if (!instance_.program->release_decode_graphs_for_memory()) {
             state_grow_priority_ = false;
             return false;
         }
         models::text_arch::execution::discard_layer_graph_captures();
-        const bool resized = instance_.program->resize_state_image_slots(plan.target_slots);
+        bool resized = false;
+        try {
+            resized = instance_.program->resize_state_image_slots(plan.target_slots);
+        } catch (const std::exception& error) {
+            // R4b: Program rolled the StateImage back when its compact-index migration failed.
+            // Rebuild the graphs under the unchanged geometry (or defer the recapture), release
+            // the grow priority and let the queued requests retry with backoff.
+            const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+            note_recapture_pending_if_released(graphed);
+            if (state_ec_dynamic) { instance_.expert_pool_pinned = graphed; }
+            state_grow_priority_ = false;
+            std::fprintf(stderr,
+                         "[state-slot-major] admission-pre grow failed: %s (state/index kept at "
+                         "active=%u target=%u; queued=%zu; graphs=%s)\n",
+                         error.what(), active, plan.target_slots, pending_.size(),
+                         graphed ? "recaptured" : "pending/eager");
+            std::fflush(stderr);
+            return false;
+        }
         if (resized) {
             // The StateImage resize released the families. Rebuild them under the final layout;
             // the recapture rebuilds the permanent host-leg partition first so the capture warm-up

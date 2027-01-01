@@ -307,14 +307,23 @@ public:
         std::uint32_t layers = 0;
         std::uint64_t slot_bytes_before = 0;
         std::uint64_t slot_bytes_after = 0;
-        // task-102/R3: active QSA rows for live StateImage residency, fixed index-plane bytes
-        // (leaf/coarse) and their device/mapped-host split. index_device_bytes is the QSA VRAM
-        // currently outside the startup `fixed` account (1650 MiB at C8 T=2, all index rows).
+        // task-102/R3/R4b: active QSA rows for live StateImage residency, actual index-plane bytes
+        // (leaf/coarse, compact when enabled) and their device/mapped-host split.
+        // index_device_bytes is the QSA VRAM outside the startup `fixed` account (206.25 MiB at
+        // C8 T=2 state1 compact, 1650 MiB at full rows).
         std::uint64_t active_table_rows = 0;
         std::uint64_t index_leaf_bytes = 0;
         std::uint64_t index_coarse_bytes = 0;
         std::uint64_t index_device_bytes = 0;
         std::uint64_t index_host_bytes = 0;
+        // R4b: actual compact index geometry (before/after the resize operation that produced this
+        // state; both equal the current geometry for a read-only snapshot).
+        std::uint64_t index_rows_before = 0;
+        std::uint64_t index_rows_after = 0;
+        std::uint32_t index_active_lanes_before = 0;
+        std::uint32_t index_active_lanes_after = 0;
+        std::uint32_t index_max_concurrency = 0;
+        std::uint32_t index_loop_passes = 0;
     };
     [[nodiscard]] QsaStreamResizeState qsa_stream_capacity() const;
     // task-37: SSD third-tier stats (QSA backing + legacy spill + startup GC summary).

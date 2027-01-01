@@ -7,6 +7,7 @@
 #include "ops/kv_cache/rk4_codec.cuh"
 #include "ops/common/quant/fp8.cuh"
 #include "ops/softmax_attention/qsa/norm_rope.cuh"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 
 #include <cuda_bf16.h>
@@ -868,6 +869,8 @@ struct StreamIndexKernelArgs {
     const std::int32_t* base_positions;
     const std::int32_t* table_rows;
     std::int64_t blocks_per_row;
+    int index_max_concurrency;
+    int index_active_lanes;
     std::uint8_t* index_keys;
     float* index_scales;
     std::uint8_t index_bits;
@@ -949,8 +952,8 @@ __global__ void stream_index_commit_kernel(const __grid_constant__ StreamIndexKe
         }
         const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
         norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane, a.unit_offset);
-        const std::int64_t block =
-            static_cast<std::int64_t>(table_row) * a.blocks_per_row + g;
+        const std::int64_t block = qsa_index_block_id(
+            table_row, g, a.blocks_per_row, a.index_max_concurrency, a.index_active_lanes);
         if (a.index_bits == 0) {
             __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(a.index_keys) + block * 128;
             for (int c = 0; c < 4; ++c)
@@ -1055,6 +1058,8 @@ struct StreamCoarseFixupArgs {
     const std::int32_t* base_positions;
     const std::int32_t* table_rows;
     std::int64_t blocks_per_row;
+    int index_max_concurrency;
+    int index_active_lanes;
     const std::int8_t* index_keys;
     const float* index_scales;
     std::int8_t* coarse_keys;
@@ -1073,8 +1078,8 @@ __global__ void stream_coarse_fixup_kernel(const __grid_constant__ StreamCoarseF
     for (int g = base / 4;; ++g) {
         const int p = 4 * g + 3;
         if (p >= frontier) break;
-        const std::int64_t block =
-            static_cast<std::int64_t>(table_row) * a.blocks_per_row + g;
+        const std::int64_t block = qsa_index_block_id(
+            table_row, g, a.blocks_per_row, a.index_max_concurrency, a.index_active_lanes);
         if ((block & 3) != 3) continue;
         if (p - 15 >= base) continue;
         const std::int64_t super = block >> 2;
@@ -1704,6 +1709,10 @@ bool qsa_tree16_stream_commit_index_tail(const QsaTree16StreamIndexTailArgs& arg
         return false;
     }
     if (args.index_key_bits != 0 && args.index_key_scales == nullptr) return false;
+    if (args.index_max_concurrency < 0 || args.index_active_lanes < 0 ||
+        args.index_active_lanes > args.index_max_concurrency) {
+        return false;
+    }
     const bool coarse = args.coarse_keys != nullptr || args.coarse_scales != nullptr;
     if (coarse && (args.index_key_bits != 8 || args.coarse_keys == nullptr ||
                    args.coarse_scales == nullptr || args.index_key_scales == nullptr)) {
@@ -1730,6 +1739,8 @@ bool qsa_tree16_stream_commit_index_tail(const QsaTree16StreamIndexTailArgs& arg
     index.base_positions = scratch.base_positions;
     index.table_rows = args.table_rows;
     index.blocks_per_row = args.blocks_per_row;
+    index.index_max_concurrency = args.index_max_concurrency;
+    index.index_active_lanes = args.index_active_lanes;
     index.index_keys = static_cast<std::uint8_t*>(args.index_keys);
     index.index_scales = args.index_key_scales;
     index.index_bits = args.index_key_bits;
@@ -1758,6 +1769,8 @@ bool qsa_tree16_stream_commit_index_tail(const QsaTree16StreamIndexTailArgs& arg
         fix.base_positions = scratch.base_positions;
         fix.table_rows = args.table_rows;
         fix.blocks_per_row = args.blocks_per_row;
+        fix.index_max_concurrency = args.index_max_concurrency;
+        fix.index_active_lanes = args.index_active_lanes;
         fix.index_keys = static_cast<const std::int8_t*>(args.index_keys);
         fix.index_scales = args.index_key_scales;
         fix.coarse_keys = static_cast<std::int8_t*>(args.coarse_keys);

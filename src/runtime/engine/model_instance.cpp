@@ -36,6 +36,7 @@
 #include "models/common/text_arch/program/planning/graph_profiles.h"
 #include "models/common/text_arch/program/planning/startup.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "models/common/qsa.h"
 #include "models/registry.h"
@@ -7864,6 +7865,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     tier_input.ram.staging_bytes =
         options.purpose == EnginePurpose::Generation ? kTierPrefillStagingBytes : 0;
     std::uint64_t tier_qsa_backing_bytes = 0;
+    std::uint64_t tier_qsa_index_device_bytes = 0;
     {
         const bool qsa_host_tier_on = tier_env_truthy("NINFER_QSA_HOST_TIER");
         if (qsa_streamed_enabled(controller_mode(), options.max_context) && qsa_host_tier_on) {
@@ -7886,6 +7888,39 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                 std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(options.max_concurrency)) *
                 loop_passes;
             const std::uint64_t qsa_n_blocks = table_rows * blocks_per_row;
+            // R4b: startup compact index geometry. The physical StateImage slot count (controller
+            // policy + NINFER_STATE_IMAGE_DEVICE_SLOTS) gives the effective base lanes; with the
+            // opt-in compact flag the index planes cover only passes * active_lanes rows. Without
+            // it (or without a valid state geometry) the historical full table is priced.
+            const std::uint64_t qsa_logical_state_slots = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(options.max_concurrency) +
+                    options.context_cache.device_state_slots.value_or(options.max_concurrency),
+                std::numeric_limits<std::uint32_t>::max());
+            const std::uint32_t qsa_startup_state_slots =
+                models::text_arch::detail::device_state_image_slots(
+                    static_cast<std::uint32_t>(qsa_logical_state_slots));
+            const bool q4 = tier_env_truthy("NINFER_QSA_INDEX_Q4");
+            const bool fp8 = tier_env_truthy("NINFER_QSA_INDEX_FP8");
+            const bool q8 = tier_env_truthy("NINFER_QSA_INDEX_Q8");
+            const int index_bits = q4 ? 4 : (fp8 ? 1 : (q8 ? 8 : 0));
+            const bool coarse_index =
+                index_bits == 8 && tier_env_truthy("NINFER_QSA_INDEX_COARSE");
+            const bool qsa_compact_rows =
+                ops::detail::qsa::qsa_index_compact_rows_requested() &&
+                !(coarse_index && (blocks_per_row & 3ULL) != 0ULL);
+            const std::uint64_t qsa_index_active_lanes = std::min<std::uint64_t>(
+                qsa_startup_state_slots, options.max_concurrency);
+            const std::uint64_t qsa_index_mapped_lanes =
+                qsa_compact_rows
+                    ? ops::detail::qsa::qsa_index_bucket_lanes(
+                          static_cast<std::uint32_t>(qsa_index_active_lanes),
+                          options.max_concurrency)
+                    : 0ULL;
+            const std::uint64_t qsa_index_rows =
+                qsa_compact_rows && qsa_index_mapped_lanes != 0
+                    ? qsa_index_mapped_lanes * loop_passes
+                    : table_rows;
+            const std::uint64_t qsa_index_blocks = qsa_index_rows * blocks_per_row;
             const std::uint64_t block_bytes = kTierQsaBlockBytesDefault;
             const std::uint64_t requested_window = tier_env_u64("NINFER_QSA_HOST_TIER_WINDOW");
             std::uint64_t window_blocks = requested_window;
@@ -7904,20 +7939,14 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             tier_input.ram.qsa_window_floor_bytes = tier_input.ram.qsa_pinned_window_bytes;
             tier_input.ram.qsa_slot_table_bytes = static_cast<std::uint64_t>(qsa_layers) *
                                                   qsa_n_blocks * sizeof(std::int32_t);
-            const bool q4 = tier_env_truthy("NINFER_QSA_INDEX_Q4");
-            const bool fp8 = tier_env_truthy("NINFER_QSA_INDEX_FP8");
-            const bool q8 = tier_env_truthy("NINFER_QSA_INDEX_Q8");
-            const int index_bits = q4 ? 4 : (fp8 ? 1 : (q8 ? 8 : 0));
-            const bool coarse_index =
-                index_bits == 8 && tier_env_truthy("NINFER_QSA_INDEX_COARSE");
             if (coarse_index) {
                 if (tier_env_truthy("NINFER_QSA_INDEX_LEAF_HOST")) {
                     tier_input.ram.qsa_host_index_bytes +=
-                        static_cast<std::uint64_t>(qsa_layers) * qsa_n_blocks * 132ULL;
+                        static_cast<std::uint64_t>(qsa_layers) * qsa_index_blocks * 132ULL;
                 }
                 if (tier_env_truthy("NINFER_QSA_INDEX_COARSE_HOST")) {
                     tier_input.ram.qsa_host_index_bytes +=
-                        static_cast<std::uint64_t>(qsa_layers) * (qsa_n_blocks / 4ULL) * 132ULL;
+                        static_cast<std::uint64_t>(qsa_layers) * (qsa_index_blocks / 4ULL) * 132ULL;
                 }
             }
             const std::uint64_t backing_bytes = static_cast<std::uint64_t>(qsa_layers) *
@@ -7930,10 +7959,10 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             const std::uint64_t index_scales_per_block =
                 index_bits == 0 ? 0ULL : (index_bits == 4 ? 4ULL : 1ULL);
             const std::uint64_t leaf_index_bytes =
-                static_cast<std::uint64_t>(qsa_layers) * qsa_n_blocks *
+                static_cast<std::uint64_t>(qsa_layers) * qsa_index_blocks *
                 (index_per_block + index_scales_per_block * sizeof(float));
             const std::uint64_t coarse_index_bytes =
-                coarse_index ? static_cast<std::uint64_t>(qsa_layers) * (qsa_n_blocks / 4ULL) *
+                coarse_index ? static_cast<std::uint64_t>(qsa_layers) * (qsa_index_blocks / 4ULL) *
                                    132ULL
                              : 0ULL;
             const bool leaf_index_host =
@@ -7945,15 +7974,30 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                 (coarse_index_host ? coarse_index_bytes : 0ULL);
             const std::uint64_t index_device_bytes =
                 leaf_index_bytes + coarse_index_bytes - index_host_bytes;
+            // W3: the compact R4b device index is a real fixed VRAM allocation. Price it into the
+            // VRAM tier gate/fixed budget when the compact rows are active so the planner reserves
+            // it instead of handing the freed bytes to EC or QSA slots. The full-row default path
+            // keeps the historical outside-fixed accounting (no behaviour change with the switch
+            // off); host-mapped planes are already priced in the RAM tier below.
+            if (qsa_compact_rows && qsa_index_mapped_lanes != 0) {
+                tier_qsa_index_device_bytes = index_device_bytes;
+            }
             std::fprintf(stderr,
-                         "[tier-plan] qsa memory (outside fixed; startup geometry): "
+                         "[tier-plan] qsa memory (startup geometry; compact device index is "
+                         "priced in VRAM fixed only when compact=1): "
                          "table_rows=%llu (max_concurrency=%u x loop_passes=%llu) n_blocks=%llu "
+                         "index_rows=%llu/%llu (active_lanes=%llu mapped_lanes=%llu compact=%d) "
                          "slot_table=%.1f MiB pinned_window=%.1f MiB window_blocks=%llu | "
                          "index_leaf=%.1f MiB index_coarse=%.1f MiB index_device=%.1f MiB "
                          "index_host=%.1f MiB | backing_logical=%.1f MiB\n",
                          static_cast<unsigned long long>(table_rows), options.max_concurrency,
                          static_cast<unsigned long long>(loop_passes),
                          static_cast<unsigned long long>(qsa_n_blocks),
+                         static_cast<unsigned long long>(qsa_index_rows),
+                         static_cast<unsigned long long>(table_rows),
+                         static_cast<unsigned long long>(qsa_index_active_lanes),
+                         static_cast<unsigned long long>(qsa_index_mapped_lanes),
+                         qsa_compact_rows ? 1 : 0,
                          static_cast<double>(tier_input.ram.qsa_slot_table_bytes) / 1048576.0,
                          static_cast<double>(tier_input.ram.qsa_pinned_window_bytes) / 1048576.0,
                          static_cast<unsigned long long>(window_blocks),
@@ -7963,6 +8007,16 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                          static_cast<double>(index_host_bytes) / 1048576.0,
                          static_cast<double>(backing_bytes) / 1048576.0);
             std::fflush(stderr);
+            if (tier_qsa_index_device_bytes != 0) {
+                std::fprintf(stderr,
+                             "[tier-plan] qsa compact index priced into VRAM fixed: %.1f MiB "
+                             "(index_rows=%llu/%llu mapped_lanes=%llu; EC/KV solve reserves it)\n",
+                             static_cast<double>(tier_qsa_index_device_bytes) / 1048576.0,
+                             static_cast<unsigned long long>(qsa_index_rows),
+                             static_cast<unsigned long long>(table_rows),
+                             static_cast<unsigned long long>(qsa_index_mapped_lanes));
+                std::fflush(stderr);
+            }
             const char* file_env = std::getenv("NINFER_QSA_HOST_TIER_FILE");
             const bool file_mapping = backing_bytes >= (512ULL << 20) &&
                                       (file_env == nullptr || *file_env == '\0' ||
@@ -8518,6 +8572,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                 ? resolution.runtime_reservation_bytes - anchor_fixed -
                       resolution.device_kv_payload_bytes
                 : 0;
+        // R4b/W3: compact streamed-QSA index device planes are fixed VRAM, not discretionary EC.
+        vf.other_fixed_bytes =
+            tier_sat_add(vf.other_fixed_bytes, tier_qsa_index_device_bytes);
         vf.kv_request_bytes = resolution.device_kv_payload_bytes;
         vf.kv_explicit = options.kv_capacity.mode != KvCapacityMode::Automatic || kv_device_locked;
         const std::uint64_t page_payload = strides.payload_bytes_per_resident_page_group;

@@ -618,14 +618,22 @@ struct QsaStreamResizeReport {
     std::uint32_t layers                     = 0;
     std::uint64_t slot_bytes_before          = 0;
     std::uint64_t slot_bytes_after           = 0;
-    // task-102/R3: active QSA rows for the live StateImage residency and the fixed index-plane
-    // footprint (leaf/coarse, device vs mapped pinned host). index_device_bytes is the VRAM part
-    // that the startup planner currently does not price into `fixed`.
+    // task-102/R3/R4b: active QSA rows for the live StateImage residency and the index-plane
+    // footprint (leaf/coarse, device vs mapped pinned host) from the actual allocated compact or
+    // full index rows. index_device_bytes is the VRAM part that the startup planner still does
+    // not price into `fixed` (logged only; EC must be raised explicitly to use the freed VRAM).
     std::uint64_t active_table_rows          = 0;
     std::uint64_t index_leaf_bytes           = 0;
     std::uint64_t index_coarse_bytes         = 0;
     std::uint64_t index_device_bytes         = 0;
     std::uint64_t index_host_bytes           = 0;
+    // R4b: actual compact index geometry before/after a resize and the logical lane stride.
+    std::uint64_t index_rows_before          = 0;
+    std::uint64_t index_rows_after           = 0;
+    std::uint32_t index_active_lanes_before  = 0;
+    std::uint32_t index_active_lanes_after   = 0;
+    std::uint32_t index_max_concurrency      = 0;
+    std::uint32_t index_loop_passes          = 0;
 };
 
 // task-39: pinned host memory the streamed QSA runtime owns outside the KV window, for
@@ -958,9 +966,15 @@ public:
     // slot pointers were released first (EngineCore's idle resize contract owns this). Returns
     // the observed before/after capacity; a no-op on models without an enabled streamed runtime.
     [[nodiscard]] QsaStreamResizeReport
-    resize_qsa_stream_capacity(std::int32_t slots, std::uint64_t window_blocks);
+    resize_qsa_stream_capacity(std::int32_t slots, std::uint64_t window_blocks,
+                               std::uint32_t index_active_lanes = 0);
     // task-39 manual-target state-image slot resize (opt-in slot-major only; idle caller).
+    // R4b: also resizes the streamed-QSA compact index rows (bucket) owned by the active base
+    // lanes, rolling the StateImage back if the index migration fails. Callers must have released
+    // captured graphs whenever qsa_index_rows_would_change_for_lanes(target) is true.
     [[nodiscard]] bool resize_state_image_slots(std::uint32_t target_base_slots);
+    [[nodiscard]] bool
+    qsa_index_rows_would_change_for_lanes(std::uint32_t active_lanes) const noexcept;
     [[nodiscard]] bool state_image_elastic_enabled() const noexcept;
     [[nodiscard]] std::uint32_t state_image_active_base_slots() const noexcept;
     [[nodiscard]] std::uint32_t state_image_max_base_slots() const noexcept;

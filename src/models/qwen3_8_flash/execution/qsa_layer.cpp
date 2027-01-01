@@ -998,6 +998,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
         stream_prepare.index_key_bits = stream_layer->index_key_bits;
         stream_prepare.index_coarse_keys = stream_layer->index_coarse_keys;
         stream_prepare.index_coarse_scales = stream_layer->index_coarse_scales;
+        stream_prepare.index_max_concurrency = stream_runtime->index_max_concurrency();
+        stream_prepare.index_active_lanes = stream_runtime->index_active_lanes();
         if (stream_layer->tiered()) {
             const auto tier_t0 = std::chrono::steady_clock::now();
             auto* tier = stream_layer->host_tier.get();
@@ -1454,6 +1456,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
             stream_index.key_bits = stream_layer->index_key_bits;
             stream_index.coarse_keys = stream_layer->index_coarse_keys;
             stream_index.coarse_scales = stream_layer->index_coarse_scales;
+            stream_index.index_max_concurrency = stream_runtime->index_max_concurrency();
+            stream_index.index_active_lanes = stream_runtime->index_active_lanes();
             ops::qsa_indexer_streamed(prepared_index_query, stream_index, batch_view,
                                       indexer_envelope, work_, selected, execution);
         } else {

@@ -74,6 +74,13 @@ ninfer_add_op_test(ninfer_qsa_eager_pin_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_eager_pin.cpp"
   LIBRARIES ninfer_ops)
 
+# Host-only: R4b compact active-row streamed index layout - logical row -> compact row/block
+# mapping, checkpoint base conversion (inactive lanes rejected), kernel cache argument defaults,
+# and the index bytes/headroom formulas used by the state-profile preflight.
+ninfer_add_op_test(ninfer_qsa_index_layout_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_index_layout.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: numeric core for the reserved rk4v4 INT8 IMMA prompt-attention path (task-9) -
 # NINFER_QSA_RK4V4_I8 policy, split2 bounds, rk4v4 nibble convention, and the QK / PV / full
 # attention-row simulations against an FP64 reference and against the current FP16 path.

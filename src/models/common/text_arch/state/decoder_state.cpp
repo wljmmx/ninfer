@@ -71,7 +71,9 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
                               std::int32_t kv_heads, std::int32_t head_dim, KvCacheStorage storage,
                               std::int32_t table_rows, std::uint32_t physical_page_groups,
                               const QsaCacheSpec* qsa = nullptr,
-                              bool allow_streamed_qsa = true) {
+                              bool allow_streamed_qsa = true,
+                              std::uint32_t qsa_index_max_concurrency = 0,
+                              std::uint32_t qsa_index_active_lanes = 0) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
@@ -132,6 +134,8 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         .layer_storage = layer_storage,
     };
     layout.streamed_qsa = streamed_qsa;
+    layout.qsa_index_max_concurrency = qsa_index_max_concurrency;
+    layout.qsa_index_active_lanes = qsa_index_active_lanes;
     if (qsa != nullptr) {
         if (qsa->indexed_layers == 0 || qsa->index_head_dim <= 0 ||
             qsa->index_blocks_per_page != kPagedKVPageSize / 4 || qsa->tail_columns <= 0 ||
@@ -186,7 +190,8 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
     layout.text_kv = plan_cache(builder, spec.full_attention_layers, spec.capacity, spec.kv_heads,
                                 spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
                                 spec.text_physical_page_groups,
-                                spec.qsa ? &*spec.qsa : nullptr);
+                                spec.qsa ? &*spec.qsa : nullptr, true,
+                                spec.qsa_index_max_concurrency, spec.qsa_index_active_lanes);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_heads,
                                    spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
@@ -251,7 +256,8 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
         if (q.spec.indexed_layers == layers_) {
             qsa_stream_ = std::make_unique<QsaStreamRuntime>(
                 q.spec.indexed_layers, max_context_, kv_heads_, layer_storage_.storage,
-                execution_tables_.row_count());
+                execution_tables_.row_count(), layout.qsa_index_max_concurrency,
+                layout.qsa_index_active_lanes);
         }
     }
 }

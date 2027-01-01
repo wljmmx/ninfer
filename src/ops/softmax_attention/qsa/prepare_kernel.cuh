@@ -3,6 +3,7 @@
 #include "ops/softmax_attention/qsa/norm_rope.cuh"
 #include "ops/softmax_attention/qsa/prepare_arguments.cuh"
 #include "ops/softmax_attention/qsa/prepare_cache.cuh"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 #include "ops/common/quant/fp8.cuh"
 
 namespace ninfer::ops::detail::qsa {
@@ -40,8 +41,11 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
     norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane, a.norm_unit_offset);
     if constexpr (Streamed) {
-        const std::int64_t block =
-            std::int64_t(a.table_rows[b]) * a.stream_blocks_per_row + (p / 4);
+        // R4b: the leaf/coarse index planes use the compact active-row block id. The main KV
+        // stream write (prepare_kv_streamed) deliberately keeps the logical table row.
+        const std::int64_t block = qsa_index_block_id(
+            a.table_rows[b], p / 4, a.stream_blocks_per_row, a.index_max_concurrency,
+            a.index_active_lanes);
         if (a.stream_index_scales != nullptr && a.stream_index_bits == 4) {
             // One scale per 32-value group (pooled[j] is group j; its 32 values are the lanes).
             float amax[4];

@@ -267,6 +267,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         .kv_table_rows             = loop_kv_rows,
         .text_physical_page_groups = loop_kv_pages,
         .mtp_physical_page_groups  = loop_kv_mtp_pages,
+        // R4b: compact index row geometry. effective base lanes = physical StateImage slots
+        // (controller policy + NINFER_STATE_IMAGE_DEVICE_SLOTS), clamped to max_concurrency.
+        .qsa_index_max_concurrency = plan.max_concurrency,
+        .qsa_index_active_lanes    = std::min<std::uint32_t>(
+            static_cast<std::uint32_t>(state_image_slots), plan.max_concurrency),
     };
     {
         // QSA: the index plane and the raw-index-key tail live in the text cache's page space, so

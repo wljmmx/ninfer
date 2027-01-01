@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/softmax_attention/qsa/indexer_plan.h"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -25,6 +26,22 @@ struct IndexerArguments {
     int key_bits = 8;
     // 0 = leaf blocks (4 tokens); 2 = superblocks (ceil(leaf blocks / 4)) used by the coarse pass.
     int visible_shift = 0;
+    // R4b: compact active-row mapping for the streamed leaf/coarse index planes (0 = identity).
+    int index_max_concurrency = 0;
+    int index_active_lanes = 0;
+
+    // Physical index row base (block ordinal 0) for a logical table row. Hoist this out of the
+    // per-key loops: the compact row map is constant for the whole job/column.
+    __device__ std::int64_t index_row_base(int table_row) const {
+        return qsa_index_block_id(table_row, 0, blocks_per_row, index_max_concurrency,
+                                  index_active_lanes);
+    }
+
+    // Physical index block for a logical table row and block ordinal g. Used by every streamed
+    // score/refine address; paged `key()` keeps its table lookup untouched.
+    __device__ std::int64_t index_block(int table_row, std::int64_t g) const {
+        return index_row_base(table_row) + g;
+    }
 
     __device__ std::int64_t column(int slot) const {
         return begin + slot % width + std::int64_t(slot / width) * tokens;
@@ -51,8 +68,7 @@ struct IndexerArguments {
     template <bool Streamed>
     __device__ const __nv_bfloat16* key_at(int b, int g) const {
         if constexpr (Streamed) {
-            const std::int64_t block =
-                std::int64_t(table_rows[b]) * blocks_per_row + std::int64_t(g);
+            const std::int64_t block = index_block(table_rows[b], g);
             return keys + block * 128;
         } else {
             return key(b, g);

@@ -133,6 +133,8 @@ void qsa_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cach
         coarse.key_scales     = cache.coarse_scales;
         coarse.key_bits       = 8;
         coarse.visible_shift  = 2;
+        coarse.index_max_concurrency = cache.index_max_concurrency;
+        coarse.index_active_lanes = cache.index_active_lanes;
         const QsaIndexerExecutionEnvelope coarse_envelope{
             static_cast<std::uint32_t>(envelope.max_visible_tokens / 4),
             envelope.selected_blocks};

@@ -54,6 +54,12 @@ Engine::QsaStreamResizeState public_qsa_stream_state(
     out.index_coarse_bytes = report.index_coarse_bytes;
     out.index_device_bytes = report.index_device_bytes;
     out.index_host_bytes = report.index_host_bytes;
+    out.index_rows_before = report.index_rows_before;
+    out.index_rows_after = report.index_rows_after;
+    out.index_active_lanes_before = report.index_active_lanes_before;
+    out.index_active_lanes_after = report.index_active_lanes_after;
+    out.index_max_concurrency = report.index_max_concurrency;
+    out.index_loop_passes = report.index_loop_passes;
     return out;
 }
 

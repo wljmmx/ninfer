@@ -490,7 +490,24 @@ void ProgramImpl::prepare_graphs() {
         // Capture rows are placeholders for the dry run; runtime ingress supplies the real
         // row for each resident sequence. If fewer rows are free than a captured profile's
         // batch, prepare_representative refuses the capture instead of touching live rows.
-        const std::vector<std::int32_t> free_rows = tables.free_rows();
+        std::vector<std::int32_t> free_rows = tables.free_rows();
+        // R4b: a compact streamed-QSA index only owns rows for the current active-lane bucket.
+        // Capture representative rows are dry-run KV execution rows; for the target text cache
+        // they must also be valid QSA base rows (pass-0 lanes below the bucket). Otherwise a
+        // captured/verify dry run with batch > bucket would map a representative logical row past
+        // the compact index planes (illegal address). Non-QSA caches and the full-row default keep
+        // the historical free-row selection.
+        if (&cache == &decoder->text_kv && cache.qsa_stream_runtime() != nullptr) {
+            const auto* capture_qsa = cache.qsa_stream_runtime();
+            if (capture_qsa->enabled() && capture_qsa->index_compact_enabled()) {
+                const std::uint32_t index_max_concurrency = capture_qsa->index_max_concurrency();
+                const std::uint32_t index_bucket_lanes = capture_qsa->index_active_lanes();
+                std::erase_if(free_rows, [&](std::int32_t row) {
+                    return row < 0 || static_cast<std::uint32_t>(row) >= index_max_concurrency ||
+                           static_cast<std::uint32_t>(row) >= index_bucket_lanes;
+                });
+            }
+        }
         const std::uint32_t capture_rows = static_cast<std::uint32_t>(
             std::min<std::size_t>(max_concurrency, free_rows.size()));
         if (capture_rows == 0) {
@@ -523,6 +540,12 @@ void ProgramImpl::prepare_graphs() {
     };
     const std::vector<std::int32_t> text_capture_rows = reserve_capture_rows(
         decoder->text_kv, *text_kv_addresses, text_capture_allocations, "target KV cache");
+    // R4b: never build a captured family for more rows than the compact QSA index currently owns.
+    // After a StateImage lane grow crosses a bucket, the lane path releases and recaptures the
+    // graphs, at which point this limit rises with the new bucket. The full-row default keeps all
+    // max_concurrency rows.
+    const std::uint32_t capture_batch_limit = std::min<std::uint32_t>(
+        max_concurrency, static_cast<std::uint32_t>(text_capture_rows.size()));
     std::vector<std::int32_t> backend_capture_rows;
     if (speculative_backend == SpeculativeBackend::Mtp) {
         backend_capture_rows = reserve_capture_rows(
@@ -806,6 +829,8 @@ void ProgramImpl::prepare_graphs() {
                 : (host_leg_graph_capture
                        ? std::min({max_concurrency, conv_slots, host_leg_graph_batch})
                        : std::min(max_concurrency, conv_slots));
+        const std::uint32_t ordinary_captured_batch_limit =
+            std::min(ordinary_batch_limit, capture_batch_limit);
         if (host_leg_graph_capture && ordinary_batch_limit > 1 &&
             std::getenv("NINFER_GRAPH_TRACE") != nullptr) {
             std::fprintf(stderr,
@@ -912,7 +937,8 @@ void ProgramImpl::prepare_graphs() {
             (void)execution::step_miss_device();
             execution::o1_arm_skip(true);
         }
-        for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+        for (std::uint32_t batch_size = 1; batch_size <= ordinary_captured_batch_limit;
+             ++batch_size) {
             if (batch_size > 1) {
                 // A wider batch shape can own lazily allocated, shape-sized scratch outside the
                 // workspace plan (the PLE layer's step arena is the one that does: its apply()
@@ -1190,7 +1216,7 @@ void ProgramImpl::prepare_graphs() {
         } else {
             // DFlash2 keeps its short eager warm: the pack-native drafter binds lazy per-sequence
             // rings at the batch width before Finish capture.
-            for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+            for (std::uint32_t batch = 1; batch <= capture_batch_limit; ++batch) {
                 prepare_representative(code_warm.min, batch);
                 device.synchronize();
                 ScopedWarmDryRun warm_dry_run;
@@ -1314,7 +1340,7 @@ void ProgramImpl::prepare_graphs() {
             const auto capture_round_family = [&](DecodeGraphFamily& family, const char* name,
                                                   bool tier0_active) {
                 family.profiles.reserve(forward_profiles.size() * max_concurrency);
-                for (std::uint32_t batch = 1; batch <= max_concurrency; ++batch) {
+                for (std::uint32_t batch = 1; batch <= capture_batch_limit; ++batch) {
                     if (!spec_capture_covered(batch)) {
                         tell_skip(name, batch);
                         continue;
@@ -1390,7 +1416,9 @@ void ProgramImpl::prepare_graphs() {
             auto& family = speculative_finish_graphs;
             family.profiles.reserve(finish_profiles.size() * finish_batch_limit);
             if (!finish_profiles.empty()) {
-                for (std::uint32_t batch = 1; batch <= finish_batch_limit; ++batch) {
+                const std::uint32_t captured_finish_batches =
+                    std::min(finish_batch_limit, capture_batch_limit);
+                for (std::uint32_t batch = 1; batch <= captured_finish_batches; ++batch) {
                     if (!spec_capture_covered(batch)) {
                         tell_skip("speculative finish", batch);
                         continue;

@@ -400,9 +400,11 @@ struct QsaStateProfileTarget {
 [[nodiscard]] inline constexpr bool
 qsa_geometry_changed(std::int32_t current_slots, std::uint64_t current_window_min,
                      std::uint64_t current_window_max, std::int32_t target_slots,
-                     std::uint64_t target_window_blocks) noexcept {
+                     std::uint64_t target_window_blocks,
+                     std::uint64_t current_index_rows = 0,
+                     std::uint64_t target_index_rows = 0) noexcept {
     return current_slots != target_slots || current_window_min != target_window_blocks ||
-           current_window_max != target_window_blocks;
+           current_window_max != target_window_blocks || current_index_rows != target_index_rows;
 }
 
 [[nodiscard]] inline constexpr QsaStateProfileTarget

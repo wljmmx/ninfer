@@ -11,6 +11,7 @@
 #include "models/common/text_arch/execution/tier0_vocab.h"
 #include "runtime/engine/recapture_host_gate.h"
 #include "ops/loop/loop_adapter.hpp"
+#include "ops/softmax_attention/qsa/qsa_index_layout.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -980,6 +981,10 @@ QsaStreamResizeReport Program::qsa_stream_capacity() const noexcept {
     out.index_coarse_bytes = snapshot.index_coarse_bytes;
     out.index_device_bytes = snapshot.index_device_bytes;
     out.index_host_bytes = snapshot.index_host_bytes;
+    out.index_rows_before = out.index_rows_after = snapshot.index_rows;
+    out.index_active_lanes_before = out.index_active_lanes_after = snapshot.index_active_lanes;
+    out.index_max_concurrency = snapshot.index_max_concurrency;
+    out.index_loop_passes = snapshot.index_loop_passes;
     return out;
 }
 
@@ -988,8 +993,7 @@ QsaHostTierBytes Program::qsa_host_tier_bytes() const noexcept {
     if (!impl_ || !impl_->decoder) return out;
     const auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
     if (runtime == nullptr || !runtime->enabled()) return out;
-    const std::uint64_t n_blocks =
-        runtime->n_blocks() > 0 ? static_cast<std::uint64_t>(runtime->n_blocks()) : 0ULL;
+    const std::uint64_t index_blocks = runtime->index_blocks();
     for (std::uint32_t index = 0; index < runtime->layers(); ++index) {
         const QsaStreamLayerRuntime& layer = runtime->layer(index);
         // The mapped window->global slot table is one int32 per logical block per tiered layer;
@@ -1001,19 +1005,20 @@ QsaHostTierBytes Program::qsa_host_tier_bytes() const noexcept {
         // Index planes that live in mapped pinned host memory. Geometry mirrors
         // QsaStreamLayerRuntime's constructor: BF16 keys 256 B/block, int8 128 B/block, int4
         // 64 B/block; int8/int4 carry 1/4 scale floats per block; coarse superblocks are
-        // n_blocks/4 at 128 B keys + 4 B scales each.
+        // index_blocks/4 at 128 B keys + 4 B scales each. R4b: index planes are sized from the
+        // ACTUAL compact allocation; the slot table above remains logical n_blocks.
         if (layer.index_keys_host) {
             const std::uint64_t per_block = layer.index_key_bits == 0
                                                 ? 256ULL
                                                 : (layer.index_key_bits == 4 ? 64ULL : 128ULL);
-            out.host_index_bytes += n_blocks * per_block;
+            out.host_index_bytes += index_blocks * per_block;
         }
         if (layer.index_key_scales_host) {
             const std::uint64_t scales_per_block = layer.index_key_bits == 4 ? 4ULL : 1ULL;
-            out.host_index_bytes += n_blocks * scales_per_block * sizeof(float);
+            out.host_index_bytes += index_blocks * scales_per_block * sizeof(float);
         }
         if (layer.index_coarse_host) {
-            const std::uint64_t coarse_blocks = n_blocks / 4ULL;
+            const std::uint64_t coarse_blocks = index_blocks / 4ULL;
             out.host_index_bytes += coarse_blocks * (128ULL + sizeof(float));
         }
     }
@@ -1021,7 +1026,8 @@ QsaHostTierBytes Program::qsa_host_tier_bytes() const noexcept {
 }
 
 QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
-                                                           std::uint64_t window_blocks) {
+                                                           std::uint64_t window_blocks,
+                                                           std::uint32_t index_active_lanes) {
     QsaStreamResizeReport out;
     if (!impl_ || !impl_->decoder) return out;
     auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
@@ -1033,7 +1039,36 @@ QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
             : 1U;
     const std::uint32_t active_base_slots = state_image_active_base_slots();
     const auto before = runtime->qsa_stream_capacity(active_base_slots, loop_passes);
-    const auto after = runtime->resize_capacity(slots, window_blocks);
+    bool capacity_touched = false;
+    try {
+        if (slots != 0 || window_blocks != 0) {
+            (void)runtime->resize_capacity(slots, window_blocks);
+            capacity_touched = true;
+        }
+        if (index_active_lanes != 0) {
+            (void)runtime->resize_index_rows(index_active_lanes);
+        }
+    } catch (...) {
+        // R4b: if the index migration failed after a successful slots/window rebuild, restore the
+        // previous capacity so the runtime does not settle at a mixed geometry. The index resize
+        // itself already restored every swapped layer to the old layout before rethrowing.
+        if (capacity_touched) {
+            try {
+                (void)runtime->resize_capacity(before.slots, before.window_blocks_min);
+            } catch (const std::exception& rollback_error) {
+                std::fprintf(stderr,
+                             "[qsa-stream] capacity rollback after index resize failure failed: "
+                             "%s\n",
+                             rollback_error.what());
+            } catch (...) {
+                std::fprintf(stderr,
+                             "[qsa-stream] capacity rollback after index resize failure failed\n");
+            }
+            std::fflush(stderr);
+        }
+        throw;
+    }
+    const auto after = runtime->qsa_stream_capacity(active_base_slots, loop_passes);
     out.enabled = true;
     out.slots_before = before.slots;
     out.slots_after = after.slots;
@@ -1054,12 +1089,61 @@ QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
     out.index_coarse_bytes = after.index_coarse_bytes;
     out.index_device_bytes = after.index_device_bytes;
     out.index_host_bytes = after.index_host_bytes;
+    out.index_rows_before = before.index_rows;
+    out.index_rows_after = after.index_rows;
+    out.index_active_lanes_before = before.index_active_lanes;
+    out.index_active_lanes_after = after.index_active_lanes;
+    out.index_max_concurrency = after.index_max_concurrency;
+    out.index_loop_passes = after.index_loop_passes;
     return out;
 }
 
 bool Program::resize_state_image_slots(std::uint32_t target_base_slots) {
     if (!impl_) { return false; }
-    return impl_->resize_state_image_slots(target_base_slots);
+    auto* runtime = impl_->decoder != nullptr ? impl_->decoder->text_kv.qsa_stream_runtime() : nullptr;
+    const std::uint32_t previous_active = state_image_active_base_slots();
+    const bool resized = impl_->resize_state_image_slots(target_base_slots);
+    if (!resized) { return false; }
+    // R4b: StateImage lane changes own the streamed-QSA compact index geometry. The bucket
+    // mapping is recomputed from the new active lane count; rows in the same bucket are a no-op
+    // (the O(1) common case for one-lane StateImage steps), while a bucket crossing migrates the
+    // overlapping active rows once. Callers must have released captured graphs when
+    // qsa_index_rows_would_change_for_lanes(target) was true.
+    if (runtime != nullptr && runtime->enabled() && runtime->index_compact_enabled()) {
+        try {
+            (void)runtime->resize_index_rows(target_base_slots);
+        } catch (...) {
+            // The StateImage resize already happened; restore it so the lane geometry and the
+            // index plane never disagree. The caller still has the graphs released.
+            try {
+                (void)impl_->resize_state_image_slots(previous_active);
+            } catch (const std::exception& rollback_error) {
+                std::fprintf(stderr,
+                             "[qsa-stream] state image rollback after index resize failure "
+                             "failed: %s\n",
+                             rollback_error.what());
+            } catch (...) {
+                std::fprintf(stderr,
+                             "[qsa-stream] state image rollback after index resize failure "
+                             "failed\n");
+            }
+            std::fflush(stderr);
+            throw;
+        }
+    }
+    return true;
+}
+
+bool Program::qsa_index_rows_would_change_for_lanes(std::uint32_t active_lanes) const noexcept {
+    if (!impl_ || !impl_->decoder) return false;
+    const auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
+    if (runtime == nullptr || !runtime->enabled() || !runtime->index_compact_enabled())
+        return false;
+    const std::uint32_t max_concurrency = runtime->index_max_concurrency();
+    if (max_concurrency == 0 || active_lanes == 0) return false;
+    const std::uint32_t bucket =
+        ops::detail::qsa::qsa_index_bucket_lanes(active_lanes, max_concurrency);
+    return bucket != runtime->index_active_lanes();
 }
 
 bool Program::state_image_elastic_enabled() const noexcept {

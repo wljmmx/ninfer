@@ -308,6 +308,10 @@ struct QsaTree16StreamIndexTailArgs {
     const std::int32_t* licensed_counts = nullptr;
     const std::int32_t* table_rows = nullptr;
     std::int64_t blocks_per_row = 0;
+    // R4b: compact active-row mapping for the streamed index planes only (0 = identity/full).
+    // KV commit/pin targets and the tree prefix copy keep the logical table row.
+    int index_max_concurrency = 0;
+    int index_active_lanes = 0;
     void* index_keys = nullptr;
     float* index_key_scales = nullptr;
     std::uint8_t index_key_bits = 0;

@@ -158,6 +158,12 @@ struct QsaPrepareStreamCache {
     // host_blocks may be null in this mode.
     std::uint8_t* host_window = nullptr;
     const std::int32_t* host_slot_table = nullptr;
+    // R4b: compact active-row mapping for the index planes only. `index_max_concurrency` is the
+    // logical row stride between loop passes and `index_active_lanes` the active base lanes.
+    // Zero/identity defaults (active_lanes == 0 or >= max_concurrency) keep every legacy caller and
+    // the full-table geometry unchanged. Host/window K/V writes above stay on the logical row.
+    int index_max_concurrency = 0;
+    int index_active_lanes = 0;
 };
 
 struct QsaRawRecordWriteView {
@@ -248,6 +254,10 @@ struct QsaIndexerStreamCache {
     // Indexer visible-block granularity shift: 0 = leaf block (default), 2 = superblock
     // (ceil(leaf blocks / 4)). Only internal coarse calls set this.
     int visible_shift = 0;
+    // R4b: compact active-row mapping for the leaf/coarse index planes (0 = identity/full rows).
+    // The coarse recursive call copies both fields unchanged; its blocks_per_row is /4.
+    int index_max_concurrency = 0;
+    int index_active_lanes = 0;
 };
 
 void qsa_indexer_streamed(const Tensor& index_query, const QsaIndexerStreamCache& cache,

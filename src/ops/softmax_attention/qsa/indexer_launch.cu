@@ -158,6 +158,8 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
     a.key_scales     = cache.key_scales;
     a.key_bits       = cache.key_bits;
     a.visible_shift  = cache.visible_shift;
+    a.index_max_concurrency = cache.index_max_concurrency;
+    a.index_active_lanes = cache.index_active_lanes;
     const bool quantized = cache.key_scales != nullptr;
     // NINFER_QSA_INDEX_TIMING: per-stage device spans of the windowed indexer (diagnostic only;
     // the arm syncs at the end of the call).
@@ -243,6 +245,8 @@ void launch_indexer_refine(const Tensor& query, const QsaIndexerStreamCache& cac
     a.batch          = query.ne[3];
     a.selected       = selected;
     a.blocks_per_row = cache.blocks_per_row;
+    a.index_max_concurrency = cache.index_max_concurrency;
+    a.index_active_lanes = cache.index_active_lanes;
     const int columns = a.tokens * a.batch;
     indexer_refine_kernel<256><<<columns, 256, 0, execution.stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
@@ -266,6 +270,8 @@ void launch_indexer_refine_split(const Tensor& query, const QsaIndexerStreamCach
     a.batch          = query.ne[3];
     a.selected       = selected;
     a.blocks_per_row = cache.blocks_per_row;
+    a.index_max_concurrency = cache.index_max_concurrency;
+    a.index_active_lanes = cache.index_active_lanes;
     const int columns = a.tokens * a.batch;
     static const bool refine_timing = [] {
         const char* value = std::getenv("NINFER_QSA_INDEX_TIMING");

@@ -63,7 +63,8 @@ struct QsaStreamLayerRuntime {
                           std::uint64_t tier_window_blocks = 0,
                           bool device_resident_mode = false,
                           const ops::detail::qsa::KvStreamHostTier::SsdConfig* ssd = nullptr,
-                          bool pageable_window = false);
+                          bool pageable_window = false,
+                          std::uint64_t index_n_blocks = 0);
     ~QsaStreamLayerRuntime();
 
     QsaStreamLayerRuntime(const QsaStreamLayerRuntime&) = delete;
@@ -228,7 +229,9 @@ inline void qsa_eager_pin_incremental_step(QsaEagerPinCache& cache, const void* 
 class QsaStreamRuntime {
 public:
     QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t max_context,
-                     std::int32_t kv_heads, KvCacheStorage storage, std::int32_t table_rows);
+                     std::int32_t kv_heads, KvCacheStorage storage, std::int32_t table_rows,
+                     std::uint32_t index_max_concurrency = 0,
+                     std::uint32_t index_active_lanes = 0);
     ~QsaStreamRuntime();
 
     QsaStreamRuntime(const QsaStreamRuntime&) = delete;
@@ -247,6 +250,26 @@ public:
     [[nodiscard]] std::uint64_t block_bytes() const noexcept { return block_bytes_; }
     [[nodiscard]] std::int64_t n_blocks() const noexcept { return n_blocks_; }
     [[nodiscard]] std::int32_t n_slots() const noexcept { return n_slots_; }
+    // R4b: physical leaf/coarse index allocation. When the opt-in compact-row path is active the
+    // runtime owns `index_rows = loop_passes * bucket_lanes` rows, where bucket_lanes is the
+    // power-of-two StateImage lane bucket (1,2,4,8 for a C8 scene); otherwise it owns the
+    // historical full `table_rows`. KV block addressing and n_blocks() stay logical/full in both
+    // cases. `index_active_lanes()` is the mapped bucket (the kernel mapping parameter), not the
+    // instantaneous StateImage lane count.
+    [[nodiscard]] std::uint64_t index_rows() const noexcept { return index_rows_; }
+    [[nodiscard]] std::uint64_t index_blocks() const noexcept { return index_blocks_; }
+    [[nodiscard]] std::uint32_t index_active_lanes() const noexcept {
+        return index_active_lanes_;
+    }
+    [[nodiscard]] std::uint32_t index_max_concurrency() const noexcept {
+        return index_max_concurrency_;
+    }
+    [[nodiscard]] std::uint32_t index_loop_passes() const noexcept {
+        return index_loop_passes_;
+    }
+    [[nodiscard]] bool index_compact_enabled() const noexcept {
+        return index_loop_passes_ != 0;
+    }
     [[nodiscard]] KvCacheStorage storage() const noexcept { return storage_; }
     [[nodiscard]] std::int32_t kv_heads() const noexcept { return kv_heads_; }
     // task-22 (A7 part 3): true when the runtime runs in the device-resident KV mode (strata's
@@ -277,14 +300,23 @@ public:
         // loop passes, clamped to table_rows). Program fills this from the live state-image
         // active base slots; the no-arg runtime snapshot reports the full table.
         std::uint64_t active_table_rows  = 0;
-        // task-102/R3: QSA leaf/coarse index planes (device + mapped pinned host split). These
-        // are allocated at construction for the full block table today and are NOT resized by
-        // resize_capacity(); exposed so /control/state.tiers and tier-plan accounting can show
-        // the fixed index footprint instead of silently omitting it.
+        // task-102/R3/R4b: QSA leaf/coarse index planes (device + mapped pinned host split),
+        // sized from the ACTUAL allocated index rows (compact active rows when enabled, full
+        // table otherwise). resize_capacity() does not change them; resize_index_rows() does.
+        // Exposed so /control/state.tiers and tier-plan accounting can show the real footprint.
         std::uint64_t index_leaf_bytes   = 0;
         std::uint64_t index_coarse_bytes = 0;
         std::uint64_t index_device_bytes = 0;
         std::uint64_t index_host_bytes   = 0;
+        // R4b: actual physical index geometry and the logical active-row view. `index_rows` is
+        // the allocated row count (full when compact rows are off); `index_active_lanes` is the
+        // mapped bucket lane capacity used by every kernel/cache mapping (0 when compact rows are
+        // off); `index_max_concurrency` is the logical row stride between loop passes;
+        // `index_loop_passes` is 0 when compact rows are off and passes > 0 when they are on.
+        std::uint64_t index_rows         = 0;
+        std::uint32_t index_active_lanes = 0;
+        std::uint32_t index_max_concurrency = 0;
+        std::uint32_t index_loop_passes  = 0;
     };
     [[nodiscard]] CapacitySnapshot qsa_stream_capacity(std::uint32_t active_base_slots = 0,
                                                        std::uint32_t loop_passes = 0) const noexcept;
@@ -306,6 +338,14 @@ public:
     // the slot count changes only after every layer's new state was allocated.
     [[nodiscard]] CapacitySnapshot resize_capacity(std::int32_t new_slots,
                                                     std::uint64_t new_window_blocks);
+    // R4b: rebuild every layer's leaf/coarse index planes for `active_lanes` base lanes, keeping
+    // the per-layer host/device placement flags. Same idle contract as resize_capacity: the
+    // caller must have synchronized the device and released captured graphs that baked the old
+    // index pointers. Layers are migrated one at a time (allocate new, copy the overlapping
+    // active rows pass*old_active+l -> pass*new_active+l, swap, free old); new rows are zero.
+    // No-op when compact rows are off or the lane target is unchanged. KV/host-tier/tail state is
+    // untouched. Throws std::invalid_argument for an out-of-range lane target.
+    [[nodiscard]] CapacitySnapshot resize_index_rows(std::uint32_t active_lanes);
 
     // Idle graph-recapture helper: flush and drop every tiered layer's pinned window mappings so a
     // capture dry run never has to evict/synchronise inside capture. The caller must have
@@ -361,6 +401,11 @@ private:
     std::int64_t blocks_per_row_ = 0;
     std::uint64_t block_bytes_ = 0;
     std::int64_t n_blocks_ = 0;
+    std::uint64_t index_rows_ = 0;
+    std::uint64_t index_blocks_ = 0;
+    std::uint32_t index_max_concurrency_ = 0;
+    std::uint32_t index_active_lanes_ = 0;
+    std::uint32_t index_loop_passes_ = 0;
     std::int32_t n_slots_ = 0;
     KvCacheStorage storage_ = KvCacheStorage::BFloat16;
     std::int32_t kv_heads_ = 0;

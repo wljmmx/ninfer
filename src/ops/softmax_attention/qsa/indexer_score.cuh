@@ -33,6 +33,9 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
         const int q0     = (group % per_row) * QueryTile;
         const int g0     = (job - jobs.prefix[group]) * kIndexerKeyTile;
         const int length = jobs.tile_visible(a, b, q0, QueryTile);
+        // The compact index row is constant for every key block of this batch row; hoist the
+        // mapping (and its multiply) out of the key-tile loop.
+        const std::int64_t index_row_base = a.index_row_base(a.table_rows[b]);
         for (int chunk = tid; group != previous_group && chunk < QueryTile * 4 * 16;
              chunk += Threads) {
             const int row = chunk / 16, d = (chunk % 16) * 8;
@@ -50,8 +53,7 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
             auto* dst = ks + row * 128 + indexer_swizzle(row, d);
             if (g0 + row < length) {
                 if constexpr (Quantized4) {
-                    const std::int64_t block =
-                        std::int64_t(a.table_rows[b]) * a.blocks_per_row + (g0 + row);
+                    const std::int64_t block = index_row_base + (g0 + row);
                     const float scale = a.key_scales[block * 4 + (d >> 5)];
                     const auto* src = a.keys + block * 64 + d / 2;
                     const std::uint32_t packed =
@@ -63,23 +65,25 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
                         dst[j]           = __float2bfloat16_rn(static_cast<float>(q) * scale);
                     }
                 } else if constexpr (Quantized) {
-                    const std::int64_t block =
-                        std::int64_t(a.table_rows[b]) * a.blocks_per_row + (g0 + row);
+                    const std::int64_t block = index_row_base + (g0 + row);
                     const float scale = a.key_scales[block];
                     const auto* src = reinterpret_cast<const std::int8_t*>(a.keys) + block * 128 + d;
 #pragma unroll
                     for (int j = 0; j < 8; ++j)
                         dst[j] = __float2bfloat16_rn(static_cast<float>(src[j]) * scale);
                 } else if constexpr (QuantizedFp8) {
-                    const std::int64_t block =
-                        std::int64_t(a.table_rows[b]) * a.blocks_per_row + (g0 + row);
+                    const std::int64_t block = index_row_base + (g0 + row);
                     const float scale = a.key_scales[block];
                     const auto* src = a.keys + block * 128 + d;
 #pragma unroll
                     for (int j = 0; j < 8; ++j)
                         dst[j] = __float2bfloat16_rn(common::decode_e4m3(src[j]) * scale);
                 } else {
-                    const auto* src = a.key_at<Streamed>(b, g0 + row) + d;
+                    const __nv_bfloat16* src = nullptr;
+                    if constexpr (Streamed)
+                        src = a.keys + (index_row_base + (g0 + row)) * 128 + d;
+                    else
+                        src = a.key_at<false>(b, g0 + row) + d;
                     if constexpr (VectorCache)
                         cp_async<16, Cache::cg>(dst, src);
                     else {
@@ -163,6 +167,7 @@ __global__ __launch_bounds__(256) void indexer_score_ktile_int8_kernel(
     const int max_tiles  = (max_length + KeyTile - 1) / KeyTile;
     const int kt0        = pair * 2;
     if (kt0 >= max_tiles) return;
+    const std::int64_t index_row_base = a.index_row_base(a.table_rows[0]);
     for (int i = tid; i < 2 * KeyTile * 16; i += Threads) {
         const int tt  = i / (KeyTile * 16);
         const int rem = i % (KeyTile * 16);
@@ -170,8 +175,7 @@ __global__ __launch_bounds__(256) void indexer_score_ktile_int8_kernel(
         const int kt  = kt0 + tt;
         auto* dst = ks + tt * (KeyTile * 128) + row * 128 + indexer_swizzle(row, d);
         if (kt < max_tiles && kt * KeyTile + row < max_length) {
-            const std::int64_t block =
-                std::int64_t(a.table_rows[0]) * a.blocks_per_row + (kt * KeyTile + row);
+            const std::int64_t block = index_row_base + kt * KeyTile + row;
             const float scale = a.key_scales[block];
             const auto* src = reinterpret_cast<const std::int8_t*>(a.keys) + block * 128 + d;
 #pragma unroll
