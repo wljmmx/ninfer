@@ -1597,3 +1597,15 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   GitHub release；live 运行本地新构建 pid 89536，release 目录 exe 已为验证替换但 manifest 仍
   v1.4.8，待用户确认后再发布）。残余：pool dial idle 小幅 growth 仍触发一次 vision-reclaim；
   host KV pin 上限少 531MiB（极大 spill 场景更早 cap）；需 262K+8 并发长压测与旧 host 日志复核。
+
+
+## 26. Round 17 追加：early-drop 默认关闭 hotfix（2027-01-01 晚间）
+
+- 默认 early retained-cache drop margin（low+150MiB）会在线性长 agent 流量中（free 正常 850–1000
+  波动）每 tick 触发 drop/invalidate（实测 172 次），使所有请求 prefix cache 失效（cache 0%，
+  TTFT 25–72s），并伴随一次 prefill hang/engine exit_code=1。hotfix：默认 margin=0（仅
+  `NINFER_WDDM_EARLY_DROP_MARGIN_MIB` opt-in）；`release_retained_context_checked` 仅当
+  `has_retained_checkpoints()` 为真时才 release/log；WDDM enter(<850) drop-before-shrink 兜底保留；
+  retained quota 512MiB 仍为主力边界。最终 build live pid 82960：108K ×9 递增 follow-up 全部
+  100% checkpoint 命中、TTFT 1.5–2.0s、early-drop/WDDM enter/hang 均 0；R 盘 release manifest
+  更新为 task225/v1.4.9-rtx4090（未推 git tag/GitHub release）。

@@ -159,3 +159,40 @@
   - 追加 10 个 cached 长请求触发配额：日志 `[retained-quota] where=finish total_before=524.8 MiB retained=449.2 MiB budget=512 MiB evicted=1 (75.6 MiB released) newest_over_budget=0 entries(shared=0 owner_points=5)` 反复出现 → retained 恒定 ≤512MiB，不再无界累积；期间 free≈1543、wddm inactive、无 enter。
 - **测试**：`ninfer_controller_headroom_test`（all checks passed，含 trigger 1364 默认断言）、`ninfer_host_arena_budget_test`（ok，含 6 组配额断言）、`ninfer_resource_manager_test`（ok）、`ninfer_prefill_staging_policy_test`（ALL PASS）。
 - **未提交/发布说明**：仍按用户要求不生成 release（未 tag/manifest/SHA256SUMS/GitHub release）；master 提交含本轮全部代码+文档修正。
+
+
+## 9. 追加（early-drop 默认关闭 hotfix + 最终 live 验证 + R 盘 release 重新生成）
+
+- **17:20–18:52 线上事件（early-drop 过度触发）**：默认 `NINFER_WDDM_EARLY_DROP_MARGIN_MIB=150`
+  导致 free < 1000MiB 时每个 tick 都请求 retained-cache drop；用户长 agent 请求期间 free 正常在
+  850–1000 波动，`[wddm-governor] early retained-cache drop requested` / `pressure transition:
+  retained loop/context ... invalidated` / `retained cache drop complete: free=...` 循环 **172 次**
+  （free 未上升，838/888/968/982/693/1001 等），每个请求的 prefix cache 被清空 → cache 0%、TTFT
+  25.8s–72.5s 冷重算；随后 req#17（67 msgs/89,800+ tokens）prefill 在 18:47:05 后 `host 0.0%`，
+  `[hang] no scheduling pass for 20.3 s | phase=prefill step`，18:52 engine exit_code=1（live 不可用）。
+- **Hotfix**：`kDefaultEarlyDropMarginMib = 0.0`（早 drop 仅 opt-in env 显式开启，默认关闭；
+  WDDM enter <850 时的 drop-before-shrink 兜底保留）；`release_retained_context_checked()` 仅在
+  `resources_.has_retained_checkpoints()` 为真时才 release_all/打印 pressure transition（避免空转
+  日志与重复失效）；retained quota 512MiB（§8）保持主力边界。`test_controller_headroom` 通过。
+- **最终 build（18:56）live 验证（engine pid 82960）**：
+  - 108,298-token ×6 递增 follow-up（随后 ×3 共 9 轮）：cold TTFT 37.0s/total 38.6s/prefill 3.08k/
+    decode 48.9；后续 8 轮 **cache 100.0% checkpoint**、TTFT 1.5–2.0s、total 3.2–7.8s、decode
+    33.7–57.4 tok/s（64 tokens @108K）；`early retained-cache drop requested`=0、`[wddm-governor]
+    enter`=0、`[hang]`=0；启动后仅 1 次标准 trigger=1364 的 pool growth（12782→13065，1 次
+    vision-reclaim/static replan）；runtime free≈1550、pool≈13062、wddm inactive；host free
+    15.8–20.4GB、engine WS≈30.6GB/PM≈51.5GB（host-context budget 20143MiB = free−arena 19000−
+    reserve 8192，ledger cap 20142）；`[retained-quota]` 在顺序递增对话中为 0（retained 未超 512；
+    之前 10 个不同长前缀已实测 524.8→evict 1×75.6→449.2MiB）。
+  - 说明：顺序递增的对话（同一前缀延长）retained footprint 天然较小；不同长前缀/多会话才触发
+    配额淘汰，日志已在前一轮实测。
+- **R 盘 release 重新生成**：`manifest.json` 更新为 task225 / release **v1.4.9-rtx4090** / commit =
+  本次 hotfix 提交，task224 manifest 备份为 `manifest.task224.bak.json`；四个 exe 复制最终
+  18:56 构建并重新生成 140 行 `SHA256SUMS.txt`（与 manifest digest 自检）。按用户「不推送 release」
+  要求**未打 git tag、未创建 GitHub release**（仅本地 R 盘 release 目录更新并重启 live）。
+- **保护机制总结**：① retained cache 512MiB 定额 + LRU（shared_ + finished owner private points，
+  保护 active/binding/waiting/leased）；② host-context 派生预算留 8GiB OS 余量（lazy pin，cap
+  ≈20–21GiB + arena 19000MiB）；③ WDDM 仅在 free<850 连续 3 样本时压力进入，先 drop retained
+  caches 并刷新 free，仍低才 shrink/QSA；④ 默认 free band [1200,1300]/trigger 1364 与 WDDM
+  low/high 保持用户标准；early-drop 默认关闭（opt-in env）。残余：idle pool dial 按标准 trigger
+  1364 增长时仍触发一次 vision-reclaim static replan/graphs=none（既有行为）；长时多会话/工具
+  调用路径仍需持续观察（本次修复的是 early-drop 自激循环与无界 retained）。

@@ -3734,7 +3734,7 @@ public:
                 std::fflush(stderr);
                 return false;
             }
-            if (instance_.program) {
+            if (instance_.program && resources_.has_retained_checkpoints()) {
                 resources_.release_all(*instance_.program);
                 std::fprintf(stderr,
                              "[wddm-governor] pressure transition: retained loop/context "
@@ -8025,7 +8025,11 @@ private:
         // LOW (default 150 MiB), before 3 low samples enter pressure. "0" disables the early
         // drop; negative/invalid values fall back to the default.
         {
-            constexpr double kDefaultEarlyDropMarginMib = 150.0;
+            // DEFAULT 0: early drop at low+150 MiB fired continuously during normal long-agent
+            // traffic (free fluctuates 850-1000 while prefilling), invalidating every retained
+            // prefix on each tick and turning every turn into a cold prefill. Retained caches are
+            // bounded by the retained-cache quota; this margin is opt-in only for diagnostics.
+            constexpr double kDefaultEarlyDropMarginMib = 0.0;
             const char* text = std::getenv("NINFER_WDDM_EARLY_DROP_MARGIN_MIB");
             double margin = kDefaultEarlyDropMarginMib;
             if (text != nullptr && *text != '\0') {
@@ -9809,7 +9813,7 @@ private:
     double wddm_pool_floor_mib_ = 1024.0;
     double wddm_free_mib_ = -1.0;
     // task-92: proactive retained-cache drop margin above LOW (0 disables the early trigger).
-    double wddm_early_drop_margin_mib_ = 150.0;
+    double wddm_early_drop_margin_mib_ = 0.0;
     std::uint32_t wddm_low_count_ = 0;
     std::uint32_t wddm_high_count_ = 0;
     std::uint64_t wddm_last_sample_ms_ = 0;

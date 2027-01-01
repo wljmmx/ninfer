@@ -699,11 +699,11 @@ struct PoolHeadroomPlan {
     return !cache_drop_pending;
 }
 
-// task-92: proactive retained-cache drop before free crosses LOW. The live v1.4.8 long agent
-// session accumulated ~2 GiB of retained context/prefix/checkpoint device residency and only
-// then crossed LOW850 (3 samples -> enter at free=0.0). Releasing retained caches at the next
-// idle contract once free is within margin of LOW lets the freed VRAM be re-sampled before a
-// pressure entry or any pool shrink. margin_mib == 0 disables the early trigger.
+// task-92 opt-in: proactive retained-cache drop before free crosses LOW. DEFAULT margin is 0
+// (disabled): with long-agent traffic free normally fluctuates 850-1000 MiB, and a 150 MiB margin
+// invalidated every retained prefix on every tick (all requests became cold prefills). Retained
+// caches are bounded by the retained-cache quota; the WDDM pressure entry (<LOW) still performs
+// the drop-before-shrink safety action. margin_mib == 0 disables the early trigger.
 [[nodiscard]] inline constexpr bool wddm_early_cache_drop_due(double free_mib, double low_mib,
                                                              double margin_mib) noexcept {
     return margin_mib > 0.0 && free_mib >= 0.0 && free_mib < low_mib + margin_mib;
