@@ -283,3 +283,14 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - 结论：`RouteIdsPipeline` 不适合作为 verify 的加速路径（其原本用途是 prefill/非预测 decode 的跨层重叠）。
 - **实验 C：`NINFER_DFLASH2_BLOCK_PASSES=2`（cooldown=1s，4×128）**：accept 计数与基线逐项相同（100/319、99/326、101/303、90/423），decode 140.9/147.5/105.6（基线 143.8/149.7/104.6），launch last10 22.4–47.4ms → **无收益**，未采用。
 - **Round 7 结论与限制**：covered 生效后 k12 round≈33ms、launch 后段 20–29ms；tokens/round = 1 + k×accept（accept 30–33% → 4.6–5.0）；要达到 180–220 需 round ≤21–27ms 或更高接受率。每层 ~0.27ms 的 route 读回等待是 GPU attention+router 串行时间，无法靠换 D2H/event 形式消除；下一步需要 GPU kernel/attention 提速、可用的整步图/捕获执行形式，或提高 tokens/round（drafter/tree/接受率），以及把热集初始 decode 适配提前的通用策略（需先做多配置/捕获图安全 A/B）。本轮无代码改动（仅文档），live 保持 release 二进制运行。
+
+## 17. Round 8：热集早期 decode 适配默认化 + live-style k5 达 196 tok/s（2027-01-02 01:32）
+
+- **host-leg 宽 verify 归因**：`NINFER_VERIFY_HOST_LEG=1` 时 `[layer]` columns=13 只有 **0.12–0.13ms/层**（host 提交极快），但 `[spec-finish-t] launch` avg 209.9ms（host 跑在 GPU 前面，launch 计时包含了最后的 GPU 等待）→ 慢在 GPU 侧 routed_swiglu host-leg 形式（mapped host alias/flags 访问），不是 host 开销；不采用。
+- **热集 cooldown 早期适配 A/B**（现成 env `NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS`，默认 60000ms）：
+  - release 二进制 k5（live 同款，state1，4×128，2.5s 间隔）：默认 **124.1/126.6/131.5/119.4**；cooldown=1000 **146.1/146.2/134.4**；cooldown=3000 **150.3/148.2/126.9**（req#2/#3/#4 accept 95/160、98/142、94/163 计数与 default 完全相同）。热集 round3/4/5/6 在请求间隙触发（coverage 0.8585→0.9935、0.9902→0.9914…）。
+  - 当前 build（含 task-108）同一 A/B：DFlash2 k5 默认 cooldown 新 build **139.3/196.1/191.1/172.8**（accept 95/160、98/142、94/163；req#3/#4 round ≈20–23ms）；DFlash2 k12 clean 141.6/143.5（accept 30.4/33.3%）；state8 no-spec **96.4/95.8/96.9/100.8**（coverage 0.9936→round2 0.9908，active shrink 8→7 后仍 ~97–101）；state1 no-spec 119.3/119.1（与默认同量级）。
+  - MTP：k3（SPEC_COST=0，cooldown=3000）**111.4→188.5/171.2/143.4**（accept 75% 左右）；MTP k12 固定宽帧 87.3/97.6/113.0/87.0；**MTP k12 默认自适应窗口 116.2→148.9/138.3/111.9**（accept 46–48.5%，实际多选 low=k6 帧，故不是有效 k12）；MTP k12 + NOHR=1 捕获图路径 15.8 tok/s（WDDM/图失败，弃）。
+  - 默认配置下未见图释放/重捕（KV residency 使 whole-step graph 跳过；hot-set idle 过渡为 `graphs=eager prefix_cache=preserved`，每次 swap ~2ms）。
+- **代码改动**：`src/runtime/engine/model_instance.cpp` 两处 `NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS` 默认 60000→**3000ms**（通用框架默认，env 仍可覆盖；用于让启动 prefill 种子后的首次 decode 适配在下一个请求间 idle 触发）。构建四个 release 目标成功：ninfer-serve/ninfer 01:29:16–25、ninfer-perplexity 01:29:30、bench/ninfer_bench 01:29:35。
+- **仍未达**：state1 **k12** 180–220 未达（DFlash2 k12 clean 最好 143.5；MTP k12 148.9 实为 low=6；MTP k3 188.5 但非 k12）。DFlash2 k5（live 实际配置）已进入 180–220 区间（191–196 tok/s，短 chat，accept 59–69%）。下一步：将已验证的 task-106/107/108 + cooldown 默认改动更新进 release 并重启 live；继续探索 k12 的 round 成本（每轮 columns=13 的 GPU/host 成本约 33–40ms）或接受率提升。

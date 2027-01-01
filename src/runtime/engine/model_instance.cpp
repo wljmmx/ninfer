@@ -4120,8 +4120,13 @@ bool ModelInstance::apply_adaptive_hot_set_from_counts(const std::string& bucket
     const std::uint64_t min_per_layer = env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_PER_LAYER",
                                                 std::uint64_t{2048});
     if (total < min_samples || total < min_per_layer * layers) return false;
+    // Round 18 GPU A/B: the startup seat plan is seeded from the warmup/prefill heat, so a 60s
+    // cooldown delayed the first decode-adapted round for almost every interactive pause. 3s lets
+    // the next idle transition re-seat to the decode routes without waiting a minute (release k5
+    // chat 126.6/131.5/119.4 -> 150.3/148.2/126.9 tok/s, same accept counts; MTP k3 188.5,
+    // DFlash2 k12 143.8/149.7); explicit NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS still wins.
     const std::uint64_t cooldown_ms =
-        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", std::uint64_t{60000});
+        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", std::uint64_t{3000});
     if (selection.last_switch_ms != 0 && now_ms >= selection.last_switch_ms &&
         now_ms - selection.last_switch_ms < cooldown_ms) {
         return false;
@@ -5256,7 +5261,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         return false;
     }
     const std::uint64_t cooldown_ms =
-        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", std::uint64_t{60000});
+        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", std::uint64_t{3000});
     if (selection.last_switch_ms != 0 && now_ms >= selection.last_switch_ms &&
         now_ms - selection.last_switch_ms < cooldown_ms) {
         return false;
