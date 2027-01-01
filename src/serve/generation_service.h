@@ -174,6 +174,9 @@ public:
     [[nodiscard]] std::uint32_t state_image_max_base_slots() const {
         return engine_->state_image_max_base_slots();
     }
+    [[nodiscard]] std::uint64_t state_image_bytes_per_base_slot() const {
+        return engine_->state_image_bytes_per_base_slot();
+    }
     [[nodiscard]] ninfer::Engine::QsaStreamResizeState qsa_stream_capacity() const {
         return engine_->qsa_stream_capacity();
     }

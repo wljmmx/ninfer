@@ -273,8 +273,21 @@ public:
         std::uint64_t n_blocks           = 0;
         std::uint64_t block_bytes        = 0;
         std::uint32_t layers             = 0;
+        // task-102/R3: active rows the current StateImage residency can address (base lanes *
+        // loop passes, clamped to table_rows). Program fills this from the live state-image
+        // active base slots; the no-arg runtime snapshot reports the full table.
+        std::uint64_t active_table_rows  = 0;
+        // task-102/R3: QSA leaf/coarse index planes (device + mapped pinned host split). These
+        // are allocated at construction for the full block table today and are NOT resized by
+        // resize_capacity(); exposed so /control/state.tiers and tier-plan accounting can show
+        // the fixed index footprint instead of silently omitting it.
+        std::uint64_t index_leaf_bytes   = 0;
+        std::uint64_t index_coarse_bytes = 0;
+        std::uint64_t index_device_bytes = 0;
+        std::uint64_t index_host_bytes   = 0;
     };
-    [[nodiscard]] CapacitySnapshot qsa_stream_capacity() const noexcept;
+    [[nodiscard]] CapacitySnapshot qsa_stream_capacity(std::uint32_t active_base_slots = 0,
+                                                       std::uint32_t loop_passes = 0) const noexcept;
     // task-37: SSD-tier backing stats of the streamed host tier (aggregated over every layer's
     // file-backed KvStreamHostTier; enabled=false when the tier is RAM-backed, device-resident or
     // the host tier is disabled). Counters cover backing reads/writes and growth refusals.

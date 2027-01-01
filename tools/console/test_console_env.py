@@ -252,7 +252,7 @@ out, notes = mod.cap_console_draft_tokens(
     ["--spec", "dflash2", "--draft-tokens", "12", "--vision"], tuned_flag)
 assert out[-3:] == ["--draft-tokens", "12", "--vision"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], tuned_flag)
-assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
+assert out == ["--spec", "dflash2", "--draft-tokens", "7"] and notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "15"], tuned_flag)
 assert out == ["--spec", "dflash2", "--draft-tokens", "15"] and not notes
 out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "4"], tuned_flag)
@@ -272,10 +272,10 @@ try:
     assert mod.console_recipe_gate({"NINFER_CONTROLLER_RECIPE": "0"}) == "off"
     assert mod.console_recipe_gate({"NINFER_CONTROLLER_RECIPE": "1"}) == "on"
     assert mod.unified_recipe_draft_default(qmodel, 262144, 4, {}) is True
-    for conc in (1, 2, 4, 8):
+    for conc in range(1, 9):
         assert mod.unified_recipe_draft_default(qmodel, 262144, conc, {})
     assert not mod.unified_recipe_draft_default(qmodel, 131072, 4, {})
-    assert not mod.unified_recipe_draft_default(qmodel, 262144, 3, {})
+    assert mod.unified_recipe_draft_default(qmodel, 262144, 3, {})
     assert not mod.unified_recipe_draft_default(qmodel, 262144, 16, {})
     assert not mod.unified_recipe_draft_default(
         r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer", 262144, 4, {})
@@ -293,7 +293,7 @@ try:
     assert not mod.unified_recipe_draft_default(qmodel, 262144, 4, {})
     os.environ.pop("NINFER_CONSOLE_TUNED", None)
     out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], {}, unified=True)
-    assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
+    assert out == ["--spec", "dflash2", "--draft-tokens", "7"] and notes
     assert "unified controller recipe" in notes[0]
     out, notes = mod.cap_console_draft_tokens(
         ["--spec", "dflash2", "--draft-tokens", "7"], {}, unified=True)
@@ -302,14 +302,14 @@ try:
     assert out == ["--spec", "mtp"] and not notes
     out, notes = mod.cap_console_draft_tokens(
         ["--spec", "dflash2"], {"NINFER_CONSOLE_TUNED": "1"})
-    assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and notes
+    assert out == ["--spec", "dflash2", "--draft-tokens", "7"] and notes
     out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], {})
     assert out == ["--spec", "dflash2"] and not notes
     # Unified default q4native 262k also gets the measured fixed expert profile (default live
     # target: fixed profile + stable EC). Explicit profile/policy/adaptive settings opt out.
     if optin_profile.is_file():
         assert mod.console_expert_profile_path() == optin_profile
-        for conc in (1, 2, 4, 8):
+        for conc in range(1, 9):
             assert mod.default_console_expert_profile(qmodel, 262144, conc, {}) == {
                 "NINFER_EXPERT_PROFILE": str(optin_profile)}
         for explicit in (
@@ -323,7 +323,7 @@ try:
         assert mod.default_console_expert_profile(
             qmodel, 131072, 4, {}) == {}
         assert mod.default_console_expert_profile(
-            qmodel, 262144, 3, {}) == {}
+            qmodel, 262144, 3, {}) == {"NINFER_EXPERT_PROFILE": str(optin_profile)}
         assert mod.default_console_expert_profile(
             r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer", 262144, 4, {}) == {}
         assert mod.default_console_expert_profile(
@@ -348,7 +348,7 @@ try:
         # operator values opt out, non-unified/tuned launches are untouched.
         assert mod.default_console_prefill_stage_env(qmodel, 262144, 4, {}) == {
             "NINFER_PREFILL_HOST_STAGE": "1"}
-        for conc in (1, 2, 4, 8):
+        for conc in range(1, 9):
             assert mod.default_console_prefill_stage_env(qmodel, 262144, conc, {}) == {
                 "NINFER_PREFILL_HOST_STAGE": "1"}
         for explicit in ({"NINFER_PREFILL_HOST_STAGE": "0"},
@@ -357,7 +357,8 @@ try:
             assert mod.default_console_prefill_stage_env(
                 qmodel, 262144, 4, explicit) == {}
         assert mod.default_console_prefill_stage_env(qmodel, 131072, 4, {}) == {}
-        assert mod.default_console_prefill_stage_env(qmodel, 262144, 3, {}) == {}
+        assert mod.default_console_prefill_stage_env(qmodel, 262144, 3, {}) == {
+            "NINFER_PREFILL_HOST_STAGE": "1"}
         assert mod.default_console_prefill_stage_env(
             r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer", 262144, 4, {}) == {}
         assert mod.default_console_prefill_stage_env(

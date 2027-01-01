@@ -115,3 +115,60 @@ C8 全并发单 lane ≥60、state=1 无 MTP/DFlash2 ≥130、开 MTP/DFlash2 �
     launch 仍 24–48ms，无收益；未启用并已撤回该改动。
 - 结论更新：C8 纯 decode、live 长上下文 66–77、DFlash2 accept>22% (k5 28.5%) 已达成；state=1 no-spec ≥130 与
   开启投机 >130 仍未达，当前最大可行动项是定位 12/20→现在 ~2–3ms GPU 步体回归（旧可跑 C1 7.36ms/135）。
+
+
+## 7. 追加（20:32 用户口径修正后的实测）
+
+用户 20:32 明确：无 MTP/DFlash2 时 state=1 decode>130、state=8>60 tok/s；开启后按 k12：state=1 180–220、state=8 单 lane 80–110、accept>22%；state 8→1 与 1→8 同 state 应同内存/WDDM/几何；prefill state1 3.8–4.1k、state8 1.8–2.5k；C1–C8 配置逐一核实。本机 RTX 4090 24GB，abliterated q4native（除特别说明）。
+
+### 7.1 k12 / no-spec 基线（C8 recipe auto near，clean-env r18_arm.py）
+| 臂 | 配置 | 短 42/128 & 45/128 decode / accept | 备注 |
+|---|---|---|---|
+| s8_d12_short | state8 启动，DFlash2 k12 | 126.8 / 93.7；29.7% / 20.7% | 短上下文 host-launch 受限 |
+| s1_d12_short | state1 启动，DFlash2 k12 | 125.0 / 94.5；29.7% / 20.7% | QSA 小 state 生长 32768/131072 |
+| s8_mtp12_short | state8，MTP k12 | 103.6 / 92.9；44.4% / 39.1% | |
+| s8_nospec_short | state8，no-spec（auto KV） | 67.7 / 57.9 | auto KV cap→KV residency→整步图被跳过 |
+| s8_long_prefill | state8，108,394 prompt | prefill **3.79k / 3.95k**；decode 79.7/81.3（k5） | 未退化（高于目标带 1.8–2.5k） |
+| state1 long（s1_d5_long） | state1，108,394 prompt | prefill **3.95k / 4.21k** | 目标 3.8–4.1k 达标 |
+| c8_d12_state8 | state8 启动，8 并发 k12（33 prompt） | per-lane decode **78.6/87.2/84.9/72.5/62.5/60.3/74.6/88.4**（均≈76.1）；accept 20.2–34.4% | 目标 80–110 未完全达 |
+
+### 7.2 C1–C8 控制器配置审计（task-102，详见 round18-controller-c1c8-audit.md）
+- C3/C5/C6/C7 当前不被统一 recipe 支持（controller_recipe_profile_for 只接受 1/2/4/8）→ 全部 recipe env 不下发，回落 EC=17000 legacy、无 HL_PIN_INCREMENTAL/token_fast/MTP 等；console unified 场景也排除它们。
+- state1 启动的 QSA index 并不更小：C8 T=2 两种启动都是 table_rows=16、n_blocks=1,048,576、leaf 1320MiB + coarse 330MiB = 1650MiB 设备（recipe leaf device）。
+- fixed=5399 vs 4391 的 1008MiB 差 = StateImage VMM 映射（8→16 slots×72 vs 1→2 slots×72）；state 缩容确实释放，但 `tiers.state_images_mib` 漏乘 loop passes（报 571/71，实际 1152/144）。
+- 1→8 restore 4096 根因：qsa_construction_slots_ 记录的是启动实际值，C8 16K 启动默认依赖 effective_state_image_slots>=8，state1 启动 opt-out 后 construction 记成 4096/32768；必须用 recipe/场景 canonical 目标 + 当前 mode window。
+- pool headroom 不对称：engine 把恒为 8 的 state_image_max_base_slots 传给 C8 true-8 cap helper；8→1 后 high_water>active 把 EC ceiling 抬到 VMM（实测 15999），把 state 释放的 1008MiB 吸进 EC；state1 启动则被错误 cap 卡在 12782 → free 2.3–2.5GiB。修复取 S1（ceiling 始终=启动 baseline，credit 仅 telemetry）。
+
+### 7.3 12/20→now GPU 步体 "回归" 结论（task-103，详见 round18-gpu-step-regression-bisect.md）
+- **无 kernel 回归**：旧 head_snapshot exe（Dec20 23:21，A05B6424）与 current（5DA3FA69）在相同配置下 gpu_span 都约 9.5–10.3ms（42-token chat prompt）。§184 的 6.7–9.0ms（均值≈7.3）在 current 上以 **wave 合成 prompt（~937 token）+ 显式 `--kv-capacity 262144`** 复现：gpu 7.0–7.6ms、decode≈135–147 tok/s。
+- 42-token chat（代码生成）prompt 的 +2–4ms 全部在 **FFN routed MoE**：`NINFER_SKIP_FFN=1` 时 gpu 5.04ms（chat）/5.58ms（wave）相同；chat FFN≈6.7ms vs wave≈1.7–2.0ms。原因是静态 host-leg 分区里 79/bank host-complement 专家经 mapped host alias 的 PCIe 读；wave token 几乎全落 device 热集（177/bank），chat/code token 命中 host 专家多。
+- **真实配置回归**：`--kv-capacity auto` 在 current 因 bccedac6a 的 `resident_cap_page_groups = minimum_main_page_groups`（C1: logical 4682 → resident 4096，仅 586 个 dummy 页 1.4MiB 被放 host）触发 `kv_host_residency_active` → `[graph] skipped: KV residency may need a Host fetch inside the step` → C1 auto eager host-paced 11–12ms/≈61 tok/s；old auto 全驻留可捕获 6.5–7.3ms。修复：streamed-QSA 全 indexed 且额外 dummy 页 device 代价 ≤ 阈值时不设 cap（见 §8）。
+
+### 7.4 热集自适应实测（Q4Native，chat prompt）
+- 默认 `NINFER_HEAT_SWAP_BUDGET=192`：static 模式 hot-set round1 swaps=192、coverage 0.786→0.837、decode 56–70（no-spec state1 C8 graph）。
+- `NINFER_HEAT_SWAP_BUDGET=8192`：swaps=4143、coverage **0.7874→0.9882**、graph re-seat 后重新捕获（[graph] ordinary family captured；`[hot-set]` 显示 graphs=eager 只是瞬时状态）、`[decode-gpu]` mean 14.0→**8.0ms**、同 prompt 三连 decode **116.9/115.2/123.1 tok/s**（基线 56–70）；交替两种 prompt 第一族 120.4/117.9、第二族 84–88（coverage 0.988 固定后 switches=1）。这是 chat 工作负载接近 state=1 no-spec >130 的关键杠杆（需默认开启，待入 recipe env），并需配合 §8 的 dummy-KV 全驻留使 auto 默认也能捕获整步图。
+- k12 投机仍受 host-launch 限制（eager Finish launch ≈30–36ms/轮，[layer] 0.53–0.62ms×40 columns=13；verify host-leg opt-in 实测更慢 46/23 tok/s）；PLE verify preset 无收益已撤回；host/GPU 全绑定 proof：DFlash2 k12 短 125–127 tok/s，accept 29.7%。
+
+### 7.5 state 升降对称性基线（修复前，r18_sym.py）
+- state1 启动（C8 recipe，state1/8，dwell=0）：startup free 2385MiB、pool 12782、QSA 4096→32768/32768→131072（small growth）、state image 实际 mapped 144MiB（telemetry 报 71）。
+- 8 并发 burst（qsa 等待后）：lanes 1→2→8，queue 3.3–3.8s（后 5 lane），after_burst free 1279.5MiB、pool 12768、QSA 仍 32768/131072（burst 中 non-idle defer）；空闲后 `[state-profile] QSA restore construction ... slots 32768 -> 4096, window 131072 -> 32768 (free_before=-1.0 free_after=1859.8)` → **1→8 restore 成 4096/32768（应为标准 C8 16384/32768）**，与审计一致。
+- 修复 Wave 1（wddm-pin）：canonical restore target（C8 near vision 16384/32768）＋ S1 EC/pool 对称（ceiling 固定 baseline）＋ telemetry 真实 mapped/index rows/active rows＋recipe C1..8/console 1..8＋dummy KV 192MiB 默认＋`NINFER_HEAT_SWAP_BUDGET=8192` recipe 默认（后续验证见 §8）。
+
+
+## 8. Wave 1 修复后 GPU 验证（build 2027-01-01 21:25:02，475,470,848 B）
+
+Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 EC/pool 对称（ceiling=启动 baseline，credit 仅 telemetry）＋ R3 真实 telemetry（state_images_mib mapped、qsa_index_*、table_rows×passes）＋ R5 recipe C1..8＋ R6 console 1..8＋ dummy KV 全驻留阈值 192MiB＋ recipe 默认 `NINFER_HEAT_SWAP_BUDGET=8192`。host 单测全 PASS（controller_recipe/state_ec/headroom/telemetry/console）。GPU 实测（clean-env）：
+
+### 8.1 dummy KV 全驻留（task-103 配置回归修复）
+- C1 auto（--max-concurrency 1，no-spec，EC14900/state1）：`[kv-tier] streamed-QSA dummy KV: all 10 full-attention layers indexed, extra=586 page(s) x 5120 B = 3000320 B <= 201326592 B; keep all logical pages device-resident (host_payload=0; graph capture allowed)`；`[kv-tier] declared=4682 logical=4682 minimum=4096 resident=4682 ... host_payload=0`；`[graph] ordinary family captured: loop_T=1 bypass=1 batches=1 profiles=8 topologies=1`。auto 不再被 KV residency 挡图。
+- C8/262k auto（--state-slots 1，no-spec）：extra=33354 页 ×5120B=170,772,480B ≤201,326,592B → `declared=37450 logical=37450 minimum=4096 resident=37450 host_payload=0`，`[graph] ordinary family captured: ... batches=8 profiles=64`；free≈2092MiB、pool=12782.25、WDDM off（191MiB 的 KV 全驻留由 192MiB 阈值放行，C8/1M 默认 650MiB 仍 cap）。
+
+### 8.2 state=1 无投机（chat 42/128 prompt，连续请求，热集自适应后）— 新默认已生效
+- **C1 auto（--max-concurrency 1，EC14900/state1，LOOP loaded）**：warmup 后 req#2（首真实请求，re-seat 前）82.7、req#3（re-seat 期间 eager 窗口）67.0；hot-set `swaps=3867 candidates=11040 victims=19680 budget=8192 coverage=0.8457->0.9926 static=1` 并重新捕获图后：req#4 **132.4**、req#5 113.1、req#6 **128.0** tok/s（交替两种 Python prompt），`[decode-gpu]` mean≈9.1ms。
+- **C8 recipe state=1（--state-slots 1，EC12800/state1）**：hot-set swaps=4137 coverage 0.7876→0.9877；re-seat 前 req#2 72.7；re-seat+recapture 后 req#3 88.4（第二 prompt 族）、req#4 **118.2**、req#5 84.6、req#6 **117.7** tok/s；`[decode-gpu]` mean≈9.5ms；runtime free≈2092–2103MiB、pool 12782.25、QSA 32768/131072、WDDM off、lanes=1。
+- 对比：修复前同 C8 state1 no-spec（auto KV graph 被挡/eager）66–68 tok/s；固定 profile + swap budget 192 仅 56–70。**state=1 无投机 chat prompt 现已达 113–132 tok/s（C1 auto）、C8 state1 85–118**；wave 合成 prompt 预计更高（§7.3 显示 chat 与 wave 差≈2.3ms 且集中在 FFN host-expert 命中，热集自适应覆盖 0.99 后该差缩小）。目标 >130 在 C1 auto 第一族 prompt 达到 128–132（仍在临界），C8 state1 尚差 ~10%，需 R4b index 释放后可提高 EC（device 专家 17040→更多）再收敛。
+- 注意：hot-set re-seat 后需要一次 idle 图重捕获；背靠背无间隔请求的第 2 个请求可能撞上 eager 窗口（r18_arm 无间隔 short_a/short_b 实测 56/45，带 2.5s 间隔 r18_adapt 实测 113–132）。live 为交互式请求，有间隔；如需消除尾延迟，可后续让 re-seat 后同步重捕获或推迟到下一 idle。
+
+### 8.3 state 对称性（8→1 与 1→8）验证
+- 1→8 目标：`[state-profile] QSA canonical restore target slots=16384 window=32768 (startup construction slots=4096; ... state-profile construction band)` 已在 C8 state1 auto 日志出现（1 启动 construction=4096 opt-out 保留）；1→8 burst 后应 restore 到 16384/32768（待 sym_s1 复测确认）。
+- 8→1 长观察（sym2_s8_shrink，idle-watch 430s）进行中：验证逐步 idle shrink 时 QSA 16384/32768 → (lanes=2) small 32768/131072、EC ceiling S1 保持 12782、free 收敛到 ~2.1GiB 与 state1 启动一致、telemetry state_images 144→1152（真实 mapped）。

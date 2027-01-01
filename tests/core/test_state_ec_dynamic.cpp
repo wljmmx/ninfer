@@ -1105,6 +1105,49 @@ int main() {
                 "param bus retune_hi accepted an invalid bound");
     }
 
+    // ---- task-102/R2 (S1): the growth ceiling is fixed at the startup baseline; released-state
+    // credit is telemetry only and never depends on active/high-water/credit history ----
+    {
+        constexpr std::uint64_t kMiB = 1048576ULL;
+        constexpr std::uint64_t kCredit7 = 7ULL * kSlotBytes;
+        const double c8_baseline = kBaseline;
+        const double c8_shrunk =
+            execution::state_ec_s1_pool_ceiling_mb(c8_baseline, c8_baseline, 1U, 8U, kCredit7);
+        const double c8_full =
+            execution::state_ec_s1_pool_ceiling_mb(c8_baseline, c8_baseline, 8U, 8U, 0U);
+        const double c8_mid =
+            execution::state_ec_s1_pool_ceiling_mb(c8_baseline, c8_baseline, 4U, 8U,
+                                                   4ULL * kSlotBytes);
+        require(c8_shrunk == c8_baseline &&
+                    execution::state_ec_s1_pool_ceiling_mb(c8_baseline, c8_baseline, 1U, 1U,
+                                                           0U) == c8_shrunk,
+                "task-102/R2 S1: state1 ceiling is the startup baseline regardless of high_water");
+        require(c8_shrunk == c8_full && c8_full == c8_mid,
+                "task-102/R2 S1: active=1/4/8 produce the same fixed startup ceiling");
+        require(c8_shrunk < kVmm,
+                "task-102/R2 S1: released-state credit must not relax the ceiling to VMM");
+        require(execution::state_ec_fixed_pool_ceiling_mb(kVmm, kC4Base) == kC4Base,
+                "task-102/R2 S1: a non-C8 scene is also capped at its startup pool baseline");
+        require(execution::state_ec_highwater_pool_ceiling_mb(c8_baseline, c8_baseline,
+                                                               kVmm) == c8_baseline,
+                "task-102/R2 S1: highwater reclaim still returns the startup baseline");
+        // A WDDM shrink below the baseline can still recover: the fixed baseline is the bus hi.
+        const auto auto_policy = execution::pool_headroom_policy_for(ControllerMode::Auto, 1100.0);
+        const auto restore_plan = execution::plan_pool_headroom_growth(
+            auto_policy, 1600.0, c8_baseline - 256.0,
+            execution::state_ec_fixed_pool_ceiling_mb(c8_baseline, c8_baseline));
+        require(restore_plan.grow && restore_plan.target_mb == std::floor(c8_baseline) &&
+                    restore_plan.step_mb == 256.0,
+                "task-102/R2 S1: headroom can still restore a WDDM-shrunk pool to baseline");
+        // At baseline the fixed ceiling blocks discretionary growth even with ample free memory.
+        const auto no_grow = execution::plan_pool_headroom_growth(
+            auto_policy, 2000.0, c8_baseline,
+            execution::state_ec_fixed_pool_ceiling_mb(c8_baseline, c8_baseline));
+        require(!no_grow.grow,
+                "task-102/R2 S1: no EC growth above the startup baseline");
+        (void)kMiB;
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

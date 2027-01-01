@@ -6566,38 +6566,46 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
     // takes its own measured 16K knee (controller_recipe_c8_qsa_stream_slots_default). Its
     // low/state1, full, non-vision and other-context forms keep the 4096/8192/auto logic below.
     // The 32768-block host-tier window is owned by qsa_host_tier_policy and is unchanged.
-    if (options.max_concurrency >= 4) {
-        const bool vision_large_team = options.enable_vision && options.max_concurrency >= 8;
-        std::uint32_t qsa_slots = vision_large_team ? 4096U : 8192U;
+    {
         const auto recipe = ninfer::controller_recipe_startup();
-        const std::uint32_t c8_default =
-            ninfer::controller_recipe_c8_qsa_stream_slots_default(
+        const std::uint32_t effective_state_slots =
+            models::text_arch::detail::device_state_image_slots(options.max_concurrency);
+        // task-102/R5: unified q4native 262k QSA slot default for every ladder concurrency.
+        // C3/C4 -> 16384; C5..C7 -> vision 16384 / non-vision 8192; C8 keeps the task-56 rule
+        // (near vision true-8 -> 16384, else vision 4096 / non-vision 8192). Returns 0 outside
+        // the applied recipe; the legacy c>=4 fallback below is then byte-for-byte unchanged.
+        const std::uint32_t q4_default =
+            ninfer::controller_recipe_q4native_stream_slots_default(
                 recipe, options.max_concurrency, options.max_context, options.enable_vision,
-                models::text_arch::detail::device_state_image_slots(options.max_concurrency));
-        const std::uint32_t mode_default =
-            c8_default != 0U
-                ? c8_default
-                : ninfer::controller_recipe_qsa_stream_slots_default(
-                      recipe.applied ? recipe.variant : ninfer::ControllerRecipeVariant::Unknown,
-                      controller_mode(), options.max_concurrency, options.max_context);
-        if (mode_default != 0U) {
-            qsa_slots = mode_default;
-            if (c8_default != 0U) {
+                effective_state_slots);
+        if (options.max_concurrency >= 4) {
+            const bool vision_large_team = options.enable_vision && options.max_concurrency >= 8;
+            const std::uint32_t qsa_slots =
+                q4_default != 0U ? q4_default : (vision_large_team ? 4096U : 8192U);
+            if (q4_default != 0U) {
                 std::fprintf(stderr,
-                             "[defaults] q4native C8/262k vision true-8 auto-safe near: QSA "
-                             "stream slots -> %u (task-55 measured 16K knee; window stays 32768 "
-                             "blocks; NINFER_QSA_STREAM_SLOTS env wins)\n",
-                             qsa_slots);
-            } else {
-                std::fprintf(stderr,
-                             "[defaults] q4native C4/262k %s: QSA stream slots -> %u (validated "
-                             "long-context knee; NINFER_QSA_STREAM_SLOTS env wins)\n",
-                             controller_mode_name(controller_mode()), qsa_slots);
+                             "[defaults] q4native C%u/262k %s%s: QSA stream slots -> %u "
+                             "(task-102/R5 ladder%s; NINFER_QSA_STREAM_SLOTS env wins)\n",
+                             options.max_concurrency,
+                             controller_mode_name(controller_mode()),
+                             options.enable_vision ? "/vision" : "/nonvision", qsa_slots,
+                             (options.max_concurrency == 8U && qsa_slots == 16384U)
+                                 ? " / task-56 16K knee"
+                                 : "");
+                std::fflush(stderr);
             }
+            if (set_env_default("NINFER_QSA_STREAM_SLOTS", std::to_string(qsa_slots).c_str())) {
+                set_env_default("NINFER_QSA_STREAM_SLOTS_DEFAULTED", "1");
+            }
+        } else if (options.max_concurrency == 3 && q4_default != 0U) {
+            std::fprintf(stderr,
+                         "[defaults] q4native C3/262k %s: QSA stream slots -> %u "
+                         "(task-102/R5 C4 16K knee; NINFER_QSA_STREAM_SLOTS env wins)\n",
+                         controller_mode_name(controller_mode()), q4_default);
             std::fflush(stderr);
-        }
-        if (set_env_default("NINFER_QSA_STREAM_SLOTS", std::to_string(qsa_slots).c_str())) {
-            set_env_default("NINFER_QSA_STREAM_SLOTS_DEFAULTED", "1");
+            if (set_env_default("NINFER_QSA_STREAM_SLOTS", std::to_string(q4_default).c_str())) {
+                set_env_default("NINFER_QSA_STREAM_SLOTS_DEFAULTED", "1");
+            }
         }
     }
     // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
@@ -7862,8 +7870,17 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                                                  : tier_text.full_attention_layers;
             const std::uint64_t blocks_per_row =
                 (static_cast<std::uint64_t>(options.max_context) + 3U) / 4U;
+            // task-102/R3: QSA's live table has max_concurrency x loop passes rows (startup.cpp
+            // loop_kv_rows); using max_concurrency alone under-counted the slot table/backing by
+            // the loop-pass factor and mispriced the window geometry for C1/C4.
+            const auto& loop_now = ninfer::loop::loop_adapter();
+            const std::uint64_t loop_passes =
+                loop_now.loaded() && loop_now.num_passes > 0
+                    ? static_cast<std::uint64_t>(loop_now.num_passes)
+                    : 1ULL;
             const std::uint64_t table_rows =
-                std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(options.max_concurrency));
+                std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(options.max_concurrency)) *
+                loop_passes;
             const std::uint64_t qsa_n_blocks = table_rows * blocks_per_row;
             const std::uint64_t block_bytes = kTierQsaBlockBytesDefault;
             const std::uint64_t requested_window = tier_env_u64("NINFER_QSA_HOST_TIER_WINDOW");
@@ -7901,6 +7918,47 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             }
             const std::uint64_t backing_bytes = static_cast<std::uint64_t>(qsa_layers) *
                                                qsa_n_blocks * block_bytes;
+            // task-102/R3: QSA leaf/coarse index planes are allocated outside the persistent layout
+            // the startup `fixed` prices. Record their device/host split at plan time so the
+            // telemetry and startup log never silently omit ~1650 MiB of C8 index VRAM.
+            const std::uint64_t index_per_block =
+                index_bits == 0 ? 256ULL : (index_bits == 4 ? 64ULL : 128ULL);
+            const std::uint64_t index_scales_per_block =
+                index_bits == 0 ? 0ULL : (index_bits == 4 ? 4ULL : 1ULL);
+            const std::uint64_t leaf_index_bytes =
+                static_cast<std::uint64_t>(qsa_layers) * qsa_n_blocks *
+                (index_per_block + index_scales_per_block * sizeof(float));
+            const std::uint64_t coarse_index_bytes =
+                coarse_index ? static_cast<std::uint64_t>(qsa_layers) * (qsa_n_blocks / 4ULL) *
+                                   132ULL
+                             : 0ULL;
+            const bool leaf_index_host =
+                coarse_index && tier_env_truthy("NINFER_QSA_INDEX_LEAF_HOST");
+            const bool coarse_index_host =
+                coarse_index && tier_env_truthy("NINFER_QSA_INDEX_COARSE_HOST");
+            const std::uint64_t index_host_bytes =
+                (leaf_index_host ? leaf_index_bytes : 0ULL) +
+                (coarse_index_host ? coarse_index_bytes : 0ULL);
+            const std::uint64_t index_device_bytes =
+                leaf_index_bytes + coarse_index_bytes - index_host_bytes;
+            std::fprintf(stderr,
+                         "[tier-plan] qsa memory (outside fixed; startup geometry): "
+                         "table_rows=%llu (max_concurrency=%u x loop_passes=%llu) n_blocks=%llu "
+                         "slot_table=%.1f MiB pinned_window=%.1f MiB window_blocks=%llu | "
+                         "index_leaf=%.1f MiB index_coarse=%.1f MiB index_device=%.1f MiB "
+                         "index_host=%.1f MiB | backing_logical=%.1f MiB\n",
+                         static_cast<unsigned long long>(table_rows), options.max_concurrency,
+                         static_cast<unsigned long long>(loop_passes),
+                         static_cast<unsigned long long>(qsa_n_blocks),
+                         static_cast<double>(tier_input.ram.qsa_slot_table_bytes) / 1048576.0,
+                         static_cast<double>(tier_input.ram.qsa_pinned_window_bytes) / 1048576.0,
+                         static_cast<unsigned long long>(window_blocks),
+                         static_cast<double>(leaf_index_bytes) / 1048576.0,
+                         static_cast<double>(coarse_index_bytes) / 1048576.0,
+                         static_cast<double>(index_device_bytes) / 1048576.0,
+                         static_cast<double>(index_host_bytes) / 1048576.0,
+                         static_cast<double>(backing_bytes) / 1048576.0);
+            std::fflush(stderr);
             const char* file_env = std::getenv("NINFER_QSA_HOST_TIER_FILE");
             const bool file_mapping = backing_bytes >= (512ULL << 20) &&
                                       (file_env == nullptr || *file_env == '\0' ||
@@ -7980,7 +8038,54 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                 std::fflush(stderr);
             }
             if (!loop_graph_full_kv) {
-                strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
+                // task-103: the streamed-QSA legacy paged KV planes are dummy pages (2560 B per
+                // page group at rk4v4; the real KV lives in QsaStreamRuntime's host tier). When
+                // EVERY full-attention layer is indexed, the dummy plane is the only paged KV
+                // payload, so keep all declared logical pages Device-resident whenever the extra
+                // dummy payload above the curve minimum is within the small threshold (default
+                // 16 MiB; NINFER_KV_DUMMY_RESIDENT_MAX_MIB overrides). That removes the
+                // host-KV residency / graph-skip path for C1 (extra ~1.43 MiB) and C8/262k
+                // (extra ~10 MiB), while C8/1M (extra ~70 MiB) keeps the existing minimum cap.
+                const std::uint64_t minimum_pages = capacity_curve.minimum_main_page_groups;
+                const std::uint64_t maximum_pages = capacity_curve.maximum_main_page_groups;
+                const std::uint64_t extra_pages =
+                    maximum_pages > minimum_pages ? maximum_pages - minimum_pages : 0ULL;
+                const bool all_full_attention_indexed =
+                    tier_text_config.full_attention_layers != 0U &&
+                    tier_text_config.indexed_attention_layers ==
+                        tier_text_config.full_attention_layers;
+                const std::uint64_t payload_stride =
+                    strides.payload_bytes_per_resident_page_group;
+                const std::uint64_t max_extra_bytes =
+                    ninfer::controller_recipe_kv_dummy_resident_max_bytes();
+                const bool dummy_all_resident =
+                    ninfer::controller_streamed_qsa_dummy_kv_device_resident(
+                        all_full_attention_indexed, extra_pages, payload_stride, max_extra_bytes);
+                if (dummy_all_resident) {
+                    std::fprintf(stderr,
+                                 "[kv-tier] streamed-QSA dummy KV: all %u full-attention layers "
+                                 "indexed, extra=%llu page(s) x %llu B = %llu B <= %llu B "
+                                 "(NINFER_KV_DUMMY_RESIDENT_MAX_MIB); keep all logical pages "
+                                 "device-resident (host_payload=0; graph capture allowed)\n",
+                                 tier_text_config.full_attention_layers,
+                                 static_cast<unsigned long long>(extra_pages),
+                                 static_cast<unsigned long long>(payload_stride),
+                                 static_cast<unsigned long long>(extra_pages * payload_stride),
+                                 static_cast<unsigned long long>(max_extra_bytes));
+                    std::fflush(stderr);
+                } else {
+                    strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
+                    std::fprintf(stderr,
+                                 "[kv-tier] streamed-QSA dummy KV: keep minimum resident cap "
+                                 "(all_indexed=%d extra=%llu page(s) x %llu B = %llu B, "
+                                 "threshold=%llu B)\n",
+                                 all_full_attention_indexed ? 1 : 0,
+                                 static_cast<unsigned long long>(extra_pages),
+                                 static_cast<unsigned long long>(payload_stride),
+                                 static_cast<unsigned long long>(extra_pages * payload_stride),
+                                 static_cast<unsigned long long>(max_extra_bytes));
+                    std::fflush(stderr);
+                }
             }
         }
     }
@@ -8710,7 +8815,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     };
     std::fprintf(
         stderr,
-        "[tier-plan] mode=%s | vram: cap=%llu fixed=%llu (weights=%llu "
+        "[tier-plan] mode=%s | vram: cap=%llu fixed=%llu (startup snapshot; weights=%llu "
         "workspace_graphs=%llu state=%llu other=%llu) avail=%llu band=[%llu,%llu] "
         "wddm=[%llu,%llu] reserve=%llu kv_req=%llu kv_min=%llu kv_grant=%llu "
         "ec_req=%llu ec_min=%llu ec_grant=%llu used=%llu free_after=%llu "

@@ -87,7 +87,12 @@ void test_tier_state_populated() {
     observation.kv_device_mib      = 592.0;
     observation.qsa_slots          = 16384;
     observation.qsa_slot_mib       = 34.0;
-    observation.state_images_mib   = 992.0;
+    observation.state_images_mib   = 1152.0;
+    observation.state_images_logical_mib = 571.0;
+    observation.qsa_index_mib      = 1650.0;
+    observation.qsa_index_device_mib = 1320.0;
+    observation.qsa_table_rows     = 16;
+    observation.qsa_active_table_rows = 2;
     observation.workspace_mib      = 512.0;
     observation.graphs_mib         = 256.0;
     observation.host_kv_mib        = 23373.0;
@@ -125,6 +130,14 @@ void test_tier_state_populated() {
     check(tiers.at("vram").at("qsa_slots").is_number_integer() &&
               tiers.at("vram").at("qsa_slots").get<std::int64_t>() == 16384,
           "qsa slots integer");
+    check(tiers.at("vram").at("state_images_mib").get<double>() == 1152.0 &&
+              tiers.at("vram").at("state_images_logical_mib").get<double>() == 571.0,
+          "task-102/R3: state_images_mib is mapped (1152) and logical stays separate (571)");
+    check(tiers.at("vram").at("qsa_index_mib").get<double>() == 1650.0 &&
+              tiers.at("vram").at("qsa_index_device_mib").get<double>() == 1320.0 &&
+              tiers.at("vram").at("qsa_table_rows").get<std::int64_t>() == 16 &&
+              tiers.at("vram").at("qsa_active_table_rows").get<std::int64_t>() == 2,
+          "task-102/R3: qsa index bytes and full/active row counts published");
     check(tiers.at("ram").at("host_kv_mib").get<double>() == 23373.0 &&
               tiers.at("ram").at("expert_arena_mib").get<double>() == 19000.0 &&
               tiers.at("ram").at("expert_pinned_mib").get<double>() == 16000.0 &&

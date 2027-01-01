@@ -569,15 +569,250 @@ int main() {
               "task-56 keeps the C8 QSA host-tier window at 32768 blocks (policy unchanged)");
     }
 
-    // Every supported lane count has a profile; arbitrary lane counts are refused.
-    for (const std::uint32_t c : {1U, 2U, 4U, 8U}) {
-        check(controller_recipe_profile(ControllerMode::Auto, c).supported,
-              "supported lane count has an auto profile");
+    // task-102/R1/R5: generalized QSA startup defaults and the canonical state-profile restore
+    // target. The startup default keeps the operator state-slot opt-out (C8 near vision with
+    // effective state slots 1 -> 4096); the restore target is the recipe/scene canonical 16384,
+    // so a state=1 launch that grows to 8 lanes restores the same geometry as an 8-lane startup.
+    {
+        ControllerRecipeStartup c8_near{};
+        c8_near.applied = true;
+        c8_near.variant = ControllerRecipeVariant::Q4Native;
+        c8_near.concurrency = 8;
+        c8_near.max_context = 262144;
+        c8_near.auto_safe = true;
+        c8_near.auto_safe_tier = ControllerRecipeAutoSafeTier::Near;
+        c8_near.state_image_slots = 8;
+        check(controller_recipe_q4native_stream_slots_default(
+                  c8_near, 8, 262144, true, 8) == 16384,
+              "task-102/R1: C8 near vision true-8 startup QSA slots = 16384");
+        check(controller_recipe_q4native_stream_slots_default(
+                  c8_near, 8, 262144, true, 1) == 4096,
+              "task-102/R1: C8 near vision state=1 startup opts out of 16K (4096)");
+        check(controller_recipe_q4native_stream_slots_default(
+                  c8_near, 8, 262144, false, 8) == 8192,
+              "task-102/R1: C8 non-vision keeps 8192 startup QSA slots");
+        check(controller_recipe_qsa_restore_slots_default(c8_near, 8, 262144, true) == 16384,
+              "task-102/R1: C8 near vision canonical restore slots = 16384");
+        check(controller_recipe_qsa_restore_slots_default(c8_near, 8, 262144, false) == 8192,
+              "task-102/R1: C8 near non-vision canonical restore slots = 8192");
+        c8_near.auto_safe = false;
+        c8_near.auto_safe_tier = ControllerRecipeAutoSafeTier::Full;
+        check(controller_recipe_qsa_restore_slots_default(c8_near, 8, 262144, true) == 4096 &&
+                  controller_recipe_qsa_restore_slots_default(c8_near, 8, 262144, false) == 8192,
+              "task-102/R1: C8 full canonical restore keeps 4096/8192");
+        ControllerRecipeStartup c8_low = c8_near;
+        c8_low.auto_safe = true;
+        c8_low.auto_safe_tier = ControllerRecipeAutoSafeTier::Low;
+        c8_low.state_image_slots = 1;
+        check(controller_recipe_qsa_restore_slots_default(c8_low, 8, 262144, true) == 4096 &&
+                  controller_recipe_q4native_stream_slots_default(c8_low, 8, 262144, true, 1) ==
+                      4096,
+              "task-102/R1: C8 low keeps the 4096 vision geometry in startup and restore");
+
+        ControllerRecipeStartup c3{};
+        c3.applied = true;
+        c3.variant = ControllerRecipeVariant::Q4Native;
+        c3.concurrency = 3;
+        c3.max_context = 262144;
+        c3.auto_safe = true;
+        c3.auto_safe_tier = ControllerRecipeAutoSafeTier::Near;
+        c3.state_image_slots = 1;
+        check(controller_recipe_q4native_stream_slots_default(c3, 3, 262144, true, 1) == 16384 &&
+                  controller_recipe_q4native_stream_slots_default(c3, 3, 262144, false, 1) ==
+                      16384 &&
+                  controller_recipe_qsa_restore_slots_default(c3, 3, 262144, true) == 16384,
+              "task-102/R5: C3 uses the 16K C4 knee in startup and restore");
+        check(controller_recipe_qsa_stream_slots_default(
+                  ControllerRecipeVariant::Q4Native, ControllerMode::Auto, 3, 262144) == 16384 &&
+                  controller_recipe_qsa_stream_slots_default(
+                      ControllerRecipeVariant::Q4Native, ControllerMode::Auto, 4, 262144) ==
+                      16384 &&
+                  controller_recipe_qsa_stream_slots_default(
+                      ControllerRecipeVariant::Q4Native, ControllerMode::Auto, 5, 262144) ==
+                      0,
+              "task-102/R5: recipe_qsa_stream_slots_default covers C3/C4 only (C5-7 use the vision split)");
+        for (std::uint32_t c = 5; c <= 7; ++c) {
+            ControllerRecipeStartup startup{};
+            startup.applied = true;
+            startup.variant = ControllerRecipeVariant::Q4Native;
+            startup.concurrency = c;
+            startup.max_context = 262144;
+            startup.auto_safe = true;
+            startup.auto_safe_tier = ControllerRecipeAutoSafeTier::Near;
+            startup.state_image_slots = c;
+            check(controller_recipe_q4native_stream_slots_default(startup, c, 262144, true, c) ==
+                          16384 &&
+                      controller_recipe_q4native_stream_slots_default(startup, c, 262144, false,
+                                                                    c) == 8192,
+                  "task-102/R5: C5..C7 QSA startup slots vision 16K / non-vision 8192");
+            check(controller_recipe_qsa_restore_slots_default(startup, c, 262144, true) == 16384 &&
+                      controller_recipe_qsa_restore_slots_default(startup, c, 262144, false) ==
+                          8192,
+                  "task-102/R5: C5..C7 canonical restore matches startup QSA slots");
+        }
+
+        // Pure scene-target resolution: construction band uses the canonical slots and the
+        // CURRENT mode's window cap; small band (1..2) stays 32768/131072.
+        const auto auto_restore = qsa_state_profile_target_for_scene(
+            ControllerMode::Auto, 8, 2, 65536, 1048576, 16384);
+        const auto perf_restore = qsa_state_profile_target_for_scene(
+            ControllerMode::Performance, 8, 2, 65536, 1048576, 16384);
+        check(auto_restore.slots == 16384 && auto_restore.window_blocks == 32768 &&
+                  perf_restore.slots == 16384 && perf_restore.window_blocks == 131072,
+              "task-102/R1: canonical restore 16384 with Auto window 32768 / Performance 131072");
+        const auto small_auto = qsa_state_profile_target_for_scene(
+            ControllerMode::Auto, 1, 2, 65536, 1048576, 16384);
+        const auto small_perf = qsa_state_profile_target_for_scene(
+            ControllerMode::Performance, 1, 2, 65536, 1048576, 16384);
+        check(small_auto.slots == 32768 && small_auto.window_blocks == 131072 &&
+                  small_perf.slots == 32768 && small_perf.window_blocks == 131072,
+              "task-102/R1: small band 1..2 keeps 32768/131072 in Auto and Performance");
+        const auto clamped = qsa_state_profile_target_for_scene(
+            ControllerMode::Auto, 8, 2, 1024, 8192, 16384);
+        check(clamped.slots == 16384 && clamped.window_blocks == 8192,
+              "task-102/R1: restore window is clamped to n_blocks");
     }
-    check(!controller_recipe_profile(ControllerMode::Auto, 3).supported,
-          "C=3 is not a tuned recipe lane count");
-    check(controller_recipe_env_defaults(controller_recipe_profile(ControllerMode::Auto, 3)).empty(),
-          "unsupported profile emits no env defaults");
+
+    // task-103: streamed-QSA dummy paged-KV all-resident threshold rule (pure decision).
+    // task-102 follow-up (GPU 2027-01-01): the default threshold is 192 MiB. GPU-measured
+    // C8/262k auto is maximum=37450/minimum=4096 -> extra=33354 pages; at 5120 B/page that is
+    // 162.9 MiB (81.4 MiB at 2560 B/page) -> admitted. C8/1M default extra=133413 pages ->
+    // ~650 MiB at 5120 B/page -> keeps the minimum residency cap.
+    {
+        constexpr std::uint64_t kPageBytes = 2560ULL;
+        constexpr std::uint64_t kPageBytesBig = 5120ULL;
+        const std::uint64_t max192 = 192ULL << 20;
+        check(kDefaultKvDummyResidentMaxBytes == max192,
+              "task-103: default dummy-resident threshold is 192 MiB");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 586, kPageBytes, max192),
+              "task-103: C1 auto extra 586 dummy pages (1.43 MiB) stays device-resident (no cap)");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytesBig, max192),
+              "task-103: C8 262k auto extra 33354 pages x 5120 B (162.9 MiB) stays all-resident at 192 MiB");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytes, max192),
+              "task-103: C8 262k auto extra 33354 pages x 2560 B (81.4 MiB) stays all-resident at 192 MiB");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 28672, kPageBytes, max192),
+              "task-103: 28672 pages x 2560 B (~70 MiB) is below the 192 MiB threshold");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 133413, kPageBytesBig, max192),
+              "task-103: C8/1M default extra 133413 pages x 5120 B (~650 MiB) keeps the cap at 192 MiB");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 133413, kPageBytes, max192),
+              "task-103: C8/1M extra x 2560 B (~326 MiB) also exceeds the 192 MiB threshold");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(false, 586, kPageBytes, max192),
+              "task-103: a non-all-indexed scene keeps the existing cap");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 1, 0, max192),
+              "task-103: zero payload stride never claims the all-resident dummy path");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 0, kPageBytes, 0),
+              "task-103: extra=0 is all-resident even with a zero threshold");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 586, kPageBytes, 0),
+              "task-103: env threshold 0 disables the dummy all-resident rule");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 78644, kPageBytes, max192),
+              "task-103: threshold is inclusive at extra*payload <= max bytes");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 78643, kPageBytes, max192),
+              "task-103: extra*payload just below 192 MiB stays device-resident");
+        const std::uint64_t max16 = 16ULL << 20;
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 6554, kPageBytes, max16) &&
+                  controller_streamed_qsa_dummy_kv_device_resident(true, 6553, kPageBytes, max16),
+              "task-103: an explicit 16 MiB threshold boundary still behaves as before");
+        set_env_value("NINFER_KV_DUMMY_RESIDENT_MAX_MIB", "8");
+        check(controller_recipe_kv_dummy_resident_max_bytes() == (8ULL << 20),
+              "task-103: NINFER_KV_DUMMY_RESIDENT_MAX_MIB overrides the threshold");
+        set_env_value("NINFER_KV_DUMMY_RESIDENT_MAX_MIB", "bogus");
+        check(controller_recipe_kv_dummy_resident_max_bytes() == max192,
+              "task-103: invalid threshold env falls back to 192 MiB");
+        set_env_value("NINFER_KV_DUMMY_RESIDENT_MAX_MIB", nullptr);
+        check(controller_recipe_kv_dummy_resident_max_bytes() == max192,
+              "task-103: unset threshold env defaults to 192 MiB");
+    }
+
+    // task-102/R5: the q4native lane ladder covers every legal concurrency 1..8. C3 mirrors C4
+    // (EC16000/14000/14000, state=c/full or 1/near|low); C5..C8 use EC15300 full / EC12800 near
+    // with true-C state images. Other variants keep their measured 1/2/4/8 set.
+    for (const auto mode : {ControllerMode::Auto, ControllerMode::Performance,
+                            ControllerMode::Stable}) {
+        for (std::uint32_t c = 1; c <= 8; ++c) {
+            check(controller_recipe_profile(mode, c).supported,
+                  "task-102/R5: every lane count 1..8 has a q4native profile");
+        }
+    }
+    check(!controller_recipe_profile(ControllerMode::Auto, 0).supported &&
+              !controller_recipe_profile(ControllerMode::Auto, 9).supported,
+          "task-102/R5: lane counts outside 1..8 stay unsupported");
+    check(!controller_recipe_profile_for(ControllerRecipeVariant::Precision,
+                                         ControllerMode::Auto, 3)
+               .supported,
+          "non-q4native families keep their measured 1/2/4/8 recipe set");
+    {
+        for (std::uint32_t c = 1; c <= 8; ++c) {
+            const auto full = controller_recipe_profile(ControllerMode::Auto, c);
+            check(full.supported && full.concurrency == c && full.token_fast == (c >= 2U) &&
+                      full.state_image_slots == c && full.prefill_chunk == 4096 &&
+                      full.allow_big_prefill_chunk && full.lane_quantum == (c >= 2U ? 8 : 1) &&
+                      full.keep_tail_capture == (c <= 4U) &&
+                      full.expert_cache_mb == (c >= 5U ? 15300U : 16000U),
+                  "task-102/R5: Auto full ladder fields");
+            check(std::string(full.name) == "q4native-262k-c" + std::to_string(c),
+                  "task-102/R5: Auto full profile name carries the actual C");
+            const auto full_env = controller_recipe_env_defaults(full);
+            check_env(full_env, "NINFER_EXPERT_CACHE_MB",
+                      (c >= 5U ? "15300" : "16000"));
+            check_env(full_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", std::to_string(c).c_str());
+            check_env(full_env, "NINFER_CONTROLLER_ACTIVE_CONCURRENCY",
+                      std::to_string(c).c_str());
+            check_env(full_env, "NINFER_HOST_LEG_GRAPH_BATCH", std::to_string(c).c_str());
+            check_env(full_env, "NINFER_HL_PIN_INCREMENTAL", "1");
+            check_env(full_env, "NINFER_HEAT_SWAP_BUDGET", "8192");
+            check_env(full_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+            check(env_value(full_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
+                  "task-102/R5: q4native recipe leaves QSA stream slots to engine defaults");
+            if (c >= 2U) {
+                check_env(full_env, "NINFER_MOE_TOKEN_FAST", "1");
+                check_env(full_env, "NINFER_Q5_C8", "1");
+                check_env(full_env, "NINFER_DEC_Q8_SHARED", "1");
+            } else {
+                check(env_value(full_env, "NINFER_MOE_TOKEN_FAST") == nullptr &&
+                          env_value(full_env, "NINFER_Q5_C8") == nullptr &&
+                          env_value(full_env, "NINFER_DEC_Q8_SHARED") == nullptr,
+                      "task-102/R5: C1 still has no token-fast flags");
+            }
+            const auto near = controller_recipe_apply_auto_safe(
+                full, ControllerRecipeAutoSafeTier::Near);
+            const std::uint32_t near_ec = c >= 5U ? 12800U : (c >= 3U ? 14000U : 14900U);
+            const std::uint32_t near_state = c >= 5U ? c : 1U;
+            check(near.expert_cache_mb == near_ec && near.state_image_slots == near_state &&
+                      near.prefill_chunk == 4096 && near.allow_big_prefill_chunk &&
+                      near.keep_tail_capture == (c <= 4U),
+                  "task-102/R5: Auto near ladder (C5..C7 true-C near like C8)");
+            const auto low = controller_recipe_apply_auto_safe(
+                full, ControllerRecipeAutoSafeTier::Low);
+            check(low.expert_cache_mb == 14000U && low.state_image_slots == 1U &&
+                      low.prefill_chunk == 4096 && low.allow_big_prefill_chunk,
+                  "task-102/R5: Auto low ladder stays EC14000/state1 for every C");
+            const auto stable = controller_recipe_profile(ControllerMode::Stable, c);
+            check(stable.expert_cache_mb == 14000U && stable.state_image_slots == 1U &&
+                      stable.prefill_chunk == 2048U && !stable.allow_big_prefill_chunk &&
+                      stable.keep_tail_capture && stable.lane_quantum == 1U &&
+                      stable.token_fast == (c >= 2U),
+                  "task-102/R5: Stable ladder stays conservative for every C");
+            const auto perf = controller_recipe_profile(ControllerMode::Performance, c);
+            check(perf.expert_cache_mb == (c >= 5U ? 15300U : 16000U) &&
+                      perf.state_image_slots == c && perf.prefill_chunk == 4096 &&
+                      perf.allow_big_prefill_chunk && !perf.keep_tail_capture,
+                  "task-102/R5: Performance ladder matches Auto memory/chunk, no tail capture");
+            const auto perf_loop = controller_recipe_with_loop_capture(perf, true);
+            check(perf_loop.keep_tail_capture == (c >= 5U) &&
+                      perf_loop.loop_capture_override == (c >= 5U),
+                  "task-102/R5: LOOP override keeps the tail for C5..C8 auto/performance");
+        }
+        const auto stable_loop = controller_recipe_with_loop_capture(
+            controller_recipe_profile(ControllerMode::Stable, 6), true);
+        check(stable_loop.keep_tail_capture && !stable_loop.loop_capture_override,
+              "task-102/R5: Stable is unchanged by the LOOP capture override");
+        const auto stable_env = controller_recipe_env_defaults(
+            controller_recipe_profile(ControllerMode::Stable, 4));
+        const auto perf_env = controller_recipe_env_defaults(
+            controller_recipe_profile(ControllerMode::Performance, 5));
+        check_env(stable_env, "NINFER_HEAT_SWAP_BUDGET", "8192");
+        check_env(perf_env, "NINFER_HEAT_SWAP_BUDGET", "8192");
+    }
 
     // auto = the measured 262k recipe: C1 gains incremental pin; C2/C4 get chunk4096+ALLOW_BIG;
     // C4 uses the console-tuned memory split; C8 uses the known-safe state8/EC15300 pair.

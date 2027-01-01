@@ -950,7 +950,13 @@ QsaStreamResizeReport Program::qsa_stream_capacity() const noexcept {
     if (!impl_ || !impl_->decoder) return out;
     const auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
     if (runtime == nullptr || !runtime->enabled()) return out;
-    const auto snapshot = runtime->qsa_stream_capacity();
+    const auto& loop_now = ninfer::loop::loop_adapter();
+    const std::uint32_t loop_passes =
+        loop_now.loaded() && loop_now.num_passes > 0
+            ? static_cast<std::uint32_t>(loop_now.num_passes)
+            : 1U;
+    const auto snapshot = runtime->qsa_stream_capacity(state_image_active_base_slots(),
+                                                       loop_passes);
     out.enabled = true;
     out.slots_before = out.slots_after = snapshot.slots;
     out.window_blocks_before_min = out.window_blocks_after_min = snapshot.window_blocks_min;
@@ -961,6 +967,11 @@ QsaStreamResizeReport Program::qsa_stream_capacity() const noexcept {
     out.layers = snapshot.layers;
     out.slot_bytes_before = out.slot_bytes_after =
         static_cast<std::uint64_t>(snapshot.slots) * snapshot.block_bytes * snapshot.layers;
+    out.active_table_rows = snapshot.active_table_rows;
+    out.index_leaf_bytes = snapshot.index_leaf_bytes;
+    out.index_coarse_bytes = snapshot.index_coarse_bytes;
+    out.index_device_bytes = snapshot.index_device_bytes;
+    out.index_host_bytes = snapshot.index_host_bytes;
     return out;
 }
 
@@ -1007,7 +1018,13 @@ QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
     if (!impl_ || !impl_->decoder) return out;
     auto* runtime = impl_->decoder->text_kv.qsa_stream_runtime();
     if (runtime == nullptr || !runtime->enabled()) return out;
-    const auto before = runtime->qsa_stream_capacity();
+    const auto& loop_now = ninfer::loop::loop_adapter();
+    const std::uint32_t loop_passes =
+        loop_now.loaded() && loop_now.num_passes > 0
+            ? static_cast<std::uint32_t>(loop_now.num_passes)
+            : 1U;
+    const std::uint32_t active_base_slots = state_image_active_base_slots();
+    const auto before = runtime->qsa_stream_capacity(active_base_slots, loop_passes);
     const auto after = runtime->resize_capacity(slots, window_blocks);
     out.enabled = true;
     out.slots_before = before.slots;
@@ -1024,6 +1041,11 @@ QsaStreamResizeReport Program::resize_qsa_stream_capacity(std::int32_t slots,
         static_cast<std::uint64_t>(before.slots) * before.block_bytes * before.layers;
     out.slot_bytes_after =
         static_cast<std::uint64_t>(after.slots) * after.block_bytes * after.layers;
+    out.active_table_rows = after.active_table_rows;
+    out.index_leaf_bytes = after.index_leaf_bytes;
+    out.index_coarse_bytes = after.index_coarse_bytes;
+    out.index_device_bytes = after.index_device_bytes;
+    out.index_host_bytes = after.index_host_bytes;
     return out;
 }
 

@@ -49,6 +49,11 @@ Engine::QsaStreamResizeState public_qsa_stream_state(
     out.layers = report.layers;
     out.slot_bytes_before = report.slot_bytes_before;
     out.slot_bytes_after = report.slot_bytes_after;
+    out.active_table_rows = report.active_table_rows;
+    out.index_leaf_bytes = report.index_leaf_bytes;
+    out.index_coarse_bytes = report.index_coarse_bytes;
+    out.index_device_bytes = report.index_device_bytes;
+    out.index_host_bytes = report.index_host_bytes;
     return out;
 }
 
@@ -1013,6 +1018,21 @@ std::uint32_t Engine::state_image_max_base_slots() const {
             } else {
                 const auto& instance = core->instance();
                 return instance.program ? instance.program->state_image_max_base_slots() : 0U;
+            }
+        },
+        impl_->core);
+}
+
+std::uint64_t Engine::state_image_bytes_per_base_slot() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& core) -> std::uint64_t {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                return 0;
+            } else {
+                const auto& instance = core->instance();
+                return instance.program ? instance.program->state_image_bytes_per_base_slot() : 0ULL;
             }
         },
         impl_->core);

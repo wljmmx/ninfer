@@ -515,6 +515,29 @@ struct StateGrowPriorityPlan {
                                             vmm_ceiling_mb, credit_bytes);
 }
 
+// task-102/R2 (S1): the expert-pool growth ceiling is fixed at the startup baseline for the whole
+// process. StateImage shrink/grow credits are telemetry only: the ceiling never relaxes to VMM and
+// never depends on the observed high-water slot count. This makes an 8->1 shrink and a 1->8 grow
+// converge to the same EC/free geometry at the same StateImage residency. A WDDM pressure shrink
+// below the baseline can still be restored up to the baseline (the bus hi stays the baseline).
+// `active_slots`, `high_water_slots` and `credit_bytes` are accepted to make the contract explicit
+// (they must not change the answer) and for call-site logging.
+[[nodiscard]] inline constexpr double state_ec_fixed_pool_ceiling_mb(
+    double default_ceiling_mb, double baseline_pool_mb) noexcept {
+    if (!(baseline_pool_mb > 0.0)) return default_ceiling_mb;
+    if (!(default_ceiling_mb > 0.0)) return baseline_pool_mb;
+    return std::min(default_ceiling_mb, baseline_pool_mb);
+}
+
+[[nodiscard]] inline constexpr double state_ec_s1_pool_ceiling_mb(
+    double default_ceiling_mb, double baseline_pool_mb, std::uint32_t active_slots,
+    std::uint32_t high_water_slots, std::uint64_t credit_bytes) noexcept {
+    (void)active_slots;
+    (void)high_water_slots;
+    (void)credit_bytes;
+    return state_ec_fixed_pool_ceiling_mb(default_ceiling_mb, baseline_pool_mb);
+}
+
 // The EC ceiling that must hold when a grow reaches the StateImage high-water mark: credit is
 // zero there (the previous state releases are consumed by the grow) and the default/baseline
 // geometry is authoritative. Used by the need-reclaim path to release surplus EC BEFORE the

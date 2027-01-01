@@ -1901,9 +1901,13 @@ bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
         }
         cudaDeviceSynchronize();
         std::fprintf(stderr,
-                     "[state-slot-major] manual grow base=%u->%u active=%u->%u mapped=%.1f MiB\n",
+                     "[state-slot-major] manual grow base=%u->%u active=%u->%u mapped=%.1f MiB "
+                     "active_slots=%u/%u total_mapped=%.1f MiB (task-102/R3 real VMM mapped)\n",
                      current_base, target_base_slots, current_total, target_total,
-                     static_cast<double>(mapped) / (1024.0 * 1024.0));
+                     static_cast<double>(mapped) / (1024.0 * 1024.0), target_total,
+                     layout.max_slots,
+                     static_cast<double>(target_total) *
+                         static_cast<double>(layout.slot_bytes) / (1024.0 * 1024.0));
         std::fflush(stderr);
         return true;
     }
@@ -1922,9 +1926,13 @@ bool ProgramImpl::resize_state_image_slots(std::uint32_t target_base_slots) {
     }
     cudaDeviceSynchronize();
     std::fprintf(stderr,
-                 "[state-slot-major] manual shrink base=%u->%u active=%u->%u released=%.1f MiB\n",
+                 "[state-slot-major] manual shrink base=%u->%u active=%u->%u released=%.1f MiB "
+                 "active_slots=%u/%u total_mapped=%.1f MiB (task-102/R3 real VMM mapped)\n",
                  current_base, target_base_slots, current_total, target_total,
-                 static_cast<double>(released) / (1024.0 * 1024.0));
+                 static_cast<double>(released) / (1024.0 * 1024.0), target_total,
+                 layout.max_slots,
+                 static_cast<double>(target_total) *
+                     static_cast<double>(layout.slot_bytes) / (1024.0 * 1024.0));
     std::fflush(stderr);
     return true;
 }

@@ -24,6 +24,7 @@
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
 #include "models/common/text_arch/program/program.h"
+#include "models/common/text_arch/program/planning/startup.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "text/grammar.h"
@@ -303,6 +304,19 @@ public:
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("Engine core bounds are invalid");
+        }
+        // task-102/R1/R2: record the startup scene facts that are NOT part of the runtime state:
+        // vision capability (canonical QSA restore target selection) and the effective physical
+        // StateImage base-slot count the operator/recipe actually asked the planner for (the C8
+        // true-8 growth-cap contract; the VMM address-space max is not the physical count).
+        enable_vision_ = options.enable_vision;
+        {
+            const std::uint64_t logical_state_slots = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(options.max_concurrency) +
+                    options.context_cache.device_state_slots.value_or(options.max_concurrency),
+                std::numeric_limits<std::uint32_t>::max());
+            startup_state_base_slots_ = models::text_arch::detail::device_state_image_slots(
+                static_cast<std::uint32_t>(logical_state_slots));
         }
         // A finished external prefetch is an admission event: the pending head that was deferred
         // instead of prefilling cold can now be offered its ready checkpoint. The callback runs on
@@ -3158,9 +3172,16 @@ public:
         if (active == 0) return false; // no elastic state info -> keep the construction profile
         const std::uint64_t blocks_per_row = capacity.n_blocks / capacity.table_rows;
         const auto mode = models::text_arch::execution::policy_controller().mode;
-        const auto target = ninfer::qsa_state_profile_target_for(
+        // task-102/R1: the construction band restores the canonical recipe/scene slots
+        // (e.g. C8 near-vision 16384 even after a state=1 startup) and derives the window from
+        // the CURRENT policy mode's cap, clamped to the table. Small band (1..2) keeps the
+        // existing 32768/131072 ladder. If no canonical target is owned (non-q4native/gate off)
+        // fall back to the actual construction slots so existing scenes are unchanged.
+        const std::int32_t canonical_slots =
+            qsa_restore_slots_ > 0 ? qsa_restore_slots_ : qsa_construction_slots_;
+        const auto target = ninfer::qsa_state_profile_target_for_scene(
             mode, active, state_profile_qsa_loop_capacity(), blocks_per_row, capacity.n_blocks,
-            qsa_construction_slots_, qsa_construction_window_blocks_);
+            canonical_slots);
         target_slots = target.slots;
         target_window = target.window_blocks;
         return target_slots > 0 && target_window > 0;
@@ -4316,9 +4337,12 @@ public:
         const double baseline_mb =
             static_cast<double>(state_ec_base_pool_bytes_) / 1048576.0;
         const double vmm_mb = static_cast<double>(state_ec_vmm_pool_limit_bytes_) / 1048576.0;
+        // task-102/R2 (S1): the ceiling is fixed at the startup baseline. Released-state credit is
+        // telemetry only and never relaxes the ceiling to VMM, so an 8->1 shrink and a 1->8 grow
+        // converge to the same EC/free geometry at the same residency (no high-water history).
         const double ceiling_mb =
-            models::text_arch::execution::state_ec_dynamic_active_pool_ceiling_mb(
-                state_ec_default_pool_ceiling_mb_, baseline_mb, vmm_mb, active,
+            models::text_arch::execution::state_ec_s1_pool_ceiling_mb(
+                state_ec_default_pool_ceiling_mb_, baseline_mb, active,
                 state_ec_high_water_slots_, state_ec_credit_bytes_);
         const bool has_pool = state_ec_default_pool_ceiling_mb_ > 0.0;
         const bool retuned =
@@ -4327,11 +4351,11 @@ public:
         std::fprintf(stderr,
                      "[state-slot-major] state<->EC credit: state=%u/%u credit=%.1f MiB "
                      "pool_ceiling=%.1f MiB baseline=%.1f MiB default_ceiling=%.1f MiB "
-                     "high_water=%u%s\n",
+                     "vmm_limit=%.1f MiB high_water=%u (S1 fixed baseline; credit telemetry only)%s\n",
                      active, state_ec_high_water_slots_,
                      static_cast<double>(state_ec_credit_bytes_) / 1048576.0, ceiling_mb,
                      baseline_mb, state_ec_default_pool_ceiling_mb_,
-                     state_ec_high_water_slots_,
+                     vmm_mb, state_ec_high_water_slots_,
                      !has_pool
                          ? " (no expert pool)"
                          : (retuned ? "" : " (pool ceiling retune refused)"));
@@ -8631,26 +8655,27 @@ private:
         if (pool_mb > 0.0) {
             const double vmm_limit_mb = std::max(
                 pool_mb, static_cast<double>(instance_.expert_pool_limit() >> 20));
-            // task-44: the C8 true-8 default seeds all 8 StateImages and pays for them with
-            // EC12800, leaving only ~163 MiB above WDDM LOW 850 at the burst trough. The ordinary
-            // Auto headroom band [1200,1300] would grow the expert pool by up to ~254 MiB from an
-            // idle ~1554 MiB sample after its 60 s window and undo that margin, so the state
-            // reservation holds the controller's growth ceiling at the startup/live capacity.
-            // VMM reservation and WDDM shrink/recovery baseline are unchanged; C1/C2/C4 never
-            // take this branch (controller_recipe_c8_true8_pool_growth_capped).
-            const std::uint32_t state_base_slots =
-                instance_.program ? instance_.program->state_image_max_base_slots() : 0U;
+            // task-44 / task-102/R2: pass the startup EFFECTIVE physical StateImage base slots
+            // (operator override <8 opts out of the true-8 cap) -- never the VMM address-space
+            // max (which is always C for C8). task-102 S1 then fixes the growth ceiling at the
+            // startup baseline for every scene: released-state credit is telemetry only and the
+            // ceiling never relaxes to VMM on shrink, so 8->1 and 1->8 converge to the same
+            // EC/free geometry. A WDDM shrink below baseline can still recover to the baseline.
+            const std::uint32_t state_base_slots = startup_state_base_slots_;
             const double pool_limit_mb = ninfer::controller_recipe_pool_growth_ceiling_mb(
                 ninfer::controller_recipe_startup(), state_base_slots, vmm_limit_mb, pool_mb);
+            const double baseline_ceiling_mb =
+                models::text_arch::execution::state_ec_fixed_pool_ceiling_mb(pool_limit_mb, pool_mb);
             if (state_ec_dynamic_eligible_) {
-                state_ec_default_pool_ceiling_mb_ = pool_limit_mb;
+                state_ec_default_pool_ceiling_mb_ = baseline_ceiling_mb;
                 std::fprintf(stderr,
                              "[state-slot-major] state<->EC dynamic eligible: runtime elastic "
-                             "C=%u state=%u/%u pool_baseline=%.2f MiB vmm_ceiling=%.2f MiB "
-                             "default_ceiling=%.2f MiB need_reclaim=1 "
-                             "(task-72 below-baseline allowed; step1 min1; idle>=%llu ms "
-                             "cooldown>=%llu ms; Stable never shrinks; QSA/window/merge unchanged)\n",
-                             max_concurrency_, state_ec_high_water_slots_,
+                             "C=%u state_high_water=%u startup_state_base_slots=%u/"
+                             "vmm_max_base_slots=%u pool_baseline=%.2f MiB "
+                             "vmm_ceiling=%.2f MiB default_ceiling=%.2f MiB need_reclaim=1 "
+                             "(S1 fixed startup baseline; state credit telemetry only; step1 min1; "
+                             "idle>=%llu ms cooldown>=%llu ms; Stable never shrinks)\n",
+                             max_concurrency_, state_ec_high_water_slots_, state_base_slots,
                              instance_.program ? instance_.program->state_image_max_base_slots()
                                                : 0U,
                              state_ec_base_pool_bytes_ / 1048576.0,
@@ -8662,18 +8687,19 @@ private:
                                  models::text_arch::execution::kStateEcChangeCooldownMs));
                 std::fflush(stderr);
             }
-            if (pool_limit_mb < vmm_limit_mb) {
+            if (baseline_ceiling_mb < vmm_limit_mb) {
                 std::fprintf(stderr,
-                             "[ctl] expert pool dial ceiling %.0f MiB (C8 true-8 reservation: "
-                             "state_images=%u, EC growth above the startup capacity disabled)\n",
-                             pool_limit_mb, state_base_slots);
+                             "[ctl] expert pool dial ceiling %.0f MiB (startup baseline; "
+                             "startup_state_base_slots=%u, state release credits telemetry only, "
+                             "EC growth above the startup capacity disabled)\n",
+                             baseline_ceiling_mb, state_base_slots);
                 std::fflush(stderr);
             }
             models::text_arch::execution::param_bus().attach_applier(
-                "expert_pool_mb", pool_mb, 1024.0, pool_limit_mb,
+                "expert_pool_mb", pool_mb, 1024.0, baseline_ceiling_mb,
                 [this](double value) { return park_expert_pool_resize(value); });
             std::fprintf(stderr, "[ctl] expert pool dial attached at %.0f MiB (ceiling %.0f MiB)\n",
-                         pool_mb, pool_limit_mb);
+                         pool_mb, baseline_ceiling_mb);
             std::fflush(stderr);
         }
         // 13.4 + v8 12.3: the KV half of the L1 slow dial. Same shape as the pool row - pinned to
@@ -8712,6 +8738,29 @@ private:
                 qsa_baseline_slots_ = qsa.slots_after;
                 qsa_construction_window_blocks_ = qsa.window_blocks_after_min;
                 qsa_construction_slots_ = qsa.slots_after;
+                // task-102/R1: canonical construction target for the state-profile restore. It
+                // comes from the applied recipe/scene (not the startup operator state override),
+                // so a state=1 launch restores the same 16384/32768 as an 8-lane startup for the
+                // C8 near-vision scene. Fall back to the actual construction slots when no
+                // canonical target is owned (non-q4native/gate off/C1/C2).
+                qsa_restore_slots_ = static_cast<std::int32_t>(
+                    ninfer::controller_recipe_qsa_restore_slots_default(
+                        ninfer::controller_recipe_startup(), max_concurrency_, max_context_,
+                        enable_vision_));
+                if (qsa_restore_slots_ <= 0) { qsa_restore_slots_ = qsa.slots_after; }
+                qsa_restore_window_blocks_ =
+                    ninfer::qsa_state_profile_restore_window_blocks(
+                        models::text_arch::execution::policy_controller().mode, qsa.n_blocks);
+                if (qsa_restore_slots_ != qsa.slots_after) {
+                    std::fprintf(stderr,
+                                 "[state-profile] QSA canonical restore target slots=%d window=%llu "
+                                 "(startup construction slots=%d; window follows the live mode cap; "
+                                 "state-profile construction band)\n",
+                                 qsa_restore_slots_,
+                                 static_cast<unsigned long long>(qsa_restore_window_blocks_),
+                                 qsa.slots_after);
+                    std::fflush(stderr);
+                }
             }
         }
         state_profile_qsa_start_ms_ = monotonic_ms();
@@ -9683,6 +9732,9 @@ private:
     DeviceContext& device_;
     const std::uint32_t max_context_;    const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
+    // task-102: startup scene facts that survive runtime state changes (see constructor).
+    bool enable_vision_ = false;
+    std::uint32_t startup_state_base_slots_ = 0;
     // v8 9.3/12.2: the controller-owned lane limit. The buffers above stay sized for
     // max_concurrency_ forever - shrinking is an admission decision, never a reallocation - so
     // the only writers are the worker thread itself (bus applier) and the only reader is the
@@ -9838,6 +9890,12 @@ private:
     // pressure release restores. They differ after an alias or state-slot trade.
     std::uint64_t qsa_construction_window_blocks_ = 0;
     std::int32_t qsa_construction_slots_ = 0;
+    // task-102/R1: canonical QSA slot count restored when the state profile returns to the
+    // construction band (lanes >= 3); 0 = no recipe-owned canonical target (fall back to the
+    // actual construction capacity). Window is derived from the current policy mode in
+    // state_profile_qsa_targets().
+    std::int32_t qsa_restore_slots_ = 0;
+    std::uint64_t qsa_restore_window_blocks_ = 0; // startup-mode canonical window record
     std::uint64_t qsa_baseline_window_blocks_ = 0;
     std::int32_t qsa_baseline_slots_ = 0;
     std::uint64_t qsa_resize_backoff_until_ms_ = 0;

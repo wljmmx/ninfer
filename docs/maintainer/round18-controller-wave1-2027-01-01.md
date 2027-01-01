@@ -1,0 +1,259 @@
+# Round 18 Wave 1：C1–C8 controller 对称性（P0-R1/R2/R3 + P2-R5/R6）与 task-103 dummy 全驻留
+
+- 工作树：`H:\TeleAgentWorks\perf-regress`（未 commit）；源码/测试同步到 `H:\repo-current`
+  （sm75-2080ti 工作树，未 commit/reset），`ninfer-serve` 已增量链接。
+- 未跑 GPU（由 lead 串行验证）；R4a（small-band leaf 切 mapped host）/R4b（compact active-row
+  QSA index planes）**未做**，等 GPU A/B 与后续 wave。
+- 审计背景：`docs/maintainer/round18-controller-c1c8-audit.md`。
+
+## 1. 已实现内容
+
+### P0-R1 canonical restore target（state-profile Construction band）
+- `core/controller_recipe.h`：
+  - 新增 `controller_recipe_qsa_restore_slots_default(startup, concurrency, max_context,
+    enable_vision)`：纯 recipe/scene 函数，不看 operator 物理 state override。
+    C8 near vision（`startup.state_image_slots>=8`）→ 16384；C4/C3 → 16384；C5..C7 → vision 16384
+    / 非 vision 8192；C8 full/low 或非 vision → 4096/8192。
+  - 保留启动期 16K opt-out：`controller_recipe_q4native_stream_slots_default(..., effective)`
+    C8 near vision effective=1 → 4096。
+- `core/controller_mode.h`：
+  - 新增 `qsa_state_profile_restore_window_blocks(mode,n_blocks)`（当前 mode 的
+    `qsa_host_tier_window_cap` 并 clamp 到 n_blocks）。
+  - 新增 `qsa_state_profile_target_for_scene(mode, state_base_slots, loop_capacity, blocks_per_row,
+    n_blocks, canonical_slots)`：small band 1..2 保持 32768/131072；construction band 用 canonical
+    slots + 当前 mode window。
+- `runtime/engine/engine_core.h`：
+  - 新增成员 `enable_vision_`、`startup_state_base_slots_`、`qsa_restore_slots_`、
+    `qsa_restore_window_blocks_`；启动记录 canonical restore（`qsa_restore_slots_` 0 时回退实际
+    construction slots）；`state_profile_qsa_targets()` 改用新 scene helper 与当前 mode window。
+  - 若 canonical slots 与启动实际 slots 不同，启动打印 `[state-profile] QSA canonical restore
+    target slots=... window=... (startup construction slots=...)`。
+
+### P0-R2 S1（EC ceiling 固定为启动 baseline）
+- `expert_path_control.h`：新增 `state_ec_fixed_pool_ceiling_mb(default, baseline)` 与
+  `state_ec_s1_pool_ceiling_mb(default, baseline, active, high_water, credit)`（后三参数被显式忽略：
+  active/high-water/credit 不改变结果）。
+- `engine_core.h`：
+  - 构造时记录 `startup_state_base_slots_ = device_state_image_slots(max_concurrency +
+    device_state_slots.value_or(max_concurrency))`，即启动有效物理 StateImage base slots。
+  - pool attach 改用 `startup_state_base_slots_` 调 `controller_recipe_pool_growth_ceiling_mb`
+    （修正 8641-8644 传 VMM 地址空间 max 的错误），并将 hi 固定为
+    `min(pool_limit_mb, startup pool_mb)`（S1 baseline）。
+  - `refresh_state_ec_pool_credit()` 使用 `state_ec_s1_pool_ceiling_mb`，不再把 ceiling 抬到 VMM；
+    `state_ec_credit_bytes_` 仅作 telemetry/日志；高水位 reclaim 仍用
+    `state_ec_highwater_pool_ceiling_mb`（回 baseline 后再 grow state）。
+  - 日志 `[state-slot-major] state<->EC dynamic eligible: ... startup_state_base_slots=...
+    default_ceiling=... (S1 fixed startup baseline; state credit telemetry only ...)` 与
+    `[ctl] expert pool dial ceiling ... (startup baseline; ...)`。
+- 行为：8→1 与 1→8 在 state=1 都保持 EC baseline（C8 12782）且不再被 state 释放 credit 吸走
+  → free 预期 ~2.3–2.5 GiB（待 GPU 实测确认）；WDDM shrink 后仍可恢复到 baseline。
+
+### P0-R3 记账 / 可观测性
+- `qsa_stream_runtime.h/.cpp`：
+  - `CapacitySnapshot` 增 `active_table_rows`、`index_leaf_bytes`、`index_coarse_bytes`、
+    `index_device_bytes`、`index_host_bytes`；`qsa_stream_capacity(active_base_slots=0,
+    loop_passes=0)` 计算实际 active rows（Program 传入 live active base slots 与 loop passes），
+    index 字节按层 leaf keys/scales + coarse keys/scales 及 host/device flag 累加。
+- `program.h/.cpp`：`QsaStreamResizeReport` 增同名字段；`Program::qsa_stream_capacity()` /
+  `resize_qsa_stream_capacity()` 传入 active base slots 与 loop passes 并填充。
+- `include/ninfer/engine.h`、`engine.cpp`、`serve/generation_service.h`：
+  - `QsaStreamResizeState` 增同名字段并透传；新增
+    `Engine::state_image_bytes_per_base_slot()`（Program 现有 accessor）及 service 透传。
+- `serve/control.h/.cpp`：
+  - `/control/state.tiers.vram.state_images_mib` 改为真实 VMM mapped：
+    `active_base_slots × state_image_bytes_per_base_slot`（C8 T=2：state8=1152、state1=144 MiB）；
+    旧逻辑值保留为 `state_images_logical_mib`（=active_base × checkpoint image bytes）。
+  - 新增 `vram.qsa_index_mib`（leaf+coarse 总字节）、`vram.qsa_index_device_mib`、
+    `vram.qsa_table_rows`、`vram.qsa_active_table_rows`；原 `ram.qsa_index_host_mib` 保留。
+- `program_impl.cpp`：`resize_state_image_slots` grow/shrink 日志增加绝对 `total_mapped=...
+  active_slots=%u/%u`（仍保留 delta mapped/released）。
+- `model_instance.cpp`：tier-plan QSA `table_rows` 改为 `max_concurrency × loop_passes`
+  （与 startup.cpp loop_kv_rows 一致），slot table/backing/window 记账随之修正；新增启动日志
+  `[tier-plan] qsa memory (outside fixed; startup geometry): table_rows=... n_blocks=... slot_table=...
+  pinned_window=... window_blocks=... | index_leaf=... index_coarse=... index_device=... index_host=...
+  | backing_logical=...`；最终 `[tier-plan] ... fixed=...` 文案标注 `(startup snapshot; ...)`。
+
+### P2-R5 recipe 扩到 C=1..8
+- `controller_recipe.h`：
+  - `controller_recipe_name` 增加 c3/c5/c6/c7；`controller_recipe_profile_for` 支持 q4native
+    1..8（非 q4native 仍只 1/2/4/8）；0/9 等仍 unsupported。
+  - Full：EC = C<=4 ? 16000 : 15300；state_images = C；C3 同 C4，C5..C7 同 C8 阶梯。
+  - Auto-safe Near：C1/C2 EC14900/state1；C3/C4 EC14000/state1；**C5..C8 EC12800/state=C**
+    （true-C near）；Low：全 C EC14000/state1；Stable：EC14000/state1/chunk2048。
+  - Auto/Perf chunk4096+ALLOW_BIG、lane_quantum c>=2→8、keep_tail c<=4→1/c>4→0；LOOP override
+    对 c>4 且非 Stable 生效（C5..C8）；token_fast c>=2；ACTIVE=c；HOST_LEG_GRAPH_BATCH=c。
+  - `controller_recipe_qsa_stream_slots_default` 泛化到 C3/C4 → 16384；
+    `controller_recipe_c8_qsa_stream_slots_default` 泛化到 C5..C8 near vision true-C → 16384；
+    新增 `controller_recipe_q4native_stream_slots_default`（启动实际值）：
+    C3/C4→16384；C5..C7→vision 16384 / 非vision 8192；C8→near vision true-8 16384，否则
+    vision 4096 / 非vision 8192。
+- `model_instance.cpp`：QSA 默认块改用 `controller_recipe_q4native_stream_slots_default`；
+  C3 现在也写 `NINFER_QSA_STREAM_SLOTS=16384`；C5..C7 vision 写 16384 / 非 vision 8192；C8 保持
+  task-56（effective state slots=1 仍 opt-out 为 4096）。
+- 测试：`tests/test_controller_recipe.cpp` 原 C=3 unsupported 改为 1..8 supported，并逐 C 断言
+  Auto/Perf/Stable、near/low、名称、env、QSA 默认与 restore target、dummy 规则等。
+
+### P2-R6 console 对齐
+- `tools/console/lmcache_console.py`：`unified_q4native_console_scene` 的 C 集合改为
+  `1 <= max_concurrency <= 8`；`Launcher.start` 的 `max_concurrency` 校验 1..64 → 1..8。
+  draft 默认、expert profile、prefill staging 注入经 unified 函数自动扩到 1..8。
+- 同步：`repo-current/tools/console/lmcache_console.py` 与 release
+  `R:\infer-a3b-release-20261224-final7\console\lmcache_console.py`（release 副本与 perf-regress
+  仅原 2 行差异，allowlist 改动保留，已覆盖同步；release 的 `test_console_env.py` 未覆盖）。
+- `tools/console/test_console_env.py`：C=3 的断言改为支持；循环 1..8；另外 3 处**既有**
+  stale 期望（DFlash2 默认 draft=12）更新为当前代码常量 `_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT=7`
+  （否则 console 测试在进入本轮新增断言前即失败）。
+
+### task-103：streamed-QSA dummy paged-KV 全驻留规则
+- `controller_recipe.h`：
+  - `kDefaultKvDummyResidentMaxBytes = 192 MiB`（初版 16 MiB，GPU 实测后按 lead 反馈上调；
+    见 §5）；
+    `controller_recipe_kv_dummy_resident_max_bytes()` 读 `NINFER_KV_DUMMY_RESIDENT_MAX_MIB`
+    （未设/空/非法/负 → 192 MiB；0 允许，表示仅 extra=0 才全驻留）。
+  - `controller_streamed_qsa_dummy_kv_device_resident(all_full_attention_layers_indexed,
+    extra_page_groups, payload_bytes_per_page_group, max_extra_bytes)`：纯判定；all indexed 且
+    `extra * payload <= max_extra_bytes` → true（不设 resident_cap）；否则 false（保留旧 cap）。
+- `model_instance.cpp`（原 `if (!loop_graph_full_kv)` 内）：
+  - 在 streamed-QSA + Automatic + tiered + host-tier on 条件下，额外页数 =
+    `capacity_curve.maximum_main_page_groups - capacity_curve.minimum_main_page_groups`；
+    all-indexed = `full_attention_layers != 0 && indexed_attention_layers == full_attention_layers`。
+  - 判定 true 时**不设置** `strides.resident_cap_page_groups`（保持 resident=logical、
+    host_payload=0）；false 时保留原 `resident_cap_page_groups = minimum_main_page_groups`。
+  - 启动日志：`[kv-tier] streamed-QSA dummy KV: all %u full-attention layers indexed, extra=...
+    page(s) x ... B = ... B <= ... B ...; keep all logical pages device-resident (host_payload=0;
+    graph capture allowed)` 或 `... keep minimum resident cap (...)`。
+- 保留 `!loop_graph_full_kv` 与 qsa_host_tier_on 等原条件。
+
+## 2. 测试与构建结果
+
+- g++（perf-regress）：
+  - `tests/test_controller_recipe.cpp` → `controller recipe: ok`（exit 0）。
+  - `tests/core/test_state_ec_dynamic.cpp` → `state<->EC dynamic: generic any-model/any-C policy OK`（exit 0）。
+  - `tests/ops/softmax_attention/qsa/test_qsa_eager_pin.cpp` → `QSA eager pin cursor: PASS`（exit 0）。
+- MSVC（repo-current，vcvars64 + ninja 增量；未触发 CMake 重配）：
+  - 构建目标 `ninfer_controller_recipe_test ninfer_state_ec_dynamic_test
+    ninfer_controller_headroom_test ninfer_qsa_eager_pin_test ninfer_three_tier_telemetry_test`
+    → exit 0（146 steps，含 header 影响到的 ops/model/engine/serve libs）。
+  - 运行：`controller recipe: ok`、`state<->EC dynamic: generic any-model/any-C policy OK`、
+    `controller headroom: all checks passed`、`QSA eager pin cursor: PASS`、
+    `test_three_tier_telemetry: all checks passed`，全部 exit 0。
+  - `ninja -C build-win ninfer-serve` → exit 0；`build-win/apps/ninfer-serve.exe` 2027-01-01
+    **21:14:00**，475,470,848 bytes（最后一次为 log 格式修正重链）。
+  - 新增 `tests/runtime/test_three_tier_telemetry.cpp` 断言：state_images_mib=1152 / logical=571、
+    qsa_index_mib=1650 / index_device_mib=1320 / table_rows=16 / active_table_rows=2 → PASS。
+- Python（perf-regress 与 repo-current）：`python tools/console/test_console_env.py` →
+  `console startup env: ok`（exit 0）。release 副本仅同步 `lmcache_console.py`。
+- `git diff --check`（perf-regress）exit 0；perf-regress 与 repo-current 的 20 个改动文件哈希一致；
+  release console 脚本与 perf-regress 完全一致。
+
+## 3. 待 GPU 验证 / 已知与预期不一致处
+
+1. **R1 验收**：state=1 启动 C8 应打印 `[state-profile] QSA canonical restore target slots=16384
+   window=32768`；1→8 后 `[state-profile] QSA restore construction` 目标应为 16384/32768（Auto）
+   或 16384/131072（Performance，运行中切 mode 也应跟随）。8 启动构造仍 16384/32768。
+2. **R2 验收**：8→1 与 1→8 在 state=1 都不应再出现 ceiling=15999/VMM 增长；日志应显示
+   `S1 fixed startup baseline`、`pool_ceiling=...baseline...`；free 预期都 ~2.3–2.5 GiB、无 WDDM
+   enter；1→8 前 still reclaim 到 baseline（`[state-slot-major] state<->EC reclaim ...`）。
+3. **R3 验收**：`/control/state.tiers.vram.state_images_mib` 在 state8=1152、state1=144；
+   `state_images_logical_mib` 571/71；`qsa_index_mib`=1650、`qsa_index_device_mib`=1320、
+   `qsa_table_rows`=16、`qsa_active_table_rows`=2(state1)/16(state8)（C8 T=2，leaf device）；
+   `[state-slot-major] manual/idle/active shrink ... active_slots=2/16 total_mapped=144.0 MiB`；
+   `[tier-plan] qsa memory` 行显示 table_rows=16/326/... 与 index_device=1650（C8）。
+   `[tier-plan] fixed=... (startup snapshot; ...)`。
+4. **task-103 重要偏差（需 lead 决定）**：
+   - C1 auto：按当前代码 `maximum=4682/minimum=4096 → extra=586 × payload`（T=2 下 payload
+     2560 或 5120 B → 1.43/2.86 MiB）≤16 MiB → **会全驻留**，`[kv-tier] resident=logical
+     host_payload=0`，图可捕获。符合预期。
+   - **C8/262k auto（初版 16 MiB 阈值时的偏差，已在 §5 用 192 MiB 默认解决）**：当前 recipe 下发
+     `NINFER_KV_AUTO_LANE_TOKENS=262144`（`controller_recipe.h`），且
+     `apply_qsa_streamed_profile_defaults` 对未设 env 的 streamed C>1 也会置 `max`；按
+     startup.cpp，`maximum_main_page_groups` 实际为 **37450**（round17 文档亦记录
+     `maximum=37450`），`minimum_main_page_groups=4096` → extra **33354 页**（不是 4096）。
+     按 2560 B/页 = 81.4 MiB、按 round17 文档的 5120 B/页 = **162.9 MiB**，均 **>16 MiB** →
+     初版 16 MiB 默认下 C8/262k 仍会设置 `resident_cap=minimum`，**不会** host_payload=0/图捕获。
+     要得到 lead 期望的 C8/262k 全驻留，需要至少 `NINFER_KV_DUMMY_RESIDENT_MAX_MIB=192`
+     （或 256）并接受 +163 MiB（若 stride 5120）设备占用；或改 recipe 的
+     `NINFER_KV_AUTO_LANE_TOKENS`/逻辑容量（会改变 KV capacity 语义）。C8/1M 默认（kv budget
+     `max`，extra≈133413 页，325/650 MiB）在 192/256 MiB 阈值下仍保持 cap；但 C8/1M 若显式
+     `KV_AUTO_LANE_TOKENS=262144`（extra 28672 页，70/140 MiB）则可能被 192 MiB 阈值放开——
+     需按实际 payload_stride 选择阈值或单独规则。**本轮按 lead 明确要求实现默认 16 MiB 纯阈值
+     规则与对应 host 单测，未擅自改默认值。** GPU 启动日志会打印实际 extra bytes 与 threshold，
+     可直接核对 stride。
+5. **R5 新并发**：C3/C5/C6/C7 为新几何，需 GPU 逐 C 短/长/并发验证（EC/state/QSA/window/
+   ACTIVE/token_fast）；C8 保持原实测配置。C5..C7 near 为 true-C（state=c/EC12800）。
+6. **未做**：R4a（small-band leaf/coarse 切 mapped host）与 R4b（compact active-row index）。
+   当前 C8 state1 与 8 启动 QSA index 仍为 16 行 1650 MiB（device leaf），本 wave 未改变
+   index 行数；slots/window/pool/free/telemetry 对称性由上述改动解决。
+
+## 4. 改动文件清单（perf-regress）
+
+源码（15）：
+- `src/core/controller_recipe.h`
+- `src/core/controller_mode.h`
+- `src/runtime/engine/engine_core.h`
+- `src/runtime/engine/model_instance.cpp`
+- `src/models/common/text_arch/execution/expert_path_control.h`
+- `src/models/common/text_arch/state/qsa_stream_runtime.h`
+- `src/models/common/text_arch/state/qsa_stream_runtime.cpp`
+- `src/models/common/text_arch/program/program.h`
+- `src/models/common/text_arch/program/program.cpp`
+- `src/models/common/text_arch/program/program_impl.cpp`
+- `src/runtime/engine/engine.cpp`
+- `include/ninfer/engine.h`
+- `src/serve/control.h`
+- `src/serve/control.cpp`
+- `src/serve/generation_service.h`
+
+测试（4）：`tests/test_controller_recipe.cpp`、`tests/core/test_state_ec_dynamic.cpp`、
+`tests/runtime/test_three_tier_telemetry.cpp`、`tools/console/test_console_env.py`
+脚本（1）：`tools/console/lmcache_console.py`（另同步 release 副本）
+
+## 5. 追加：GPU 实测后的两个默认值（2027-01-01 21:2x，lead 反馈）
+
+### 5.1 dummy KV 默认阈值 16 MiB → 192 MiB
+- 依据 lead GPU 实测：C8/262k auto 实际 `maximum=37450 / minimum=4096`，extra=33354 页；
+  5120 B/页时 **162.9 MiB**（2560 B/页时 81.4 MiB）。192 MiB 阈值下 C8/262k auto 走
+  dummy 全驻留（+~163 MiB device：state8 free≈1627→~1464、state1 free≈2385→~2222），
+  no-spec C8 state1/state8 整步图可捕获；C8/1M 默认 extra≈650 MiB 仍保持 cap。
+- 已改：`kDefaultKvDummyResidentMaxBytes = 192ULL << 20`；`NINFER_KV_DUMMY_RESIDENT_MAX_MIB`
+  覆盖保留（0/非法/负/未设语义不变：0 仅 extra=0 全驻留，非法/负/未设→192 MiB）。
+- 单测更新：586×2560 pass；33354×5120 pass（162.9 MiB）与 33354×2560 pass；28672×2560
+  pass（70 MiB）；C8/1M 默认 133413×5120≈650 MiB fail、133413×2560≈326 MiB fail；192 MiB
+  边界 78643×2560 pass / 78644×2560 fail；显式 16 MiB 边界（6553 pass/6554 fail）仍保留；
+  env override "8"→8 MiB、invalid/unset→192 MiB。
+- 启动日志不变：`[kv-tier] streamed-QSA dummy KV: ... extra=... page(s) x ... B = ... B <=/> ... B ...`，
+  其中阈值打印 192 MiB（201326592 B）。
+
+### 5.2 recipe 默认增加 `NINFER_HEAT_SWAP_BUDGET=8192`
+- 依据 lead GPU 实测（state1 C8 recipe + 显式 kv262144 + 显式 profile+ADAPTIVE=1、spec none、
+  42-token chat prompt、同 prompt 连续 128-token 请求）：
+  - 默认 swap budget 192：round1 swaps=192、coverage 0.786→0.837、decode 56–70 tok/s；
+  - `NINFER_HEAT_SWAP_BUDGET=8192`：swaps=4143、coverage 0.7874→0.9882、`[decode-gpu]` mean
+    14.0→**8.0 ms**、decode **116.9/115.2/123.1 tok/s**；交替两种 prompt 时第一族
+    120.4/117.9、第二族 84–88；re-seat 后 `[graph] ordinary family captured` 重新出现。
+- 已改：`controller_recipe_env_defaults` 的 q4native 分支新增
+  `add("NINFER_HEAT_SWAP_BUDGET", "8192")`（位于 `NINFER_HOST_FULL_PIN` 之后；通过
+  `set_env_default` 下发，operator 显式 env 仍优先）。非 q4native 分支不加。
+  recipe env 计数相应 +1：Auto/Perf DFlash2 C1=36、C2/C4/C8=39；Stable C1=35、C2/4/8=38；
+  MTP 再 +9。
+- adaptive hot-set 默认确认：`expert_heat_policy.h` 的 `env_policy_enabled()` 默认 true；
+  `model_instance.cpp` q4native 选择逻辑（约 7073-7079）中 `heat_auto_seed = heat_cfg.enabled
+  && hot_set_variant && !policy_off && !adaptive_env_off`，因此即使显式
+  `NINFER_EXPERT_PROFILE` 给出固定 seed，只要未显式 `NINFER_EXPERT_PROFILE_ADAPTIVE=0` 或
+  `NINFER_HEAT_POLICY=0`，`selection.adaptive` 仍为 true、phase=profiled（controller heat
+  policy active）；console 的 `default_console_expert_profile` 只注入 `NINFER_EXPERT_PROFILE`，
+  不设置 ADAPTIVE/HEAT_POLICY/HEAT_SWAP_BUDGET（仅在 operator 已显式设置这些 env 时跳过注入），
+  故 live console 场景会使用 recipe 的 8192 且 adaptive 保持开启；只有显式
+  ADAPTIVE=0 / HEAT_POLICY=0 才关闭。`repeatable` 模式的后续覆盖
+  （HEAT_SWAP_BUDGET=0/ADAPTIVE=0）保持原顺序。
+- 测试：`tests/test_controller_recipe.cpp` 在逐 C 循环中断言 Auto full env
+  `NINFER_HEAT_SWAP_BUDGET=8192`，并断言 Stable/Performance env 同样为 8192。
+
+### 5.3 本轮附加构建/测试（repo-current）
+- 同步 `controller_recipe.h`、`tests/test_controller_recipe.cpp` 到 repo-current 后：
+  `ninfer-serve` 增量构建 exit 0，`build-win/apps/ninfer-serve.exe` **2027-01-01 21:25:02**，
+  475,470,848 bytes。
+- 重建并运行 `ninfer_controller_recipe_test`（`controller recipe: ok`）、
+  `ninfer_state_ec_dynamic_test`（OK）、`ninfer_controller_headroom_test`（all checks passed）、
+  `ninfer_three_tier_telemetry_test`（all checks passed）；全部 exit 0。
+  `python tools/console/test_console_env.py` → `console startup env: ok` exit 0。

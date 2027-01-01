@@ -994,7 +994,7 @@ def unified_q4native_console_scene(model: str, max_context: int, max_concurrency
     return (
         q4native_artifact
         and max_context == 262144
-        and max_concurrency in (1, 2, 4, 8)
+        and 1 <= max_concurrency <= 8
         and not (family_defaults is not None and family_defaults.strip() == "0")
         and console_recipe_gate(console_env) != "off"
     )
@@ -1522,7 +1522,7 @@ class Launcher:
             try:
                 port = self._int(payload, "port", 11438, 1024, 65535)
                 max_context = self._int(payload, "max_context", 2048, 256, 1 << 20)
-                concurrency = self._int(payload, "max_concurrency", 1, 1, 64)
+                concurrency = self._int(payload, "max_concurrency", 1, 1, 8)
                 prefill_chunk = self._int(payload, "prefill_chunk", 1024, 64, 65536)
                 kv_dtype = str(payload.get("kv_dtype") or "bf16").strip()
                 if kv_dtype not in self.KV_DTYPES:

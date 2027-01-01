@@ -483,6 +483,11 @@ Json tier_state_json(const TierStateObservation& observation) {
     note(observation.qsa_slots, "vram.qsa_slots");
     note(observation.qsa_slot_mib, "vram.qsa_slot_mib");
     note(observation.state_images_mib, "vram.state_images_mib");
+    note(observation.state_images_logical_mib, "vram.state_images_logical_mib");
+    note(observation.qsa_index_mib, "vram.qsa_index_mib");
+    note(observation.qsa_index_device_mib, "vram.qsa_index_device_mib");
+    note(observation.qsa_table_rows, "vram.qsa_table_rows");
+    note(observation.qsa_active_table_rows, "vram.qsa_active_table_rows");
     note(observation.workspace_mib, "vram.workspace_mib");
     note(observation.graphs_mib, "vram.graphs_mib");
     note(observation.expert_arena_mib, "ram.expert_arena_mib");
@@ -528,6 +533,11 @@ Json tier_state_json(const TierStateObservation& observation) {
         {"qsa_slots", integer(observation.qsa_slots)},
         {"qsa_slot_mib", number(observation.qsa_slot_mib)},
         {"state_images_mib", number(observation.state_images_mib)},
+        {"state_images_logical_mib", number(observation.state_images_logical_mib)},
+        {"qsa_index_mib", number(observation.qsa_index_mib)},
+        {"qsa_index_device_mib", number(observation.qsa_index_device_mib)},
+        {"qsa_table_rows", integer(observation.qsa_table_rows)},
+        {"qsa_active_table_rows", integer(observation.qsa_active_table_rows)},
         {"workspace_mib", number(observation.workspace_mib)},
         {"graphs_mib", number(observation.graphs_mib)}};
     out["ram"] = Json{
@@ -620,9 +630,27 @@ void HttpServer::register_control_routes() {
             tiers.kv_device_mib = static_cast<double>(memory.kv_payload_bytes) / kMib;
             tiers.qsa_slots    = static_cast<std::int64_t>(qsa.enabled ? qsa.slots_after : 0);
             tiers.qsa_slot_mib = static_cast<double>(qsa.slot_bytes_after) / kMib;
+            // task-102/R3: state_images_mib is the REAL VMM-mapped footprint:
+            // active_base_slots x slot_bytes x loop_passes. The older logical figure
+            // (active_base x checkpoint image bytes) omitted extra loop passes and is kept as
+            // state_images_logical_mib so both views remain visible.
+            const double active_state_slots =
+                static_cast<double>(runtime.state_image_active_base_slots);
             tiers.state_images_mib =
-                static_cast<double>(runtime.state_image_active_base_slots) *
-                static_cast<double>(geometry.state_image_bytes) / kMib;
+                active_state_slots * static_cast<double>(service_->state_image_bytes_per_base_slot()) /
+                kMib;
+            tiers.state_images_logical_mib =
+                active_state_slots * static_cast<double>(geometry.state_image_bytes) / kMib;
+            const double qsa_index_total_bytes =
+                qsa.enabled
+                    ? static_cast<double>(qsa.index_leaf_bytes + qsa.index_coarse_bytes)
+                    : 0.0;
+            tiers.qsa_index_mib = qsa_index_total_bytes / kMib;
+            tiers.qsa_index_device_mib =
+                (qsa.enabled ? static_cast<double>(qsa.index_device_bytes) : 0.0) / kMib;
+            tiers.qsa_table_rows = static_cast<std::int64_t>(qsa.enabled ? qsa.table_rows : 0);
+            tiers.qsa_active_table_rows =
+                static_cast<std::int64_t>(qsa.enabled ? qsa.active_table_rows : 0);
             tiers.workspace_mib = static_cast<double>(memory.workspace.capacity_bytes) / kMib;
             if (memory.cuda_graph) {
                 tiers.graphs_mib =

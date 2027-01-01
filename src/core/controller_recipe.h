@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -201,7 +202,8 @@ controller_recipe_auto_safe_tier(ControllerRecipeVariant variant, ControllerMode
     ControllerRecipeVariant variant, ControllerMode mode, std::uint32_t concurrency,
     std::uint32_t max_context) noexcept {
     (void)mode;
-    if (variant != ControllerRecipeVariant::Q4Native || concurrency != 4U ||
+    if (variant != ControllerRecipeVariant::Q4Native ||
+        (concurrency != 3U && concurrency != 4U) ||
         max_context != 262144U) {
         return 0U;
     }
@@ -253,7 +255,11 @@ struct ControllerRecipeProfile {
     switch (concurrency) {
     case 1: return "q4native-262k-c1";
     case 2: return "q4native-262k-c2";
+    case 3: return "q4native-262k-c3";
     case 4: return "q4native-262k-c4";
+    case 5: return "q4native-262k-c5";
+    case 6: return "q4native-262k-c6";
+    case 7: return "q4native-262k-c7";
     case 8: return "q4native-262k-c8";
     default: return "q4native-262k-unsupported";
     }
@@ -343,7 +349,15 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     profile.mode = mode;
     profile.concurrency = concurrency;
     profile.name = controller_recipe_name_for(variant, concurrency);
-    if (concurrency != 1 && concurrency != 2 && concurrency != 4 && concurrency != 8) {
+    if (concurrency < 1U || concurrency > 8U) {
+        return profile;
+    }
+    if (concurrency != 1 && concurrency != 2 && concurrency != 4 && concurrency != 8 &&
+        variant != ControllerRecipeVariant::Q4Native) {
+        // task-102/R5: the q4native lane ladder covers every legal concurrency 1..8
+        // (C3 mirrors C4; C5..C7 use C8's fuller memory geometry). The other artifact
+        // families keep their measured 1/2/4/8 recipe set; legacy family defaults still
+        // serve their other lane counts when the gate is off.
         return profile;
     }
     if (variant == ControllerRecipeVariant::Unknown) {
@@ -400,6 +414,7 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     }
     profile.supported = true;
     profile.token_fast = concurrency >= 2;
+    const std::uint32_t full_ec = concurrency >= 5 ? 15300U : 16000U;
     switch (mode) {
     case ControllerMode::Stable:
         profile.expert_cache_mb = 14000;
@@ -410,7 +425,7 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
         profile.keep_tail_capture = true;
         break;
     case ControllerMode::Performance:
-        profile.expert_cache_mb = concurrency == 8 ? 15300 : 16000;
+        profile.expert_cache_mb = full_ec;
         profile.state_image_slots = concurrency;
         profile.prefill_chunk = 4096;
         profile.lane_quantum = concurrency >= 2 ? 8 : 1;
@@ -418,14 +433,15 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
         profile.keep_tail_capture = false;
         break;
     case ControllerMode::Auto:
-        profile.expert_cache_mb = concurrency == 8 ? 15300 : 16000;
+        profile.expert_cache_mb = full_ec;
         profile.state_image_slots = concurrency;
         profile.prefill_chunk = 4096;
         profile.lane_quantum = concurrency >= 2 ? 8 : 1;
         profile.allow_big_prefill_chunk = true;
-        // The strict C8 recipe deliberately keeps the merge fold (docs 183); C1/C2/C4 keep the
+        // The strict C8 recipe deliberately keeps the merge fold (docs 183); C1..C4 keep the
         // capture point so a repeated chat prompt hits the cached prefix. C8's EC15300 budget is
         // what makes its chunk4096 fit (docs 187); EC15700 + chunk4096 is the WDDM-slow fallback.
+        // task-102/R5 extends the same rule to C5..C7 (EC15300 full / EC12800 near).
         profile.keep_tail_capture = concurrency <= 4;
         break;
     }
@@ -462,16 +478,27 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
         // The Auto free-headroom pool dial is clamped to the startup capacity for this C8 state8
         // reservation (controller_recipe_c8_true8_pool_growth_capped below) so an idle sample of
         // ~1554 MiB cannot grow the pool back toward ~13004 after its 60 s window.
-        if (profile.concurrency >= 8) {
+        if (profile.concurrency >= 5) {
+            // task-102/R5: C5..C7 join C8's true-C near geometry (seed/hold all c StateImages).
+            // Their state/VMM/index footprint is bounded by the measured C8 true-8 anchor, so
+            // EC12800 stays within the validated cap; GPU A/B still gate the default. C8 keeps
+            // its task-44/task-56 measured values byte-for-byte.
             profile.expert_cache_mb = 12800U;
-            profile.state_image_slots = profile.concurrency; // 8: seed/hold all lanes, no grow
+            profile.state_image_slots = profile.concurrency; // seed/hold all c lanes, no grow
+            return profile;
+        }
+        if (profile.concurrency >= 3) {
+            // C3 mirrors C4 (EC14000 + state1 near); its state/index footprint is smaller than
+            // the measured C4 arm.
+            profile.expert_cache_mb = 14000U;
+            profile.state_image_slots = 1;
             return profile;
         }
         // C4 near uses EC14000. EC14000 + QSA auto left warm idle free ~1979.8 MiB against the
         // long-term 1.1-1.2 GiB target; +800 MiB of expert cache (pool ~14759) targets idle
         // ~1.18 GiB. C1/C2 keep the measured EC14900 near ceiling. state1/chunk4096/ALLOW_BIG
         // stay unchanged; QSA stream slots remain unset (KV/engine auto), not a fixed 49152.
-        profile.expert_cache_mb = profile.concurrency == 4 ? 14000U : 14900U;
+        profile.expert_cache_mb = 14900U;
         profile.state_image_slots = 1;
         return profile;
     }
@@ -492,17 +519,17 @@ controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mo
     return adapter != nullptr && *adapter != '\0';
 }
 
-// C8 auto/performance normally use KEEP_TAIL_CAPTURE=0 (strict throughput recipe: keep the merge
-// fold). The loop runtime needs the capture kept so a repeated T>=2 prompt can reuse its per-pass
-// checkpoint; without it docs 200's C8 parity gate is 35/43 instead of 43/43. This is a startup
-// profile choice only: non-loop C8 stays 0, and an explicit operator env still wins in
-// set_env_default. C1-C4 and stable already keep the tail, so only C8 auto/performance change.
+// C5..C8 auto/performance normally use KEEP_TAIL_CAPTURE=0 (strict throughput recipe: keep the
+// merge fold). The loop runtime needs the capture kept so a repeated T>=2 prompt can reuse its
+// per-pass checkpoint; without it docs 200's C8 parity gate is 35/43 instead of 43/43. This is a
+// startup profile choice only: non-loop C5..C8 stay 0, and an explicit operator env still wins in
+// set_env_default. C1-C4 and stable already keep the tail, so only C5..C8 auto/performance change.
 [[nodiscard]] inline ControllerRecipeProfile
 controller_recipe_with_loop_capture(ControllerRecipeProfile profile,
                                      bool loop_runtime_requested) noexcept {
     if (!profile.supported) return profile;
     profile.loop_runtime_requested = loop_runtime_requested;
-    if (loop_runtime_requested && profile.concurrency == 8 &&
+    if (loop_runtime_requested && profile.concurrency > 4 &&
         profile.mode != ControllerMode::Stable) {
         profile.keep_tail_capture = true;
         profile.loop_capture_override = true;
@@ -576,6 +603,14 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     add("NINFER_SEAT_PRESERVE", "1");
     add("NINFER_EXPERT_HOST_ARENA_MB", "19000");
     add("NINFER_HOST_FULL_PIN", "1");
+    // task-102/R2 follow-up (GPU 2027-01-01): the adaptive hot-set swap budget for the unified
+    // q4native recipes is 8192. Measured on C8 state1 (explicit profile + ADAPTIVE=1, spec none,
+    // 42-token chat prompt, same prompt repeated to 128 tokens): the old 192 budget swapped 192
+    // experts per round (coverage 0.786 -> 0.837, decode 56-70 tok/s); 8192 swapped 4143
+    // (coverage 0.7874 -> 0.9882, [decode-gpu] mean 14.0 -> 8.0 ms, decode 116.9/115.2/123.1
+    // tok/s). Adaptive hot-set stays default-on even with an explicit NINFER_EXPERT_PROFILE
+    // (the heat policy's enabled default); set_env_default keeps any operator-named budget.
+    add("NINFER_HEAT_SWAP_BUDGET", "8192");
     // Unified recipe = controller recipe + the console-tuned q4native preset's extra flags (the
     // legacy preset used to set these from tools/console only). Explicit operator env wins.
     add("NINFER_UPLOAD_ARENA_LEASE", "1");
@@ -695,24 +730,114 @@ struct ControllerRecipeStartup {
 // 235.8/184.3/160.3 s, aggregate 3360/4298/4942 tok/s and TTFT median 231.7/178.4/156.4 s.
 // 16384 held min WDDM free 963.3 MiB (> LOW 850), WDDM enter 0, recapture/fatal 0, state base
 // 8/8, EC pool constant 12782.25 MiB; the extra slot storage is +255 MiB (4096 -> 16384).
-// Only this validated scene gets the 16K default: the applied q4native recipe must be C8,
-// 262k, vision, auto-safe near, with the true-8 state_image_slots recorded AND the effective
-// Device state images still >= 8 (an operator state-slot override opts out). C8 low (state1),
-// C8 full (auto_safe=false), non-vision scenes, every other context and other variants return
-// 0 and keep the existing engine 4096/8192/auto logic. The 32768-block host-tier window, the
-// merge gate, EC, state slots and the headroom policy are not read or changed here.
+// Only this validated scene gets the 16K default: the applied q4native recipe must be C5..C8,
+// 262k, vision, auto-safe near, with true-C state_image_slots recorded AND the effective Device
+// state images still >= C (an operator state-slot override opts out). C8 keeps its exact task-56
+// contract; task-102/R5 extends the same true-C near knee to C5..C7. C8 low (state1), C8 full
+// (auto_safe=false), non-vision scenes, every other context and other variants return 0 and keep
+// the engine 4096/8192/auto logic. The 32768-block host-tier window, the merge gate, EC, state
+// slots and the headroom policy are not read or changed here.
 [[nodiscard]] inline constexpr std::uint32_t controller_recipe_c8_qsa_stream_slots_default(
     const ControllerRecipeStartup& startup, std::uint32_t concurrency,
     std::uint32_t max_context, bool enable_vision,
     std::uint32_t effective_state_image_slots) noexcept {
     if (!startup.applied || startup.variant != ControllerRecipeVariant::Q4Native ||
         !startup.auto_safe || startup.auto_safe_tier != ControllerRecipeAutoSafeTier::Near ||
-        startup.concurrency != 8U || concurrency != 8U || max_context != 262144U ||
-        !enable_vision || startup.state_image_slots < 8U ||
-        effective_state_image_slots < 8U) {
+        startup.concurrency < 5U || startup.concurrency > 8U ||
+        concurrency != startup.concurrency || max_context != 262144U ||
+        !enable_vision || startup.state_image_slots < startup.concurrency ||
+        effective_state_image_slots < startup.concurrency) {
         return 0U;
     }
     return 16384U;
+}
+
+// task-102/R5: the full q4native 262k QSA startup-slot default. C3/C4 take the measured 16K C4
+// knee; C5..C7 take vision 16K / non-vision 8192; C8 keeps its task-56 contract exactly (near
+// vision true-8 -> 16K, otherwise vision 4096 / non-vision 8192). Returns 0 outside the applied
+// q4native 262k scene (the caller keeps its legacy 4096/8192/auto logic).
+[[nodiscard]] inline constexpr std::uint32_t controller_recipe_q4native_stream_slots_default(
+    const ControllerRecipeStartup& startup, std::uint32_t concurrency,
+    std::uint32_t max_context, bool enable_vision,
+    std::uint32_t effective_state_image_slots) noexcept {
+    if (!startup.applied || startup.variant != ControllerRecipeVariant::Q4Native ||
+        concurrency != startup.concurrency || max_context != 262144U) {
+        return 0U;
+    }
+    if (concurrency == 3U || concurrency == 4U) { return 16384U; }
+    if (concurrency >= 5U && concurrency <= 7U) {
+        return enable_vision ? 16384U : 8192U;
+    }
+    if (concurrency == 8U) {
+        const std::uint32_t c8 = controller_recipe_c8_qsa_stream_slots_default(
+            startup, concurrency, max_context, enable_vision, effective_state_image_slots);
+        if (c8 != 0U) { return c8; }
+        return enable_vision ? 4096U : 8192U;
+    }
+    return 0U;
+}
+
+// task-102/R1: canonical QSA geometry restored when the state-profile returns to the construction
+// band (lanes >= 3). It is a pure function of the applied recipe/scene, NOT of the startup
+// operator state-slot override: a state=1 launch (which legitimately opts the startup QSA
+// allocation down to 4096) must still restore 16384/32768 for the C8 near-vision scene once the
+// engine really holds >=8 lanes, matching an 8-lane startup. Returns 0 when no canonical target
+// is owned (caller falls back to the actual construction capacity).
+[[nodiscard]] inline constexpr std::uint32_t controller_recipe_qsa_restore_slots_default(
+    const ControllerRecipeStartup& startup, std::uint32_t concurrency,
+    std::uint32_t max_context, bool enable_vision) noexcept {
+    if (!startup.applied || startup.variant != ControllerRecipeVariant::Q4Native ||
+        concurrency != startup.concurrency || max_context != 262144U) {
+        return 0U;
+    }
+    if (concurrency == 3U || concurrency == 4U) { return 16384U; }
+    if (concurrency >= 5U && concurrency <= 7U) {
+        return enable_vision ? 16384U : 8192U;
+    }
+    if (concurrency == 8U) {
+        if (startup.auto_safe && startup.auto_safe_tier == ControllerRecipeAutoSafeTier::Near &&
+            enable_vision && startup.state_image_slots >= 8U) {
+            return 16384U;
+        }
+        return enable_vision ? 4096U : 8192U;
+    }
+    return 0U;
+}
+
+// task-103: streamed-QSA's legacy paged KV planes are tiny dummy pages (real KV lives in the QSA
+// host tier). When every full-attention layer is indexed, the automatic KV plan may keep ALL
+// declared logical pages Device-resident whenever the extra dummy payload above the curve minimum
+// is within this threshold (default 192 MiB). GPU-measured scene: C8/262k auto has
+// maximum=37450/minimum=4096 -> extra=33354 pages; at 5120 B/page that is 162.9 MiB (81.4 MiB at
+// 2560 B/page), so 192 MiB admits the validated C8/262k all-resident path (+~163 MiB device,
+// free state8 ~1627->1464, state1 ~2385->2222) while C8/1M's default extra (~650 MiB at 5120
+// B/page) stays over the threshold and keeps the minimum residency cap. C1 auto's extra 586 pages
+// (~1.43/2.86 MiB) is far below. NINFER_KV_DUMMY_RESIDENT_MAX_MIB overrides the threshold.
+inline constexpr std::uint64_t kDefaultKvDummyResidentMaxBytes = 192ULL << 20;
+
+[[nodiscard]] inline std::uint64_t controller_recipe_kv_dummy_resident_max_bytes() noexcept {
+    const char* value = std::getenv("NINFER_KV_DUMMY_RESIDENT_MAX_MIB");
+    if (value == nullptr || *value == '\0') return kDefaultKvDummyResidentMaxBytes;
+    if (*value == '-') return kDefaultKvDummyResidentMaxBytes;
+    char* end = nullptr;
+    const unsigned long long mib = std::strtoull(value, &end, 10);
+    if (end == value || *end != '\0' ||
+        mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
+        return kDefaultKvDummyResidentMaxBytes;
+    }
+    return static_cast<std::uint64_t>(mib) << 20;
+}
+
+// Pure decision for task-103: true => do NOT set resident_cap_page_groups (keep resident == logical,
+// host_payload == 0 so the whole-step graph can capture). false => keep the existing minimum cap.
+[[nodiscard]] inline constexpr bool controller_streamed_qsa_dummy_kv_device_resident(
+    bool all_full_attention_layers_indexed, std::uint64_t extra_page_groups,
+    std::uint64_t payload_bytes_per_page_group, std::uint64_t max_extra_bytes) noexcept {
+    if (!all_full_attention_layers_indexed) return false;
+    if (payload_bytes_per_page_group == 0) return false;
+    if (extra_page_groups == 0) return true;
+    if (max_extra_bytes == 0) return false;
+    return extra_page_groups <= max_extra_bytes / payload_bytes_per_page_group;
 }
 
 namespace controller_recipe_detail {

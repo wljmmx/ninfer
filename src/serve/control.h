@@ -55,6 +55,11 @@ struct TierStateObservation {
     std::optional<std::int64_t> qsa_slots;
     std::optional<double> qsa_slot_mib;
     std::optional<double> state_images_mib;
+    std::optional<double> state_images_logical_mib;
+    std::optional<double> qsa_index_mib;
+    std::optional<double> qsa_index_device_mib;
+    std::optional<std::int64_t> qsa_table_rows;
+    std::optional<std::int64_t> qsa_active_table_rows;
     std::optional<double> workspace_mib;
     std::optional<double> graphs_mib;
     // RAM (MiB).

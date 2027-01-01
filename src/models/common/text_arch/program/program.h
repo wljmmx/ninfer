@@ -618,6 +618,14 @@ struct QsaStreamResizeReport {
     std::uint32_t layers                     = 0;
     std::uint64_t slot_bytes_before          = 0;
     std::uint64_t slot_bytes_after           = 0;
+    // task-102/R3: active QSA rows for the live StateImage residency and the fixed index-plane
+    // footprint (leaf/coarse, device vs mapped pinned host). index_device_bytes is the VRAM part
+    // that the startup planner currently does not price into `fixed`.
+    std::uint64_t active_table_rows          = 0;
+    std::uint64_t index_leaf_bytes           = 0;
+    std::uint64_t index_coarse_bytes         = 0;
+    std::uint64_t index_device_bytes         = 0;
+    std::uint64_t index_host_bytes           = 0;
 };
 
 // task-39: pinned host memory the streamed QSA runtime owns outside the KV window, for

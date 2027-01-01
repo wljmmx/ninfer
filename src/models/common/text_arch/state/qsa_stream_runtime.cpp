@@ -904,7 +904,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
 
 QsaStreamRuntime::~QsaStreamRuntime() = default;
 
-QsaStreamRuntime::CapacitySnapshot QsaStreamRuntime::qsa_stream_capacity() const noexcept {
+QsaStreamRuntime::CapacitySnapshot QsaStreamRuntime::qsa_stream_capacity(
+    std::uint32_t active_base_slots, std::uint32_t loop_passes) const noexcept {
     CapacitySnapshot out;
     if (layers_.empty()) return out;
     out.slots = n_slots_;
@@ -915,12 +916,47 @@ QsaStreamRuntime::CapacitySnapshot QsaStreamRuntime::qsa_stream_capacity() const
     out.window_blocks_min = std::numeric_limits<std::uint64_t>::max();
     out.window_blocks_max = 0;
     for (const auto& layer : layers_) {
+        if (layer == nullptr) continue;
+        // task-102/R3: index plane bytes per layer (full table geometry; not resized by
+        // resize_capacity today). Leaf and coarse planes each carry keys+scales and share their
+        // host/device placement flag.
+        const auto& l = *layer;
+        const std::size_t blocks = static_cast<std::size_t>(n_blocks_);
+        const std::size_t per_block =
+            l.index_key_bits == 0 ? 256U : (l.index_key_bits == 4 ? 64U : 128U);
+        std::size_t leaf_bytes = 0;
+        if (l.index_keys != nullptr) leaf_bytes += blocks * per_block;
+        if (l.index_key_scales != nullptr) {
+            const std::size_t scales_per_block = l.index_key_bits == 4 ? 4U : 1U;
+            leaf_bytes += blocks * scales_per_block * sizeof(float);
+        }
+        std::size_t coarse_bytes = 0;
+        if (l.index_coarse_keys != nullptr) coarse_bytes += (blocks / 4U) * 128U;
+        if (l.index_coarse_scales != nullptr) coarse_bytes += (blocks / 4U) * sizeof(float);
+        out.index_leaf_bytes += leaf_bytes;
+        out.index_coarse_bytes += coarse_bytes;
+        if (l.index_keys_host) {
+            out.index_host_bytes += leaf_bytes;
+        } else {
+            out.index_device_bytes += leaf_bytes;
+        }
+        if (l.index_coarse_host) {
+            out.index_host_bytes += coarse_bytes;
+        } else {
+            out.index_device_bytes += coarse_bytes;
+        }
         if (layer == nullptr || layer->host_tier == nullptr) continue;
         const std::uint64_t window = layer->host_tier->window_blocks();
         out.window_blocks_min = std::min(out.window_blocks_min, window);
         out.window_blocks_max = std::max(out.window_blocks_max, window);
     }
     if (out.window_blocks_max == 0) out.window_blocks_min = 0;
+    const std::uint64_t passes = loop_passes == 0 ? 1ULL : static_cast<std::uint64_t>(loop_passes);
+    const std::uint64_t lanes =
+        active_base_slots == 0
+            ? out.table_rows
+            : std::min<std::uint64_t>(active_base_slots, out.table_rows);
+    out.active_table_rows = std::min<std::uint64_t>(out.table_rows, lanes * passes);
     return out;
 }
 

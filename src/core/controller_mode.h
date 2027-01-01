@@ -507,6 +507,34 @@ qsa_state_profile_target_for(ControllerMode mode, std::uint32_t state_base_slots
     return {.slots = construction_slots, .window_blocks = construction_window_blocks};
 }
 
+// task-102/R1: the construction-band window is a pure function of the live policy mode and the
+// block-table width, clamped to the table. A state=1 launch that grew to 8 lanes must restore the
+// same window as an 8-lane startup in the same mode (Auto/Stable large geometry = 32768,
+// Performance large geometry = 131072), not the startup-mode record.
+[[nodiscard]] inline constexpr std::uint64_t
+qsa_state_profile_restore_window_blocks(ControllerMode mode, std::uint64_t n_blocks) noexcept {
+    return std::min<std::uint64_t>(n_blocks, qsa_host_tier_window_cap(mode, n_blocks));
+}
+
+// task-102/R1: scene-level target resolution for the state-profile executor. Lanes 1..2 keep the
+// small-state ladder (32768/131072). Lanes >=3 restore the canonical construction slots owned by
+// the applied recipe/scene (not the startup-override-affected actual capacity) and the current
+// mode's window cap. canonical_slots <= 0 falls back to no target (caller supplies the actual
+// construction capacity via the older helper).
+[[nodiscard]] inline constexpr QsaStateProfileTarget qsa_state_profile_target_for_scene(
+    ControllerMode mode, std::uint32_t state_base_slots, std::uint32_t loop_capacity,
+    std::uint64_t blocks_per_row, std::uint64_t n_blocks,
+    std::int32_t canonical_construction_slots) noexcept {
+    const std::uint32_t band_slots =
+        (state_base_slots >= 1U && state_base_slots <= 2U) ? 2U : state_base_slots;
+    const auto ladder = qsa_state_profile_target(mode, band_slots, loop_capacity,
+                                                 blocks_per_row, n_blocks);
+    if (ladder.slots > 0 && ladder.window_blocks > 0) return ladder;
+    if (canonical_construction_slots <= 0) return {};
+    return {.slots = canonical_construction_slots,
+            .window_blocks = qsa_state_profile_restore_window_blocks(mode, n_blocks)};
+}
+
 // task-87: bounded retry backoff after a refused/failed state-profile QSA resize:
 // 5s, 10s, 20s, 40s, 60s, 60s, ... (argument = consecutive failure count, >= 1).
 [[nodiscard]] inline constexpr std::uint64_t

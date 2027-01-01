@@ -279,6 +279,10 @@ public:
     // running Program has no elastic slot-major state-image arena (or no Program at all).
     [[nodiscard]] std::uint32_t state_image_active_base_slots() const;
     [[nodiscard]] std::uint32_t state_image_max_base_slots() const;
+    // task-102/R3: VMM-mapped bytes per active base StateImage slot (slot_bytes * loop_passes).
+    // active_base_slots * this = the real mapped StateImage footprint (e.g. C8 T=2 state8=1152
+    // MiB, state1=144 MiB), unlike the logical checkpoint image bytes that omit extra loop passes.
+    [[nodiscard]] std::uint64_t state_image_bytes_per_base_slot() const;
 
     // task-18: runtime QSA streamed host-tier capacity. The pinned window can now be rebuilt
     // (background blocks flushed to the pageable backing authority, retained slots copied into
@@ -303,6 +307,14 @@ public:
         std::uint32_t layers = 0;
         std::uint64_t slot_bytes_before = 0;
         std::uint64_t slot_bytes_after = 0;
+        // task-102/R3: active QSA rows for live StateImage residency, fixed index-plane bytes
+        // (leaf/coarse) and their device/mapped-host split. index_device_bytes is the QSA VRAM
+        // currently outside the startup `fixed` account (1650 MiB at C8 T=2, all index rows).
+        std::uint64_t active_table_rows = 0;
+        std::uint64_t index_leaf_bytes = 0;
+        std::uint64_t index_coarse_bytes = 0;
+        std::uint64_t index_device_bytes = 0;
+        std::uint64_t index_host_bytes = 0;
     };
     [[nodiscard]] QsaStreamResizeState qsa_stream_capacity() const;
     // task-37: SSD third-tier stats (QSA backing + legacy spill + startup GC summary).
