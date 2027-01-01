@@ -354,3 +354,13 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - 基线（C8 默认）：113.5 / 121.1（另一轮带 layer graph 122.8–125.3）
 - 结论：四个变体均在 116–129 的 run-to-run 噪声内，TIGHT 单次 129.2 最好但无稳定 >130。结合 r12/r13：无投机 state1 稳态平台 ~119–129 tok/s（单次最高 130.4），token GPU ~8.0ms vs 目标 ≤7.69ms；所有配置/调度/host/kernel 开关（recipe、token_fast/PATHS/TIGHT/DEDUP、layer graph、whole-step graph、QSA 窗口、compact+EC、cooldown、warmup）已试尽，进一步提升需真正改写 MoE GEMV 或 QSA gqa kernel 以削减 ~5–8% GPU 时间，非本轮可完成的开关调优。
 - 本轮无代码改动；live 已恢复 pid **85380**（free 2130.8MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
+
+## 24. Round 15：C8 无投机 cooldown 对照与 TIGHT 6 请求复测（确认平台 ~120–129）
+
+- **C8 no-spec + `cooldown=60000`**（v40，计数 prompt，5×128）：稳态 req#2–5 = 124.1 / 115.9 / 117.7 / 117.5；与默认 cooldown=3000（C8 eager，tight 臂等 122–129）同量级，说明早期热集适配/间隙重排不是无投机 state1 的拖累（[pivot] 稳态 upload=0、materialise 0.1ms）。
+- **默认 vs `NINFER_MOE_TOKEN_TIGHT=1` 6 请求对照**（v41，C8 no-spec，计数 prompt，128 token，2.5s 间隔）：
+  - 默认：r1=49.8（启动停顿）r2=117.9 r3=118.6 r4=110.5 r5=124.2 r6=125.2 → r3+ 平均 **119.6**。
+  - TIGHT=1：r1=50.0 r2=128.3 r3=118.1 r4=116.6 r5=117.8 r6=128.6 → r3+ 平均 **120.3**。
+  - 无实质差异；此前 TIGHT 单次 129.2/130.4 属 run-to-run 噪声（约 ±4–5%）。
+- 结论：无投机 state1 稳态平台 **~120–129 tok/s**；所有配置/recipe/kernel 开关与 cooldown/预热变体均已试尽，确认瓶颈为 GPU token 计算（MoE GEMV + QSA gqa + GDN/mixer，每 token ~8.0ms vs >130 需 ≤7.69ms）。超过 130 需要真正的 kernel 级优化（例如将 routed expert GEMV 或 QSA gqa 削 5–8%），属独立内核工程，不是本轮可完成的开关/调度调整。
+- 本轮无代码改动；live 已恢复 pid **83332**（free 2134MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
