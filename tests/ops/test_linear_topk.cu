@@ -289,16 +289,24 @@ int verify_zero_ties(const FixtureWeight& fixture, const Tensor* id_map,
     constexpr int columns = 3;
     DeviceBuffer hidden(static_cast<std::size_t>(kHidden) * columns * 2);
     hidden.fill(0);
-    GuardedDeviceBuffer ids(kTopK * columns * 4), scores(kTopK * columns * 4);
+    GuardedDeviceBuffer ids(kTopK * columns * 4), scores(kTopK * columns * 4), lse(columns * 4);
     Tensor x(hidden.p, DType::BF16, {kHidden, columns});
     Tensor out_ids(ids.data(), DType::I32, {kTopK, columns});
     Tensor out_scores(scores.data(), DType::FP32, {kTopK, columns});
+    Tensor out_lse(lse.data(), DType::FP32, {columns});
+    // T16 task-79: the optional log_z_tail output. Zero weights give every valid row a zero logit,
+    // so m = 0, s_all = valid rows, s_top = 16 and log_z_tail = log(valid_rows - 16) (the 1e-7
+    // floor only applies when the top 16 is the whole vocabulary, never for these profiles).
     WorkspaceArena workspace(ops::linear_topk_workspace_capacity_bytes(
-        fixture.weight.qtype, fixture.weight.n, kHidden, columns, columns));
+        fixture.weight.qtype, fixture.weight.n, kHidden, columns, columns,
+        /*with_log_z_tail=*/true));
+    lse.fill(0xff);
     if (id_map)
-        ops::linear_topk(x, fixture.weight, *id_map, out_ids, out_scores, workspace, nullptr);
+        ops::linear_topk(x, fixture.weight, *id_map, out_ids, out_scores, workspace, nullptr,
+                         &out_lse);
     else
-        ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace, nullptr);
+        ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace, nullptr,
+                         &out_lse);
     cuda_synchronize();
     std::vector<int> expected;
     if (host_map) {
@@ -313,7 +321,18 @@ int verify_zero_ties(const FixtureWeight& fixture, const Tensor* id_map,
     for (int i = 0; i < kTopK * columns; ++i)
         if (got_ids[i] != expected[i % kTopK] || got_scores[i] != 0) ++failures;
     if (failures) std::cerr << "linear_topk full-vocabulary zero tie failure\n";
-    return failures + ids.verify_guards("zero-tie ids") + scores.verify_guards("zero-tie scores");
+    const auto got_lse   = from_device<float>(lse.data(), columns);
+    const double expected_lse =
+        std::log(static_cast<double>((id_map != nullptr ? fixture.weight.n : kValidRows) - kTopK));
+    for (int column = 0; column < columns; ++column) {
+        if (!(std::fabs(static_cast<double>(got_lse[column]) - expected_lse) < 1e-3)) {
+            std::cerr << "linear_topk log_z_tail zero tie failure: column=" << column
+                      << " got=" << got_lse[column] << " expected=" << expected_lse << "\n";
+            ++failures;
+        }
+    }
+    return failures + ids.verify_guards("zero-tie ids") + scores.verify_guards("zero-tie scores") +
+           lse.verify_guards("zero-tie log_z_tail");
 }
 
 int run_full(QType qtype, const char* profile, const DeviceBuffer& hidden,
@@ -751,6 +770,5 @@ int main() {
         return 1;
     }
 }
-
 
 

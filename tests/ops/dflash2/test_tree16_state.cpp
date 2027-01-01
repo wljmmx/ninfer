@@ -817,13 +817,13 @@ void test_readiness() {
           "readiness: QSA prefix over the dense-subset cap stays chain");
 }
 
-// T16 task-63: calibrated Tree-16 defaults ON (explicit falsy disables); the startup scratch
-// request is made only for the DFlash2 speculative backend.
+// T16 task-63 default ON -> round 10 default OFF (measured short-greedy cost; explicit truthy
+// enables); the startup scratch request is made only for the DFlash2 speculative backend.
 void test_default_on() {
-    check(strata::spec::df2_tree16_cal_value_enabled(nullptr),
-          "default-on: unset env enables the calibrated tree");
-    check(strata::spec::df2_tree16_cal_value_enabled(""),
-          "default-on: empty env enables the calibrated tree");
+    check(!strata::spec::df2_tree16_cal_value_enabled(nullptr),
+          "round 10 default-off: unset env keeps the chain verifier");
+    check(!strata::spec::df2_tree16_cal_value_enabled(""),
+          "round 10 default-off: empty env keeps the chain verifier");
     check(strata::spec::df2_tree16_cal_value_enabled("1"), "default-on: explicit 1 enabled");
     check(strata::spec::df2_tree16_cal_value_enabled("true"), "default-on: truthy enabled");
     check(!strata::spec::df2_tree16_cal_value_enabled("0"),
@@ -840,8 +840,8 @@ void test_default_on() {
           "scratch request: explicit env off reserves zero");
     if (std::getenv("NINFER_DF2_TREE16_CAL") == nullptr &&
         std::getenv("STRATA_DF2_TREE16_CAL") == nullptr) {
-        check(strata::spec::df2_tree16_cal_enabled(),
-              "default-on: process default is enabled when both env names are unset");
+        check(!strata::spec::df2_tree16_cal_enabled(),
+              "round 10 default-off: process default is disabled when both env names are unset");
     }
 }
 

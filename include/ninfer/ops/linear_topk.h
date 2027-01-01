@@ -15,11 +15,15 @@ namespace ninfer::ops {
  * Returns the caller-owned transient capacity required by linear_topk for every column count in the
  * inclusive `[min_columns,max_columns]` interval. The registered profile is identified by
  * its weight format and exact `[head_rows,input_rows]` geometry. Column counts are positive.
+ * `with_log_z_tail` reserves the per-producer log-sum-exp partials needed when the optional
+ * `log_z_tail` output is requested; it defaults to false so an existing caller's capacity is
+ * unchanged.
  */
 [[nodiscard]] std::size_t linear_topk_workspace_capacity_bytes(QType qtype, std::int32_t head_rows,
                                                                std::int32_t input_rows,
                                                                std::int32_t min_columns,
-                                                               std::int32_t max_columns);
+                                                               std::int32_t max_columns,
+                                                               bool with_log_z_tail = false);
 
 /**
  * @brief Projects independent matrix columns through a full vocabulary head and returns
@@ -44,10 +48,27 @@ namespace ninfer::ops {
  * All tensors and every weight plane are preserved except that both output tensors are completely
  * overwritten. Inputs, outputs, weight planes, and workspace must not overlap. The Op has no
  * persistent state and performs no internal device allocation.
+ *
+ * `log_z_tail` (optional, FP32 `[U]`, same column order as `candidate_scores`) receives, per
+ * column, the exact excluded-tail log partition over the same raw logits and valid row set as the
+ * top sixteen:
+ *
+ * @f[
+ *   m = \max_v \mathrm{logit}_v,\quad
+ *   s_{\mathrm{all}} = \sum_v e^{\mathrm{logit}_v - m},\quad
+ *   s_{\mathrm{top}} = \sum_{j<16} e^{\mathrm{score}_j - m},
+ * @f]
+ * @f[
+ *   \mathrm{tail} = \max(s_{\mathrm{all}} - s_{\mathrm{top}}, 10^{-7} s_{\mathrm{all}}),\quad
+ *   \mathrm{log\_z\_tail} = m + \ln(\mathrm{tail}).
+ * @f]
+ * It is accumulated online over the full-vocabulary scan of the existing head kernels; no dense
+ * vocabulary logits tensor is materialized. Passing nullptr (the default) skips the extra
+ * reductions and output entirely and leaves `candidate_ids`/`candidate_scores` bit-identical.
  */
 void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                  Tensor& candidate_ids, Tensor& candidate_scores, WorkspaceArena& workspace,
-                 cudaStream_t stream);
+                 cudaStream_t stream, Tensor* log_z_tail = nullptr);
 
 /**
  * @brief Projects through the optimized 131072-row proposal head and returns stable top sixteen
@@ -57,9 +78,11 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
  * Q4_G64_FP16 `[131072,5120]` and every head row participates. `row_to_global_ids` is contiguous
  * I32 `[131072]`; it contains distinct ids in `[0,248077)` and maps each local head row to the id
  * used for output and tie-breaking. Artifact binding establishes the map's range and uniqueness.
+ * The optional `log_z_tail` output follows the same definition as the full-head overload, over
+ * all 131072 head rows.
  */
 void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,
                  Tensor& candidate_ids, Tensor& candidate_scores, WorkspaceArena& workspace,
-                 cudaStream_t stream);
+                 cudaStream_t stream, Tensor* log_z_tail = nullptr);
 
 } // namespace ninfer::ops

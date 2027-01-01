@@ -159,3 +159,15 @@ ninfer_add_test(ninfer_cache_prefix_publish_test
 ninfer_add_test(ninfer_loop_index_placement_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_loop_index_placement.cpp"
   LIBRARIES ninfer_engine ninfer_runtime_support ninfer_core)
+
+# task-74: DFlash2 hybrid Finish graph capture. Pure host env/threshold checks plus the real 262K
+# profile subset: short Frontier profiles stay captured, capacity-wide 262K/32K buckets excluded
+# by the threshold run eagerly. NINFER_DFLASH2_FINISH_GRAPH_HYBRID=0 restores all-bucket capture.
+ninfer_add_test(ninfer_dflash2_finish_graph_hybrid_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_dflash2_finish_graph_hybrid.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core)
+
+# task-77: prefill host staging arena retry/backoff + capacity/slack policy. Pure host header:
+# one transient free-VRAM denial must not permanently downgrade prefill to the host alias.
+ninfer_add_test(ninfer_prefill_staging_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefill_staging_policy.cpp")

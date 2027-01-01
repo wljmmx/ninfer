@@ -1,6 +1,7 @@
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include "core/controller_mode.h"
+#include "models/common/text_arch/execution/tree16_state.h"
 #include "ops/softmax_attention/qsa/kv_stream.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/kv_stream_pin_fallback.h"
@@ -11,6 +12,8 @@
 #include "runtime/engine/ssd_tier_runtime.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -117,6 +120,42 @@ std::uint64_t next_tier_window(std::uint64_t current) {
         if (candidate < current) return candidate;
     }
     return 0;
+}
+
+// T16 task-73: per-round host cache for the streamed tree accept commit metadata. The helper
+// runs once per indexed layer for the same accepted tree round (identical accepted counts,
+// table rows and base positions) and used to copy those batch-sized vectors back from the
+// device with a cudaStreamSynchronize for every layer. Cache the host copy and the derived
+// tiered-window target blocks while the compact layer ordinal strictly increases
+// (Tree16RoundMetaCache in execution/tree16_state.h); layer 0 of a new round always reloads.
+struct QsaStreamTreeCommitMeta {
+    const QsaStreamRuntime* runtime = nullptr;
+    cudaStream_t stream = nullptr;
+    const std::int32_t* licensed_counts = nullptr;
+    const std::int32_t* table_rows = nullptr;
+    const std::int32_t* base_positions = nullptr;
+    int batch = 0;
+    int columns = 0;
+    std::int64_t blocks_per_row = 0;
+    std::vector<std::int32_t> base;
+    std::vector<std::int32_t> counts;
+    std::vector<std::int32_t> rows;
+    std::vector<std::uint64_t> targets;
+};
+
+execution::Tree16RoundMetaCache<QsaStreamTreeCommitMeta>& qsa_stream_tree_commit_cache() {
+    static thread_local execution::Tree16RoundMetaCache<QsaStreamTreeCommitMeta> cache;
+    return cache;
+}
+
+// NINFER_QSA_TREE_TIMING=1 (diagnostic, default off): per-layer host-side attribution of the
+// streamed tree accept commit helper ([qsa-tree-commit-t]).
+bool qsa_stream_tree_commit_timing_enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("NINFER_QSA_TREE_TIMING");
+        return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+    }();
+    return on;
 }
 
 } // namespace
@@ -1508,50 +1547,81 @@ bool qsa_stream_tree_commit(QsaStreamRuntime& runtime, int layer,
     const int batch = info.batch;
     const std::int64_t blocks_per_row = runtime.blocks_per_row();
     const std::int64_t table_rows_total = runtime.table_rows();
-    std::vector<std::int32_t> base_positions(static_cast<std::size_t>(batch));
-    std::vector<std::int32_t> counts(static_cast<std::size_t>(batch));
-    std::vector<std::int32_t> table_rows(static_cast<std::size_t>(batch));
-    if (cudaMemcpyAsync(base_positions.data(), info.base_positions,
-                        static_cast<std::size_t>(batch) * sizeof(std::int32_t),
-                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaMemcpyAsync(counts.data(), args.licensed_counts,
-                        static_cast<std::size_t>(batch) * sizeof(std::int32_t),
-                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaMemcpyAsync(table_rows.data(), args.table_rows,
-                        static_cast<std::size_t>(batch) * sizeof(std::int32_t),
-                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaStreamSynchronize(stream) != cudaSuccess) {
-        return false;
-    }
-    std::vector<std::uint64_t> targets;
-    if (sl.tiered()) {
-        targets.reserve(static_cast<std::size_t>(batch) * static_cast<std::size_t>(args.columns));
-    }
-    for (int b = 0; b < batch; ++b) {
-        const int count = counts[static_cast<std::size_t>(b)];
-        const int base = base_positions[static_cast<std::size_t>(b)];
-        const int table_row = table_rows[static_cast<std::size_t>(b)];
-        if (count < 0 || count > args.columns || base < 0 || table_row < 0 ||
-            table_row >= table_rows_total) {
+    const bool tree_commit_timing = qsa_stream_tree_commit_timing_enabled();
+    using TreeCommitClock = std::chrono::steady_clock;
+    const TreeCommitClock::time_point commit_t0 =
+        tree_commit_timing ? TreeCommitClock::now() : TreeCommitClock::time_point{};
+    TreeCommitClock::time_point commit_t_meta = commit_t0;
+    TreeCommitClock::time_point commit_t_pin = commit_t0;
+    TreeCommitClock::time_point commit_t_kv = commit_t0;
+    TreeCommitClock::time_point commit_t_tail = commit_t0;
+    auto& meta_cache = qsa_stream_tree_commit_cache();
+    const bool meta_hit =
+        meta_cache.hits(layer) && meta_cache.payload.runtime == &runtime &&
+        meta_cache.payload.stream == stream &&
+        meta_cache.payload.licensed_counts == args.licensed_counts &&
+        meta_cache.payload.table_rows == args.table_rows &&
+        meta_cache.payload.base_positions == info.base_positions &&
+        meta_cache.payload.batch == batch && meta_cache.payload.columns == args.columns &&
+        meta_cache.payload.blocks_per_row == blocks_per_row;
+    if (!meta_hit) {
+        QsaStreamTreeCommitMeta payload{};
+        payload.runtime = &runtime;
+        payload.stream = stream;
+        payload.licensed_counts = args.licensed_counts;
+        payload.table_rows = args.table_rows;
+        payload.base_positions = info.base_positions;
+        payload.batch = batch;
+        payload.columns = args.columns;
+        payload.blocks_per_row = blocks_per_row;
+        payload.base.resize(static_cast<std::size_t>(batch));
+        payload.counts.resize(static_cast<std::size_t>(batch));
+        payload.rows.resize(static_cast<std::size_t>(batch));
+        if (cudaMemcpyAsync(payload.base.data(), info.base_positions,
+                            static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaMemcpyAsync(payload.counts.data(), args.licensed_counts,
+                            static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaMemcpyAsync(payload.rows.data(), args.table_rows,
+                            static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
             return false;
         }
-        for (int k = 0; k < count; ++k) {
-            const std::int64_t pos = static_cast<std::int64_t>(base) + k;
-            const std::int64_t g = pos >> 2;
-            if (g < 0 || g >= blocks_per_row) return false;
-            if (sl.tiered()) {
-                targets.push_back(static_cast<std::uint64_t>(table_row) * blocks_per_row + g);
+        payload.targets.reserve(static_cast<std::size_t>(batch) *
+                                static_cast<std::size_t>(args.columns));
+        for (int b = 0; b < batch; ++b) {
+            const int count = payload.counts[static_cast<std::size_t>(b)];
+            const int base = payload.base[static_cast<std::size_t>(b)];
+            const int table_row = payload.rows[static_cast<std::size_t>(b)];
+            if (count < 0 || count > args.columns || base < 0 || table_row < 0 ||
+                table_row >= table_rows_total) {
+                return false;
+            }
+            for (int k = 0; k < count; ++k) {
+                const std::int64_t pos = static_cast<std::int64_t>(base) + k;
+                const std::int64_t g = pos >> 2;
+                if (g < 0 || g >= blocks_per_row) return false;
+                payload.targets.push_back(static_cast<std::uint64_t>(table_row) * blocks_per_row +
+                                          g);
             }
         }
+        std::sort(payload.targets.begin(), payload.targets.end());
+        payload.targets.erase(std::unique(payload.targets.begin(), payload.targets.end()),
+                              payload.targets.end());
+        meta_cache.store(layer, payload);
+    } else {
+        meta_cache.touch(layer);
     }
-    if (sl.tiered()) {
-        std::sort(targets.begin(), targets.end());
-        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
-        if (!targets.empty()) {
-            sl.host_tier->pin_blocks(targets.data(), targets.size(), stream);
-            for (const std::uint64_t global : targets) sl.host_tier->mark_dirty_global(global);
-        }
+    if (tree_commit_timing) commit_t_meta = TreeCommitClock::now();
+    if (sl.tiered() && !meta_cache.payload.targets.empty()) {
+        sl.host_tier->pin_blocks(meta_cache.payload.targets.data(),
+                                 meta_cache.payload.targets.size(), stream);
+        for (const std::uint64_t global : meta_cache.payload.targets)
+            sl.host_tier->mark_dirty_global(global);
     }
+    if (tree_commit_timing) commit_t_pin = TreeCommitClock::now();
     ops::detail::qsa::QsaTree16StreamCommitKvArgs kv{};
     kv.layer = layer;
     kv.storage = runtime.storage();
@@ -1573,6 +1643,7 @@ bool qsa_stream_tree_commit(QsaStreamRuntime& runtime, int layer,
     kv.kv_v_rows = args.kv_v_rows;
     kv.kv_layer_stride_bytes = args.kv_layer_stride_bytes;
     if (!ops::detail::qsa::qsa_tree16_stream_commit_kv(kv, stream)) return false;
+    if (tree_commit_timing) commit_t_kv = TreeCommitClock::now();
 
     ops::detail::qsa::QsaTree16StreamIndexTailArgs index{};
     index.layer = layer;
@@ -1588,10 +1659,29 @@ bool qsa_stream_tree_commit(QsaStreamRuntime& runtime, int layer,
     index.before = args.before;
     index.after = args.after;
     if (!ops::detail::qsa::qsa_tree16_stream_commit_index_tail(index, stream)) return false;
+    if (tree_commit_timing) commit_t_tail = TreeCommitClock::now();
     if (sl.tiered()) {
         // Window slots were written by the commit kernels on `stream`; make later pin/evict wait
         // for those writes before reusing the slots.
         sl.host_tier->record_window_release(stream);
+    }
+    if (tree_commit_timing) {
+        const auto commit_ms = [](TreeCommitClock::time_point a,
+                                  TreeCommitClock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        const TreeCommitClock::time_point commit_t_end = TreeCommitClock::now();
+        std::fprintf(stderr,
+                     "[qsa-tree-commit-t] layer=%d batch=%d columns=%d meta=%.3f pin=%.3f "
+                     "kv=%.3f tail=%.3f release=%.3f total=%.3f ms meta_reused=%d targets=%zu\n",
+                     layer, batch, args.columns,
+                     commit_ms(commit_t0, commit_t_meta), commit_ms(commit_t_meta, commit_t_pin),
+                     commit_ms(commit_t_pin, commit_t_kv),
+                     commit_ms(commit_t_kv, commit_t_tail),
+                     commit_ms(commit_t_tail, commit_t_end),
+                     commit_ms(commit_t0, commit_t_end), meta_hit ? 1 : 0,
+                     meta_cache.payload.targets.size());
+        std::fflush(stderr);
     }
     return true;
 }

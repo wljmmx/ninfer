@@ -124,7 +124,7 @@ void require_matrix(const Tensor& tensor, DType dtype, std::int32_t rows, std::i
 }
 
 void validate_io(const Tensor& hidden, const Tensor& candidate_ids,
-                 const Tensor& candidate_scores) {
+                 const Tensor& candidate_scores, const Tensor* log_z_tail) {
     if (hidden.dtype != DType::BF16 || !detail::linear_topk_input_rows_supported(hidden.ne[0]) ||
         hidden.ne[1] <= 0 || hidden.ne[2] != 1 || hidden.ne[3] != 1 || !hidden.is_contiguous() ||
         !aligned_to(hidden.data, 16)) {
@@ -143,6 +143,18 @@ void validate_io(const Tensor& hidden, const Tensor& candidate_ids,
     if (overlaps(hidden, candidate_ids) || overlaps(hidden, candidate_scores) ||
         overlaps(candidate_ids, candidate_scores)) {
         throw std::invalid_argument("linear_topk: input and outputs must not overlap");
+    }
+    if (log_z_tail != nullptr) {
+        if (log_z_tail->dtype != DType::FP32 || log_z_tail->ne[0] != columns ||
+            log_z_tail->ne[1] != 1 || log_z_tail->ne[2] != 1 || log_z_tail->ne[3] != 1 ||
+            !log_z_tail->is_contiguous() || !aligned_to(log_z_tail->data, 16)) {
+            throw std::invalid_argument("linear_topk: invalid log_z_tail");
+        }
+        if (overlaps(hidden, *log_z_tail) || overlaps(candidate_ids, *log_z_tail) ||
+            overlaps(candidate_scores, *log_z_tail)) {
+            throw std::invalid_argument(
+                "linear_topk: log_z_tail must not overlap the input or outputs");
+        }
     }
 }
 
@@ -187,7 +199,8 @@ void require_q5(const Weight& head, std::int32_t input_rows) {
 
 void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
                                const Tensor& candidate_ids, const Tensor& candidate_scores,
-                               const Tensor* id_map, const detail::LinearTopKWorkspace& scratch) {
+                               const Tensor* id_map, const Tensor* log_z_tail,
+                               const detail::LinearTopKWorkspace& scratch) {
     const std::size_t code_bytes = head.qtype == QType::Q4_G64_FP16 ||
                                            head.qtype == QType::Q5_G64_FP16
                                        ? static_cast<std::size_t>(head.n) * head.k / 2
@@ -209,6 +222,9 @@ void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
                             &scratch.group_keys,
                             &scratch.secondary_keys,
                             &scratch.group_done,
+                            &scratch.partial_max,
+                            &scratch.partial_sum,
+                            log_z_tail,
                             id_map};
     for (const Tensor* tensor : tensors) {
         if (tensor == nullptr) { continue; }
@@ -223,10 +239,11 @@ void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
 
 void require_scratch_nonoverlap(const Tensor& hidden, const Tensor& candidate_ids,
                                 const Tensor& candidate_scores, const Tensor* id_map,
+                                const Tensor* log_z_tail,
                                 const detail::LinearTopKWorkspace& scratch) {
-    const Tensor* live[]{&hidden, &candidate_ids, &candidate_scores, id_map};
+    const Tensor* live[]{&hidden, &candidate_ids, &candidate_scores, id_map, log_z_tail};
     const Tensor* work[]{&scratch.partial_keys, &scratch.group_keys, &scratch.secondary_keys,
-                         &scratch.group_done};
+                         &scratch.group_done, &scratch.partial_max, &scratch.partial_sum};
     for (const Tensor* lhs : live) {
         if (lhs == nullptr) { continue; }
         for (const Tensor* rhs : work) {
@@ -244,19 +261,26 @@ Tensor column_slice(const Tensor& tensor, int first, int columns) {
 }
 
 void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Tensor& ids,
-             Tensor& scores, WorkspaceArena& workspace, cudaStream_t stream) {
+             Tensor& scores, WorkspaceArena& workspace, cudaStream_t stream,
+             Tensor* log_z_tail) {
     const auto profile = resolve_profile(head.qtype, head.n, head.k);
     for (int first = 0; first < hidden.ne[1];) {
         const int columns  = std::min(detail::kLinearTopKMaxChunkColumns, hidden.ne[1] - first);
         auto x             = column_slice(hidden, first, columns);
         auto out_ids       = column_slice(ids, first, columns);
         auto out_scores    = column_slice(scores, first, columns);
+        Tensor out_lse;
+        if (log_z_tail != nullptr) {
+            out_lse = Tensor(static_cast<std::uint8_t*>(log_z_tail->data) +
+                                 static_cast<std::int64_t>(first) * sizeof(float),
+                             DType::FP32, {columns});
+        }
         const auto plan    = plan_for(profile, columns);
         auto scope         = workspace.scope();
         const auto scratch = detail::allocate_linear_topk_workspace(
-            workspace, head.n, columns, plan.rows, plan.tile, plan.block_k);
-        require_scratch_nonoverlap(hidden, ids, scores, id_map, scratch);
-        require_no_weight_overlap(head, hidden, ids, scores, id_map, scratch);
+            workspace, head.n, columns, plan.rows, plan.tile, plan.block_k, log_z_tail != nullptr);
+        require_scratch_nonoverlap(hidden, ids, scores, id_map, log_z_tail, scratch);
+        require_no_weight_overlap(head, hidden, ids, scores, id_map, log_z_tail, scratch);
         if (profile == HeadProfile::Q8Full)
             detail::linear_topk_q8_launch(x, head, detail::kLinearTopKFullValidRows, scratch,
                                           stream);
@@ -269,6 +293,16 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
         else
             detail::linear_topk_q4_launch(x, head, *id_map, scratch, stream);
         detail::linear_topk_merge_launch(scratch, out_ids, out_scores, stream);
+        if (log_z_tail != nullptr) {
+            if (profile == HeadProfile::Q4Optimized &&
+                scratch.rows_per_producer == detail::kLinearTopKDirectRows) {
+                detail::linear_topk_log_z_tail_from_keys_launch(scratch, out_scores, out_lse,
+                                                                columns, stream);
+            } else {
+                detail::linear_topk_log_z_tail_launch(scratch, out_scores, out_lse, columns,
+                                                      stream);
+            }
+        }
         first += columns;
     }
 }
@@ -276,7 +310,8 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
 
 std::size_t linear_topk_workspace_capacity_bytes(QType qtype, std::int32_t head_rows,
                                                  std::int32_t input_rows, std::int32_t min_columns,
-                                                 std::int32_t max_columns) {
+                                                 std::int32_t max_columns,
+                                                 bool with_log_z_tail) {
     const auto profile = resolve_profile(qtype, head_rows, input_rows);
     if (min_columns < 1 || max_columns < min_columns)
         throw std::invalid_argument("linear_topk workspace: invalid column interval");
@@ -298,15 +333,15 @@ std::size_t linear_topk_workspace_capacity_bytes(QType qtype, std::int32_t head_
         const auto plan = plan_for(profile, columns);
         auto scope      = layout.scope();
         (void)detail::allocate_linear_topk_workspace(layout, head_rows, columns, plan.rows,
-                                                     plan.tile, plan.block_k);
+                                                     plan.tile, plan.block_k, with_log_z_tail);
     }
     return layout.peak_bytes();
 }
 
 void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                  Tensor& candidate_ids, Tensor& candidate_scores, WorkspaceArena& workspace,
-                 cudaStream_t stream) {
-    validate_io(hidden, candidate_ids, candidate_scores);
+                 cudaStream_t stream, Tensor* log_z_tail) {
+    validate_io(hidden, candidate_ids, candidate_scores, log_z_tail);
     const HeadProfile profile = resolve_profile(head.qtype, head.n, head.k);
     if (profile == HeadProfile::Q4Optimized || valid_rows != detail::kLinearTopKFullValidRows) {
         throw std::invalid_argument("linear_topk: invalid full-head profile or valid_rows");
@@ -319,13 +354,14 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
         (void)detail::validate_fp8_weight(head, "linear_topk FP8 full head");
     }
 
-    execute(hidden, head, nullptr, candidate_ids, candidate_scores, workspace, stream);
+    execute(hidden, head, nullptr, candidate_ids, candidate_scores, workspace, stream,
+            log_z_tail);
 }
 
 void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,
                  Tensor& candidate_ids, Tensor& candidate_scores, WorkspaceArena& workspace,
-                 cudaStream_t stream) {
-    validate_io(hidden, candidate_ids, candidate_scores);
+                 cudaStream_t stream, Tensor* log_z_tail) {
+    validate_io(hidden, candidate_ids, candidate_scores, log_z_tail);
     if (resolve_profile(head.qtype, head.n, head.k) != HeadProfile::Q4Optimized) {
         throw std::invalid_argument("linear_topk: invalid optimized-head profile");
     }
@@ -337,7 +373,8 @@ void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_
         throw std::invalid_argument("linear_topk: id map overlaps input or output");
     }
 
-    execute(hidden, head, &row_to_global_ids, candidate_ids, candidate_scores, workspace, stream);
+    execute(hidden, head, &row_to_global_ids, candidate_ids, candidate_scores, workspace, stream,
+            log_z_tail);
 }
 
 } // namespace ninfer::ops

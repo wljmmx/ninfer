@@ -24,12 +24,35 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace ninfer::dflash2 {
+
+// T16 task-78: NINFER_DF2_TREE16_SINK opt-in parsing for the selector's excluded-tail correction.
+// Default OFF: unset/empty/0/false/off/no (case-insensitive for the words) keep the historical
+// p_in_top = 1.0 selector behavior; any other non-empty value enables log_z_tail pass-through.
+// Host-inline so the A/B switch is testable without a device run.
+[[nodiscard]] inline bool tree16_tail_sink_value_enabled(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0' || value[0] == '0') { return false; }
+    const auto iequals = [](const char* a, const char* b) noexcept {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') { ca = static_cast<char>(ca - 'A' + 'a'); }
+            if (ca != cb) { return false; }
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return !(iequals(value, "false") || iequals(value, "off") || iequals(value, "no"));
+}
+
+[[nodiscard]] inline bool tree16_tail_sink_env_enabled() noexcept {
+    return tree16_tail_sink_value_enabled(std::getenv("NINFER_DF2_TREE16_SINK"));
+}
 
 // The pack's own index (`cfg ...` lines), validated the way upstream `load()` validates it.
 struct Geometry {
@@ -186,10 +209,16 @@ public:
     // drafts and this is the plan-acquisition half. `max_nodes` is clamped to [2, 16]; k must be in
     // [1, 14] (`kTree16MaxRows`). Returns false with `err` set on any failure. Does not touch the
     // drafts/proposal_q written by select().
+    // T16 task-78: `log_z_tail` (optional, FP32 [k], same column order as unary_scores) is the
+    // per-column excluded-tail log partition from the head's top-k; when non-null the selector
+    // scales each row's top-16 mass by P(top-16) = Z_top / (Z_top + exp(log_z_tail)) instead of
+    // normalising the top-16 to 1.0. nullptr keeps the pre-task-78 p_in_top = 1.0 behavior; the
+    // callers gate it behind NINFER_DF2_TREE16_SINK (default off).
     bool select_tree16(const float* unary_scores, const std::int32_t* unary_ids, int k,
                        const std::int32_t* anchor_tok, int max_nodes, cudaStream_t stream,
                        std::string& err, bool row_major_inputs = false,
-                       strata::spec::Df2Tree16CalParams params = {});
+                       strata::spec::Df2Tree16CalParams params = {},
+                       const float* log_z_tail = nullptr);
 
     // Device-resident plan of the most recent select_tree16() call (all-null / zero before the
     // first successful call).

@@ -1346,14 +1346,29 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
     }
     Tensor candidate_real;
     Tensor score_real;
+    // T16 task-78: optional excluded-tail log partition for the calibrated selector
+    // (NINFER_DF2_TREE16_SINK=1, default off). Only the A16 linear_topk path produces it; the
+    // reference/tier0 materialised-logits arm keeps the historical p_in_top=1.0 behavior.
+    Tensor tree16_log_z_tail;
+    const float* tree16_log_z_tail_ptr = nullptr;
+    const bool tree16_tail_sink =
+        tree16_proposal_allowed && ninfer::dflash2::tree16_enabled() &&
+        ninfer::dflash2::tree16_tail_sink_env_enabled() && real_columns >= 1 &&
+        real_columns <= ninfer::dflash2::PackDrafter::kTree16MaxRows;
     Tensor q_real = work.alloc(DType::FP32, {top_k, real_columns});
     Tensor drafts_all = frame.draft_tokens.slice(1, 0, batch).view({mask_columns});
     pack_subphase_timing().mark(PackSubphaseTiming::kHeadStart, stream);
     if (!linear_head && tier0_head == nullptr) {
         candidate_real = work.alloc(DType::I32, {top_k, real_columns});
         score_real     = work.alloc(DType::FP32, {top_k, real_columns});
+        Tensor* tree16_log_z_tail_out = nullptr;
+        if (tree16_tail_sink) {
+            tree16_log_z_tail = work.alloc(DType::FP32, {real_columns});
+            tree16_log_z_tail_ptr = static_cast<const float*>(tree16_log_z_tail.data);
+            tree16_log_z_tail_out = &tree16_log_z_tail;
+        }
         ops::linear_topk(head_input, state.execution.parameters.text.output_head.weight, vocab_rows,
-                         candidate_real, score_real, work, stream);
+                         candidate_real, score_real, work, stream, tree16_log_z_tail_out);
         pack_subphase_timing().mark(PackSubphaseTiming::kHeadDone, stream);
         dump_pack_head_if_requested(head_input.data, candidate_real.data, score_real.data, hidden,
                                     real_columns, top_k, stream);
@@ -1401,11 +1416,11 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
         }
     }
     pack_subphase_timing().mark(PackSubphaseTiming::kSelectDone, stream);
-    // ---- Tree-16 T16-B: calibrated Tree-16 plan acquisition (task-63 default ON, explicit 0 off) -
+    // ---- Tree-16 T16-B: calibrated Tree-16 plan acquisition (round 10 default OFF, explicit truthy on) -
     // NINFER_DF2_TREE16_CAL (upstream alias STRATA_DF2_TREE16_CAL) runs the ported calibrated
     // selector on the same top-16 rows / candidate ids as the chain walk and publishes its plan on
-    // the drafter (tree16_plan()). An unset or truthy value enables it (task-63 default ON); an
-    // explicit falsy value or repeatable mode disables it. The verify/accept tree path is selected
+    // the drafter (tree16_plan()). Round 10 default is OFF (unset/empty keeps the chain); an
+    // explicit truthy value enables it; explicit falsy or repeatable mode disables it. The verify/accept tree path is selected
     // per round by tree16_round_readiness; when the gate is inactive the round stays on the chain
     // rectangle and is bit-identical to the chain path. The selector's row contract is k in
     // [1, 14]; wider windows stay on the chain path.
@@ -1425,7 +1440,7 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                 static_cast<const float*>(score_real.data),
                 static_cast<const std::int32_t*>(candidate_real.data), real_columns,
                 static_cast<const std::int32_t*>(anchors.data), tree16_nodes, stream, error,
-                tree16_row_major)) {
+                tree16_row_major, strata::spec::Df2Tree16CalParams{}, tree16_log_z_tail_ptr)) {
             // T16 task-67: a failed selector must not leave this lane's previous round frame
             // readable (`vf_columns_` from an earlier round); Finish would otherwise treat the
             // stale frame as current. Invalidate so the round stays on the chain verifier.
@@ -2188,15 +2203,20 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                         facts.plan_fits = false;
                         break;
                     }
-                    if (facts.env_on) {
-                        std::int32_t live_pre = 0;
+                }
+                // T16 task-78: enqueue every row's valid_nodes readback and synchronize once.
+                // The values feed the QSA subset check below and (reused, without a second
+                // device read) the tree verify setup's tree_live_host clamp. Only tree-eligible
+                // rounds (facts.env_on) pay this readback; chain rounds keep the old zero array.
+                if (facts.plan_fits && facts.env_on) {
+                    const cudaStream_t stream = state.execution.device.stream;
+                    for (std::int32_t row = 0; row < batch_size; ++row) {
                         CUDA_CHECK(cudaMemcpyAsync(
-                            &live_pre, tree_frames[static_cast<std::size_t>(row)].valid_nodes,
-                            sizeof(std::int32_t), cudaMemcpyDeviceToHost,
-                            state.execution.device.stream));
-                        CUDA_CHECK(cudaStreamSynchronize(state.execution.device.stream));
-                        tree_live_pre[static_cast<std::size_t>(row)] = live_pre;
+                            &tree_live_pre[static_cast<std::size_t>(row)],
+                            tree_frames[static_cast<std::size_t>(row)].valid_nodes,
+                            sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
                     }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
                 }
             }
             if (facts.indexed_attention_present) {
@@ -2246,20 +2266,24 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                              static_cast<std::size_t>(width));
                     tree_gdn_scratch.resize(static_cast<std::size_t>(batch_size));
                     tree_gdn_state_copies = tree_gdn_geometry.valid ? tree_plan.state_copies : 0;
+                    // T16 task-78: batch the per-row parent-plan readback into one synchronize.
+                    // valid_nodes was already read (and synchronized) into tree_live_pre by the
+                    // pre-gate above, so the setup reuses it instead of a second device read.
+                    for (std::int32_t row = 0; row < batch_size; ++row) {
+                        const ninfer::dflash2::Tree16VerifyFrameView& view =
+                            tree_frames[static_cast<std::size_t>(row)];
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            tree_parents_host.data() + static_cast<std::size_t>(row) * width,
+                            view.parent, static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, stream));
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
                     for (std::int32_t row = 0; row < batch_size; ++row) {
                         const int lane =
                             state.host_ingress.active_lanes[static_cast<std::size_t>(row)];
                         const ninfer::dflash2::Tree16VerifyFrameView& view =
                             tree_frames[static_cast<std::size_t>(row)];
-                        std::int32_t live = 0;
-                        CUDA_CHECK(cudaMemcpyAsync(&live, view.valid_nodes, sizeof(std::int32_t),
-                                                   cudaMemcpyDeviceToHost, stream));
-                        CUDA_CHECK(cudaStreamSynchronize(stream));
-                        CUDA_CHECK(cudaMemcpyAsync(
-                            tree_parents_host.data() + static_cast<std::size_t>(row) * width,
-                            view.parent, static_cast<std::size_t>(width) * sizeof(std::int32_t),
-                            cudaMemcpyDeviceToHost, stream));
-                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        std::int32_t live = tree_live_pre[static_cast<std::size_t>(row)];
                         if (live < 1 || live > width) { live = width; }
                         tree_live_host[static_cast<std::size_t>(row)] = live;
                         // The tree frame replaces the chain rectangle for this row.

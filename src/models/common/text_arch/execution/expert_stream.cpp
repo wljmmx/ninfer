@@ -3,6 +3,7 @@
 #include "models/common/text_arch/expert_priority.h"
 #include "models/common/text_arch/execution/expert_prefetch.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
+#include "models/common/text_arch/execution/prefill_staging_policy.h"
 #include "models/common/text_arch/execution/cpu_path_policy.h"
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
@@ -4797,6 +4798,11 @@ struct PrefillHostStageArena {
     std::uint64_t* tables_dev = nullptr;
     std::uint64_t* tables_host = nullptr;
     bool refused              = false;
+    // task-77: a free-VRAM budget denial is transient. next_retry_ms gates the next
+    // cudaMemGetInfo/cudaMalloc attempt (0 = ready now); last_denied_log_ms throttles the
+    // denial log. refused stays reserved for process-budget/table allocation failures.
+    std::uint64_t next_retry_ms     = 0;
+    std::uint64_t last_denied_log_ms = 0;
 };
 
 constexpr std::size_t kPrefillStageTableSlots = 1024;
@@ -4850,65 +4856,121 @@ std::size_t prefill_stage_align(std::size_t bytes) {
     return (bytes + 127U) & ~std::size_t{127U};
 }
 
+std::uint64_t prefill_stage_now_ms() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
 bool prefill_host_stage_ensure(PrefillHostStageArena& arena, std::size_t need,
                                cudaStream_t stream, bool exact_capacity = false) {
     if (arena.refused) { return false; }
     if (arena.device == nullptr || arena.capacity < need) {
-        if (arena.device != nullptr) {
-            // A previous layer's GEMM/copies may still read this region. Growth is rare (first
-            // layer at most), so drain the stream before replacing it.
-            (void)cudaStreamSynchronize(stream);
-            (void)cudaFree(arena.device);
-            g_prefill_stage_reserved_bytes.fetch_sub(arena.capacity, std::memory_order_acq_rel);
-            arena.device   = nullptr;
-            arena.capacity = 0;
-        }
+        const std::uint64_t now_ms = prefill_stage_now_ms();
+        // task-77: a free-VRAM budget denial is transient; retry after a bounded cooldown
+        // instead of setting arena.refused for the lifetime of the worker thread. Layers whose
+        // routed host set still fits the existing arena keep using it (this branch is only
+        // reached when the current layer needs more than arena.capacity), so a single wide
+        // layer falls back to the host alias while the arena stays warm for the rest.
+        if (!ninfer::prefill_staging::retry_ready(now_ms, arena.next_retry_ms)) { return false; }
         // The first call passes the worst-case size over every host-flagged expert of every run,
-        // so the arena is allocated exactly once and a later layer whose routed host set is larger
-        // never synchronises/reallocates mid-prefill. The non-exact form (kept for a future caller
-        // that does not know the worst case) still leaves 25% headroom.
-        const std::size_t want =
-            exact_capacity ? need : std::max<std::size_t>(need + need / 4, std::size_t{64} << 20);
-        constexpr std::size_t kStep = std::size_t{8} << 20;
-        const std::size_t capacity = (want + kStep - 1) & ~(kStep - 1);
+        // so the arena is allocated once; the exact form adds slack (default 32 MiB) so a
+        // routine worst case growth (static-seat replan moved the live need 200 -> 208 MiB) does
+        // not force a reallocation at a low-free moment. The non-exact form keeps its legacy
+        // 25% / 64 MiB headroom.
         const std::uint64_t budget_mib =
             prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_BUDGET_MIB", 384);
         const std::uint64_t reserve_mib =
             prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 978);
+        const std::uint64_t retry_ms = prefill_stage_env_mib(
+            "NINFER_PREFILL_HOST_STAGE_RETRY_MS", ninfer::prefill_staging::kDefaultRetryMs);
+        const std::uint64_t slack_mib = prefill_stage_env_mib(
+            "NINFER_PREFILL_HOST_STAGE_SLACK_MIB", ninfer::prefill_staging::kDefaultSlackMiB);
+        const std::uint64_t slack_pct =
+            prefill_stage_env_mib("NINFER_PREFILL_HOST_STAGE_SLACK_PCT", 0);
+        const std::size_t budget_bytes =
+            budget_mib == 0 ? 0 : static_cast<std::size_t>(budget_mib << 20);
+        const std::size_t reserve_bytes = static_cast<std::size_t>(reserve_mib << 20);
+        std::size_t capacity = 0;
+        if (exact_capacity) {
+            const std::size_t slack =
+                ninfer::prefill_staging::slack_bytes(need, slack_mib, slack_pct);
+            capacity = ninfer::prefill_staging::arena_capacity(need, slack, budget_bytes);
+        } else {
+            const std::size_t want =
+                std::max<std::size_t>(need + need / 4, std::size_t{64} << 20);
+            capacity = ninfer::prefill_staging::arena_capacity(want, 0, budget_bytes);
+        }
         prefill_stage_note_limits();
-        const std::size_t used = g_prefill_stage_reserved_bytes.load(std::memory_order_acquire);
-        if (budget_mib != 0 && used + capacity > (budget_mib << 20)) {
+        if (capacity == 0) {
             arena.refused = true;
             prefill_stage_refuse(
                 "budget-denied",
+                "process staging budget " + std::to_string(budget_mib) + " MiB exceeded (need " +
+                    std::to_string((need + 1048575) >> 20) + " MiB)",
+                "budget denied");
+            return false;
+        }
+        const std::size_t used = g_prefill_stage_reserved_bytes.load(std::memory_order_acquire);
+        if (!ninfer::prefill_staging::budget_allows_replacement(used, arena.capacity, capacity,
+                                                                budget_bytes)) {
+            arena.refused = true;
+            const std::size_t own = arena.capacity > used ? used : arena.capacity;
+            prefill_stage_refuse(
+                "budget-denied",
                 "process staging budget " + std::to_string(budget_mib) + " MiB exceeded (used " +
-                    std::to_string(used >> 20) + " MiB, need " +
+                    std::to_string((used - own) >> 20) + " MiB, need " +
                     std::to_string((capacity + 1048575) >> 20) + " MiB)",
                 "budget denied");
             return false;
         }
         std::size_t free_bytes = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess &&
-            free_bytes < capacity + (reserve_mib << 20)) {
-            arena.refused = true;
+        const cudaError_t info_status = cudaMemGetInfo(&free_bytes, &total_bytes);
+        if (info_status == cudaSuccess &&
+            !ninfer::prefill_staging::free_allows(free_bytes, capacity, reserve_bytes)) {
+            // task-77: do not free the existing arena before the new capacity is affordable.
+            // Keep it valid for layers that still fit and retry the grow after retry_ms.
+            arena.next_retry_ms = ninfer::prefill_staging::next_retry_at(now_ms, retry_ms);
+            const bool log_due = ninfer::prefill_staging::denied_log_due(
+                now_ms, arena.last_denied_log_ms, retry_ms);
             prefill_stage_refuse(
                 "budget-denied",
                 "free VRAM " + std::to_string(free_bytes >> 20) + " MiB below arena " +
                     std::to_string((capacity + 1048575) >> 20) + " MiB + reserve " +
-                    std::to_string(reserve_mib) + " MiB",
-                "budget denied");
+                    std::to_string(reserve_mib) + " MiB (retry in " +
+                    std::to_string(retry_ms) + " ms)",
+                log_due ? "budget denied" : nullptr);
+            if (log_due) { arena.last_denied_log_ms = now_ms; }
             return false;
         }
-        if (cudaMalloc(&arena.device, capacity) != cudaSuccess) {
+        // Allocate the replacement while the old buffer is still live; swap only after the
+        // allocation succeeded. A failure keeps the old arena usable and retries later.
+        void* new_device = nullptr;
+        if (cudaMalloc(&new_device, capacity) != cudaSuccess) {
             (void)cudaGetLastError();
-            arena.refused = true;
+            arena.next_retry_ms = ninfer::prefill_staging::next_retry_at(now_ms, retry_ms);
+            const bool log_due = ninfer::prefill_staging::denied_log_due(
+                now_ms, arena.last_denied_log_ms, retry_ms);
             prefill_stage_refuse(
                 "refused",
-                "cudaMalloc " + std::to_string((capacity + 1048575) >> 20) + " MiB failed",
-                "refused");
+                "cudaMalloc " + std::to_string((capacity + 1048575) >> 20) +
+                    " MiB failed (retry in " + std::to_string(retry_ms) + " ms)",
+                log_due ? "refused" : nullptr);
+            if (log_due) { arena.last_denied_log_ms = now_ms; }
             return false;
         }
+        if (arena.device != nullptr) {
+            // A previous layer's GEMM/copies may still read the old region; growth is rare
+            // (first layer or a static-seat replan), so drain the stream before replacing it.
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaFree(arena.device);
+            g_prefill_stage_reserved_bytes.fetch_sub(arena.capacity, std::memory_order_acq_rel);
+        }
+        arena.device = new_device;
         arena.capacity = capacity;
+        arena.next_retry_ms = 0;
+        arena.last_denied_log_ms = 0;
         g_prefill_stage_reserved_bytes.fetch_add(capacity, std::memory_order_acq_rel);
         ninfer::mutate_prefill_stage_observation([&](ninfer::PrefillStageObservation& obs) {
             obs.arena_bytes = capacity;

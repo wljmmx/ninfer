@@ -1054,6 +1054,32 @@ void ProgramImpl::prepare_graphs() {
         }
         validate_graph_profiles(forward_profiles, capacity - 1, "speculative forward");
         validate_graph_profiles(finish_profiles, capacity - 1, "speculative finish");
+        // task-74: hybrid Finish capture. The full list is validated above (the forward profile
+        // list still defines the frontier -> bucket mapping used by decode.cpp); capture only the
+        // profiles whose envelope can be replayed under the hybrid threshold, so the capacity-wide
+        // 262K bucket is never turned into an executable when its frontier range is eager-only.
+        const bool dflash2_hybrid_capture = !mtp && dflash2_finish_graph_hybrid_enabled();
+        const std::size_t finish_profiles_total = finish_profiles.size();
+        if (dflash2_hybrid_capture) {
+            const std::uint32_t max_frontier = dflash2_finish_graph_max_frontier();
+            finish_profiles.erase(
+                std::remove_if(finish_profiles.begin(), finish_profiles.end(),
+                               [](const GraphExecutionProfile& profile) {
+                                   return !dflash2_finish_graph_frontier_allowed(profile.max);
+                               }),
+                finish_profiles.end());
+            std::fprintf(stderr,
+                         "[spec-finish] hybrid capture: enabled=1 max_frontier=%u profiles=%zu/%zu "
+                         "(envelopes above the threshold are not captured and run eagerly)\n",
+                         max_frontier, finish_profiles.size(), finish_profiles_total);
+            std::fflush(stderr);
+        } else if (!mtp) {
+            std::fprintf(stderr,
+                         "[spec-finish] hybrid capture: disabled (every DFlash2 Finish profile is "
+                         "captured)\n");
+            std::fflush(stderr);
+        }
+        const bool dflash2_hybrid_no_capture = dflash2_hybrid_capture && finish_profiles.empty();
         const auto mtp_context = [&](bool tier0_active) {
             execution::MtpBatchContext context{execution_core(),
                                                decoder->text_kv,
@@ -1362,34 +1388,37 @@ void ProgramImpl::prepare_graphs() {
             // captured graph, per batch, one profile.
             auto& family = speculative_finish_graphs;
             family.profiles.reserve(finish_profiles.size() * finish_batch_limit);
-            for (std::uint32_t batch = 1; batch <= finish_batch_limit; ++batch) {
-                if (!spec_capture_covered(batch)) {
-                    tell_skip("speculative finish", batch);
-                    continue;
-                }
-                prepare_representative(code_warm.min, batch);
-                device.synchronize();
-                for (const auto planned : finish_profiles) {
-                    ::SpecVerifyGraphScope verify_scope;
-                    if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
+            if (!finish_profiles.empty()) {
+                for (std::uint32_t batch = 1; batch <= finish_batch_limit; ++batch) {
+                    if (!spec_capture_covered(batch)) {
                         tell_skip("speculative finish", batch);
-                        break;
+                        continue;
                     }
-                    family.profiles.emplace_back();
-                    auto& profile                  = family.profiles.back();
-                    profile.batch_size             = batch;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    profile.topology_class = planned.topology_class * max_concurrency + batch - 1U;
-                    stage_spec_ple_window(static_cast<std::int32_t>(batch));
-                    if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
-                        std::fprintf(stderr,
-                                     "[spec-cap] capture finish batch=%u loop_T=%u bypass=%d\n",
-                                     batch, loop_schedule_passes, loop_bypass ? 1 : 0);
-                        std::fflush(stderr);
+                    prepare_representative(code_warm.min, batch);
+                    device.synchronize();
+                    for (const auto planned : finish_profiles) {
+                        ::SpecVerifyGraphScope verify_scope;
+                        if (!execution::spec_verify_device_prepare(parameters, device.stream)) {
+                            tell_skip("speculative finish", batch);
+                            break;
+                        }
+                        family.profiles.emplace_back();
+                        auto& profile                  = family.profiles.back();
+                        profile.batch_size             = batch;
+                        profile.min_execution_frontier = planned.min;
+                        profile.max_execution_frontier = planned.max;
+                        profile.topology_class =
+                            planned.topology_class * max_concurrency + batch - 1U;
+                        stage_spec_ple_window(static_cast<std::int32_t>(batch));
+                        if (std::getenv("NINFER_SPEC_CAPTURE_TRACE") != nullptr) {
+                            std::fprintf(stderr,
+                                         "[spec-cap] capture finish batch=%u loop_T=%u bypass=%d\n",
+                                         batch, loop_schedule_passes, loop_bypass ? 1 : 0);
+                            std::fflush(stderr);
+                        }
+                        capture(SpeculativePhase::Finish, profile);
+                        release_spec_ple_window();
                     }
-                    capture(SpeculativePhase::Finish, profile);
-                    release_spec_ple_window();
                 }
             }
             if (!family.profiles.empty()) {
@@ -1484,6 +1513,14 @@ void ProgramImpl::prepare_graphs() {
                         std::fflush(stderr);
                     }
                 }
+            } else if (!mtp && dflash2_hybrid_no_capture) {
+                std::fprintf(stderr,
+                             "[graph] speculative family NOT captured: backend=dflash2 loop_T=%u "
+                             "bypass=%d (hybrid max_frontier=%u leaves no Finish profile; all "
+                             "rounds run eagerly)\n",
+                             loop_schedule_passes, loop_bypass ? 1 : 0,
+                             dflash2_finish_graph_max_frontier());
+                std::fflush(stderr);
             } else {
                 std::fprintf(stderr,
                              "[graph] speculative family NOT captured: backend=%s loop_T=%u "

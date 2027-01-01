@@ -658,4 +658,33 @@ struct Tree16ProposalRoundFacts {
            (!facts.indexed_attention_present || facts.qsa_subset_ok);
 }
 
+// T16 task-73: per-round metadata cache shared by the QSA Tree-16 verify and streamed accept
+// commit hot paths. Both paths run once per indexed layer inside one round with identical
+// per-row metadata (base position, live node count, table row, accepted count) that used to be
+// copied back from the device with a cudaStreamSynchronize for every layer (10 layers -> 10
+// synchronizes per round in each path). The cache keeps the host copy - and, in the verify path,
+// the host-built scratch tables uploaded for the round - while the compact layer ordinal
+// strictly increases inside the round. A new round restarts at ordinal 0, which is never greater
+// than the cached ordinal, so the first layer always reloads; the caller also compares its own
+// key (frame/row pointers, tensor addresses, geometry) and reloads on any mismatch. The ordinal
+// advances on store()/touch(), so a failed layer never poisons the next call, and calling the
+// same ordinal twice is treated as a new round boundary and reloads rather than reusing values
+// that may have been refreshed by another pass.
+template <typename Payload>
+struct Tree16RoundMetaCache {
+    bool valid = false;
+    int last_ordinal = -1;
+    Payload payload{};
+
+    [[nodiscard]] bool hits(int ordinal) const noexcept {
+        return valid && ordinal > last_ordinal;
+    }
+    void store(int ordinal, const Payload& value) noexcept {
+        payload = value;
+        last_ordinal = ordinal;
+        valid = true;
+    }
+    void touch(int ordinal) noexcept { last_ordinal = ordinal; }
+};
+
 } // namespace ninfer::models::text_arch::execution

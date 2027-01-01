@@ -3077,17 +3077,26 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             }
         } else if (use_cuda_graph && !decode_graphs_released) {
             const auto graph_batch = static_cast<std::uint32_t>(lanes.size());
-            if (speculative_finish_graphs.covers(graph_batch, maximum_frontier) &&
-                execution::spec_verify_device_prepare(parameters, device.stream)) {
-                const auto forward_profiles =
-                    dflash_graph_profiles(speculative_backend, capacity, draft_window);
-                const GraphExecutionProfile* chosen = nullptr;
-                for (const auto& candidate : forward_profiles) {
-                    if (candidate.min <= maximum_frontier && maximum_frontier <= candidate.max) {
-                        chosen = &candidate;
-                        break;
-                    }
+            const auto forward_profiles =
+                dflash_graph_profiles(speculative_backend, capacity, draft_window);
+            const GraphExecutionProfile* chosen = nullptr;
+            for (const auto& candidate : forward_profiles) {
+                if (candidate.min <= maximum_frontier && maximum_frontier <= candidate.max) {
+                    chosen = &candidate;
+                    break;
                 }
+            }
+            // task-74 hybrid Finish capture: the captured graph bakes chosen->max as its attention
+            // envelope. Only profiles whose envelope is within the hybrid threshold are captured
+            // and replayed; wider frontiers (e.g. the capacity-wide 262K bucket) stay on the exact
+            // eager path below (finish == nullptr), including the skipped host pre-stage/stream
+            // sync in spec_verify_device_prepare.
+            const bool hybrid_rejects_profile =
+                chosen == nullptr ||
+                !dflash2_finish_graph_frontier_allowed(chosen->max);
+            if (!hybrid_rejects_profile &&
+                speculative_finish_graphs.covers(graph_batch, maximum_frontier) &&
+                execution::spec_verify_device_prepare(parameters, device.stream)) {
                 if (chosen == nullptr) {
                     throw std::logic_error("DFlash graph profile coverage is incomplete");
                 }
@@ -3098,6 +3107,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                     1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
                            capacity, static_cast<std::uint64_t>(chosen->max) +
                                          draft_window + 1ULL))};
+            } else if (chosen != nullptr && hybrid_rejects_profile) {
+                static bool told_hybrid = false;
+                if (!told_hybrid) {
+                    told_hybrid = true;
+                    std::fprintf(stderr,
+                                 "[spec-finish] hybrid: frontier=%u envelope_max=%u exceeds "
+                                 "max_frontier=%u; DFlash2 Finish runs eagerly (no host pre-stage/"
+                                 "sync)\n",
+                                 maximum_frontier, chosen->max,
+                                 dflash2_finish_graph_max_frontier());
+                    std::fflush(stderr);
+                }
             } else {
                 static bool told = false;
                 if (!told) {

@@ -34,6 +34,13 @@ ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
   LIBRARIES ninfer_ops)
 
+# Host-only: T16 task-79 log_z_tail contract (reference formula vs brute-force softmax over a
+# small vocabulary; valid-row exclusion; tail==0 floor; chunked producer partials; U<16 columns;
+# workspace capacity flag).
+ninfer_add_op_test(ninfer_linear_topk_logz_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk_logz.cpp"
+  LIBRARIES ninfer_ops)
+
 # Router batch-shape determinism: T=1..32 share TokenTile bitwise and the T=1 two-phase logits
 # path reproduces the TokenTile score values and selection.
 ninfer_add_op_test(ninfer_topk_softmax_route_test

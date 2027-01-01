@@ -24,6 +24,7 @@
 #include "core/arena.h"
 #include "core/transfer.h"
 #include "models/common/text_arch/execution/diagnostics.h"
+#include "models/common/text_arch/execution/tree16_state.h"
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "models/common/text_arch/execution/workspace.h"
 #include "models/common/text_arch/execution/layer_capture.h"
@@ -117,6 +118,51 @@ struct QsaOpTimer {
 QsaOpTimer& qsa_op_timer() {
     static thread_local QsaOpTimer timer;
     return timer;
+}
+
+// T16 task-73: per-round host cache for the tree-aware verify metadata. The verify path runs once
+// per indexed layer for the same frame; every layer used to re-read the per-row base position /
+// live node count / table rows from the device (D2H + cudaStreamSynchronize) and re-upload the
+// host-built scratch block table, stage positions, base positions and record offsets. Those
+// values are identical for all layers of a round, so read/upload them on the first layer and
+// reuse them while the compact layer ordinal strictly increases (Tree16RoundMetaCache in
+// tree16_state.h; a new round starts at fidx 0, which always reloads).
+struct QsaTree16VerifyMeta {
+    const void* binding = nullptr;
+    int batch = 0;
+    int width = 0;
+    bool streamed = false;
+    bool rk4v4 = false;
+    const std::int32_t* kv_table_rows = nullptr;
+    const void* cache_positions[8] = {};
+    const void* valid_nodes[8] = {};
+    std::int32_t base_host[8] = {};
+    std::int32_t live_host[8] = {};
+    std::int32_t table_rows_host[8] = {};
+    // Scratch identity of the uploaded host-built tables (updated with the metadata).
+    const std::int32_t* block_tables = nullptr;
+    const std::int32_t* stage_positions = nullptr;
+    const std::int32_t* base_positions = nullptr;
+    const std::int32_t* offsets_zero = nullptr;
+    int logical_pages = 0;
+    int table_rows_cap = 0;
+};
+
+Tree16RoundMetaCache<QsaTree16VerifyMeta>& qsa_tree16_verify_meta_cache() {
+    static thread_local Tree16RoundMetaCache<QsaTree16VerifyMeta> cache;
+    return cache;
+}
+
+// NINFER_QSA_TREE_TIMING=1 (diagnostic, default off): per-layer host-side attribution of the
+// tree-aware verify path ([qsa-tree-t]) and of the streamed accept commit helper
+// ([qsa-tree-commit-t], qsa_stream_runtime.cpp). The `meta` column includes the round cache miss
+// D2H + cudaStreamSynchronize; `meta_reused` says whether the layer skipped it.
+bool qsa_tree16_timing_enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("NINFER_QSA_TREE_TIMING");
+        return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+    }();
+    return on;
 }
 
 // NINFER_QSA_TIER_EVENTS=1 (diagnostic, default off): one line per demand resolver attempt with
@@ -442,18 +488,56 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                     row.valid_nodes == nullptr || row.kv_k == nullptr || row.kv_v == nullptr)
                     throw std::logic_error(
                         "qsa_mix: QSA tree-aware verify binding row is incomplete");
-                if (cudaMemcpyAsync(&base_host[b], row.cache_positions, sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-                    cudaMemcpyAsync(&live_host[b], row.valid_nodes, sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToHost, s) != cudaSuccess)
-                    throw std::runtime_error("qsa_mix tree verify: row metadata read failed");
             }
-            if (cudaMemcpyAsync(table_rows_host, kv_table_rows.data,
-                                static_cast<std::size_t>(batch) * sizeof(std::int32_t),
-                                cudaMemcpyDeviceToHost, s) != cudaSuccess)
-                throw std::runtime_error("qsa_mix tree verify: table-row metadata read failed");
-            if (cudaStreamSynchronize(s) != cudaSuccess)
-                throw std::runtime_error("qsa_mix tree verify: row metadata sync failed");
+            const bool tree_timing = qsa_tree16_timing_enabled();
+            using TreeClock = std::chrono::steady_clock;
+            const TreeClock::time_point tree_t0 =
+                tree_timing ? TreeClock::now() : TreeClock::time_point{};
+            TreeClock::time_point tree_t_meta = tree_t0;
+            TreeClock::time_point tree_t_upload = tree_t0;
+            TreeClock::time_point tree_t_prefix = tree_t0;
+            TreeClock::time_point tree_t_prepare = tree_t0;
+            TreeClock::time_point tree_t_gather = tree_t0;
+            TreeClock::time_point tree_t_attn = tree_t0;
+            auto& meta_cache = qsa_tree16_verify_meta_cache();
+            const bool meta_hit =
+                meta_cache.hits(fidx) && meta_cache.payload.binding == &tb &&
+                meta_cache.payload.batch == batch && meta_cache.payload.width == width &&
+                meta_cache.payload.streamed == streamed && meta_cache.payload.rk4v4 == rk4v4 &&
+                meta_cache.payload.kv_table_rows ==
+                    static_cast<const std::int32_t*>(kv_table_rows.data) &&
+                [&] {
+                    for (int b = 0; b < batch; ++b) {
+                        if (meta_cache.payload.cache_positions[b] !=
+                                tb.rows[b].cache_positions ||
+                            meta_cache.payload.valid_nodes[b] != tb.rows[b].valid_nodes)
+                            return false;
+                    }
+                    return true;
+                }();
+            if (meta_hit) {
+                for (int b = 0; b < batch; ++b) {
+                    base_host[b] = meta_cache.payload.base_host[b];
+                    live_host[b] = meta_cache.payload.live_host[b];
+                    table_rows_host[b] = meta_cache.payload.table_rows_host[b];
+                }
+            } else {
+                for (int b = 0; b < batch; ++b) {
+                    const Tree16AttentionRow& row = tb.rows[b];
+                    if (cudaMemcpyAsync(&base_host[b], row.cache_positions, sizeof(std::int32_t),
+                                        cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                        cudaMemcpyAsync(&live_host[b], row.valid_nodes, sizeof(std::int32_t),
+                                        cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                        throw std::runtime_error("qsa_mix tree verify: row metadata read failed");
+                }
+                if (cudaMemcpyAsync(table_rows_host, kv_table_rows.data,
+                                    static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                    throw std::runtime_error("qsa_mix tree verify: table-row metadata read failed");
+                if (cudaStreamSynchronize(s) != cudaSuccess)
+                    throw std::runtime_error("qsa_mix tree verify: row metadata sync failed");
+            }
+            if (tree_timing) tree_t_meta = TreeClock::now();
             const int selection_blocks = static_cast<int>(config_.indexer->selection_blocks());
             const int visible_limit = qd::qsa_tree16_dense_subset_visible_limit(selection_blocks);
             int max_table_row = 0;
@@ -539,13 +623,50 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                     cudaSuccess)
                     throw std::runtime_error("qsa_mix tree verify: scratch upload failed");
             };
-            upload(scratch.block_tables, block_table_host.data(), block_table_host.size() * 4);
-            upload(scratch.stage_positions, stage_positions.data(), stage_positions.size() * 4);
-            upload(scratch.base_positions, base_host4.data(), base_host4.size() * 4);
-            if (cudaMemsetAsync(scratch.offsets_zero, 0,
-                                static_cast<std::size_t>(batch) * sizeof(std::int32_t), s) !=
-                cudaSuccess)
-                throw std::runtime_error("qsa_mix tree verify: scratch offsets clear failed");
+            // The scratch tables contain only this round's base positions / table rows / width;
+            // they stay valid for every later layer unless the scratch allocation changed.
+            const bool scratch_match =
+                meta_hit && meta_cache.payload.block_tables == scratch.block_tables &&
+                meta_cache.payload.stage_positions == scratch.stage_positions &&
+                meta_cache.payload.base_positions == scratch.base_positions &&
+                meta_cache.payload.offsets_zero == scratch.offsets_zero &&
+                meta_cache.payload.logical_pages == max_logical_pages &&
+                meta_cache.payload.table_rows_cap == scratch.table_rows_cap;
+            if (!scratch_match) {
+                upload(scratch.block_tables, block_table_host.data(), block_table_host.size() * 4);
+                upload(scratch.stage_positions, stage_positions.data(), stage_positions.size() * 4);
+                upload(scratch.base_positions, base_host4.data(), base_host4.size() * 4);
+                // Record offsets are read-only for qsa_prepare (always zero); clear them with the
+                // rest of the round's scratch tables so the memset is not repeated per layer.
+                if (cudaMemsetAsync(scratch.offsets_zero, 0,
+                                    static_cast<std::size_t>(batch) * sizeof(std::int32_t), s) !=
+                    cudaSuccess)
+                    throw std::runtime_error("qsa_mix tree verify: scratch offsets clear failed");
+            }
+            {
+                QsaTree16VerifyMeta payload{};
+                payload.binding = &tb;
+                payload.batch = batch;
+                payload.width = width;
+                payload.streamed = streamed;
+                payload.rk4v4 = rk4v4;
+                payload.kv_table_rows = static_cast<const std::int32_t*>(kv_table_rows.data);
+                for (int b = 0; b < batch; ++b) {
+                    payload.cache_positions[b] = tb.rows[b].cache_positions;
+                    payload.valid_nodes[b] = tb.rows[b].valid_nodes;
+                    payload.base_host[b] = base_host[b];
+                    payload.live_host[b] = live_host[b];
+                    payload.table_rows_host[b] = table_rows_host[b];
+                }
+                payload.block_tables = scratch.block_tables;
+                payload.stage_positions = scratch.stage_positions;
+                payload.base_positions = scratch.base_positions;
+                payload.offsets_zero = scratch.offsets_zero;
+                payload.logical_pages = max_logical_pages;
+                payload.table_rows_cap = scratch.table_rows_cap;
+                meta_cache.store(fidx, payload);
+            }
+            if (tree_timing) tree_t_upload = TreeClock::now();
             if (streamed) {
                 // task-66: copy persistent prefix tokens [0, base) from the stream authority into
                 // the shadow paged cache. Tiered host: pin chunks of blocks into the pinned window
@@ -627,6 +748,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                     }
                 }
             }
+            if (tree_timing) tree_t_prefix = TreeClock::now();
             const int pages = scratch.pages;
             Tensor scratch_k = rk4v4
                                    ? Tensor(scratch.k_pages, DType::U8, {128, 64, kv_heads_v, pages})
@@ -681,6 +803,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
             ops::qsa_prepare(projected, prepare_parameters, scratch_batch, rope, before,
                              scratch_cache, scratch_records, prepared_query,
                              prepared_index_query, execution);
+            if (tree_timing) tree_t_prepare = TreeClock::now();
             // Gather the prepared K/V columns into the dense-tree per-lane column scratch
             // (kv_k/kv_v + fidx * kv_layer_stride_bytes): K BF16 / V FP16.
             qd::QsaTree16GatherArgs gather{};
@@ -708,6 +831,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                                   static_cast<std::size_t>(fidx) * tb.kv_layer_stride_bytes;
             }
             qd::qsa_tree16_gather_kv_columns(gather, s);
+            if (tree_timing) tree_t_gather = TreeClock::now();
             qsa_timer.mark(1, s);
             // Dense masked tree GQA over the committed BF16 paged main cache [0, base) + the
             // visible ancestor columns. Matches the chain QSA sparse attention in the
@@ -783,6 +907,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                         out_row, s);
                 }
             }
+            if (tree_timing) tree_t_attn = TreeClock::now();
             // Output gate (same as the dense reference arm).
             {
                 Tensor gated_out = attention.view({head_dim, query_hd, T});
@@ -805,6 +930,25 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                     ninfer::loop::loop_lora_add_bf16(
                         attn_out.data, loop_QW, x.data, loop_N, loop_hook_pass_,
                         loop_hook_layer_, ninfer::loop::LoopTarget::kQsaO, T, s);
+            }
+            if (tree_timing) {
+                const auto tree_ms = [](TreeClock::time_point a, TreeClock::time_point b) {
+                    return std::chrono::duration<double, std::milli>(b - a).count();
+                };
+                const TreeClock::time_point tree_t_out = TreeClock::now();
+                std::fprintf(stderr,
+                             "[qsa-tree-t] layer=%d batch=%d width=%d meta=%.3f upload=%.3f "
+                             "prefix=%.3f prepare=%.3f gather=%.3f attn=%.3f out=%.3f total=%.3f "
+                             "ms meta_reused=%d streamed=%d\n",
+                             fidx, static_cast<int>(batch), static_cast<int>(width),
+                             tree_ms(tree_t0, tree_t_meta), tree_ms(tree_t_meta, tree_t_upload),
+                             tree_ms(tree_t_upload, tree_t_prefix),
+                             tree_ms(tree_t_prefix, tree_t_prepare),
+                             tree_ms(tree_t_prepare, tree_t_gather),
+                             tree_ms(tree_t_gather, tree_t_attn),
+                             tree_ms(tree_t_attn, tree_t_out), tree_ms(tree_t0, tree_t_out),
+                             meta_hit ? 1 : 0, streamed ? 1 : 0);
+                std::fflush(stderr);
             }
             static int tree16_log_count = 0;
             if (tree16_log_count < 256) {

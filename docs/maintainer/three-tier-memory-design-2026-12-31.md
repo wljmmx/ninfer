@@ -1361,3 +1361,53 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   使短 greedy decode 90.6 vs CAL=0 122.7；DFlash2 d12 在 64k agent prompt 接受率 12–17%
   （MTP k7 长上下文更快 75–82）；batch>1 Finish eager 为既有；旧 console/engine 进程冷 prefill
   仅 2.25–2.60k 的现象重启 console 后恢复，未完全定因（疑似其启动会话继承的 NINFER_* 操作员 env）。
+
+## 19. Round 10：hybrid capture、Tree-16 成本/Strata、DFlash2 接受率复核、空闲后 prefill 定因（2027-01-01）
+
+- **Hybrid capture（task-74，已实现，默认保持 eager + opt-in）**：`NINFER_DFLASH2_FINISH_GRAPH_HYBRID`
+  默认 off（T=1 与 round 9 逐位同）；显式 =1 时在保留 device leaf+coarse index 的前提下请求 full-KV
+  graph，`NINFER_DFLASH2_FINISH_GRAPH_MAX_FRONTIER` 默认 **2047**（仅捕获 [0,96]/[97,511]/[512,2047]，
+  7K/64K frontier 走 exact eager）。GPU A/B：旧默认 8191 让 7K 桶 decode 74.9→29.2 tok/s、accept
+  17.9%→6.4%；32767 同样回退；2047 下 7K/64K ≈ eager 但 full-KV + EC trim 576 仍使短 greedy
+  decode 低约 10–16%（d12 89.7→75.5；d7 102.3→91.0；tree off 短链捕获重放 62.4 vs eager
+  117.4）。故 T=1 default eager；开图能力、阈值与日志保留给 T≥2/host-index 或后续优化。
+  测试 `dflash2_finish_graph_hybrid`（默认 off/2047）PASS。
+- **Tree-16 短 greedy 成本（task-73 qsa-prompt）**：QSA tree verify 元数据 D2H+sync 10→1/轮、上传
+  40→4/轮；tree commit 10→1 sync/轮（`Tree16RoundMetaCache`；`NINFER_QSA_TREE_TIMING=1` 诊断；
+  `tree16_round_cache_test` 65 checks）。实测短 greedy d12 89.7 vs round 9 90.6（同步不是主瓶颈）；
+  d7 下 tree ON 102.3/39.3% vs 链 128.0/45.7%（-20% decode、-6.4pp accept），7K/64K 无 tree 轮。
+  接受率差距根因：selector `log_z_tail=nullptr`（p_in_top=1.0）忽略 top-16 外 tail mass，Strata
+  默认 tail_sink=true。已落 task-78/79：`ops::linear_topk` 可选 `Tensor* log_z_tail`（online
+  logsumexp、不物化 logits，nullptr 零开销）+ `select_tree16` 透传 + `draft.cpp` A16 接线、
+  Finish setup 3→1 sync/轮，env `NINFER_DF2_TREE16_SINK` 默认 off；host `linear_topk_logz` 62
+  checks、GPU `linear_topk_test`（含 log_z_tail zero-tie）通过。GPU A/B（短 greedy，两 prompt）：SINK=1 无可见收益（d12 25.1% vs 24.7%；d7 33.2% vs 39.3%），SINK 保持默认 off；**Tree-16 默认改为 OFF**（`NINFER_DF2_TREE16_CAL` unset→chain，显式 truthy 开启；d12 短 92.3/24.7% vs 链 125.2/29.7%；d7 短 105.5/39.3% vs 链 131.3/45.7%；7K/64K 不受影响），待 EV 宽度 + tree verify/commit 捕获落地再评估恢复默认开启。
+- **Strata 审计（task-75）**：v0.2.48 无新增 Tree-16 专属优化；Strata v0.2.47 Tree-16 成本控制 =
+  `draft_conf<=0 && req_spec>=8` 自动门禁、EV 宽度裁剪（Rtx30SpecSelector，{2,3,4,6,8,12,16}）、
+  tree verify+commit 捕获化（mapped 元数据 + 按 T 窗口图）；ninfer 尚未接线这三项；另有 Ada
+  sm_89 DFlash2 Q4/Q8 GEMM 调度表（+0.5%，bitwise 相同）等可移植项。见
+  `strata-audit-round10-2027-01-01.md`。
+- **DFlash2 d12 接受率复核（task-72）**：12–17% 非回归。历史 v1.2 d12 长输出 12–35%（中位
+  19–20%；final7 pt 84.7k–124.7k 实测 18.5–23.9% 等），当前 64K 12.7%/7K 19.9% 在区间内。用户
+  记忆 ~26% 来自 ct=8 探针（extent 截到 7，3/11=27.3%、4/11=36.4%）或短 prompt d4/d8 日志
+  （58.7%/47.1%）。口径未变（accepted drafts/drafted tokens，Σextent，不含 bonus/root）。
+  长上下文低因 drafter window=2048（仅条件最近 ~2048 target context）且 d12 rows 8..15 为未训练
+  扩展。GPU A/B（eager，tree off）：d12 64K 12.7%/55.6 tok/s；d8 18.5%/56.1；**d7 20.9%/65.1**；
+  d7：7K 26.5%/81.3、短 45.7%/122.5；wide off 基本中性（64K 13.4%/60.0）。console 默认
+  `_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT` 12→**7**（d7 只用训练 8-row block；task50 的 262k k12
+  结论待 ≥256k 复测）。见 `dflash2-acceptance-reverify-round10.md`。
+- **空闲后 prefill 2.3k vs 3.68k 定因（task-76/77）**：非旧 env、非 QSA window 本身。live
+  console.log L139677（空闲 8h 后首个请求）`[stage] prefill host staging budget denied: free VRAM
+  771 MiB below arena 208 MiB + reserve 978 MiB`；`expert_stream.cpp` 首次 wide prefill 层的 arena
+  准入失败后 `refused` 永久 sticky → 整个进程 host alias 慢路径（2.28–2.35k）到重启。空闲期
+  state 8→1 释放被 state<->EC credit 转成 EC pool 12782→13588（+806 MiB），小状态 state-profile
+  QSA growth 16384→32768 slots（+340 MiB device；window 131072 仅 +2040 MiB pinned host，G3 臂
+  3.23k 证明非原因），WDDM static seats 13680→14040 使 staging need 200→208 触发重建 →
+  free 771 < 1186 → denied。隔离臂：G1 default 3.22k（arena on）、G3 window-only 3.23k（on）、
+  G2 slots-only 2.16k / armC 2.15k（denied）、armA idle 后 growth 到 32768/131072 仍 arena on →
+  3.56k。修复：`engine_core.h` staging-keep 1682 MiB 守卫（state-profile QSA growth defer / floor
+  1682）；`expert_stream.cpp` budget-denied 可重试（默认 3s 冷却、保留旧 arena、先分配新 buffer 再
+  释放旧；exact 容量 +32 MiB slack → 启动 arena 232 MiB ≥ 208，不再重建）；`[adaptive-seat-policy]`
+  改为首次/变化时打印（139k 行 → 2–4 行/进程）。纯策略测试 `prefill_staging_policy` PASS；新
+  binary 验证 6 臂全部 `arena on: 232/248 MiB`、0 denied、64K prefill 3.3–3.9k。见
+  `prefill-after-idle-round10.md`、`prefill-staging-arena-round10-task77.md`。
+- **Round 10 总览**：`round10-hybrid-tree16-acceptance-prefill-2027-01-01.md`。

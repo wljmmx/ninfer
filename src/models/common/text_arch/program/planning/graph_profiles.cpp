@@ -2,9 +2,12 @@
 #include "models/common/text_arch/program/execution_context.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::models::text_arch::detail {
 namespace {
@@ -94,6 +97,62 @@ std::uint32_t dflash2_finish_batch_limit(std::uint32_t max_concurrency) {
     if (parsed == 0) { return max_concurrency; }
     return static_cast<std::uint32_t>(
         std::min<long>(parsed, static_cast<long>(max_concurrency)));
+}
+
+namespace {
+
+bool dflash2_finish_graph_hybrid_env_on() {
+    const char* const text = std::getenv("NINFER_DFLASH2_FINISH_GRAPH_HYBRID");
+    // Round 10 GPU A/B (262K/C8/rk4v4, DFlash2 d12): on T=1 the captured Finish graph replayed
+    // slower than eager in every captured bucket (7K captured 29.2/27.6 tok/s and 6.4% accept vs
+    // eager 74.9 tok/s / 17.9%; short chain 62.4 vs 117.4 tok/s), and forcing the full-KV graph
+    // path also costs the EC trim (12224 vs 12800) on short Tree-16 rounds. Default therefore
+    // stays eager (round-9 behavior); the hybrid capability is opt-in via
+    // NINFER_DFLASH2_FINISH_GRAPH_HYBRID=1 and replays only frontier <= max_frontier (default
+    // 2047), with wider frontiers on the exact eager path.
+    if (text == nullptr || *text == '\0') { return false; }
+    std::string lowered(text);
+    for (char& ch : lowered) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return !(lowered == "0" || lowered == "false" || lowered == "off" || lowered == "no");
+}
+
+} // namespace
+
+bool dflash2_finish_graph_hybrid_enabled() { return dflash2_finish_graph_hybrid_env_on(); }
+
+std::uint32_t dflash2_finish_graph_max_frontier() {
+    const char* const text = std::getenv("NINFER_DFLASH2_FINISH_GRAPH_MAX_FRONTIER");
+    if (text == nullptr || *text == '\0') { return kDflash2FinishGraphDefaultMaxFrontier; }
+    char* end = nullptr;
+    const long long parsed = std::strtoll(text, &end, 10);
+    if (end == text || *end != '\0' || parsed < 0) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "[spec-finish] NINFER_DFLASH2_FINISH_GRAPH_MAX_FRONTIER=%s is invalid; "
+                         "using %u\n",
+                         text, kDflash2FinishGraphDefaultMaxFrontier);
+            std::fflush(stderr);
+        }
+        return kDflash2FinishGraphDefaultMaxFrontier;
+    }
+    if (parsed > static_cast<long long>(std::numeric_limits<std::uint32_t>::max())) {
+        return std::numeric_limits<std::uint32_t>::max();
+    }
+    return static_cast<std::uint32_t>(parsed);
+}
+
+bool dflash2_finish_graph_frontier_allowed(std::uint32_t frontier) {
+    if (!dflash2_finish_graph_hybrid_enabled()) { return true; }
+    const std::uint32_t max_frontier = dflash2_finish_graph_max_frontier();
+    return max_frontier > 0 && frontier <= max_frontier;
+}
+
+bool dflash2_finish_graph_capture_requested() {
+    return dflash2_finish_graph_hybrid_enabled() && dflash2_finish_graph_max_frontier() > 0;
 }
 
 execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,

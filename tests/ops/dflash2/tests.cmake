@@ -16,3 +16,16 @@ ninfer_add_op_test(ninfer_tree16_verify_frame_test
 ninfer_add_op_test(ninfer_tree16_state_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_state.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: Tree-16 T16 task-73 per-round metadata cache contract shared by the QSA tree verify
+# and streamed accept commit hot paths (one device read per round, never per layer).
+ninfer_add_op_test(ninfer_tree16_round_cache_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_round_cache.cpp"
+  LIBRARIES ninfer_ops)
+
+# Host-only: T16 task-78 NINFER_DF2_TREE16_SINK opt-in switch (default off) + log_z_tail plumbing
+# contract (PackDrafter::select_tree16 trailing const float*; both linear_topk overloads trailing
+# Tensor* log_z_tail = nullptr). Numerical effect is covered by GPU A/B.
+ninfer_add_op_test(ninfer_tree16_tail_sink_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_tail_sink.cpp"
+  LIBRARIES ninfer_ops)

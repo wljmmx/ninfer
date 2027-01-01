@@ -44,9 +44,13 @@ inline bool df2_tree16_cal_env_truthy(const char* v) {
 
 /// The operator-facing switch, read once. Upstream reads `STRATA_DF2_TREE16_CAL` only; ninfer keeps
 /// that name as an alias so a ported environment keeps working, with `NINFER_DF2_TREE16_CAL` as the
-/// primary name (all ninfer-owned knobs use the NINFER_ prefix). Default is ON (task-63): an unset
-/// or empty variable enables the calibrated tree; an explicit falsy value (0/false/no/...) turns it
-/// off. Repeatable mode pins NINFER_DF2_TREE16_CAL=0. The readiness gate still limits activation to
+/// primary name (all ninfer-owned knobs use the NINFER_ prefix). Round 10 default is OFF
+/// (task-63 had default ON): an unset or empty variable keeps the chain verifier, because measured
+/// short greedy was slower with the tree (d12 24.7% / 90-92 tok/s vs chain 29.7% / 125 tok/s;
+/// d7 39.3% / 105 tok/s vs 45.7% / 131.3 tok/s) and long prompts are never tree-eligible
+/// (frontier+width > 4*S = 2048). An explicit truthy value (1/true/on/...) enables the calibrated
+/// tree; an explicit falsy value (0/false/no/...) turns it off. Repeatable mode pins
+/// NINFER_DF2_TREE16_CAL=0. The readiness gate still limits activation to
 /// supported rounds (greedy, non-captured, BF16 non-streamed attention KV, QSA dense subset,
 /// GDN/PLE per-node, granted headroom); everything else stays on the chain verifier.
 inline const char* df2_tree16_cal_env_value() {
@@ -55,7 +59,7 @@ inline const char* df2_tree16_cal_env_value() {
 }
 
 inline bool df2_tree16_cal_value_enabled(const char* value) {
-    return (value == nullptr || value[0] == '\0') ? true : df2_tree16_cal_env_truthy(value);
+    return value != nullptr && value[0] != '\0' && df2_tree16_cal_env_truthy(value);
 }
 
 inline bool df2_tree16_cal_enabled() {

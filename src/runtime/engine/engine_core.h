@@ -7,6 +7,7 @@
 #include "core/expert_file.h"
 #include "core/nvtx.h"
 #include "core/controller_recipe.h"
+#include "core/runtime_policy_observation.h"
 #include "core/expert_profile_policy.h"
 #include "core/expert_route_adaptive.h"
 #include "ninfer/types.h"
@@ -3050,11 +3051,51 @@ public:
         return static_cast<std::uint64_t>(parsed);
     }
 
+    // task-76: VRAM that must remain free after a small-state QSA grow so the prefill host
+    // staging fast path keeps working. `prefill_host_stage_ensure()` in expert_stream.cpp only
+    // allocates the staging arena when free >= capacity + reserve (defaults: reserve 978 MiB via
+    // NINFER_PREFILL_HOST_STAGE_RESERVE_MIB, staging budget cap 384 MiB via
+    // NINFER_PREFILL_HOST_STAGE_BUDGET_MIB), and the first cold prefill chunk's workspace takes
+    // ~270-320 MiB out of idle free before that check. The grow preflight below used to reserve
+    // only wddm_low + 100 MiB (~950 MiB): a 16384->32768 slot grow then settled at ~1219 MiB
+    // idle, the first post-idle prefill checked at ~771 MiB against 208 + 978 = 1186 MiB, and the
+    // budget denial is sticky (arena.refused) -> host-alias prefill 2.3k vs 3.68k tok/s for the
+    // rest of the process. Keep the larger of the WDDM floor and this staging contract.
+    [[nodiscard]] std::uint64_t state_profile_qsa_prefill_keep_mib() const noexcept {
+        const char* stage = std::getenv("NINFER_PREFILL_HOST_STAGE");
+        if (stage == nullptr || *stage == '\0' || std::strcmp(stage, "0") == 0) return 0;
+        const auto obs = ninfer::prefill_stage_observation();
+        std::uint64_t reserve = obs.reserve_mib;
+        std::uint64_t budget = obs.budget_bytes >> 20;
+        if (reserve == 0) {
+            reserve = state_profile_qsa_env_u64("NINFER_PREFILL_HOST_STAGE_RESERVE_MIB", 978U);
+        }
+        if (budget == 0) {
+            budget = state_profile_qsa_env_u64("NINFER_PREFILL_HOST_STAGE_BUDGET_MIB", 384U);
+        }
+        if (budget == 0) {
+            // Budget 0 means unbounded; size the reservation from the largest observed arena.
+            const std::uint64_t observed =
+                std::max<std::uint64_t>(obs.arena_bytes, obs.peak_arena_bytes) >> 20;
+            budget = observed + 32U;
+        }
+        const std::uint64_t margin =
+            state_profile_qsa_env_u64("NINFER_STATE_PROFILE_QSA_PREFILL_MARGIN_MIB", 320U);
+        return reserve + budget + margin;
+    }
+
     // task-96: steady-free floor while the QSA small-state profile is active. Default 1400 MiB
     // (see controller_mode.h); NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB=0 opts out. Restored
     // to 0 on state>=3 restore, Stable/disabled or WDDM suspend by the sync guard below.
+    // task-76: when prefill host staging is enabled and the operator did not pin the floor, the
+    // default is raised to the staging contract above so EC headroom growth cannot consume the
+    // free VRAM that keeps the staging arena working after a small-state grow.
     [[nodiscard]] double state_profile_qsa_headroom_floor_mib() const noexcept {
-        return ninfer::qsa_state_profile_headroom_floor_mib();
+        const double configured = ninfer::qsa_state_profile_headroom_floor_mib();
+        const char* explicit_floor = std::getenv("NINFER_STATE_PROFILE_QSA_HEADROOM_FLOOR_MIB");
+        if (explicit_floor != nullptr && *explicit_floor != '\0') return configured;
+        const double keep = static_cast<double>(state_profile_qsa_prefill_keep_mib());
+        return std::max(configured, keep);
     }
 
     [[nodiscard]] std::uint32_t state_profile_qsa_loop_capacity() const noexcept {
@@ -3140,6 +3181,9 @@ public:
     // wddm_low + margin (default 100 MiB; NINFER_STATE_PROFILE_QSA_DEVICE_MARGIN_MIB overrides);
     // window growth is pinned host and requires
     // available_physical >= window_delta + 1 GiB. Shrink/restore needs no headroom preflight.
+    // task-76: while prefill host staging is enabled the device reserve also covers the staging
+    // contract (reserve + bounded arena + first-chunk workspace) so the grow cannot strand the
+    // staging arena below its allocation threshold.
     void state_profile_qsa_headroom(const models::text_arch::QsaStreamResizeReport& capacity,
                                     std::int32_t target_slots, std::uint64_t target_window,
                                     bool& device_ok, bool& host_ok, double& free_mib_out,
@@ -3166,8 +3210,11 @@ public:
                 current_slots * unit / std::max<std::uint64_t>(1U, capacity.layers);
             const std::uint64_t margin_mib = state_profile_qsa_env_u64(
                 "NINFER_STATE_PROFILE_QSA_DEVICE_MARGIN_MIB", 100U);
-            const std::uint64_t reserve = static_cast<std::uint64_t>(
-                std::max(0.0, wddm_low_mib_ + static_cast<double>(margin_mib)) * 1048576.0);
+            const std::uint64_t wddm_floor_mib = static_cast<std::uint64_t>(
+                std::max(0.0, wddm_low_mib_ + static_cast<double>(margin_mib)));
+            const std::uint64_t keep_mib = std::max<std::uint64_t>(
+                wddm_floor_mib, state_profile_qsa_prefill_keep_mib());
+            const std::uint64_t reserve = keep_mib * 1048576ULL;
             need_device_bytes = delta + old_layer + reserve;
             device_ok = have_free && free_bytes >= need_device_bytes;
         }
@@ -3414,10 +3461,12 @@ public:
                 defer == ninfer::QsaStateProfileDefer::HostHeadroom) {
                 std::fprintf(stderr,
                              "[state-profile] QSA preflight refused: free=%.1f MiB "
-                             "need_device=%llu need_host=%llu state_lanes=%u "
+                             "need_device=%llu need_host=%llu staging_keep_mib=%llu state_lanes=%u "
                              "target(slots=%d window=%llu)\n",
                              free_mib, static_cast<unsigned long long>(need_device),
-                             static_cast<unsigned long long>(need_host), lanes, target_slots,
+                             static_cast<unsigned long long>(need_host),
+                             static_cast<unsigned long long>(state_profile_qsa_prefill_keep_mib()),
+                             lanes, target_slots,
                              static_cast<unsigned long long>(target_window));
                 std::fflush(stderr);
                 state_profile_qsa_retry_at_ms_ = now + 5000;

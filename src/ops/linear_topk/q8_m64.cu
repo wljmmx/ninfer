@@ -8,6 +8,7 @@
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/linear/q8/q8_sliced_k_launch.cuh"
 #include "ops/linear_topk/linear_topk_workspace.h"
+#include "ops/linear_topk/linear_topk_lse.cuh"
 
 #include <cub/warp/warp_merge_sort.cuh>
 
@@ -75,7 +76,9 @@ __launch_bounds__(M64Schedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
                                                     std::int32_t valid_rows,
                                                     std::uint64_t* __restrict__ partial_keys,
                                                     std::int32_t producer_groups,
-                                                    std::int32_t columns) {
+                                                    std::int32_t columns,
+                                                    float* __restrict__ partial_max,
+                                                    float* __restrict__ partial_sum) {
     constexpr int kKTiles      = kLinearTopKHidden / kBlockK;
     constexpr int kBlockRows   = 64;
     constexpr int kRowTiles    = kRowsPerProducer / kBlockRows;
@@ -94,6 +97,9 @@ __launch_bounds__(M64Schedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
         shared_bytes);
     auto* top_keys = reinterpret_cast<std::uint64_t(*)[kLinearTopK]>(
         shared_bytes + sizeof(M64ReusableStorage<TileColumns, kBlockK, kRowsPerProducer>));
+    // T16 task-79: running per-column (max, sumexp) across this producer group's row tiles.
+    __shared__ float lse_max_s[TileColumns];
+    __shared__ float lse_sum_s[TileColumns];
     const int column_begin = static_cast<int>(blockIdx.y) * TileColumns;
     const int live_columns = min(TileColumns, columns - column_begin);
     hidden += static_cast<std::int64_t>(column_begin) * kLinearTopKHidden;
@@ -116,6 +122,12 @@ __launch_bounds__(M64Schedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
     if constexpr (kRowsPerProducer > 64) {
         for (int p = tid; p < TileColumns * kLinearTopK; p += kThreads) {
             top_keys[p / kLinearTopK][p % kLinearTopK] = 0;
+        }
+    }
+    if (partial_max != nullptr) {
+        for (int p = tid; p < TileColumns; p += kThreads) {
+            lse_max_s[p] = -CUDART_INF_F;
+            lse_sum_s[p] = 0.0f;
         }
     }
     __syncthreads();
@@ -304,9 +316,35 @@ __launch_bounds__(M64Schedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
                 }
             }
         }
+        if (partial_max != nullptr) {
+            for (int column = reducer_warp; column < live_columns; column += kWarps) {
+                const int local_row = reducer_lane * 2;
+                const int row       = row_begin + local_row;
+                const float v0      = (row < valid_rows)
+                                          ? reusable.reduction.scores[column][local_row]
+                                          : -CUDART_INF_F;
+                const float v1      = (row + 1 < valid_rows)
+                                          ? reusable.reduction.scores[column][local_row + 1]
+                                          : -CUDART_INF_F;
+                float cm = 0.0f;
+                float cs = 0.0f;
+                linear_topk_lse_warp_rows2(v0, v1, cm, cs);
+                if (reducer_lane == 0) {
+                    linear_topk_lse_online(lse_max_s[column], lse_sum_s[column], cm, cs);
+                }
+            }
+        }
         __syncthreads();
     }
 
+    if (partial_max != nullptr) {
+        for (int p = tid; p < live_columns; p += kThreads) {
+            const std::int64_t dst =
+                static_cast<std::int64_t>(column_begin + p) * producer_groups + blockIdx.x;
+            partial_max[dst] = lse_max_s[p];
+            partial_sum[dst] = lse_sum_s[p];
+        }
+    }
     if constexpr (kRowsPerProducer > 64) {
         for (int p = tid; p < live_columns * kLinearTopK; p += kThreads) {
             const int column = p / kLinearTopK;
@@ -341,7 +379,8 @@ void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
             static_cast<const std::uint8_t*>(head.qdata),
             static_cast<const std::uint8_t*>(head.scales), valid_rows,
             static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
-            hidden.ne[1]);
+            hidden.ne[1], static_cast<float*>(workspace.partial_max.data),
+            static_cast<float*>(workspace.partial_sum.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

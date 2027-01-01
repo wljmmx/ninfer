@@ -30,6 +30,11 @@ struct LinearTopKWorkspace {
     Tensor group_keys;
     Tensor secondary_keys;
     Tensor group_done;
+    // T16 task-79: per-producer log-sum-exp partials for the optional log_z_tail output, FP32
+    // [columns, producer_groups] (max and sumexp). Null unless allocate_linear_topk_workspace is
+    // called with with_log_z_tail == true.
+    Tensor partial_max;
+    Tensor partial_sum;
     std::int32_t producer_groups   = 0;
     std::int32_t merge_groups      = 0;
     std::int32_t secondary_groups  = 0;
@@ -41,7 +46,7 @@ template <class Allocator>
 LinearTopKWorkspace
 allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std::int32_t columns,
                                std::int32_t rows_per_producer, std::int32_t tile_columns = 0,
-                               std::int32_t block_k = 128) {
+                               std::int32_t block_k = 128, bool with_log_z_tail = false) {
     const std::int32_t producer_groups = div_up(head_rows, rows_per_producer);
     const std::int32_t merge_groups    = div_up(producer_groups, kLinearTopKMergeFanIn);
     const std::int32_t secondary_groups =
@@ -56,6 +61,10 @@ allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std
             allocator.alloc(DType::I64, {kLinearTopK, secondary_groups, columns}, 256);
     }
     out.group_done        = allocator.alloc(DType::I32, {columns}, 256);
+    if (with_log_z_tail) {
+        out.partial_max = allocator.alloc(DType::FP32, {columns, producer_groups}, 256);
+        out.partial_sum = allocator.alloc(DType::FP32, {columns, producer_groups}, 256);
+    }
     out.producer_groups   = producer_groups;
     out.merge_groups      = merge_groups;
     out.secondary_groups  = secondary_groups;

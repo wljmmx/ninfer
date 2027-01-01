@@ -1108,9 +1108,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     const auto& head = parameters.text.output_head;
                     const auto head_columns =
                         std::max<std::int32_t>(real_columns, batch * drafts > 7 ? mask_columns : 0);
+                    // T16 task-79: reserve the per-producer log-sum-exp partials too, so the
+                    // optional log_z_tail output can be requested at run time (NINFER_DF2_TREE16_SINK)
+                    // without an arena overflow; nullptr still skips the reductions.
                     scratch(layout, ops::linear_topk_workspace_capacity_bytes(
                                         head.weight.qtype, head.weight.n, head.weight.k,
-                                        head_columns, head_columns));
+                                        head_columns, head_columns, /*with_log_z_tail=*/true));
                     // NINFER_DFLASH2_PACK_HEAD=linear: the A/B arm runs the engine's plain Q5
                     // Linear into full logits and the reference df2_topk. Its buffers are sized
                     // here too, once, because the planner is the only place that can.
@@ -1187,7 +1190,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                            : parameters.draft->output_head;
                     scratch(layout, ops::linear_topk_workspace_capacity_bytes(
                                         head.weight.qtype, head.weight.n, head.weight.k,
-                                        mask_columns, mask_columns));
+                                        mask_columns, mask_columns, /*with_log_z_tail=*/true));
                     matrix(layout, DType::BF16, dimension(draft->dflash2->selector_rank),
                            mask_columns);
                     linear_scratch(layout, parameters.draft->selector->hidden_projection,

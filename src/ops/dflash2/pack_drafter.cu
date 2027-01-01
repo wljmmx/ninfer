@@ -1275,7 +1275,8 @@ bool tree16_enabled() { return strata::spec::df2_tree16_cal_enabled(); }
 bool PackDrafter::select_tree16(const float* unary_scores, const std::int32_t* unary_ids, int k,
                                 const std::int32_t* anchor_tok, int max_nodes, cudaStream_t stream,
                                 std::string& err, bool row_major_inputs,
-                                strata::spec::Df2Tree16CalParams params) {
+                                strata::spec::Df2Tree16CalParams params,
+                                const float* log_z_tail) {
     Impl& i = *impl_;
     // A failed call must not leave the previous round's plan readable as if it were current.
     i.tree_rows_ = 0;
@@ -1309,15 +1310,16 @@ bool PackDrafter::select_tree16(const float* unary_scores, const std::int32_t* u
         const Tensor& pred = i.find("candidate_selector.predecessor_codebook");
         const Tensor& succ = i.find("candidate_selector.successor_codebook");
         const bool cb_q4 = pred.dtype == "q4_0";
-        // No log_z_tail producer exists in ninfer yet (linear_topk returns only the top-16 scores),
-        // so the selector runs with p_in_top = 1.0, as documented in
-        // docs/maintainer/dflash2-tree16-v0247-port.md.
+        // T16 task-78: pass the caller's optional excluded-tail log partition through to the
+        // calibrated selector. nullptr (the default, and the NINFER_DF2_TREE16_SINK=0 path) keeps
+        // the historical p_in_top = 1.0 behavior; a non-null FP32 [k] value in the same column
+        // order as unary_scores scales each row by Z_top / (Z_top + exp(log_z_tail)).
         kernels::df2_select_tree16_calibrated(
             i.hsel_, unary, tok, reinterpret_cast<const std::uint16_t*>(i.blob_ + pred.off),
             reinterpret_cast<const std::uint16_t*>(i.blob_ + succ.off), i.g.rank, k, nodes,
             anchor_tok, params.tau, params.beta0, params.beta_deep, params.gamma, i.tree_lattice_,
             i.tree_tok_, i.tree_parent_, i.tree_depth_, i.tree_anc_, i.tree_reach_, stream, cb_q4,
-            /*log_z_tail=*/nullptr);
+            log_z_tail);
         check_cuda("tree16 selector");
         i.tree_rows_ = k;
         i.tree_nodes_ = nodes;

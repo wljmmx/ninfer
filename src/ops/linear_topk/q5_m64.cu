@@ -7,6 +7,7 @@
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/linear/q5/q5_rowsplit_storage.cuh"
+#include "ops/linear_topk/linear_topk_lse.cuh"
 #include "ops/linear_topk/linear_topk_workspace.h"
 
 #include <cub/warp/warp_merge_sort.cuh>
@@ -68,7 +69,8 @@ __launch_bounds__(Q5M64Schedule<TileColumns, K, kBlockK>::kThreads, 2) void q5_m
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
     const std::uint8_t* __restrict__ weight_high, const std::uint8_t* __restrict__ weight_scales,
     std::int32_t valid_rows, std::uint64_t* __restrict__ partial_keys,
-    std::int32_t producer_groups, std::int32_t columns) {
+    std::int32_t producer_groups, std::int32_t columns, float* __restrict__ partial_max,
+    float* __restrict__ partial_sum) {
     constexpr int kKTiles       = K / kBlockK;
     constexpr int kBlockRows    = 64;
     constexpr int kSortItems    = 2;
@@ -254,6 +256,30 @@ __launch_bounds__(Q5M64Schedule<TileColumns, K, kBlockK>::kThreads, 2) void q5_m
 
     const int reducer_warp = tid >> 5;
     const int reducer_lane = tid & 31;
+    // T16 task-79: publish this producer group's online (max, sumexp) for the optional
+    // log_z_tail output. Guarded by partial_max == nullptr so the default call is untouched.
+    if (partial_max != nullptr) {
+        for (int column = reducer_warp; column < live_columns; column += kWarps) {
+            const int local_row = reducer_lane * 2;
+            const int row       = row_begin + local_row;
+            const float v0      = (row < valid_rows)
+                                      ? reusable.reduction.scores[column][local_row]
+                                      : -CUDART_INF_F;
+            const float v1      = (row + 1 < valid_rows)
+                                      ? reusable.reduction.scores[column][local_row + 1]
+                                      : -CUDART_INF_F;
+            float m = 0.0f;
+            float s = 0.0f;
+            linear_topk_lse_warp_rows2(v0, v1, m, s);
+            if (reducer_lane == 0) {
+                const std::int64_t dst =
+                    static_cast<std::int64_t>(column_begin + column) * producer_groups +
+                    blockIdx.x;
+                partial_max[dst] = m;
+                partial_sum[dst] = s;
+            }
+        }
+    }
     for (int column = reducer_warp; column < live_columns; column += kWarps) {
         std::uint64_t keys[kSortItems] = {};
 #pragma unroll
@@ -298,7 +324,8 @@ void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
             static_cast<const std::uint8_t*>(head.qhigh),
             static_cast<const std::uint8_t*>(head.scales), valid_rows,
             static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
-            hidden.ne[1]);
+            hidden.ne[1], static_cast<float*>(workspace.partial_max.data),
+            static_cast<float*>(workspace.partial_sum.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

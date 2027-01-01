@@ -22,7 +22,8 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_grouped_ksplit_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows,
-    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns) {
+    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns,
+    float* __restrict__ partial_max, float* __restrict__ partial_sum) {
     constexpr int kHidden    = Fp8N248320K5120::kInputRows;
     constexpr int kTileK     = Schedule::kTileKPerWarp;
     constexpr int kWarps     = Schedule::kKWarps;
@@ -212,10 +213,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_groupe
         }
         __syncthreads();
         grouped_ksplit_topk_consume<Capacity, kTileCols, kWarps>(partial, topk, row_begin,
-                                                                 valid_rows, columns);
+                                                                 valid_rows, columns,
+                                                                 partial_max != nullptr);
     }
 
-    grouped_ksplit_topk_publish(topk, partial_keys, producer_groups, columns);
+    grouped_ksplit_topk_publish(topk, partial_keys, producer_groups, columns, partial_max,
+                                partial_sum);
 }
 
 using Launch = void (*)(const Tensor&, const Weight&, std::int32_t, const LinearTopKWorkspace&,
@@ -231,7 +234,8 @@ void launch_tile(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
             static_cast<const std::uint8_t*>(head.qdata),
             static_cast<const __nv_bfloat16*>(head.scales), valid_rows,
             static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
-            hidden.ne[1]);
+            hidden.ne[1], static_cast<float*>(workspace.partial_max.data),
+            static_cast<float*>(workspace.partial_sum.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

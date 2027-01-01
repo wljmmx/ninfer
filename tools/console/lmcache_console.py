@@ -936,7 +936,13 @@ _Q4NATIVE_DFLASH2_PACK_ENV = (
 # (the capacity planner reallocates the freed budget; net device memory was worse). Keep the
 # full-lane KV setting and the original conservative auto-safe geometry threshold until a
 # measured intermediate geometry is available.
-_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT = 12
+# Round 10 (2027-01-01) GPU A/B on the 262K/C8/rk4v4 q4native DFlash2 scene (greedy, clean env):
+# at a 64k-token prompt k7 measured accept 20.9% / decode 65.1 tok/s and k8 18.5% / 56.1, while
+# k12 measured 12.7% / 55.6; at 7k: k7 26.5% / 81.3 vs k12 17.9% / 73.6; short 42/128: k7 45.7% /
+# 122.5 vs k12 29.7% / 117.4. k7 uses only the trained rows 0..7 of the 16-row DFlash2 block, which
+# is why it also raises acceptance (k12 rows 8..15 are an untrained extension). Task50's k12 result
+# was measured at 262k context, so re-check >=256k prompts before switching long scenes back.
+_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT = 7
 
 
 def console_expert_profile_path() -> Path | None:
@@ -1053,12 +1059,14 @@ def cap_console_draft_tokens(extra: list[str], tuned: dict,
                              unified: bool = False) -> tuple[list[str], list[str]]:
     """Fill the q4native long-context DFlash2 draft default; never cap an explicit value.
 
-    Task50 (262k console context) measured k12 fastest (C4 mean67.2 tok/s, C1 69.1; acceptance
-    16.4/16.8); k6 acceptance28.5/26.9 but decode39.7/30.3 was slower. The docs' k6 numbers were
-    short-context 4k/64-out, not this scene. k12 is only the default when the draft flag is
-    absent: an explicit operator value (the launcher already validates 1..15) is passed through
-    untouched, so 13..15 remain available for experiments. Applies to the legacy tuned preset
-    (``tuned`` non-empty) and to the default unified q4native 262k scene (``unified``).
+    Round 10 (2027-01-01) measured k7 best on the q4native scene at 64k prompts: accept 20.9% and
+    decode 65.1 tok/s (k8 18.5% / 56.1; k12 12.7% / 55.6, the k12 rows 8..15 of the 16-row draft
+    block are an untrained extension). Task50 had measured k12 fastest at 262k context (C4 mean
+    67.2 tok/s, acceptance 16.4/16.8); k7 is the default now and >=256k prompts should re-check
+    that trade-off. k7 is only the default when the draft flag is absent: an explicit operator
+    value (the launcher already validates 1..15) is passed through untouched. Applies to the
+    legacy tuned preset (``tuned`` non-empty) and to the default unified q4native 262k scene
+    (``unified``).
     """
     if not tuned and not unified:
         return extra, []
@@ -1077,7 +1085,8 @@ def cap_console_draft_tokens(extra: list[str], tuned: dict,
         source = "unified controller recipe" if unified and not tuned else "console tuned"
         notes.append(
             f"{source} draft default: DFlash2 q4native long-context draft length -> "
-            f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT} (task50 k12 fastest at 262k)")
+            f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_DEFAULT} (round 10: k7 trained 8-row block; k12 was "
+            f"task50's 262k pick)")
         return out, notes
     return out, notes
 

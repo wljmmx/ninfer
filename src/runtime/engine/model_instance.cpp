@@ -33,6 +33,7 @@
 #include "models/common/text_arch/execution/tree16_state.h"
 #include "models/common/text_arch/load.h"
 #include "models/common/text_arch/measurement.h"
+#include "models/common/text_arch/program/planning/graph_profiles.h"
 #include "models/common/text_arch/program/planning/startup.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "ops/loop/loop_adapter.hpp"
@@ -4693,31 +4694,106 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const bool policy_effective_dynamic =
         policy_active ? (!static_available || policy_choice_dynamic) : !legacy_static_default;
     if (policy_active) {
-        std::fprintf(stderr,
-                     "[adaptive-seat-policy] mode=%s choice=%s applied=%s reason=%s static_installed=%d "
-                     "static_available=%d static_feasible=%d dynamic_supported=%d "
-                     "slot_bytes=%llu complement_experts=%llu complement_bytes=%.0f "
-                     "preload_ms=%.1f pivot_ms=%.1f full_conversion_ms=%.1f "
-                     "delta_known=%d delta_seats=%llu delta_bytes=%.0f incremental_ms=%.1f "
-                     "dynamic_ms=%.1f static_benefit=%s static_benefit_ms=unknown "
-                     "memory_free_mb=%.1f coverage=%.4f baseline_coverage=%.4f "
-                     "coverage_gain=%.4f confidence=%.4f samples=%llu\n",
-                     policy_mode.empty() ? "legacy" : policy_mode.c_str(),
-                     policy_model_choice_dynamic ? "dynamic" : "static",
-                     policy_effective_dynamic ? "dynamic" : "static",
-                     policy_reason.c_str(), static_installed ? 1 : 0, static_available ? 1 : 0,
-                     static_feasible ? 1 : 0, dynamic_supported ? 1 : 0,
-                     static_cast<unsigned long long>(slot_bytes),
-                     static_cast<unsigned long long>(complement_experts), complement_bytes,
-                     preload_estimate_ms, pivot_estimate_ms, full_conversion_estimate_ms,
-                     incremental_delta_known ? 1 : 0,
-                     static_cast<unsigned long long>(incremental_delta_seats), incremental_bytes,
-                     incremental_estimate_ms, dynamic_estimate_ms,
-                     static_benefit_known ? "known" : "unknown", memory_free_mb,
-                     selection.coverage, selection.baseline_coverage, coverage_gain,
-                     selection.confidence,
-                     static_cast<unsigned long long>(selection.route_samples));
-        std::fflush(stderr);
+        // task-77: this state machine runs on every idle scheduling pass; the decision is almost
+        // always unchanged (mode=auto choice=static applied=static
+        // reason=existing_static_benefit_unknown_keep_static ...) and used to fill the console
+        // log (~80 MB / 139k lines in the live scene). Keep the first line and every
+        // decision/reason/seat-geometry change for grep; an optional bounded refresh can be
+        // enabled with NINFER_ADAPTIVE_SEAT_POLICY_LOG_PERIOD_MS (default 0 = change-only).
+        // This is a logging throttle only: policy_active/choice/application are unchanged.
+        struct AdaptiveSeatPolicyLogState {
+            bool valid = false;
+            std::string mode;
+            std::string choice;
+            std::string applied;
+            std::string reason;
+            bool static_installed = false;
+            bool static_available = false;
+            bool static_feasible = false;
+            bool dynamic_supported = false;
+            bool delta_known = false;
+            bool benefit_known = false;
+            std::uint64_t slot_bytes = 0;
+            std::uint64_t complement_experts = 0;
+            std::uint64_t delta_seats = 0;
+            std::uint64_t last_log_ms = 0;
+        };
+        static thread_local AdaptiveSeatPolicyLogState last_seat_policy_log;
+        static const std::uint64_t seat_policy_log_period_ms = [] {
+            const char* value = std::getenv("NINFER_ADAPTIVE_SEAT_POLICY_LOG_PERIOD_MS");
+            if (value == nullptr || *value == '\0') return std::uint64_t{0};
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(value, &end, 10);
+            return (end != value && *end == '\0') ? static_cast<std::uint64_t>(parsed)
+                                                  : std::uint64_t{0};
+        }();
+        const char* policy_mode_text = policy_mode.empty() ? "legacy" : policy_mode.c_str();
+        const char* policy_choice_text = policy_model_choice_dynamic ? "dynamic" : "static";
+        const char* policy_applied_text = policy_effective_dynamic ? "dynamic" : "static";
+        const bool seat_policy_changed =
+            !last_seat_policy_log.valid || last_seat_policy_log.mode != policy_mode_text ||
+            last_seat_policy_log.choice != policy_choice_text ||
+            last_seat_policy_log.applied != policy_applied_text ||
+            last_seat_policy_log.reason != policy_reason ||
+            last_seat_policy_log.static_installed != static_installed ||
+            last_seat_policy_log.static_available != static_available ||
+            last_seat_policy_log.static_feasible != static_feasible ||
+            last_seat_policy_log.dynamic_supported != dynamic_supported ||
+            last_seat_policy_log.delta_known != incremental_delta_known ||
+            last_seat_policy_log.benefit_known != static_benefit_known ||
+            last_seat_policy_log.slot_bytes != static_cast<std::uint64_t>(slot_bytes) ||
+            last_seat_policy_log.complement_experts !=
+                static_cast<std::uint64_t>(complement_experts) ||
+            last_seat_policy_log.delta_seats !=
+                static_cast<std::uint64_t>(incremental_delta_seats);
+        const bool seat_policy_refresh =
+            last_seat_policy_log.valid && seat_policy_log_period_ms != 0 &&
+            now_ms >= last_seat_policy_log.last_log_ms &&
+            now_ms - last_seat_policy_log.last_log_ms >= seat_policy_log_period_ms;
+        if (seat_policy_changed || seat_policy_refresh) {
+            std::fprintf(stderr,
+                         "[adaptive-seat-policy] mode=%s choice=%s applied=%s reason=%s "
+                         "static_installed=%d static_available=%d static_feasible=%d "
+                         "dynamic_supported=%d slot_bytes=%llu complement_experts=%llu "
+                         "complement_bytes=%.0f preload_ms=%.1f pivot_ms=%.1f "
+                         "full_conversion_ms=%.1f delta_known=%d delta_seats=%llu "
+                         "delta_bytes=%.0f incremental_ms=%.1f dynamic_ms=%.1f "
+                         "static_benefit=%s static_benefit_ms=unknown memory_free_mb=%.1f "
+                         "coverage=%.4f baseline_coverage=%.4f coverage_gain=%.4f "
+                         "confidence=%.4f samples=%llu\n",
+                         policy_mode_text, policy_choice_text, policy_applied_text,
+                         policy_reason.c_str(), static_installed ? 1 : 0,
+                         static_available ? 1 : 0, static_feasible ? 1 : 0,
+                         dynamic_supported ? 1 : 0,
+                         static_cast<unsigned long long>(slot_bytes),
+                         static_cast<unsigned long long>(complement_experts), complement_bytes,
+                         preload_estimate_ms, pivot_estimate_ms, full_conversion_estimate_ms,
+                         incremental_delta_known ? 1 : 0,
+                         static_cast<unsigned long long>(incremental_delta_seats),
+                         incremental_bytes, incremental_estimate_ms, dynamic_estimate_ms,
+                         static_benefit_known ? "known" : "unknown", memory_free_mb,
+                         selection.coverage, selection.baseline_coverage, coverage_gain,
+                         selection.confidence,
+                         static_cast<unsigned long long>(selection.route_samples));
+            std::fflush(stderr);
+            last_seat_policy_log.valid = true;
+            last_seat_policy_log.mode = policy_mode_text;
+            last_seat_policy_log.choice = policy_choice_text;
+            last_seat_policy_log.applied = policy_applied_text;
+            last_seat_policy_log.reason = policy_reason;
+            last_seat_policy_log.static_installed = static_installed;
+            last_seat_policy_log.static_available = static_available;
+            last_seat_policy_log.static_feasible = static_feasible;
+            last_seat_policy_log.dynamic_supported = dynamic_supported;
+            last_seat_policy_log.delta_known = incremental_delta_known;
+            last_seat_policy_log.benefit_known = static_benefit_known;
+            last_seat_policy_log.slot_bytes = static_cast<std::uint64_t>(slot_bytes);
+            last_seat_policy_log.complement_experts =
+                static_cast<std::uint64_t>(complement_experts);
+            last_seat_policy_log.delta_seats =
+                static_cast<std::uint64_t>(incremental_delta_seats);
+            last_seat_policy_log.last_log_ms = now_ms;
+        }
     }
     if (policy_choice_dynamic && host.static_seats()) {
         host.disable_static_seats_runtime();
@@ -7845,9 +7921,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // the Device-resident set at the curve minimum (one lane's max_context) and let the existing
     // residency/host-KV/SSD-spill machinery back the extra lanes from the Host arena. Explicit
     // capacity, non-tiered plans and non-streamed scenes keep their existing residency.
-    // A loaded LOOP adapter with mapped-host QSA index planes overrides that cap: full KV
-    // residency is what clears the model_instance.cpp graph guard below, and the expert cache is
-    // trimmed to pay for the extra resident pages without pushing the card into WDDM pressure.
+    // A loaded LOOP adapter with a graph plan overrides that cap: full KV residency is what
+    // clears the model_instance.cpp graph guard below, and the expert cache is trimmed to pay for
+    // the extra resident pages without pushing the card into WDDM pressure. This covers both the
+    // T>=2 mapped-host-index plan and, since task-74, the T=1 Device-index DFlash2 hybrid Finish
+    // capture plan.
     bool loop_graph_full_kv = false;
     if (options.kv_capacity.mode == KvCapacityMode::Automatic && tiered_mode &&
         qsa_streamed_enabled(controller_mode(), options.max_context)) {
@@ -7855,17 +7933,30 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const bool qsa_host_tier_on =
             qsa_host_tier != nullptr && qsa_host_tier[0] != '\0' && qsa_host_tier[0] != '0';
         if (qsa_host_tier_on) {
-            // Full-KV Device residency plus the expert-cache trim below is only paid for by the
-            // mapped-host QSA index planes. Key it on the effective placement rather than on
-            // loop.loaded() alone: the stock T=1 bypass keeps the v1.2.1 Device index planes and
-            // the automatic device-KV residency cap, so it must not overcommit VRAM for a graph
-            // plan it does not need. T>=2 / explicit host-index launches keep the full-KV plan.
+            // T>=2 / explicit host-index launches keep the full-KV plan. The stock T=1 bypass
+            // keeps the v1.2.1 Device index planes (no mapped-host index), so full-KV for T1 is
+            // requested only by the task-74 DFlash2 hybrid Finish capture: the hybrid threshold
+            // keeps wide frontiers on the eager path, so the captured envelopes stay short and
+            // the 576 MiB trim below still fits. With hybrid off or threshold 0 this stays on the
+            // round-9 engine plan (auto KV cap, KV residency guard skips the graph, eager).
             const bool index_planes_host =
                 tier_env_truthy("NINFER_QSA_INDEX_LEAF_HOST") &&
                 tier_env_truthy("NINFER_QSA_INDEX_COARSE_HOST");
+            const bool dflash2_hybrid_finish_graph =
+                options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                graph_feature_enabled("NINFER_SPEC_GRAPH") &&
+                models::text_arch::detail::dflash2_finish_graph_capture_requested();
             loop_graph_full_kv =
                 ninfer::loop::loop_adapter().loaded() && options.use_cuda_graph &&
-                index_planes_host;
+                (index_planes_host || dflash2_hybrid_finish_graph);
+            if (loop_graph_full_kv && dflash2_hybrid_finish_graph && !index_planes_host) {
+                std::fprintf(stderr,
+                             "[graph] hybrid: T=1 Device-index full-KV graph enabled for DFlash2 "
+                             "Finish (max_frontier=%u; wider frontiers run eagerly, "
+                             "NINFER_DFLASH2_FINISH_GRAPH_MAX_FRONTIER)\n",
+                             models::text_arch::detail::dflash2_finish_graph_max_frontier());
+                std::fflush(stderr);
+            }
             if (!loop_graph_full_kv) {
                 strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
             }
@@ -8127,13 +8218,13 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             " tokens cannot serve the configured max_context of " +
             std::to_string(options.max_context) + " tokens");
     }
-    // A LOOP-loaded graph plan keeps every logical KV page on the Device; pay for those pages by
-    // trimming the expert cache. The default trim is the extra resident-KV bytes (pages above the
-    // curve minimum times their real payload stride, ~2377 MiB at 262K/C8 T=2). The QSA index
-    // host default above pays most of that; a 576 MiB expert-cache trim keeps the steady free-VRAM
-    // band around the 1300 MiB WDDM mark. NINFER_LOOP_GRAPH_EC_TRIM_MB overrides in MiB and 0
-    // disables the trim. The host-leg partition absorbs the smaller pool, so every layer still has
-    // a graphable seat.
+    // A LOOP-loaded graph plan (T>=2 host-index, or the T=1 DFlash2 hybrid Finish capture with
+    // Device index planes) keeps every logical KV page on the Device; pay for those pages by
+    // trimming the expert cache. The default trim is 576 MiB; NINFER_LOOP_GRAPH_EC_TRIM_MB
+    // overrides it in MiB and 0 disables the trim. The host-leg partition absorbs the smaller
+    // pool, so every layer still has a graphable seat. Round 9 measured the T=1 Device-index
+    // full-KV + 576 MiB trim plan at free_after=6107 MiB in [tier-plan], free_after_mib=3806.5
+    // after QSA init and +525.7 MiB graph capture for all six profiles; hybrid captures fewer.
     if (loop_graph_full_kv && !resolution.kv_host_residency_active &&
         options.expert_cache_bytes != 0 &&
         options.expert_cache_bytes != std::numeric_limits<std::size_t>::max()) {
