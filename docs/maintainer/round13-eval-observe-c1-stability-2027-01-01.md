@@ -116,3 +116,11 @@ staging guard ArenaCovered；新增 Tree-16 EV 在线 observe（opt-in）与 EV 
   `qsa_stream_slots=32768 / qsa_stream_window_blocks=131072 / state_image_active_base_slots=1`。
 - 切 1-state 后短 greedy 42/128：**162.1 tok/s / 45.7%**（首请求），第二次（85.7% prefix cache
   命中）129.0 tok/s / 36.8%；denied=0、wddm enter=0；free≈1247 MiB、pool≈13782。
+- **最终收尾复核（13:18）**：发布与资产校验通过——GitHub release v1.4.6-rtx4090 非草稿，资产
+  `manifest.json`（sha256 2734647b…）与 `SHA256SUMS.txt`（sha256 aa53bf6c…）digest 与本地
+  一致；release 目录 4 个 exe 哈希与 manifest `program_sha256` 一致，SHA256SUMS 140/140 通过；
+  console 脚本与仓库一致且默认 draft 7。live engine pid 74004（仅此一个 ninfer-serve 进程，
+  无 11439 监听）健康 `ok`、1-state（slots 32768 / window 131072 / lanes 1）、free≈1225 MiB、
+  WDDM 未激活；空闲近 1 小时后短 greedy 仍为 126.8 / 129.8 tok/s（prefix cache 命中 85.7%）、
+  36.8%，denied=0、wddm enter=0。perf-regress HEAD 76018fcc6 干净并与 origin/master 一致；
+  本地 master 指向 76018fcc6；main worktree（sm75-2080ti）未被本轮改动。
