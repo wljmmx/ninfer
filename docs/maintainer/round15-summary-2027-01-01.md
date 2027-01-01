@@ -130,3 +130,23 @@ tokens k7、1-state guard ArenaCovered、wide on、controller auto；free band/W
 - WDDM 根因见 §5：稳态余量偏低（StateImage 第二 pass 计价差 ~581MiB 等）；保持现状，后续可选
   [mem-trace] 诊断/计价修正。
 - read_tree16_plan 仍每行一次 sync（已改 pinned staging 降延迟）；彻底去 sync 需设备侧 EV 决策。
+
+## 7. Live 验证（v1.4.8-rtx4090，2027-01-01 14:42）
+
+- 发布后 live 重启 v1.4.8（engine pid 65960，同一默认参数：draft tokens 7、CAL/EV/TRIM off、
+  guard ArenaCovered）；启动时 8-state 构造几何 16384/32768、健康 `ok`、denied=0。
+- 启动阶段控制器按 free band 自动抬高 expert pool（12782→13248→13535→13822 MiB），每步触发
+  `[vision-reclaim] ... static_host_seats=replanned, graphs=none` / `[host] runtime static seats
+  disabled -> dynamic placement fallback` → 从 learned profile 重装 30720 experts（约 3.5s）；
+  期间（14:34 首两个短请求）decode 仅 57.3/55.0 tok/s（host 静态座重排/热集 swaps=64）。这是
+  控制器与 vision-reclaim 稳态调整，不是 v1.4.8 改码路径（默认 CAL/EV off 不经过 tree/EV 新代码）。
+- 空闲约 8 分钟后 state lanes 8→1，1-state 自动切换再次生效：
+  `QSA staging guard=arena-covered arena=232 MiB cover=208 MiB covers=1 staging_keep_mib=0
+  effective_keep_mib=950 need_device=1388314624` →
+  `runtime resize: slots 16384 -> 32768, window 32768 -> 131072` →
+  `QSA small-state growth ... free_before=1587.3 MiB free_after=1248.2 MiB`；runtime
+  `qsa_stream_slots=32768 / window=131072 / state_lanes=1`、pool=13821.75、free≈1207 MiB。
+- 静态座恢复（`[host] runtime static seats enabled from learned profile: 120 banks,
+  dynamic_slots=31447`）后短 greedy 42/128（85.7% prefix cache 命中）decode 122.8 / 126.2 tok/s、
+  accepted 36.8%；denied=0、wddm enter=0。较 round14 live（153.1）低，主要差在 pool
+  13822 vs 13521–13782 与热集/静态座重排后的机器窗口，未见错误或功能回归；后续可继续观察。
