@@ -128,3 +128,19 @@ sticky refused 时仍按 full keep 保护（边界臂验证仍 defer）。放宽
 - captured Finish 图内快路径（CPU-half/分段 graph-safe 或全驻留池门禁）仍待后续；当前用自动门禁
   保证不会误开慢路径。
 - Tree-16 仍低于链（EV 已 opt-in）；`NINFER_VERIFY_HOST_LEG` 仅诊断用途。
+
+## 8. Live 验证（v1.4.5-rtx4090，2027-01-01 11:47）
+
+- 重启 live（console 94096 / engine **96272**，`--draft-tokens 7`，默认 Tree-16 off、hybrid off、
+  guard=ArenaCovered；启动 state lanes=8、geometry 16384/32768）。空闲约 7 分钟后 state lanes
+  8→…→1；`[state-profile] QSA staging guard=arena-covered arena=232 MiB cover=208 MiB covers=1
+  staging_keep_mib=0 effective_keep_mib=950 need_device=1388314624` →
+  `[qsa-stream] runtime resize: slots 16384 -> 32768, window 32768-32768 -> 131072-131072` →
+  `QSA small-state growth ... free_before=1522.1 MiB free_after=1319.4 MiB`：
+  **1-state 配置自动生效**（runtime `qsa_stream_slots=32768, qsa_stream_window_blocks=131072,
+  state_image_active_base_slots=1`）。
+- 随后实测：短 greedy 42/128 **150.2 tok/s / 45.7%**（首请求），第二次（85.7% prefix cache 命中）
+  137.5 tok/s / 38.3%；冷长 66,670 tokens **prefill 4.16k tok/s / TTFT 16.7s**、decode 118.0；
+  `prefill host staging arena on: 232 MiB`、denied=0、wddm enter=0；free≈1413 MiB、pool≈13521。
+- 对比：默认 8-state 构造几何下 live 启动时短 greedy 为 112.6–131 tok/s、冷长 prefill 3.68–3.89k；
+  1-state 配置生效后短 decode 回到 137–150 区间、长 prefill 4.16k。
