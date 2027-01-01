@@ -1365,12 +1365,14 @@ int main() {
     }
 
     // General framework heat policy (GPU 2027-01-01): the adaptive hot-set swap budget defaults
-    // to 8192 for every model/variant/scene; NINFER_HEAT_SWAP_BUDGET still overrides it and the
-    // smooth per-round cap formula is unchanged.
+    // to 8192 for every model/variant/scene; NINFER_HEAT_SWAP_BUDGET still overrides it. The
+    // active-batch-slot smooth cap is now opt-in via NINFER_HEAT_SMOOTH_BUDGET=1 (task-107:
+    // default bypass after GPU A/B proved the idle round's full budget effective).
     {
         using namespace ninfer::heat_policy;
         set_env_value("NINFER_HEAT_SWAP_BUDGET", nullptr);
         set_env_value("NINFER_HEAT_POLICY", nullptr);
+        set_env_value("NINFER_HEAT_SMOOTH_BUDGET", nullptr);
         check(Config{}.configured_swaps == 8192,
               "heat policy: Config::configured_swaps defaults to 8192");
         const Config defaults = config_from_env();
@@ -1393,8 +1395,33 @@ int main() {
                   "heat policy: malformed/negative swap budget falls back to the 8192 default");
         }
         set_env_value("NINFER_HEAT_SWAP_BUDGET", nullptr);
+        // task-107: default bypass of the smooth active-batch-slot cap. GPU A/B proved the idle
+        // round's full budget effective; only an exact NINFER_HEAT_SMOOTH_BUDGET=1 restores the
+        // old formula for A/B/debug, while unset/empty/"0"/invalid all bypass.
+        check(!Config{}.smooth_budget,
+              "heat policy: Config::smooth_budget defaults to false (bypass)");
+        check(!config_from_env().smooth_budget,
+              "heat policy: unset NINFER_HEAT_SMOOTH_BUDGET resolves to bypass");
+        check(smooth_swap_budget(8192, 8) == 8192 && smooth_swap_budget(8192, 4) == 8192 &&
+                  smooth_swap_budget(8192, 16) == 8192 && smooth_swap_budget(8192, 2) == 8192 &&
+                  smooth_swap_budget(8192, 1) == 8192,
+              "heat policy: default bypass returns configured_swaps for every active batch size");
+        check(smooth_swap_budget(192, 8) == 192 && smooth_swap_budget(50, 16) == 50 &&
+                  smooth_swap_budget(0, 8) == 0,
+              "heat policy: default bypass returns the configured budget directly (zero stays zero)");
+        set_env_value("NINFER_HEAT_SMOOTH_BUDGET", "0");
+        check(!config_from_env().smooth_budget && smooth_swap_budget(8192, 8) == 8192,
+              "heat policy: NINFER_HEAT_SMOOTH_BUDGET=0 bypasses the smooth budget cap");
+        for (const char* bad : {"2", "-1", "", "bogus", "0.0", "01", "true"}) {
+            set_env_value("NINFER_HEAT_SMOOTH_BUDGET", bad);
+            check(!config_from_env().smooth_budget && smooth_swap_budget(8192, 8) == 8192,
+                  "heat policy: invalid NINFER_HEAT_SMOOTH_BUDGET falls back to bypass");
+        }
+        set_env_value("NINFER_HEAT_SMOOTH_BUDGET", "1");
+        check(config_from_env().smooth_budget,
+              "heat policy: NINFER_HEAT_SMOOTH_BUDGET=1 enables the smooth budget cap");
         check(smooth_swap_budget(8192, 1) == 8192,
-              "heat policy: C1 preserves the full 8192 default budget");
+              "heat policy: C1 preserves the full 8192 budget");
         check(smooth_swap_budget(8192, 2) == 96 && smooth_swap_budget(8192, 3) == 96,
               "heat policy: C2..C3 keep the 96 cap");
         check(smooth_swap_budget(8192, 4) == 64 && smooth_swap_budget(8192, 15) == 64,
@@ -1404,6 +1431,41 @@ int main() {
         check(smooth_swap_budget(192, 2) == 96 && smooth_swap_budget(192, 4) == 64 &&
                   smooth_swap_budget(50, 4) == 50 && smooth_swap_budget(0, 1) == 0,
               "heat policy: smooth_swap_budget formula unchanged for smaller configured budgets");
+        check(smooth_swap_budget(8192, 8, false) == 8192 &&
+                  smooth_swap_budget(8192, 8, true) == 64,
+              "heat policy: explicit smooth_budget overload bypasses/keeps the active-slot cap");
+        {
+            HeatTable empty_heat;
+            const std::vector<std::uint32_t> empty_layers;
+            const std::vector<std::vector<std::uint32_t>> empty_seats;
+            const std::vector<float> no_per_bank;
+            std::vector<std::vector<std::uint32_t>> target;
+            CooldownTracker cooldown;
+            // env is "1" here: both config_from_env() and a default-constructed Config apply the cap.
+            const auto on_cfg = config_from_env();
+            const auto on_sel = select_swaps(empty_heat, empty_layers, empty_seats, 1,
+                                             no_per_bank, 8, on_cfg, cooldown, target);
+            check(on_sel.stats.budget == 64,
+                  "heat policy: select_swaps reports the 64 smooth budget when env=1");
+            const Config raw_cfg;
+            const auto raw_sel = select_swaps(empty_heat, empty_layers, empty_seats, 1,
+                                              no_per_bank, 8, raw_cfg, cooldown, target);
+            check(raw_sel.stats.budget == 64,
+                  "heat policy: NINFER_HEAT_SMOOTH_BUDGET=1 applies even with a default Config");
+            set_env_value("NINFER_HEAT_SMOOTH_BUDGET", nullptr);
+            const auto off_cfg = config_from_env();
+            const auto off_sel = select_swaps(empty_heat, empty_layers, empty_seats, 1,
+                                              no_per_bank, 8, off_cfg, cooldown, target);
+            check(off_sel.stats.budget == 8192,
+                  "heat policy: select_swaps reports the full 8192 budget by default");
+            const auto raw_off_sel = select_swaps(empty_heat, empty_layers, empty_seats, 1,
+                                                  no_per_bank, 8, raw_cfg, cooldown, target);
+            check(raw_off_sel.stats.budget == 8192,
+                  "heat policy: default Config bypasses the smooth cap when env is unset");
+        }
+        set_env_value("NINFER_HEAT_SMOOTH_BUDGET", nullptr);
+        check(!config_from_env().smooth_budget && smooth_swap_budget(8192, 8) == 8192,
+              "heat policy: unset NINFER_HEAT_SMOOTH_BUDGET restores the default bypass");
     }
 
     if (failures == 0) {

@@ -228,3 +228,19 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - compact EC15000：119.7/115.7（prefill 287/289 vs 208/211，波动/输出路径差异；coverage 0.8728→0.9964），free end 2331.7、pool 14968.5。
   - 结论：compact 释放的 ~1.44GiB 让它可以在 state1 把 EC 从 12800 提到 14500 同时保留 free≈2.2GiB（不触发 WDDM），chat no-spec 约 +10%（117→127–130，接近 >130）；EC15000 未见进一步提升（需重复 A/B 确认噪声）。当前 S1 ceiling 仍固定在启动 baseline，不会自动把 compact 释放的 VRAM 转 EC；若要让默认吃到，需要改纯状态 EC ceiling 策略（对称、按 compact index 释放 + state credit，并保留 1M grow prefill reserve），属后续 controller 任务。
 - 1M（blocks_per_row=262144）仍仅 host 单测/planner 验证；C8×1M 的 SSD KV spill 实际 GPU 场景、active shrink 跨 bucket、merged prefill/continuous batch 跨 bucket 仍待门禁。
+
+## 13. 热集平滑预算通用默认改为全预算（task-106/107，2027-01-02 00:10）
+
+- 代码（`src/core/expert_heat_policy.h` + `tests/test_controller_recipe.cpp`）：`Config::smooth_budget` 默认 **false = bypass** 平滑 active-slot cap，idle round 直接使用 `configured_swaps`（通用默认 8192）；仅 `NINFER_HEAT_SMOOTH_BUDGET=1` 恢复旧公式（C2..3 96、C4..15 64、C16+ 32）供 A/B/调试；unset/空/`0`/非法值均 bypass。所有模型/variant/场景通用，不改任何 slots/window/EC/三层资源语义。
+- 原因：旧 cap 在 state8/C4-8 几何下每 idle round 只换 64 个专家（deferred 3308-4121），coverage 只从 ~0.84 升到 ~0.87-0.91；全预算一次换入 3372-4185 个专家（deferred 0），coverage→0.9936-0.9946。`[strata]` 记录 swap round 耗时 64 cap 1.70-2.24ms、全预算 1.83-1.99ms（无额外成本），且只在 idle state transition 的 round-boundary 执行。
+- GPU A/B（repo-current build 23:54:50 opt-in 全预算 env=0 vs 默认 cap）：
+  - state8 no-spec（short chat，同 prompt，128 tok，adaptive on）：cap 臂 `budget=64 swaps=64 coverage 0.8405->0.8722`，decode 63.8/63.0/68.7/70.9/69.1/81.2；全预算臂 `budget=8192 swaps=3372 deferred=0 coverage->0.9936`，热集生效前 64.4/62.1，生效后 **83.6/87.7/86.9/86.9**。两臂均出现 active shrink 8→7（resident=none，graphs preserved）。
+  - state8 k12 单 lane：全预算 pre-shrink **119.7/131.9/135.7**（accept 100/319=31.3%、99/326=30.4%、101/303=33.3%），active shrink 8→7（resident=present）后 95.1/107.0/107.9（90/423=21.3%、93/388=24.0%、94/374=25.1%）；accept 计数与 cap 臂逐项相同（bit-exact）。cap 臂同 build pre-shrink 123.7/126.0/128.5，shrink 后 95.2/108.2/104.8（同 accept 计数）。
+  - C8 8 并发 k12（state8 启动，预请求触发热集轮后 8 并发）：全预算 `swaps=4119 coverage 0.8813->0.9946`，单 lane decode 106.6/87.1/85.7/82.4/61.1/60.1/68.0/82.9（mean 79.2），accept 26.0/26.7/30.8/28.0/21.3/21.3/21.4/20.1%（合计 360/1536=23.4%），free end 1324.6MiB、WDDM off；cap 臂 run coverage 0.9081、mean ~67.3（较早同 build env=0 single sample mean 63.2；并发受输出长度/合并批影响，方差较大，但全预算无回退）。
+- 新默认 build（repo-current `ninfer-serve.exe` 2027-01-02 00:03:24，`controller recipe: ok`）复测：
+  - state8 no-spec 默认：热集前 60.7/59.3，热集后 **89.8/88.9/88.9/88.7**（coverage 0.8405->0.9936），active shrink 8→7 后仍 ~89。
+  - state4 no-spec 默认 vs `NINFER_HEAT_SMOOTH_BUDGET=1`：默认热集后 **86.3/87.8/90.1/89.7**（coverage->0.9936）vs 旧 cap 69.1/73.3/68.9/81.5（coverage->0.8722）→ 多 lane 几何同样受益 +20-25%。
+  - state1 no-spec 默认：121.8/108.4/108.8（coverage 0.7872->0.9876；state1 的 active_lanes=1 在旧公式下本来就是全预算，语义未变；live release 同场景 134.6/112.4）。
+  - state8 k12 单 lane 新默认：**119.7/131.9/135.7** pre-shrink → 95.1/107.0/107.9 post-shrink，accept 同上（bit-exact）。
+- k12 state1 host-launch 诊断（`v12_s1_d12_probe`，stage/ensure/spec-round 探针全开）：columns=13 时 `[ffn]` 0.65ms/layer（route 0.299ms，ensure 0.288ms，ensure 全部记在 `fetch` = route ids D2H + `cudaStreamSynchronize(stream)` + host count 循环）；mixer attn 0.22-0.49ms + post 0.03ms；`[spec-finish-t]` launch 29.6-40.2ms、wait 0.001-0.003ms，decode 117.8/121.7（探针开销）。即每轮 40 层的 ensure 同步点（~11-16ms GPU 等待+host）是下一步降低 eager Finish 提交时间的主要目标；GPU 单层耗时与 host 提交都需压到 ~0.55ms/layer 以下才可能达到 180-220 tok/s。
+- 当前状态：live 已恢复为 release 旧构建（默认仍为旧 cap 行为，待 release 更新后吃到新默认）；R4b 仍为 opt-in。

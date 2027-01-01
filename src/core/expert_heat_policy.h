@@ -11,7 +11,8 @@
 //   - decaying per-layer heat and per-slot promotion cooldowns;
 //   - deterministic candidate/victim matching and globally ranked swap selection.
 //
-// All environment variables are read afresh by config_from_env(); nothing is cached.
+// All environment variables are read afresh by config_from_env() (and by the environment-driven
+// smooth_swap_budget() overload); nothing is cached.
 
 #include <algorithm>
 #include <cctype>
@@ -42,6 +43,13 @@ struct Config {
     int configured_swaps = 8192;
     float decay = 0.5f;
     bool prompt_warm = false;
+    // task-107: smooth active-batch-slot capping is opt-in for A/B/debug. Default false =
+    // bypass the smooth cap and return configured_swaps directly (GPU A/B 2027-01-01 proved the
+    // idle round's full budget is effective with no side effects: state8 no-spec coverage
+    // 0.8722 -> 0.9936, decode 63-70 -> 83.6-87.7 tok/s; C8 8-lane k12 within noise). Only an
+    // exact NINFER_HEAT_SMOOTH_BUDGET=1 restores the old formula (C2..C3 96, C4..C15 64,
+    // C16+ 32); unset/empty/"0"/invalid all bypass. General for every model, variant and scene.
+    bool smooth_budget = false;
 };
 
 namespace detail {
@@ -132,6 +140,17 @@ inline int env_nonnegative_int(const char* name, int fallback) {
     return fallback;
 }
 
+// NINFER_HEAT_SMOOTH_BUDGET: opt-in smooth per-round swap budget switch. Default bypass (false):
+// ignore active_batch_slots and use configured_swaps directly. Only an exact trimmed "1" enables
+// the old smooth_swap_budget formula (C2..C3 96, C4..C15 64, C16+ 32). Unset, empty, "0" and any
+// other value (including "2", "01", "-1", non-numeric) all fall back to the bypass default.
+inline bool env_smooth_budget_enabled() {
+    const char* raw = read_env("NINFER_HEAT_SMOOTH_BUDGET");
+    if (raw == nullptr) return false;
+    const std::string_view value = trim_env_value(raw);
+    return value == "1";
+}
+
 // NINFER_HEAT_POLICY: unset/empty/auto/1/on/true enable, 0/off/false disable. Matching is
 // case-insensitive and ignores surrounding whitespace; unknown values keep the default (enabled).
 inline bool env_policy_enabled() {
@@ -216,6 +235,7 @@ inline bool victim_precedes(const RankedExpert& a, const RankedExpert& b) noexce
         detail::env_nonnegative_int("NINFER_HEAT_COOLDOWN_ROUNDS", cfg.cooldown_rounds);
     cfg.configured_swaps =
         detail::env_nonnegative_int("NINFER_HEAT_SWAP_BUDGET", cfg.configured_swaps);
+    cfg.smooth_budget = detail::env_smooth_budget_enabled();
     cfg.decay = detail::env_nonnegative_float("NINFER_HEAT_DECAY", cfg.decay);
     cfg.prompt_warm = detail::env_prompt_warm_enabled();
     return cfg;
@@ -223,8 +243,13 @@ inline bool victim_precedes(const RankedExpert& a, const RankedExpert& b) noexce
 
 // Smooth per-round swap budget matching Strata's async_promo::smooth_swap_budget. C1 preserves
 // the full configured budget; C2..C3 cap at 96, C4..C15 at 64, and C16+ at 32 per round.
-[[nodiscard]] inline int smooth_swap_budget(int configured_swaps, int active_batch_slots) noexcept {
+// `smooth_budget == false` (the default unless NINFER_HEAT_SMOOTH_BUDGET=1) ignores
+// active_batch_slots and returns configured_swaps directly (zero/negative configured_swaps still
+// yields zero).
+[[nodiscard]] inline int smooth_swap_budget(int configured_swaps, int active_batch_slots,
+                                           bool smooth_budget) noexcept {
     if (configured_swaps <= 0) return 0;
+    if (!smooth_budget) return configured_swaps;
     if (active_batch_slots <= 1) return configured_swaps;
     int cap = configured_swaps;
     if (active_batch_slots >= 16) {
@@ -235,6 +260,14 @@ inline bool victim_precedes(const RankedExpert& a, const RankedExpert& b) noexce
         cap = 96;
     }
     return std::min(configured_swaps, cap);
+}
+
+// Environment-driven form: reads NINFER_HEAT_SMOOTH_BUDGET afresh. Default is bypass (returns
+// configured_swaps); only an exact "1" applies the smooth formula. Kept as the two-argument API
+// for callers/tests that do not thread a Config through.
+[[nodiscard]] inline int smooth_swap_budget(int configured_swaps, int active_batch_slots) noexcept {
+    return smooth_swap_budget(configured_swaps, active_batch_slots,
+                              detail::env_smooth_budget_enabled());
 }
 
 // Exact Strata async_promo::beats_victim semantics. Heat density is heat / max(1, bytes) in
@@ -395,7 +428,9 @@ struct Swap {
 //   victims          = total victim-pool size before greedy pairing, i.e. unprotected residents;
 //   protected_skipped= residents excluded from that pool by the promotion cooldown;
 //   deferred         = positive-gain matched pairs not applied because they ranked below budget;
-//   budget           = smooth_swap_budget(cfg.configured_swaps, active_batch_slots);
+//   budget           = configured_swaps directly by default; the old capped
+//                      smooth_swap_budget(cfg.configured_swaps, active_batch_slots) only when
+//                      NINFER_HEAT_SMOOTH_BUDGET=1;
 //   saturated        = deferred > 0.
 struct SelectionStats {
     std::uint32_t candidates = 0, eligible = 0, victims = 0, protected_skipped = 0, deferred = 0,
@@ -436,7 +471,14 @@ struct Selection {
     const CooldownTracker& cooldown,
     std::vector<std::vector<std::uint32_t>>& target_seats) {
     Selection result;
-    const int budget = smooth_swap_budget(cfg.configured_swaps, active_batch_slots);
+    // task-107: the default is to bypass the smooth active-slot cap for every model; only an
+    // exact NINFER_HEAT_SMOOTH_BUDGET=1 restores the old formula. Config::smooth_budget (parsed
+    // from the same env by config_from_env) and a fresh env read are OR-ed so a default-constructed
+    // Config still sees NINFER_HEAT_SMOOTH_BUDGET=1 set after construction, while unset/empty/"0"/
+    // invalid leaves both false and uses the full configured_swaps budget.
+    const bool smooth_budget = cfg.smooth_budget || detail::env_smooth_budget_enabled();
+    const int budget =
+        smooth_swap_budget(cfg.configured_swaps, active_batch_slots, smooth_budget);
     result.stats.budget = static_cast<std::uint32_t>(budget);
     if (!cfg.enabled || budget <= 0) {
         target_seats = current_seats;
