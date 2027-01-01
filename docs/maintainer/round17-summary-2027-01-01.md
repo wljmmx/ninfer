@@ -54,14 +54,11 @@
     请求 retained-cache 释放（`NINFER_WDDM_EARLY_DROP_MARGIN_MIB`，默认 150，0 关闭）；
     drop 完成后 `refresh_device_free_sample_after_resize()` 并打印 `retained cache drop complete:
     free=...`。WDDM low/high/step/release、pool floor、QSA pressure target、recovery 状态机不变。
-  - `expert_path_control.h`：`PoolHeadroomPolicy` 新增 `reserve_mib`，默认 **384 MiB**
-    （`NINFER_POOL_HEADROOM_RESERVE_MIB`，0=旧行为）；trigger = high+hyst+reserve（auto=1748），
-    step = min(1024, free−high−reserve, ceiling−pool)，落点保留 high+reserve（1684）；新增纯
-    helper `wddm_shrink_allowed(cache_drop_pending)`、`wddm_early_cache_drop_due(free, low, margin)`。
+  - `expert_path_control.h`：`PoolHeadroomPolicy` 新增可选 `reserve_mib`，**默认 0（保持用户标准：trigger 1364、增长落点 ~1300）**；仅当显式设置 `NINFER_POOL_HEADROOM_RESERVE_MIB` 才启用 cushion。新增纯 helper `wddm_shrink_allowed(cache_drop_pending)`、`wddm_early_cache_drop_due(free, low, margin)`。
     QSA host-tier 控制器策略（auto/perf/stable）保持。`tests/core/test_controller_headroom.cpp`
     新增断言（既有 legacy 块设 reserve env=0）。
-  - 效果：live 启动 free 1652.5 < trigger 1748 → 不再启动即 grow/vision-reclaim；free ≥1748 才
-    小步 grow 且落点 ≥1684（高于用户 ~1300 目标，不降低预留）；长会话 free <1000 提前 drop
+  - 效果（修正后默认 0）：free 按原标准 >1364 时增长、落点 ~1300（不改默认预留标准）；长会话 free <1000 提前 drop
+    retained caches（drop 后刷新 free，仍低才 shrink/QSA）
     retained caches（无需进入 WDDM 压力/不触发 shrink），drop 后仍低才 shrink/QSA。
 
 ## 3. 主机内存留余量（wddm-pin，task-94）
@@ -132,3 +129,33 @@
   依据 lead 摘录 + 17:23 live 复现 + 源码核实。
 - batch>1 trim（③）按用户指示以后 ev+trim 超过 chain 再单开；未做。
 - 尚未生成新 release/manifest；待用户确认后发布（v1.4.9-rtx4090 待定）。
+
+
+## 7. 追加（reserve 默认回退为 0 后的重建与验证）
+
+- 用户指出 trigger 1364→1748 改变了默认预留标准；已把 `kDefaultPoolHeadroomReserveMib` 改回 **0.0**
+  （`NINFER_POOL_HEADROOM_RESERVE_MIB` 仅 opt-in；trigger=high+hyst=1364，step 落点 ~high=1300，
+  与用户「保留约 1300MiB 空闲显存」一致；pool headroom 增长仍会在 free>1364 时发生并触发 vision-reclaim
+  重排，这是既有行为，不再用抬高 trigger 规避）。
+- 核心修复保留：WDDM enter 先释放 retained context/prefix/checkpoint 缓存并刷新 free 样本，再决定
+  pool shrink / QSA 压力缩容；free < low+150MiB 提前 drop retained caches；host RAM derived budget
+  reserve 8192MiB（该 reserve 是主机内存、不是显存；用户明确要求内存留余量；可用
+  `NINFER_HOST_RAM_RESERVE_MIB=0` 回旧）。
+- 重建后 live 验证：见最终报告（默认 build 启动 `trigger 1364`、pool grow 落点 ~1300 free、
+  host budget 20909；长跑 107,926-token ×4 无 WDDM enter/shrink/QSA 缩容/vision-reclaim 级联，
+  decode 70+ tok/s）。
+
+
+## 8. 追加（retained cache 定额容量 + LRU 淘汰，用户核心质询后）
+
+用户指出：真正根因是 retained caches（SharedPrefix/context-prefix 缓存）**无限增长**把 free 压到 0；缓存必须有定额容量+淘汰，而不是只靠 WDDM drop；并质疑 trigger 1364→1748 改变了默认预留标准。处理：
+
+- **reserve 默认回退为 0**（已完成）：`kDefaultPoolHeadroomReserveMib = 0.0`；auto trigger 恢复 **1364**、增长落点 ~1300（[1200,1300] band 不变）；`NINFER_POOL_HEADROOM_RESERVE_MIB` 仅 opt-in。WDDM 的“先释放 retained caches 并刷新 free 再决定 shrink/QSA”与 early-drop 兜底保留。
+- **核实泄漏点**：`ResourceManager::shared_`（SharedPrefix checkpoints）在 `publish()` 只 push_back 无配额；`finish()` 后 finished owner 的 private points（InputReplay/LongAnchor/Continuation）也不释放、`prune()` 不清理非空 inactive owner → 每个完成请求的 retained checkpoint（典型 ~75.6MiB 本次实测）累积，旧 live 约 2.25GiB。现把 `shared_` 与 inactive owner points **一起**纳入配额。
+- **实现**（task-95，wddm-pin）：新增 `context_cache/retained_quota.h` 纯策略 `plan_retained_quota(entries, budget, newest_id)`（budget=0 不淘汰；超预算按 (last_touch_ms, ordinal, id) LRU 淘汰 evictable 且非 newest；单条 newest>budget 也淘汰；受保护条目计入 total 但不淘汰）。`resource_manager.h`：默认配额 **512 MiB**（device+host+spill retained footprint；`NINFER_RETAINED_CACHE_BUDGET_MB` 可调，0=旧无限行为），footprint = state_slots×state_image_bytes + (main+backend KV pages)×page_bytes + host_bytes + spilled_kv_bytes；`Owner` 增 `last_touch_ms`；`publish()`/`finish()` 后调用 `enforce_retained_quota`，只淘汰 `!leased && reference_count==1` 的 shared 或 inactive owner point（active/binding/waiting/leased 引用保护），淘汰 shared 同步清 `shared_`/`index_` 并 `release_unreferenced`，owner point 用 `remove_point`；超预算打印 `[retained-quota] where=... total_before=... retained=... budget=... evicted=... entries(...)`。`test_host_arena_budget.cpp` 新增 6 组 LRU 配额断言；`test_resource_manager.cpp` fixture 补 geometry/spilled 字段。
+- **GPU 验证（live 最终 build，pid 99456，reserve 默认 0 + quota 512MiB + host reserve 8192）**：
+  - 启动 `[host-context] budget: 21263 MiB`；pool headroom 按原标准 trigger 1364 增长（12782→13062→13342→13568，每次仍触发 vision-reclaim static replan/graphs=none，这是既有 idle 行为）；QSA 切 1-state 32768/131072。
+  - 108,298-token ×4（100% checkpoint hit）：cold TTFT 30.2s/total 31.4s/prefill 3.71k/decode **88.5**；cached TTFT 1.0s/total 2.4–2.6s/decode **77.8 / 65.8 / 72.9**；86 样本 runtime free 1225–1691、GPU free 1747–2010、host free 17.3–20.4GB，wddm_active=0、enter=0、vision_reclaim=0、pool_up=0（测试期）。
+  - 追加 10 个 cached 长请求触发配额：日志 `[retained-quota] where=finish total_before=524.8 MiB retained=449.2 MiB budget=512 MiB evicted=1 (75.6 MiB released) newest_over_budget=0 entries(shared=0 owner_points=5)` 反复出现 → retained 恒定 ≤512MiB，不再无界累积；期间 free≈1543、wddm inactive、无 enter。
+- **测试**：`ninfer_controller_headroom_test`（all checks passed，含 trigger 1364 默认断言）、`ninfer_host_arena_budget_test`（ok，含 6 组配额断言）、`ninfer_resource_manager_test`（ok）、`ninfer_prefill_staging_policy_test`（ALL PASS）。
+- **未提交/发布说明**：仍按用户要求不生成 release（未 tag/manifest/SHA256SUMS/GitHub release）；master 提交含本轮全部代码+文档修正。

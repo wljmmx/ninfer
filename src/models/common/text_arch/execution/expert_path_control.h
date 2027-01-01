@@ -603,24 +603,21 @@ struct PoolHeadroomPolicy {
     double low_mib = -1.0;   // never plan a step that lands below this steady free floor
     double high_mib = -1.0;  // the step's free target (the "high" edge of the band)
     double hysteresis_mib = 0.0;
-    // task-92 (v1.4.9): extra free VRAM that must remain above high_mib after a headroom
-    // step. Retained checkpoints / device replicas and other runtime caches are invisible
-    // to an idle sample until they accumulate during a long session; growing the pool to the
-    // bare 1300 MiB edge left the live v1.4.8 run with ~2 GiB of retained device residency and
-    // free=0.0 MiB, which then cascaded into repeated 1536 MiB pool shrinks (each one triggers
-    // vision-reclaim static-seat replan + 30720-expert refill + repivot). The reserve keeps a
-    // cushion above the band after a step; it does not lower the user's ~1300 MiB free target.
+    // task-92 opt-in: extra free VRAM that must remain above high_mib after a headroom step.
+    // DEFAULT 0 (kept off): the default free-band standard stays [1200,1300] with trigger 1364
+    // and the growth landing at the ~1300 MiB high edge. The long-session retained-cache
+    // problem (~2 GiB device residency driving free to 0) is fixed by the retained-cache drop
+    // ordering in engine_core, not by changing the reserved free target. Operators may opt into
+    // a cushion with NINFER_POOL_HEADROOM_RESERVE_MIB.
     double reserve_mib = 0.0;
     [[nodiscard]] double trigger_mib() const noexcept {
         return high_mib + hysteresis_mib + reserve_mib;
     }
 };
 
-// Default safety reserve for the growth trigger (MiB). 384 MiB prevents the live v1.4.8
-// startup sample (1652.5 MiB free, trigger 1364) from growing the pool through a
-// static-seat replan; override with NINFER_POOL_HEADROOM_RESERVE_MIB (0 restores the legacy
-// bare-band planner for A/B).
-inline constexpr double kDefaultPoolHeadroomReserveMib = 384.0;
+// Default reserve for the growth trigger (MiB). Must stay 0: any positive default changes the
+// established ~1300 MiB free-band standard. Opt-in only via NINFER_POOL_HEADROOM_RESERVE_MIB.
+inline constexpr double kDefaultPoolHeadroomReserveMib = 0.0;
 
 [[nodiscard]] inline double pool_headroom_reserve_mib_from_env() noexcept {
     static const double value = [] {
@@ -677,8 +674,8 @@ struct PoolHeadroomPlan {
     if (!(pool_mb > 0.0) || !(pool_ceiling_mb > pool_mb)) { return plan; }
     constexpr double kMaxStepMib = 1024.0;
     constexpr double kMinStepMib = 32.0;
-    // The step lands at high_mib + reserve_mib, never at the bare high edge: the reserve is
-    // headroom kept for retained caches/unpriced runtime residency, not pool capacity.
+    // With the default reserve 0 the step lands at the bare high edge (~1300 MiB free target).
+    // A positive opt-in reserve keeps that much extra above high_mib after the step.
     double step = std::min(kMaxStepMib, free_mib - policy.high_mib - policy.reserve_mib);
     step = std::min(step, pool_ceiling_mb - pool_mb);
     // Whole MiB: the engine's resize path truncates the bus value to MiB, and a fractional target

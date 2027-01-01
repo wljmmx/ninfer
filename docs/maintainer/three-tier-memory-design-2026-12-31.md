@@ -1575,8 +1575,7 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 - **长跑 WDDM 级联修复**：`wddm_governor_enter` 不再立即 park shrink/QSA，只置
   `wddm_force_cache_drop_`；tick 在 drop 完成且刷新后的 free 仍 `<low` 才 shrink+QSA；
   free `<low+150MiB` 提前请求 retained-cache 释放（`NINFER_WDDM_EARLY_DROP_MARGIN_MIB`）；
-  `PoolHeadroomPolicy` 增 `reserve_mib` 默认 **384MiB**（`NINFER_POOL_HEADROOM_RESERVE_MIB`），
-  trigger=high+hyst+reserve（auto 1748）、落点 high+reserve（1684）。根因：长 agent 会话
+  `PoolHeadroomPolicy` 增可选 `reserve_mib`，**默认 0（撤回初版 384MiB；保持用户标准 trigger 1364、落点 ~1300）**，仅 `NINFER_POOL_HEADROOM_RESERVE_MIB` 显式 opt-in。根因：长 agent 会话
   retained context/prefix/checkpoint/LMCache 设备副本累积约 2.25GiB → free=0 → 3×512MiB
   shrink，每步触发 vision-reclaim static replan/30720 experts 重装 4-5s/pivot/QSA 缩容，release
   后 recovery 17.7s repivot；pool dial 此前在 free 1652 即 grow（12782→13134→13502→13749→14204）
@@ -1593,6 +1592,7 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
 - **测试**：`ninfer_controller_headroom_test`、`ninfer_prefill_staging_policy_test`（+11 条）、
   `ninfer_host_arena_budget_test`（+budget 断言）、`tree16_ev_width`、`tree16_trim`、
   `tree16_state`(1,078,454)、`qsa_tree16`、`dflash2_finish_graph_hybrid` 全部 PASS。
+- **retained cache 定额（task-95，用户质询后）**：`ResourceManager::shared_` 与 finished owner private points 纳入默认 **512MiB** retained footprint 配额（`NINFER_RETAINED_CACHE_BUDGET_MB`，0=旧无限），`publish()/finish()` 按 LRU `(last_touch_ms, ordinal, id)` 淘汰非 newest/非 leased/仅自身引用的 shared 或 inactive owner point；日志 `[retained-quota] ...`；`retained_quota.h` 纯策略 + 6 组 host 断言；live 10 连 cached 长请求 retained 449.2<=512MiB。**reserve 默认已回退为 0**（trigger 1364/落点 ~1300 保持用户标准；384MiB 仅 opt-in env）。
 - **发布**：按用户指示本轮只提交 master，不生成/推送 release（未 tag/manifest/SHA256SUMS/
   GitHub release；live 运行本地新构建 pid 89536，release 目录 exe 已为验证替换但 manifest 仍
   v1.4.8，待用户确认后再发布）。残余：pool dial idle 小幅 growth 仍触发一次 vision-reclaim；

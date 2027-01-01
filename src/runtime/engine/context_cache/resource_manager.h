@@ -10,6 +10,7 @@
 #include "runtime/engine/context_cache/checkpoint_prefetch.h"
 #include "runtime/engine/context_cache/joint_planning.h"
 #include "runtime/engine/context_cache/prefix_index.h"
+#include "runtime/engine/context_cache/retained_quota.h"
 #include "runtime/engine/context_cache/types.h"
 #include "runtime/engine/host_arena_budget.h"
 #include "runtime/engine/tier_budget.h"
@@ -198,12 +199,32 @@ public:
         return kDefault;
     }
 
+    // task-95: explicit retained-cache quota. Default 512 MiB total physical footprint across
+    // shared prefixes and finished owners' private points; NINFER_RETAINED_CACHE_BUDGET_MB
+    // overrides (0 disables the quota and restores the legacy unlimited retention for A/B).
+    // Read once in the constructor: a run's budget is a property of the manager, not a live knob.
+    [[nodiscard]] static std::size_t retained_cache_budget_requested() {
+        constexpr std::size_t kDefaultBytes = std::size_t{512} << 20;
+        const char* value = std::getenv("NINFER_RETAINED_CACHE_BUDGET_MB");
+        if (value == nullptr || *value == '\0') { return kDefaultBytes; }
+        if (*value == '-') { return kDefaultBytes; }
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(value, &end, 10);
+        if (end == value) { return kDefaultBytes; }
+        if (mib == 0) { return 0; }
+        if (mib > (~std::size_t{0} >> 20)) {
+            return ~std::size_t{0};
+        }
+        return static_cast<std::size_t>(mib) << 20;
+    }
+
     explicit ResourceManager(bool enabled, ContextMachineCostModel costs,
                              std::shared_ptr<CheckpointCacheBackend> checkpoint_cache = nullptr,
                              std::uint32_t max_concurrency = 0)
         : enabled_(enabled), costs_(std::move(costs)),
           checkpoint_cache_(std::move(checkpoint_cache)),
-          prefix_retention_(prefix_retention_requested()) {
+          prefix_retention_(prefix_retention_requested()),
+          retained_cache_budget_bytes_(retained_cache_budget_requested()) {
         // Publishing costs about 1.5 s of transport for a 640-token prefix, on the path that just
         // finished capturing. Exporting stays on the calling thread (it touches Program), the
         // transfer does not.
@@ -1415,11 +1436,13 @@ public:
                 owners_.push_back({.token           = token,
                                    .priority        = priority,
                                    .proven_frontier = proven_frontier,
-                                   .retained_at     = ++clock_});
+                                   .retained_at     = ++clock_,
+                                   .last_touch_ms   = now_ms});
             }
         }
         auto* owner              = find_owner(token);
         owner->active            = true;
+        owner->last_touch_ms     = now_ms;
         owner->publication_order = publication_order;
         replace_points(program, *owner, carried);
         prune(program);
@@ -1462,6 +1485,10 @@ public:
             release_unreferenced(program, handle);
             return;
         }
+        if (auto* publisher_owner = find_owner(token)) {
+            publisher_owner->last_touch_ms = now_ms;
+        }
+        std::optional<Handle> newest_shared;
         if (summary.role == CheckpointRole::SharedPrefix) {
             if (std::none_of(shared_.begin(), shared_.end(),
                              [&](const auto& entry) { return entry.handle == handle; })) {
@@ -1473,6 +1500,7 @@ public:
                      .last_touch_ms = now_ms,
                      .publisher = token});
                 index_.insert(program, handle, summary.frontier);
+                newest_shared = handle;
             }
         } else {
             auto* owner = find_owner(token);
@@ -1513,6 +1541,7 @@ public:
             }
         }
         balance_reused(program);
+        enforce_retained_quota(program, newest_shared, "publish");
     }
 
     void finish(Program& program, OwnerToken token, const Base& base,
@@ -1537,6 +1566,7 @@ public:
         }
         prune(program);
         balance_reused(program);
+        enforce_retained_quota(program, std::nullopt, "finish");
     }
 
     void abandon(Program& program, OwnerToken token) {
@@ -2161,6 +2191,9 @@ private:
         CacheRetentionPriority priority;
         std::uint32_t proven_frontier   = 0;
         std::uint64_t retained_at       = 0;
+        // task-95: engine monotonic ms of the last adopt/publish; used as the LRU key for
+        // finished owners' private points (same clock unit as Shared::last_touch_ms).
+        std::uint64_t last_touch_ms     = 0;
         std::uint64_t publication_order = 0;
         bool active                     = false;
         std::optional<SessionKey> session;
@@ -3050,6 +3083,145 @@ private:
         }
     }
 
+    // task-95: total physical footprint estimate for one retained checkpoint, in bytes:
+    //   state_slots * state_image_bytes
+    // + (main_kv_pages + backend_kv_pages) * page_bytes
+    // + host_bytes (Host-arena state/KV replicas)
+    // + spilled_kv_bytes (SSD spill file replica)
+    // Dedup across handles is not applied to the sum of holders (a conservative upper bound:
+    // shared pages can make the true union smaller). The newest shared entry is protected from
+    // eviction unless it alone exceeds the budget; protected (owner/waiting/lease-referenced)
+    // entries are never evicted.
+    [[nodiscard]] std::uint64_t checkpoint_retained_bytes(
+        const Program& program, Handle handle,
+        const decltype(std::declval<const Program&>().checkpoint_geometry())& geometry) const {
+        const auto footprint = program.checkpoint_footprint(std::span<const Handle>(&handle, 1));
+        const auto summary   = program.checkpoint_summary(handle);
+        const auto sat_add   = [](std::uint64_t a, std::uint64_t b) {
+            return a > std::numeric_limits<std::uint64_t>::max() - b
+                       ? std::numeric_limits<std::uint64_t>::max()
+                       : a + b;
+        };
+        const auto sat_mul = [&](std::uint64_t a, std::uint64_t b) {
+            if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a) {
+                return std::numeric_limits<std::uint64_t>::max();
+            }
+            return a * b;
+        };
+        std::uint64_t bytes = footprint.host_bytes;
+        bytes = sat_add(bytes, sat_mul(static_cast<std::uint64_t>(footprint.state_slots),
+                                       static_cast<std::uint64_t>(geometry.state_image_bytes)));
+        bytes = sat_add(bytes, sat_mul(static_cast<std::uint64_t>(footprint.main_kv_pages),
+                                       static_cast<std::uint64_t>(geometry.page_bytes)));
+        bytes = sat_add(bytes, sat_mul(static_cast<std::uint64_t>(footprint.backend_kv_pages),
+                                       static_cast<std::uint64_t>(geometry.page_bytes)));
+        bytes = sat_add(bytes, static_cast<std::uint64_t>(summary.spilled_kv_bytes));
+        return bytes;
+    }
+
+    void enforce_retained_quota(Program& program, std::optional<Handle> newest_shared,
+                                const char* where) {
+        if (!enabled_ || retained_cache_budget_bytes_ == 0) { return; }
+        prune(program);
+        const auto geometry = program.checkpoint_geometry();
+        struct Item {
+            bool shared = false;
+            Handle handle{};
+            OwnerToken owner_token = 0;
+            std::uint64_t ordinal = 0;
+            std::uint64_t last_touch_ms = 0;
+            std::uint64_t bytes = 0;
+            bool evictable = false;
+        };
+        std::vector<Item> items;
+        std::optional<std::uint64_t> newest_id;
+        for (const auto& shared : shared_) {
+            if (!program.valid_checkpoint(shared.handle)) { continue; }
+            const auto meta = program.checkpoint_metadata(shared.handle);
+            Item item;
+            item.shared        = true;
+            item.handle        = shared.handle;
+            item.ordinal       = shared.ordinal;
+            item.last_touch_ms = shared.last_touch_ms;
+            item.bytes         = checkpoint_retained_bytes(program, shared.handle, geometry);
+            // reference_count counts this shared entry itself + owner points + waiting holders.
+            // Evict only when the shared entry is the sole holder and the checkpoint is not leased.
+            item.evictable     = !meta.leased && reference_count(shared.handle) == 1;
+            if (newest_shared && shared.handle == *newest_shared) {
+                newest_id = items.size();
+            }
+            items.push_back(item);
+        }
+        for (const auto& owner : owners_) {
+            if (owner.active) { continue; }
+            for (const auto& point : owner.points) {
+                if (!program.valid_checkpoint(point.handle)) { continue; }
+                const auto meta = program.checkpoint_metadata(point.handle);
+                Item item;
+                item.shared        = false;
+                item.handle        = point.handle;
+                item.owner_token   = owner.token;
+                item.ordinal       = owner.token;
+                item.last_touch_ms = owner.last_touch_ms;
+                item.bytes         = checkpoint_retained_bytes(program, point.handle, geometry);
+                item.evictable     = !meta.leased && reference_count(point.handle) == 1;
+                items.push_back(item);
+            }
+        }
+        if (items.empty()) { return; }
+        std::vector<context_cache::RetainedQuotaEntry> entries;
+        entries.reserve(items.size());
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            entries.push_back({.id            = static_cast<std::uint64_t>(index),
+                               .bytes         = items[index].bytes,
+                               .last_touch_ms = items[index].last_touch_ms,
+                               .ordinal       = items[index].ordinal,
+                               .evictable     = items[index].evictable});
+        }
+        const auto plan = context_cache::plan_retained_quota(
+            entries, static_cast<std::uint64_t>(retained_cache_budget_bytes_),
+            newest_id.value_or(~std::uint64_t{0}));
+        if (plan.total_bytes <= retained_cache_budget_bytes_) { return; }
+        std::uint64_t evicted_bytes = 0;
+        std::size_t   evicted_count = 0;
+        for (const auto id : plan.evict_ids) {
+            auto& item = items[static_cast<std::size_t>(id)];
+            if (item.shared) {
+                const auto erased = std::erase_if(
+                    shared_, [&](const auto& entry) { return entry.handle == item.handle; });
+                if (erased == 0) { continue; }
+                if (catalog_reference_count(item.handle) == 0) { index_.erase(item.handle); }
+                release_unreferenced(program, item.handle);
+                evicted_bytes += item.bytes;
+                ++evicted_count;
+            } else {
+                auto* owner = find_owner(item.owner_token);
+                if (owner == nullptr || owner->active) { continue; }
+                if (!remove_point(program, *owner, item.handle)) { continue; }
+                evicted_bytes += item.bytes;
+                ++evicted_count;
+            }
+        }
+        if (evicted_count != 0) { prune(program); }
+        std::fprintf(stderr,
+                     "[retained-quota] where=%s total_before=%.1f MiB retained=%.1f MiB "
+                     "budget=%.0f MiB evicted=%zu (%.1f MiB released) newest_over_budget=%d "
+                     "entries(shared=%zu owner_points=%zu)\n",
+                     where, static_cast<double>(plan.total_bytes) / 1048576.0,
+                     static_cast<double>(plan.remaining_bytes) / 1048576.0,
+                     static_cast<double>(retained_cache_budget_bytes_) / 1048576.0,
+                     evicted_count, static_cast<double>(evicted_bytes) / 1048576.0,
+                     plan.newest_over_budget ? 1 : 0, shared_.size(),
+                     [&] {
+                         std::size_t count = 0;
+                         for (const auto& owner : owners_) {
+                             if (!owner.active) { count += owner.points.size(); }
+                         }
+                         return count;
+                     }());
+        std::fflush(stderr);
+    }
+
     bool enabled_;
     ContextMachineCostModel costs_;
     std::shared_ptr<CheckpointCacheBackend> checkpoint_cache_;
@@ -3066,6 +3238,8 @@ private:
     std::unordered_map<OwnerToken, std::uint32_t> published_frontiers_;
     // V10-02: fixed at construction from NINFER_PREFIX_RETENTION, never re-read (see the reader).
     bool prefix_retention_ = false;
+    // task-95: retained-cache budget in bytes (0 = legacy unlimited; default 512 MiB).
+    std::size_t retained_cache_budget_bytes_ = 0;
     bool                                          ple_history_told_ = false;
     std::unique_ptr<core::Prefetcher> publish_worker_;
     PrefixIndex<Model> index_;

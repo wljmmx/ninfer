@@ -252,3 +252,14 @@ throughput 24.8/11.4 tok/s 是 prefill/idle 窗口，不是稳态 decode 能力�
 - host RAM：给派生 host-context 增加显式 4–8GiB 系统余量（host_arena_budget/model_instance），
   或 console 暴露 NINFER_EXPERT_HOST_ARENA_MB/--host-context-mib 调优；需旧 live 长跑 pinned
   extents 日志复现后再定默认值。
+
+
+## 追加修正（lead，用户质询后）
+
+用户指出把 trigger 1364 MiB 改成 1748 MiB 改变了默认显存预留标准。确认：默认 `reserve_mib` 已改回
+**0**（`kDefaultPoolHeadroomReserveMib = 0.0`），auto trigger 恢复为 **1364 MiB**，pool headroom
+增长落点恢复为 **~1300 MiB**（[1200,1300] band 不变）；`NINFER_POOL_HEADROOM_RESERVE_MIB` 仅作为
+opt-in（>0 时 trigger=high+hyst+reserve、落点 high+reserve）。task-92 的真正修复保留为：
+wddm enter 先 drop retained caches 并刷新 free 再决定 shrink/QSA；free < low+150MiB 提前 drop；
+pool 增长不再改变默认预留标准。此前报告中默认 384MiB/trigger 1748/落点 1684 的数值仅代表初版
+（已撤回）。

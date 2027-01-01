@@ -7,6 +7,7 @@
 // pinned here instead: the decision is pure, and this test is its whole contract.
 
 #include "runtime/engine/host_arena_budget.h"
+#include "runtime/engine/context_cache/retained_quota.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace {
 
@@ -560,6 +562,61 @@ void test_host_context_budget_derived_ram_reserve() {
           "task-94: the reserve cap is independent of the floor when the floor is not binding");
 }
 
+// task-95: retained-cache quota policy (LRU, newest protection, protected entries, single
+// oversized newest entry, budget 0 legacy).
+void test_retained_cache_quota_lru() {
+    using ninfer::runtime::context_cache::plan_retained_quota;
+    using ninfer::runtime::context_cache::RetainedQuotaEntry;
+    const auto run = [&](std::vector<RetainedQuotaEntry> entries, std::uint64_t budget,
+                         std::uint64_t newest) { return plan_retained_quota(entries, budget, newest); };
+    {
+        const std::vector<RetainedQuotaEntry> e{{0, 300, 100, 1, true}, {1, 300, 200, 2, true},
+                                                {2, 300, 300, 3, true}};
+        const auto p = run(e, 500, 2);
+        check(p.evict_ids.size() == 2 && p.evict_ids[0] == 0 && p.evict_ids[1] == 1 &&
+                  p.remaining_bytes == 300 && !p.newest_over_budget,
+              "task-95: LRU evicts oldest A,B until <=budget and keeps newest C");
+        check(p.total_bytes == 900, "task-95: total retained bytes reported");
+    }
+    {
+        const std::vector<RetainedQuotaEntry> e{{0, 300, 10, 1, false}, // protected old entry
+                                                {1, 200, 50, 2, true}, {2, 200, 300, 3, true}};
+        const auto p = run(e, 500, 2);
+        check(p.evict_ids.size() == 1 && p.evict_ids[0] == 1 && p.remaining_bytes == 500,
+              "task-95: protected old entry is never evicted; evictable B is taken instead");
+    }
+    {
+        const std::vector<RetainedQuotaEntry> e{{0, 100, 10, 1, true}, {1, 600, 20, 2, true}};
+        const auto p = run(e, 500, 1);
+        check(p.evict_ids.size() == 2 && p.evict_ids[0] == 0 && p.evict_ids[1] == 1 &&
+                  p.remaining_bytes == 0 && p.newest_over_budget,
+              "task-95: a single newest entry larger than the whole budget is also dropped");
+    }
+    {
+        const std::vector<RetainedQuotaEntry> e{{0, 400, 10, 1, false}, {1, 400, 20, 2, true}};
+        const auto p = run(e, 500, 1);
+        check(p.evict_ids.empty() && p.remaining_bytes == 800 && !p.newest_over_budget,
+              "task-95: protected old entry + in-budget newest stays over budget, not evicted");
+    }
+    {
+        const std::vector<RetainedQuotaEntry> e{{0, 300, 200, 2, true}, {1, 300, 200, 1, true},
+                                                {2, 300, 300, 3, true}};
+        const auto p = run(e, 300, 2);
+        check(p.evict_ids.size() == 2 && p.evict_ids[0] == 1 && p.evict_ids[1] == 0 &&
+                  p.remaining_bytes == 300,
+              "task-95: equal last_touch uses ordinal as the LRU tie-break");
+    }
+    {
+        const std::vector<RetainedQuotaEntry> e{{0, 300, 10, 1, true}, {1, 300, 20, 2, true}};
+        const auto p = run(e, 0, 1);
+        check(p.evict_ids.empty() && p.remaining_bytes == 600,
+              "task-95: budget 0 disables the quota (legacy unlimited retention)");
+        const auto under = run(e, 1024, 1);
+        check(under.evict_ids.empty() && under.remaining_bytes == 600,
+              "task-95: under-budget retained entries are untouched");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -590,6 +647,7 @@ int main() {
     test_wddm_graph_and_restore_headroom();
     test_wddm_graph_admission_hook_scope();
     test_host_context_budget_derived_ram_reserve();
+    test_retained_cache_quota_lru();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

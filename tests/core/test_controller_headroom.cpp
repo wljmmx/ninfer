@@ -72,11 +72,11 @@ int main() {
     // task-23's QSA trade is paired with the static-replan pool step; unit tests exercise that
     // opt-in mode explicitly.
     _putenv_s("NINFER_WDDM_STATIC_REPLAN", "1");
-    // Legacy expectations below pin the bare-band planner; the default-on 384 MiB growth
-    // reserve (task-92) is verified explicitly in its own block.
+    // Legacy expectations below pin the bare-band planner (default reserve 0: trigger 1364,
+    // landing at the ~1300 MiB high edge). The opt-in reserve is verified explicitly below.
     _putenv_s("NINFER_POOL_HEADROOM_RESERVE_MIB", "0");
 
-    // ---- task-92: pool growth reserve + WDDM drop-before-shrink/task-29 early drop ----
+    // ---- task-92: opt-in pool growth reserve + WDDM drop-before-shrink/task-29 early drop ----
     {
         const auto reserved =
             pool_headroom_policy_for(ControllerMode::Auto, 1100.0, 384.0);

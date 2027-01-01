@@ -165,6 +165,15 @@ struct Program {
         Usage evictable_resources;
         bool leased;
         Role role;
+        // task-95: real CheckpointSummary reports SSD-spilled prefix bytes separately.
+        std::size_t spilled_kv_bytes = 0;
+    };
+
+    // task-95: retained-cache quota sizes checkpoints from the live geometry. The fixture leaves
+    // both zeros by default (legacy expectations are host-bytes only) and a test may set them.
+    struct Geometry {
+        std::size_t page_bytes         = 0;
+        std::size_t state_image_bytes  = 0;
     };
 
     struct PhysicalUsage {
@@ -181,6 +190,12 @@ struct Program {
     std::uint32_t main_capacity    = 1024;
     bool transfer_in_progress      = false;
     bool combined_demotion_blocked = false;
+    std::size_t quota_page_bytes        = 0;
+    std::size_t quota_state_image_bytes = 0;
+
+    [[nodiscard]] Geometry checkpoint_geometry() const {
+        return {.page_bytes = quota_page_bytes, .state_image_bytes = quota_state_image_bytes};
+    }
 
     std::size_t host_block(std::size_t bytes, bool external_reference = false) {
         blocks.push_back({bytes, external_reference});
