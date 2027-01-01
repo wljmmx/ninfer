@@ -316,3 +316,13 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - C1 Fibonacci 256-token（v29，cooldown=3000）：72.5/116.4/61.5（req#1/#3 有 ~2s 停顿）。
 - **发现的风险**：C1 no-spec 捕获 whole-step ordinary graph families=8；hot-set idle 过渡会触发 `release_decode_graphs_for_memory` + `recapture_decode_graphs_for_memory`，日志见多次 `decode graphs recaptured ... ordinary graph families=8`，其中一次 `decode graph recapture failed: bad allocation (eager until restart)`；首请求/重捕期间总墙多出 ~2s（decode 指标被压低到 56–61）。默认 cooldown=3000 会让这种重捕更频繁；live DFlash2（eager，无 decode graph family）不受影响，但 C1/no-spec 捕获图模式需要后续把“热集早期适配”限定在不触发捕获图频繁重捕的条件（或热集过渡不释放整步图）。
 - **结论**：无投机 state1 稳态仍 **119–127 tok/s**（最好 127.0），未稳定 >130；剩余 ~0.4–0.8ms/token 在 GPU token 计算，需要 kernel/attention/MoE 级优化或更优执行形式。live 已恢复（pid **104208**，free 2132.5MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off）；manifest task228 livePid 已更新。代码 master `9cc40d59a`（文档）/`bdf3913ce`（代码）。
+
+## 20. Round 11：无投机 state1 GPU 层拆分 + 条件化热集 cooldown 消除捕获图反复重捕（2027-01-02 01:54）
+
+- **GPU 层拆分**（C1 no-spec counting prompt，`NINFER_LAYER_GPU=1 NINFER_DECODE_GPU_GRAPH=1`，v33）：`[layer-gpu]` 每层 GPU 0.15–0.35ms；QSA 类层约 0.32–0.35ms、GDN 类约 0.16–0.18ms（约 10 个 QSA 层各多 ~0.15ms，合计 ~1.5ms/token），40 层合计 ~9ms；注意 `NINFER_DECODE_GPU_GRAPH=1` 每步 event sync 会拉低 GPU 时钟（step mean 8.4→15ms），只作相对拆分。无投机 state1 稳态最好 **127.3 tok/s**（C1 conditional 122.0/127.3），仍 <130；剩余缺口在 GPU token 计算（QSA 层 + MoE GEMV）。
+- **条件化 cooldown（commit `727c29943`）**：`model_instance.cpp` 两处默认改为 `(program != nullptr && program->has_captured_decode_graphs()) ? 60000 : 3000`，env `NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS` 仍显式优先。
+  - C1 no-spec（有 whole-step ordinary graph families=8）：整个 4 请求 run 仅启动时释放/重捕一次，无反复重捕、无 `bad allocation`（此前 cooldown=3000 每次 idle 触发重捕）；steady **122.0/127.3**。
+  - DFlash2 k5（eager，无捕获图）：仍每 2.5s 间隙适配：144.2/**200.0/187.9**/170.8 tok/s（accept 95/160、98/142、94/163 不变）。
+  - 四个 release 目标已重建并更新 release（commit `727c29943`：serve sha256 `b5765f4a66c6dc85…`、ninfer `05b73169b898dca8…`、perplexity `94acd57b5733da84…`、bench `d514a4bbf1cef718…`；备份 manifest.task228.bak.json；新增 task229；SHA256SUMS 更新）。
+  - live 已重启（pid **82236**，console 85568，release exe 01:53），实测短 chat（2.5s 间隔）：req#2–5 decode **127.3 / 138.4 / 174.7 / 190.3 tok/s**（accept 96/153=62.7%、90/179=50.3%、94/158=59.5%、95/158=60.1%），热集 generation 5、coverage 0.9892，free 2152.3MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；live 已稳定进入 180–220（k5）。
+- **仍未达**：无投机 state1 >130（稳态 122–127）；R4b 1M/C8×1M GPU 门禁（opt-in 默认关）。
