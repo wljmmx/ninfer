@@ -8038,14 +8038,15 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                 std::fflush(stderr);
             }
             if (!loop_graph_full_kv) {
-                // task-103: the streamed-QSA legacy paged KV planes are dummy pages (2560 B per
-                // page group at rk4v4; the real KV lives in QsaStreamRuntime's host tier). When
-                // EVERY full-attention layer is indexed, the dummy plane is the only paged KV
-                // payload, so keep all declared logical pages Device-resident whenever the extra
-                // dummy payload above the curve minimum is within the small threshold (default
-                // 16 MiB; NINFER_KV_DUMMY_RESIDENT_MAX_MIB overrides). That removes the
-                // host-KV residency / graph-skip path for C1 (extra ~1.43 MiB) and C8/262k
-                // (extra ~10 MiB), while C8/1M (extra ~70 MiB) keeps the existing minimum cap.
+                // task-103: the streamed-QSA legacy paged KV planes are dummy pages (real KV
+                // lives in QsaStreamRuntime's host tier). When EVERY full-attention layer is
+                // indexed, the dummy plane is the only paged KV payload, so keep all declared
+                // logical pages Device-resident whenever the extra dummy payload above the curve
+                // minimum is within the threshold (default 192 MiB; NINFER_KV_DUMMY_RESIDENT_MAX_MIB
+                // overrides) AND the startup effective physical StateImage base slots are 1..2
+                // (state-profile small band / C1-C2 / operator state override 1-2). GPU validation
+                // showed state=8's captured whole-step graph is slower than the minimum-capped
+                // eager path, so state>=3 (e.g. C5..C8 near state=c) always keeps the minimum cap.
                 const std::uint64_t minimum_pages = capacity_curve.minimum_main_page_groups;
                 const std::uint64_t maximum_pages = capacity_curve.maximum_main_page_groups;
                 const std::uint64_t extra_pages =
@@ -8058,32 +8059,47 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                     strides.payload_bytes_per_resident_page_group;
                 const std::uint64_t max_extra_bytes =
                     ninfer::controller_recipe_kv_dummy_resident_max_bytes();
+                // Same source as EngineCore::startup_state_base_slots_: effective physical base
+                // StateImage slots after controller policy + operator NINFER_STATE_IMAGE_DEVICE_SLOTS.
+                const std::uint64_t logical_state_slots = std::min<std::uint64_t>(
+                    static_cast<std::uint64_t>(options.max_concurrency) +
+                        options.context_cache.device_state_slots.value_or(options.max_concurrency),
+                    std::numeric_limits<std::uint32_t>::max());
+                const std::uint32_t startup_state_slots =
+                    models::text_arch::detail::device_state_image_slots(
+                        static_cast<std::uint32_t>(logical_state_slots));
                 const bool dummy_all_resident =
                     ninfer::controller_streamed_qsa_dummy_kv_device_resident(
-                        all_full_attention_indexed, extra_pages, payload_stride, max_extra_bytes);
+                        all_full_attention_indexed, extra_pages, payload_stride, max_extra_bytes,
+                        startup_state_slots);
                 if (dummy_all_resident) {
                     std::fprintf(stderr,
                                  "[kv-tier] streamed-QSA dummy KV: all %u full-attention layers "
                                  "indexed, extra=%llu page(s) x %llu B = %llu B <= %llu B "
-                                 "(NINFER_KV_DUMMY_RESIDENT_MAX_MIB); keep all logical pages "
+                                 "(NINFER_KV_DUMMY_RESIDENT_MAX_MIB), startup_state_slots=%u "
+                                 "(<=2 small band); keep all logical pages "
                                  "device-resident (host_payload=0; graph capture allowed)\n",
                                  tier_text_config.full_attention_layers,
                                  static_cast<unsigned long long>(extra_pages),
                                  static_cast<unsigned long long>(payload_stride),
                                  static_cast<unsigned long long>(extra_pages * payload_stride),
-                                 static_cast<unsigned long long>(max_extra_bytes));
+                                 static_cast<unsigned long long>(max_extra_bytes),
+                                 startup_state_slots);
                     std::fflush(stderr);
                 } else {
                     strides.resident_cap_page_groups = capacity_curve.minimum_main_page_groups;
                     std::fprintf(stderr,
                                  "[kv-tier] streamed-QSA dummy KV: keep minimum resident cap "
                                  "(all_indexed=%d extra=%llu page(s) x %llu B = %llu B, "
-                                 "threshold=%llu B)\n",
+                                 "threshold=%llu B, startup_state_slots=%u%s)\n",
                                  all_full_attention_indexed ? 1 : 0,
                                  static_cast<unsigned long long>(extra_pages),
                                  static_cast<unsigned long long>(payload_stride),
                                  static_cast<unsigned long long>(extra_pages * payload_stride),
-                                 static_cast<unsigned long long>(max_extra_bytes));
+                                 static_cast<unsigned long long>(max_extra_bytes),
+                                 startup_state_slots,
+                                 startup_state_slots > 2U ? "; state>=3 keeps minimum cap"
+                                                          : "; extra over threshold");
                     std::fflush(stderr);
                 }
             }

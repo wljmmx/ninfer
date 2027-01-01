@@ -111,14 +111,18 @@
     `controller_recipe_kv_dummy_resident_max_bytes()` 读 `NINFER_KV_DUMMY_RESIDENT_MAX_MIB`
     （未设/空/非法/负 → 192 MiB；0 允许，表示仅 extra=0 才全驻留）。
   - `controller_streamed_qsa_dummy_kv_device_resident(all_full_attention_layers_indexed,
-    extra_page_groups, payload_bytes_per_page_group, max_extra_bytes)`：纯判定；all indexed 且
-    `extra * payload <= max_extra_bytes` → true（不设 resident_cap）；否则 false（保留旧 cap）。
+    extra_page_groups, payload_bytes_per_page_group, max_extra_bytes,
+    startup_effective_state_base_slots)`：纯判定；all indexed、startup 有效物理 state base
+    slots 1..2（见 §6）且 `extra * payload <= max_extra_bytes` → true（不设 resident_cap）；
+    否则 false（保留旧 cap）。
 - `model_instance.cpp`（原 `if (!loop_graph_full_kv)` 内）：
   - 在 streamed-QSA + Automatic + tiered + host-tier on 条件下，额外页数 =
     `capacity_curve.maximum_main_page_groups - capacity_curve.minimum_main_page_groups`；
     all-indexed = `full_attention_layers != 0 && indexed_attention_layers == full_attention_layers`。
   - 判定 true 时**不设置** `strides.resident_cap_page_groups`（保持 resident=logical、
     host_payload=0）；false 时保留原 `resident_cap_page_groups = minimum_main_page_groups`。
+    `startup_state_slots` 与 `EngineCore::startup_state_base_slots_` 同源
+    （`device_state_image_slots(max_concurrency + device_state_slots.value_or(max_concurrency))`）。
   - 启动日志：`[kv-tier] streamed-QSA dummy KV: all %u full-attention layers indexed, extra=...
     page(s) x ... B = ... B <= ... B ...; keep all logical pages device-resident (host_payload=0;
     graph capture allowed)` 或 `... keep minimum resident cap (...)`。
@@ -212,9 +216,10 @@
 
 ### 5.1 dummy KV 默认阈值 16 MiB → 192 MiB
 - 依据 lead GPU 实测：C8/262k auto 实际 `maximum=37450 / minimum=4096`，extra=33354 页；
-  5120 B/页时 **162.9 MiB**（2560 B/页时 81.4 MiB）。192 MiB 阈值下 C8/262k auto 走
-  dummy 全驻留（+~163 MiB device：state8 free≈1627→~1464、state1 free≈2385→~2222），
-  no-spec C8 state1/state8 整步图可捕获；C8/1M 默认 extra≈650 MiB 仍保持 cap。
+  5120 B/页时 **162.9 MiB**（2560 B/页时 81.4 MiB）。192 MiB 阈值下、且 startup 有效物理
+  state base slots 为 1..2 时 C8/262k auto 走 dummy 全驻留（+~163 MiB device：state1
+  free≈2385→~2222），no-spec C8 state1 整步图可捕获；startup state>=3 保持 minimum cap
+  （见 §6），C8/1M 默认 extra≈650 MiB 仍保持 cap。
 - 已改：`kDefaultKvDummyResidentMaxBytes = 192ULL << 20`；`NINFER_KV_DUMMY_RESIDENT_MAX_MIB`
   覆盖保留（0/非法/负/未设语义不变：0 仅 extra=0 全驻留，非法/负/未设→192 MiB）。
 - 单测更新：586×2560 pass；33354×5120 pass（162.9 MiB）与 33354×2560 pass；28672×2560
@@ -222,20 +227,25 @@
   边界 78643×2560 pass / 78644×2560 fail；显式 16 MiB 边界（6553 pass/6554 fail）仍保留；
   env override "8"→8 MiB、invalid/unset→192 MiB。
 - 启动日志不变：`[kv-tier] streamed-QSA dummy KV: ... extra=... page(s) x ... B = ... B <=/> ... B ...`，
-  其中阈值打印 192 MiB（201326592 B）。
+  其中阈值打印 192 MiB（201326592 B），并打印 `startup_state_slots=...`。
 
-### 5.2 recipe 默认增加 `NINFER_HEAT_SWAP_BUDGET=8192`
+### 5.2 通用框架默认 `NINFER_HEAT_SWAP_BUDGET=8192`（不是 q4native recipe 特例）
 - 依据 lead GPU 实测（state1 C8 recipe + 显式 kv262144 + 显式 profile+ADAPTIVE=1、spec none、
   42-token chat prompt、同 prompt 连续 128-token 请求）：
   - 默认 swap budget 192：round1 swaps=192、coverage 0.786→0.837、decode 56–70 tok/s；
   - `NINFER_HEAT_SWAP_BUDGET=8192`：swaps=4143、coverage 0.7874→0.9882、`[decode-gpu]` mean
     14.0→**8.0 ms**、decode **116.9/115.2/123.1 tok/s**；交替两种 prompt 时第一族
     120.4/117.9、第二族 84–88；re-seat 后 `[graph] ordinary family captured` 重新出现。
-- 已改：`controller_recipe_env_defaults` 的 q4native 分支新增
-  `add("NINFER_HEAT_SWAP_BUDGET", "8192")`（位于 `NINFER_HOST_FULL_PIN` 之后；通过
-  `set_env_default` 下发，operator 显式 env 仍优先）。非 q4native 分支不加。
-  recipe env 计数相应 +1：Auto/Perf DFlash2 C1=36、C2/C4/C8=39；Stable C1=35、C2/4/8=38；
-  MTP 再 +9。
+- **最终实现（按用户指示从 recipe 迁到通用框架层）**：`src/core/expert_heat_policy.h` 的
+  `Config::configured_swaps` 默认值 **192 → 8192**（所有模型/variant/场景统一）；
+  `config_from_env()` 仍用 `NINFER_HEAT_SWAP_BUDGET` 覆盖（非负整数；未设/空/非法/负回退
+  8192，0 是合法显式值），`smooth_swap_budget` 通用公式不动（C1=configured；
+  C2..C3=min(configured,96)；C4..C15=min(configured,64)；C16+=min(configured,32)）。
+- `controller_recipe.h` 的 q4native 分支已**删除** `add("NINFER_HEAT_SWAP_BUDGET", "8192")`
+  及注释；recipe env 计数恢复原值：Auto/Perf DFlash2 C1=35、C2/C4/C8=38；Stable C1=34、
+  C2/4/8=37；MTP 再 +9。recipe 测试移除该 env 断言，并新增
+  `env_value(full_env, "NINFER_HEAT_SWAP_BUDGET") == nullptr`，锁定 heat 默认由通用层提供、
+  不是 q4native 特例。
 - adaptive hot-set 默认确认：`expert_heat_policy.h` 的 `env_policy_enabled()` 默认 true；
   `model_instance.cpp` q4native 选择逻辑（约 7073-7079）中 `heat_auto_seed = heat_cfg.enabled
   && hot_set_variant && !policy_off && !adaptive_env_off`，因此即使显式
@@ -243,17 +253,59 @@
   `NINFER_HEAT_POLICY=0`，`selection.adaptive` 仍为 true、phase=profiled（controller heat
   policy active）；console 的 `default_console_expert_profile` 只注入 `NINFER_EXPERT_PROFILE`，
   不设置 ADAPTIVE/HEAT_POLICY/HEAT_SWAP_BUDGET（仅在 operator 已显式设置这些 env 时跳过注入），
-  故 live console 场景会使用 recipe 的 8192 且 adaptive 保持开启；只有显式
+  故 live console 场景会使用通用默认 8192 且 adaptive 保持开启；只有显式
   ADAPTIVE=0 / HEAT_POLICY=0 才关闭。`repeatable` 模式的后续覆盖
   （HEAT_SWAP_BUDGET=0/ADAPTIVE=0）保持原顺序。
-- 测试：`tests/test_controller_recipe.cpp` 在逐 C 循环中断言 Auto full env
-  `NINFER_HEAT_SWAP_BUDGET=8192`，并断言 Stable/Performance env 同样为 8192。
+- 测试：`tests/test_controller_recipe.cpp` 新增通用 heat policy 用例（`#include
+  "core/expert_heat_policy.h"`）：`Config{}.configured_swaps == 8192`；未设
+  `NINFER_HEAT_SWAP_BUDGET` 时 `config_from_env().configured_swaps == 8192` 且 `enabled == true`；
+  env `0`→0、`100`→100、`8192`→8192；`bogus`/`-1`/空/`12x`→8192；测试后恢复 unset。
+  `smooth_swap_budget(8192, 1)==8192`、`(8192,2/3)==96`、`(8192,4/15)==64`、`(8192,16)==32`，
+  并保留 192/50/0 的公式回归断言。g++ 运行输出 `controller recipe: ok`。
 
 ### 5.3 本轮附加构建/测试（repo-current）
-- 同步 `controller_recipe.h`、`tests/test_controller_recipe.cpp` 到 repo-current 后：
-  `ninfer-serve` 增量构建 exit 0，`build-win/apps/ninfer-serve.exe` **2027-01-01 21:25:02**，
+- 同步 `controller_recipe.h`、`expert_heat_policy.h`、`model_instance.cpp`（§6 gate）、
+  `tests/test_controller_recipe.cpp` 到 repo-current 后：
+  `ninfer-serve` 增量构建 exit 0，`build-win/apps/ninfer-serve.exe` **2027-01-01 21:57:03**，
   475,470,848 bytes。
 - 重建并运行 `ninfer_controller_recipe_test`（`controller recipe: ok`）、
   `ninfer_state_ec_dynamic_test`（OK）、`ninfer_controller_headroom_test`（all checks passed）、
-  `ninfer_three_tier_telemetry_test`（all checks passed）；全部 exit 0。
+  `ninfer_three_tier_telemetry_test`（all checks passed）、`ninfer_qsa_eager_pin_test`
+  （`QSA eager pin cursor: PASS`）；全部 exit 0。
+  另重建并运行引用 heat env 的 `ninfer_repeatable_mode_test`（all checks passed）与
+  `ninfer_normalize_repeatable_test`（all checks passed），均 exit 0（它们显式写
+  `NINFER_HEAT_SWAP_BUDGET=0/192` 的覆盖语义不受通用默认 8192 影响）。
   `python tools/console/test_console_env.py` → `console startup env: ok` exit 0。
+
+## 6. 再次追加：dummy 全驻留限定 startup 有效物理 state base slots 1..2（2027-01-01 21:52 GPU 反馈）
+
+- **GPU 实测依据（new build 21:25）**：
+  - C8 state=8 启动（active_lanes=8）auto no-spec：dummy 全驻留后图捕获 batches=8 profiles=64；
+    decode req1/2/3 = 80.6/51.0/40.1（r18_arm short probes）；ADAPTIVE=0 仍 90.9/53.5/40.6；
+    每请求前 5–6 轮图快（host_submit 1.1–1.4ms、gpu 9–14ms），随后变慢 eager（host_submit
+    8–14ms、gpu 20–40ms）。同 build `NINFER_KV_DUMMY_RESIDENT_MAX_MIB=16`（旧 cap、图跳过）→
+    87.9/64.7/55.7，与修复前 s8_nospec_short 86.8/67.7/57.9 一致 → state=8 图捕获反而拖慢。
+  - C8 state=1 启动（operator override 1）auto：全驻留=37450、图捕获；no-spec 交替请求
+    72.7/88.4/118.2/84.6/117.7（热集自适应后 118），k12 state1 121–128；C1 auto no-spec
+    113–132。→ 这是想要的 small-state 收益。
+- **规则变更**：`controller_streamed_qsa_dummy_kv_device_resident(..., max_extra_bytes,
+  startup_effective_state_base_slots)` 现要求 `startup_effective_state_base_slots ∈ [1,2]`；
+  `<=2` 的 small-state band（C1/C2、state-profile small band、operator override 1–2）且
+  all-indexed 且 extra_bytes≤threshold 才不设 resident_cap；startup state>=3（C5–C8 near
+  state=c 或默认 C8 state8）即使 extra 很小也保留 minimum cap（图跳过、eager）。slots=0（未知）
+  也保留 cap。
+- **传参/日志**：`model_instance.cpp` 用与 `EngineCore::startup_state_base_slots_` 相同的
+  `device_state_image_slots(max_concurrency + device_state_slots.value_or(max_concurrency))`
+  计算 `startup_state_slots`（operator `NINFER_STATE_IMAGE_DEVICE_SLOTS` 生效后：C8 启动 8、
+  C8 --state-slots 1 为 1、C1 为 1、C4 near state1 为 1、C5–7 near state=c 为 c），传入纯函数；
+  两条 `[kv-tier] streamed-QSA dummy KV: ...` 日志均打印 `startup_state_slots=...`（cap 分支
+  在 slots>2 时追加 `state>=3 keeps minimum cap`）。
+- **单测更新**（tests/test_controller_recipe.cpp）：C8/262k extra 33354×5120B(162.9MiB) +
+  startup slots 8 → false（仍 cap）、slots 3 → false；slots 1/2 → true；C1 586 页 + slots1 →
+  true；C8/1M 133413×5120B(~650MiB) slots1/8 → false；28672×2560B(~70MiB) slots1 → true、
+  slots8 → false；extra=0 也只在 slots1 且 threshold0 时 true、slots8 → false；slots0 → false；
+  阈值边界/显式16MiB 边界保留。
+- **构建/测试**：同步 `controller_recipe.h`、`model_instance.cpp`、`tests/test_controller_recipe.cpp`
+  到 repo-current 后，重新增量构建 `ninfer-serve` 与 recipe/state_ec/headroom/telemetry/qsa
+  eager pin 测试并运行，全部 exit 0；exe 时间与大小同 §5.3（2027-01-01 21:57:03，
+  475,470,848 bytes）。heat 默认改通用层后 recipe 测试新增的 heat 用例也在同一构建中通过。

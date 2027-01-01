@@ -33,7 +33,13 @@ struct Config {
     float prompt_weight = 0.50f;
     float prompt_max_add = 6.0f;
     int cooldown_rounds = 2;
-    int configured_swaps = 192;
+    // General framework default (GPU 2027-01-01): 8192 experts per adaptive hot-set round. On C8
+    // state1 (explicit profile + ADAPTIVE=1, spec none, 42-token chat prompt, same prompt repeated
+    // to 128 tokens) the old 192 budget swapped 192 experts per round (coverage 0.786 -> 0.837,
+    // decode 56-70 tok/s); 8192 swapped 4143 (coverage 0.7874 -> 0.9882, [decode-gpu] mean
+    // 14.0 -> 8.0 ms, decode 116.9/115.2/123.1 tok/s). Uniform for every model/variant/scene;
+    // NINFER_HEAT_SWAP_BUDGET still overrides it (zero is a valid explicit value).
+    int configured_swaps = 8192;
     float decay = 0.5f;
     bool prompt_warm = false;
 };

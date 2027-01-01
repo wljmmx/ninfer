@@ -603,14 +603,6 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     add("NINFER_SEAT_PRESERVE", "1");
     add("NINFER_EXPERT_HOST_ARENA_MB", "19000");
     add("NINFER_HOST_FULL_PIN", "1");
-    // task-102/R2 follow-up (GPU 2027-01-01): the adaptive hot-set swap budget for the unified
-    // q4native recipes is 8192. Measured on C8 state1 (explicit profile + ADAPTIVE=1, spec none,
-    // 42-token chat prompt, same prompt repeated to 128 tokens): the old 192 budget swapped 192
-    // experts per round (coverage 0.786 -> 0.837, decode 56-70 tok/s); 8192 swapped 4143
-    // (coverage 0.7874 -> 0.9882, [decode-gpu] mean 14.0 -> 8.0 ms, decode 116.9/115.2/123.1
-    // tok/s). Adaptive hot-set stays default-on even with an explicit NINFER_EXPERT_PROFILE
-    // (the heat policy's enabled default); set_env_default keeps any operator-named budget.
-    add("NINFER_HEAT_SWAP_BUDGET", "8192");
     // Unified recipe = controller recipe + the console-tuned q4native preset's extra flags (the
     // legacy preset used to set these from tools/console only). Explicit operator env wins.
     add("NINFER_UPLOAD_ARENA_LEASE", "1");
@@ -807,11 +799,14 @@ struct ControllerRecipeStartup {
 // task-103: streamed-QSA's legacy paged KV planes are tiny dummy pages (real KV lives in the QSA
 // host tier). When every full-attention layer is indexed, the automatic KV plan may keep ALL
 // declared logical pages Device-resident whenever the extra dummy payload above the curve minimum
-// is within this threshold (default 192 MiB). GPU-measured scene: C8/262k auto has
-// maximum=37450/minimum=4096 -> extra=33354 pages; at 5120 B/page that is 162.9 MiB (81.4 MiB at
-// 2560 B/page), so 192 MiB admits the validated C8/262k all-resident path (+~163 MiB device,
-// free state8 ~1627->1464, state1 ~2385->2222) while C8/1M's default extra (~650 MiB at 5120
-// B/page) stays over the threshold and keeps the minimum residency cap. C1 auto's extra 586 pages
+// is within this threshold (default 192 MiB) AND the startup effective physical StateImage base
+// slots are 1..2 (the small-state band; see the pure decision below). GPU-measured scene:
+// C8/262k auto has maximum=37450/minimum=4096 -> extra=33354 pages; at 5120 B/page that is
+// 162.9 MiB (81.4 MiB at 2560 B/page), so 192 MiB admits the validated C8/262k state=1 all-resident
+// path (+~163 MiB device, free state1 ~2385->2222; GPU no-spec decode 72.7/88.4/118.2/84.6/117.7).
+// With 8 startup state slots (C8 state=8) the captured graph was slower (80.6/51.0/40.1 vs
+// 87.9/64.7/55.7 capped), so state>=3 always keeps the minimum cap. C8/1M's default extra
+// (~650 MiB at 5120 B/page) is over the threshold in every state. C1 auto's extra 586 pages
 // (~1.43/2.86 MiB) is far below. NINFER_KV_DUMMY_RESIDENT_MAX_MIB overrides the threshold.
 inline constexpr std::uint64_t kDefaultKvDummyResidentMaxBytes = 192ULL << 20;
 
@@ -830,10 +825,21 @@ inline constexpr std::uint64_t kDefaultKvDummyResidentMaxBytes = 192ULL << 20;
 
 // Pure decision for task-103: true => do NOT set resident_cap_page_groups (keep resident == logical,
 // host_payload == 0 so the whole-step graph can capture). false => keep the existing minimum cap.
+// GPU validation (2027-01-01): all-resident dummy KV is only a win in the small-state band. With
+// 8 startup base StateImage slots (C8 state=8) the captured whole-step graph was slower than the
+// eager/capped path (decode 80.6/51.0/40.1 vs 87.9/64.7/55.7 with the minimum cap), while state=1
+// (operator override 1) reached 72.7/88.4/118.2/84.6/117.7 and C1 113-132. Therefore require
+// startup_effective_state_base_slots in 1..2 (C1/C2, state-profile small band, operator override
+// 1-2); state>=3 keeps the minimum residency cap even when the extra dummy bytes are small.
 [[nodiscard]] inline constexpr bool controller_streamed_qsa_dummy_kv_device_resident(
     bool all_full_attention_layers_indexed, std::uint64_t extra_page_groups,
-    std::uint64_t payload_bytes_per_page_group, std::uint64_t max_extra_bytes) noexcept {
+    std::uint64_t payload_bytes_per_page_group, std::uint64_t max_extra_bytes,
+    std::uint32_t startup_effective_state_base_slots) noexcept {
     if (!all_full_attention_layers_indexed) return false;
+    if (startup_effective_state_base_slots == 0U ||
+        startup_effective_state_base_slots > 2U) {
+        return false;
+    }
     if (payload_bytes_per_page_group == 0) return false;
     if (extra_page_groups == 0) return true;
     if (max_extra_bytes == 0) return false;

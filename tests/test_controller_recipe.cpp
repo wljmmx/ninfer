@@ -4,6 +4,7 @@
 // logic, and the startup env writer lives in model_instance.cpp's integration path.
 
 #include "core/controller_recipe.h"
+#include "core/expert_heat_policy.h"
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
 
@@ -673,44 +674,65 @@ int main() {
               "task-102/R1: restore window is clamped to n_blocks");
     }
 
-    // task-103: streamed-QSA dummy paged-KV all-resident threshold rule (pure decision).
-    // task-102 follow-up (GPU 2027-01-01): the default threshold is 192 MiB. GPU-measured
-    // C8/262k auto is maximum=37450/minimum=4096 -> extra=33354 pages; at 5120 B/page that is
-    // 162.9 MiB (81.4 MiB at 2560 B/page) -> admitted. C8/1M default extra=133413 pages ->
-    // ~650 MiB at 5120 B/page -> keeps the minimum residency cap.
+    // task-103: streamed-QSA dummy paged-KV all-resident rule (pure decision). GPU 2027-01-01:
+    // default threshold 192 MiB AND startup effective physical state base slots must be 1..2
+    // (state-profile small band / C1-C2 / operator override 1-2); startup state>=3 always keeps
+    // the minimum residency cap because state=8's captured whole-step graph was slower.
     {
         constexpr std::uint64_t kPageBytes = 2560ULL;
         constexpr std::uint64_t kPageBytesBig = 5120ULL;
         const std::uint64_t max192 = 192ULL << 20;
         check(kDefaultKvDummyResidentMaxBytes == max192,
               "task-103: default dummy-resident threshold is 192 MiB");
-        check(controller_streamed_qsa_dummy_kv_device_resident(true, 586, kPageBytes, max192),
-              "task-103: C1 auto extra 586 dummy pages (1.43 MiB) stays device-resident (no cap)");
-        check(controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytesBig, max192),
-              "task-103: C8 262k auto extra 33354 pages x 5120 B (162.9 MiB) stays all-resident at 192 MiB");
-        check(controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytes, max192),
-              "task-103: C8 262k auto extra 33354 pages x 2560 B (81.4 MiB) stays all-resident at 192 MiB");
-        check(controller_streamed_qsa_dummy_kv_device_resident(true, 28672, kPageBytes, max192),
-              "task-103: 28672 pages x 2560 B (~70 MiB) is below the 192 MiB threshold");
-        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 133413, kPageBytesBig, max192),
-              "task-103: C8/1M default extra 133413 pages x 5120 B (~650 MiB) keeps the cap at 192 MiB");
-        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 133413, kPageBytes, max192),
+        // C1 auto: startup_state_slots=1, extra 586 pages (~1.43 MiB) -> all-resident.
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 586, kPageBytes, max192, 1),
+              "task-103: C1 auto (startup state slots 1) extra 586 pages stays device-resident");
+        // C8/262k auto: extra 33354 pages x 5120 B = 162.9 MiB. Only the small-state band
+        // (operator state=1/2) may uncap; startup state=8/3+ keeps the minimum cap.
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytesBig, max192, 1) &&
+                  controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytesBig,
+                                                                   max192, 2),
+              "task-103: C8/262k extra 162.9 MiB with startup state slots 1/2 is all-resident");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytesBig,
+                                                                max192, 8),
+              "task-103: C8/262k extra 162.9 MiB with startup state slots 8 keeps the cap");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytesBig,
+                                                                max192, 3),
+              "task-103: startup state slots 3 also keeps the minimum cap");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 33354, kPageBytes, max192, 2),
+              "task-103: C8/262k extra 33354 x 2560 B with startup state slots 2 is all-resident");
+        // A small extra cost still must not uncap at startup state>=3.
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 28672, kPageBytes, max192, 1),
+              "task-103: 28672 pages x 2560 B (~70 MiB) with startup state slots 1 is all-resident");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 28672, kPageBytes, max192, 8),
+              "task-103: even a small extra with startup state slots 8 keeps the cap");
+        // C8/1M default extra 133413 pages: over the threshold in every state.
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 133413, kPageBytesBig,
+                                                                max192, 1) &&
+                  !controller_streamed_qsa_dummy_kv_device_resident(true, 133413, kPageBytesBig,
+                                                                    max192, 8),
+              "task-103: C8/1M default extra (~650 MiB) keeps the cap at startup state 1 and 8");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 133413, kPageBytes, max192, 1),
               "task-103: C8/1M extra x 2560 B (~326 MiB) also exceeds the 192 MiB threshold");
-        check(!controller_streamed_qsa_dummy_kv_device_resident(false, 586, kPageBytes, max192),
+        check(!controller_streamed_qsa_dummy_kv_device_resident(false, 586, kPageBytes, max192, 1),
               "task-103: a non-all-indexed scene keeps the existing cap");
-        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 1, 0, max192),
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 1, 0, max192, 1),
               "task-103: zero payload stride never claims the all-resident dummy path");
-        check(controller_streamed_qsa_dummy_kv_device_resident(true, 0, kPageBytes, 0),
-              "task-103: extra=0 is all-resident even with a zero threshold");
-        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 586, kPageBytes, 0),
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 586, kPageBytes, max192, 0),
+              "task-103: unknown startup state slots (0) keep the existing cap");
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 0, kPageBytes, 0, 1),
+              "task-103: extra=0 at startup state slots 1 is all-resident even with zero threshold");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 0, kPageBytes, max192, 8),
+              "task-103: extra=0 still caps at startup state slots 8");
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 586, kPageBytes, 0, 1),
               "task-103: env threshold 0 disables the dummy all-resident rule");
-        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 78644, kPageBytes, max192),
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 78644, kPageBytes, max192, 1),
               "task-103: threshold is inclusive at extra*payload <= max bytes");
-        check(controller_streamed_qsa_dummy_kv_device_resident(true, 78643, kPageBytes, max192),
+        check(controller_streamed_qsa_dummy_kv_device_resident(true, 78643, kPageBytes, max192, 1),
               "task-103: extra*payload just below 192 MiB stays device-resident");
         const std::uint64_t max16 = 16ULL << 20;
-        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 6554, kPageBytes, max16) &&
-                  controller_streamed_qsa_dummy_kv_device_resident(true, 6553, kPageBytes, max16),
+        check(!controller_streamed_qsa_dummy_kv_device_resident(true, 6554, kPageBytes, max16, 1) &&
+                  controller_streamed_qsa_dummy_kv_device_resident(true, 6553, kPageBytes, max16, 1),
               "task-103: an explicit 16 MiB threshold boundary still behaves as before");
         set_env_value("NINFER_KV_DUMMY_RESIDENT_MAX_MIB", "8");
         check(controller_recipe_kv_dummy_resident_max_bytes() == (8ULL << 20),
@@ -759,10 +781,11 @@ int main() {
                       std::to_string(c).c_str());
             check_env(full_env, "NINFER_HOST_LEG_GRAPH_BATCH", std::to_string(c).c_str());
             check_env(full_env, "NINFER_HL_PIN_INCREMENTAL", "1");
-            check_env(full_env, "NINFER_HEAT_SWAP_BUDGET", "8192");
             check_env(full_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
             check(env_value(full_env, "NINFER_QSA_STREAM_SLOTS") == nullptr,
                   "task-102/R5: q4native recipe leaves QSA stream slots to engine defaults");
+            check(env_value(full_env, "NINFER_HEAT_SWAP_BUDGET") == nullptr,
+                  "heat swap budget is a general framework default, not a q4native recipe env");
             if (c >= 2U) {
                 check_env(full_env, "NINFER_MOE_TOKEN_FAST", "1");
                 check_env(full_env, "NINFER_Q5_C8", "1");
@@ -806,12 +829,6 @@ int main() {
             controller_recipe_profile(ControllerMode::Stable, 6), true);
         check(stable_loop.keep_tail_capture && !stable_loop.loop_capture_override,
               "task-102/R5: Stable is unchanged by the LOOP capture override");
-        const auto stable_env = controller_recipe_env_defaults(
-            controller_recipe_profile(ControllerMode::Stable, 4));
-        const auto perf_env = controller_recipe_env_defaults(
-            controller_recipe_profile(ControllerMode::Performance, 5));
-        check_env(stable_env, "NINFER_HEAT_SWAP_BUDGET", "8192");
-        check_env(perf_env, "NINFER_HEAT_SWAP_BUDGET", "8192");
     }
 
     // auto = the measured 262k recipe: C1 gains incremental pin; C2/C4 get chunk4096+ALLOW_BIG;
@@ -1326,6 +1343,48 @@ int main() {
               "auto-discovery DEFAULT_PASSES=1 resolves to the stock T=1 schedule");
         set_env_value("NINFER_LOOP_DEFAULT_PASSES", nullptr);
         set_env_value("NINFER_LOOP_BYPASS", nullptr);
+    }
+
+    // General framework heat policy (GPU 2027-01-01): the adaptive hot-set swap budget defaults
+    // to 8192 for every model/variant/scene; NINFER_HEAT_SWAP_BUDGET still overrides it and the
+    // smooth per-round cap formula is unchanged.
+    {
+        using namespace ninfer::heat_policy;
+        set_env_value("NINFER_HEAT_SWAP_BUDGET", nullptr);
+        set_env_value("NINFER_HEAT_POLICY", nullptr);
+        check(Config{}.configured_swaps == 8192,
+              "heat policy: Config::configured_swaps defaults to 8192");
+        const Config defaults = config_from_env();
+        check(defaults.configured_swaps == 8192,
+              "heat policy: unset NINFER_HEAT_SWAP_BUDGET resolves to 8192");
+        check(defaults.enabled,
+              "heat policy: adaptive hot-set is enabled by default (NINFER_HEAT_POLICY unset)");
+        set_env_value("NINFER_HEAT_SWAP_BUDGET", "0");
+        check(config_from_env().configured_swaps == 0,
+              "heat policy: NINFER_HEAT_SWAP_BUDGET=0 is an explicit zero override");
+        set_env_value("NINFER_HEAT_SWAP_BUDGET", "100");
+        check(config_from_env().configured_swaps == 100,
+              "heat policy: NINFER_HEAT_SWAP_BUDGET=100 overrides the default");
+        set_env_value("NINFER_HEAT_SWAP_BUDGET", "8192");
+        check(config_from_env().configured_swaps == 8192,
+              "heat policy: NINFER_HEAT_SWAP_BUDGET=8192 resolves to 8192");
+        for (const char* bad : {"bogus", "-1", "", "12x"}) {
+            set_env_value("NINFER_HEAT_SWAP_BUDGET", bad);
+            check(config_from_env().configured_swaps == 8192,
+                  "heat policy: malformed/negative swap budget falls back to the 8192 default");
+        }
+        set_env_value("NINFER_HEAT_SWAP_BUDGET", nullptr);
+        check(smooth_swap_budget(8192, 1) == 8192,
+              "heat policy: C1 preserves the full 8192 default budget");
+        check(smooth_swap_budget(8192, 2) == 96 && smooth_swap_budget(8192, 3) == 96,
+              "heat policy: C2..C3 keep the 96 cap");
+        check(smooth_swap_budget(8192, 4) == 64 && smooth_swap_budget(8192, 15) == 64,
+              "heat policy: C4..C15 keep the 64 cap");
+        check(smooth_swap_budget(8192, 16) == 32,
+              "heat policy: C16+ keeps the 32 cap");
+        check(smooth_swap_budget(192, 2) == 96 && smooth_swap_budget(192, 4) == 64 &&
+                  smooth_swap_budget(50, 4) == 50 && smooth_swap_budget(0, 1) == 0,
+              "heat policy: smooth_swap_budget formula unchanged for smaller configured budgets");
     }
 
     if (failures == 0) {
