@@ -405,3 +405,11 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
 - **release 更新到 `68577bc6b`**（`release_update6.py`，备份 `manifest.task230.bak.json`，新增 `task231`，SHA256SUMS 140 行）：serve `0fc6dffcf21feede…`、ninfer `cea5dbd85e22cd01…`、perplexity `2923071f012de549…`、bench `5cd45b14ed41bf67…`。
 - **live 已重启**：pid **105092**（console 85568，release exe 07:18），free **1976.6MiB**、pool 12782.25MiB、QSA 32768/131072、WDDM off；DFlash2 k5 短 chat req#2–5 decode **127.8 / 123.4 / 174.3 / 188.9 tok/s**（accept 96/153=62.7%、90/179=50.3%、94/158=59.5%、95/158=60.1% 不变），热集 generation 5、coverage 0.9892。manifest task231 livePid/liveNotes 已更新。
 - 下一步：评估 HC down/up 内核调度（`Bf16A16GemvSchedule` 更宽 schedule / `Folded16x1`）以继续压缩稳态 GPU 步（当前 ~6.4–6.9ms/token，其中 HC 约 1.0ms @635–687GB/s）。
+
+## 28. 后续评估：HC down/up 调度变体（均无可测收益，已回退，无代码改动，2026-01-02 07:35）
+
+- 基线（release `68577bc6b`，C8 no-spec state1 counting 256-token 4 请求，v68）：req#2–4 device_wait **6.59 / 6.78 / 6.58 ms**、host 0.32–0.33ms、decode 145.0/141.0/145.2 tok/s；贪心输出 sha256 `af5309df65ee…`。
+- 试验 1：`NINFER_DEC_HC_UP1=1` 使 columns=1 的 HC Up 从 `Folded16x16` 换为已实例化的 `Folded16x8`（16 token tile→8 token tile；同 K group/累加顺序，token-0 逐位一致；blocks 仍 128，但每 block 线程 256→128、warps 1024→512）。v70：输出逐字一致（sha `af5309df65ee…`），device_wait **6.73 / 6.61 / 7.00**、decode 141.3/144.0/136.5 → 无收益（略慢），已回退。
+- 试验 2：HC Down `Bf16A16GemvSchedule` 改 `PrefetchDepth 1→2, PhaseUnroll 4→8`（不改累加链/顺序，逐位一致）。v71：输出逐字一致，device_wait **7.09 / 7.16 / 6.49**、decode 134.7（req#2）→ 无收益，已回退。
+- 试验 3：HC Down `WeightCache::Default→Streaming`（权重跨 token 不在 L2 复用，避免缓存污染；逐位一致）。v72：输出逐字一致，device_wait **6.99 / 6.96 / 7.02** → 更慢，已回退。
+- 结论：HC Up/Down 在现有调度下已接近该形状的有效带宽（~635–687GB/s），不改算术顺序的调度参数无可测收益；进一步提高需 `WarpsPerRow>1` 的 split-K（改变 fp32 归约顺序、非逐位一致，需 PPL/质量门禁）或重写 kernel。因目标（无投机 state1 >130，稳态 140–155 tok/s）已达成，不采用非逐位一致的调度改动。`perf-regress` 工作树恢复干净，release/live 保持 `68577bc6b`；live 已重新启动（pid **85404**，console 85568，free 2000.6MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；DFlash2 k5 短 chat req#4–5 decode 169.9/187.4 tok/s，accept 94/158=59.5%、95/158=60.1% 不变），manifest task231 livePid/liveNotes 已更新。
