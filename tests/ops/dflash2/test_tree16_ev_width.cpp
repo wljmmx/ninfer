@@ -220,6 +220,59 @@ void test_linear_prefix() {
     check(!branching.is_linear_prefix(3), "EV: branching prefix is not linear");
 }
 
+// Round 13 (task-86): online observe feedback routing (draft.cpp Finish -> decode.cpp row loop).
+// Pins per-lane pending bookkeeping, one-shot consumption, chain-lane no-op, tree acceptance
+// calibration update, and a synthetic sequence where the observed ms table moves the chosen width.
+void test_observe_feedback() {
+    using strata::spec::Tree16EvFeedback;
+    Tree16EvFeedback fb;
+    fb.begin_round();
+    fb.note_tree_round(1, 4);
+    fb.note_tree_round(2, 1);   // T < 2: not a tree round
+    fb.note_tree_round(-1, 4);  // invalid lanes ignored
+    fb.note_tree_round(99, 4);
+    check(fb.pending_live(1) == 4, "EV feedback: staged tree width recorded per lane");
+    check(fb.pending_live(0) == 0, "EV feedback: lane without a tree round has no pending entry");
+    check(fb.pending_live(2) == 0, "EV feedback: T<2 is not a tree round");
+    fb.begin_round();
+    check(fb.pending_live(1) == 0, "EV feedback: begin_round clears pending entries");
+
+    float decay[16] = {};
+    for (int u = 1; u < 16; ++u) {
+        decay[u] = (u == 1) ? 0.9f : (u == 2) ? 0.5f : (u == 3) ? 0.2f : (u == 4) ? 0.1f
+                   : (u == 5) ? 0.05f : (u == 6) ? 0.03f : 0.02f;
+    }
+    const TreePlan16 decay_plan = make_plan(decay, 13, false);
+
+    Tree16EvSelector sel(base_cfg());
+    sel.set_context(1000);
+    const int base_T = sel.choose_tree16_T(decay_plan, 13, 0.0);
+    check(base_T == 4, "EV feedback: prior decay plan picks T=4");
+    const double hit0 = sel.tree_obs_hit_;
+    check(!fb.observe_round(0, sel, 3, 36.0), "EV feedback: chain lane observe is a no-op");
+    check_near(sel.ms[0][4], 28.0, 1e-9, "EV feedback: chain lane leaves ms[4] at prior");
+    fb.note_tree_round(0, 4);
+    check(fb.observe_round(0, sel, 3, 36.0), "EV feedback: tree lane observes its staged T");
+    check_near(sel.ms[0][4], 36.0, 1e-9,
+               "EV feedback: observe ms[0][4] gets the first round sample");
+    check(sel.tree_obs_hit_ != hit0, "EV feedback: accepted count feeds tree calibration EWMA");
+    check(!fb.observe_round(0, sel, 3, 36.0), "EV feedback: pending consumed once per round");
+    fb.begin_round();
+    check(fb.pending_live(0) == 0, "EV feedback: begin_round clears after observe");
+
+    // Synthetic sequence: cheap observed T=2 rounds re-anchor the cost table and change the choice.
+    Tree16EvSelector cheap(base_cfg());
+    cheap.set_context(1000);
+    check(cheap.choose_tree16_T(decay_plan, 13, 0.0) == 4, "EV feedback: baseline choice T=4");
+    Tree16EvFeedback cfb;
+    cfb.begin_round();
+    cfb.note_tree_round(3, 2);
+    check(cfb.observe_round(3, cheap, 1, 10.0), "EV feedback: observed cheap T=2 round");
+    const int moved = cheap.choose_tree16_T(decay_plan, 13, 0.0);
+    check(moved == 3, "EV feedback: online ms table moves the chosen width (4 -> 3)");
+    check(moved >= 2 && moved <= 8, "EV feedback: choice stays inside the conservative palette");
+}
+
 } // namespace
 
 int main() {
@@ -227,11 +280,12 @@ int main() {
     test_cal_gate();
     test_width_choice();
     test_linear_prefix();
+    test_observe_feedback();
     if (failures != 0) {
         std::fprintf(stderr, "tree16_ev_width_test: %d failure(s)\n", failures);
         return 1;
     }
     std::printf("tree16_ev_width_test: OK (EV palette/width, GDN/context/hysteresis, observe EWMA, "
-                "auto gate and default-off switch)\n");
+                "observe feedback routing, auto gate and default-off switch)\n");
     return 0;
 }

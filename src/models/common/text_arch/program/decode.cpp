@@ -2961,6 +2961,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
 
         mark_workspace_usage(workspace_plan.dflash_round);
         const auto batch = static_cast<std::int32_t>(lanes.size());
+        // T16 task-86: clear the host-only EV pending table for this round (no device work). The
+        // Finish pass records a lane's staged tree width T only when the tree verifier actually
+        // ran; the row loop below feeds observe() using the round's measured seconds + accepted_i.
+        execution::tree16_ev_round_begin();
         execution::dflash_decode_batch(schedule_state, batch, draft_window, envelopes,
                                        target_envelope, forward,
                                        execution::SpeculativePhase::Forward);
@@ -3376,6 +3380,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                     capacity) {
                 throw std::runtime_error("DFlash batch returned invalid row metadata");
             }
+            // T16 task-86: online EV feedback (EV on only; no-op otherwise). Host-only: consumes
+            // the staged tree width T recorded by Finish and feeds the selector's ms[T]/acceptance
+            // EWMA with the round's already-measured wall time and accepted draft count. No D2H
+            // copy and no synchronization are added here.
+            execution::tree16_ev_observe_round(
+                static_cast<int>(lanes[row]), accepted_i, seconds * 1000.0);
             const std::span<const TokenId> row_tokens(dflash_host_egress->licensed_tokens.data() +
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));

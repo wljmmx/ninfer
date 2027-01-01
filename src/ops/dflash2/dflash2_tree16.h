@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -656,9 +657,11 @@ struct Tree16EvSelector {
 
     /// Online update (Strata Rtx30SpecSelector::observe): EWMA of ms[bucket][T], tree acceptance
     /// calibration (accepted drafts vs the last chosen raw reach sum), optional miss fraction and
-    /// single-round graph/OS spike rejection. draft.cpp currently runs with the static prior cost
-    /// table (round timing is owned by decode.cpp, outside task-81's write scope); host tests pin
-    /// this API for a later timing handoff.
+    /// single-round graph/OS spike rejection. Round 13 (task-86) wires this to the real round
+    /// feedback: draft.cpp's Finish pass records the live tree width T it actually staged per lane
+    /// (Tree16EvFeedback below, host-only), and decode.cpp calls observe_round() after its existing
+    /// round stream wait with the round's host-measured wall time and the accepted draft count
+    /// already present in host egress. No new D2H copy or synchronization is added.
     void observe(int T, double round_ms, int accepted = -1, bool is_tree = false,
                  double miss_frac = -1.0) noexcept {
         if (T < 1 || T > kMaxN || !(round_ms > 0.1) || round_ms > 1000.0) { return; }
@@ -698,6 +701,52 @@ struct Tree16EvSelector {
             if (obs[b][u] == 0) { ms[b][u] = std::max(1.0, prior_of(u, b) + shift); }
             if (u >= 2 && ms[b][u] < ms[b][u - 1] + 0.12) { ms[b][u] = ms[b][u - 1] + 0.12; }
         }
+    }
+};
+
+/// Round 13 (task-86): host-only feedback router for Tree16EvSelector::observe. One pending slot per
+/// engine lane. `begin_round()` clears the slots at the start of Forward; Finish's tree staging calls
+/// `note_tree_round(lane, live)` only when the lane's target verify actually ran the tree path
+/// (readiness active, scratch granted, non-chain EV width T = live node count); decode.cpp then calls
+/// `observe_round(lane, selector, accepted, round_ms)` per row after its existing round wait, using
+/// the host egress accepted-draft count and the round's host-measured wall clock. Lanes whose round
+/// stayed on the chain verifier (EV off, linear-prefix fallback, readiness gate off) have no pending
+/// slot and are skipped, so EV off keeps the selector untouched and the default path unchanged.
+struct Tree16EvFeedback {
+    static constexpr int kMaxLanes = 16;
+    struct Pending {
+        int live_nodes = 0; // T of the staged tree verify; 0 = no tree round observed for this lane
+    };
+    std::array<Pending, kMaxLanes> pending{};
+
+    void begin_round() noexcept { pending = {}; }
+
+    void note_tree_round(int lane, int live_nodes) noexcept {
+        if (lane < 0 || lane >= kMaxLanes || live_nodes < 2 ||
+            live_nodes > Tree16EvSelector::kMaxN) {
+            return;
+        }
+        pending[static_cast<std::size_t>(lane)].live_nodes = live_nodes;
+    }
+
+    [[nodiscard]] int pending_live(int lane) const noexcept {
+        if (lane < 0 || lane >= kMaxLanes) { return 0; }
+        return pending[static_cast<std::size_t>(lane)].live_nodes;
+    }
+
+    /// Consumes this round's pending tree width for `lane` and feeds ONE observe() update:
+    /// ms[bucket][T] EWMA, tree acceptance calibration and spike rejection (Strata semantics:
+    /// observed ms is the round wall time, accepted is the host egress accepted-draft count,
+    /// is_tree = true). Returns true when a tree round was observed; a chain round returns false.
+    bool observe_round(int lane, Tree16EvSelector& selector, int accepted,
+                       double round_ms) noexcept {
+        if (lane < 0 || lane >= kMaxLanes) { return false; }
+        Pending& slot = pending[static_cast<std::size_t>(lane)];
+        const int T = slot.live_nodes;
+        if (T < 2) { return false; }
+        slot.live_nodes = 0;
+        selector.observe(T, round_ms, accepted, /*is_tree=*/true);
+        return true;
     }
 };
 

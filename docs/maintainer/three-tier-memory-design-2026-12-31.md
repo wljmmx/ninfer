@@ -1486,3 +1486,24 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   63.3/15.2%, 56.8/12.7%）。→ hybrid 默认保持 off、VERIFY_HOST_LEG 仅诊断（非收益项）、门禁保留；
   真正图内快路径需 graph-safe CPU-half/多段 launch 或全驻留池。见 `captured-finish-fix-round12.md`。
 - **Round 12 总览**：`round12-one-state-config-hostleg-2027-01-01.md`；`one-state-config-round12.md`。
+
+## 22. Round 13：1-state 稳定性/C1 对比、Tree-16 EV 在线 observe（2027-01-01）
+
+- **1-state 鲁棒性（v1.4.5 live）**：186,864-token prompt @1-state(32768/131072) prefill 4.06k /
+  TTFT 47.8s、decode 65.1、denied=0、wddm enter=0（free 1014 > 850 low）；3 并发短请求使 state
+  lanes→4 → `QSA restore construction` 32768→16384/window→32768 成功；再次空闲第二次自动切
+  1-state（guard=arena-covered，free 1554.6→1220.4）。
+- **完整 C1 recipe（--max-concurrency 1，EC14900、state=1、QSA n_slots=51678/window 131072）**：
+  短 A 129.5/45.7%、短 B 111.0/40.3%、冷长 59,538 prefill 4.16k/decode 121.7；与运行时 1-state
+  （C8+ArenaCovered：129.7/45.7%、108.1/40.3%、prefill 3.99k；live 137–150/4.16k）等效 → 无需
+  额外默认，C1 recipe 仍为 --max-concurrency 1 启动选项。
+- **Tree-16 EV 在线 observe（task-86）**：`Tree16EvFeedback`（pending T 一次性消费）+ draft.cpp
+  记 note + decode.cpp 用既有 seconds/accepted 调 `observe_round`（无新增 D2H/sync）；默认 EV off。
+  GPU（短 A/B）：chain d7 127.5/45.7% & 107.7/40.3%；tree d7 107.2/39.3% & 80.1/29.8%；
+  **EV+observe d7 103.7/34.7% & 91.5/34.4%**；chain d12 121.9/29.7% & 90.9/20.7%；tree d12
+  92.3/24.7% & 86.0/22.1%；**EV+observe d12 102.3/22.5% & 97.9/22.3%**。相对 round 11 EV 无反馈：
+  d12 B 88.2→97.9（+11%）accept 19.0→22.3；d7 B 90.3→91.5 accept 32.8→34.4，A 略降；仍低于链
+  → Tree-16 默认保持 OFF，EV/SINK opt-in。verify 矩形 trim 未实现（GDN 30 层
+  `GdnReplayRecordSpec.width==width` 硬阻塞 + round_buffers/QSA/target_verification 契约；
+  估算 EV T=8 可省 ~20% round，建议另立 batch=1 先行任务）。
+- **Round 13 总览**：`round13-eval-observe-c1-stability-2027-01-01.md`；`tree16-ev-observe-round13.md`。

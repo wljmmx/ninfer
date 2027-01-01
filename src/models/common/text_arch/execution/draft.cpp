@@ -68,11 +68,12 @@ namespace {
 
 using detail::DFlashPersistentState;
 
-// T16 task-81: per-lane EV width selectors for Tree-16 width clipping (NINFER_DF2_TREE16_EV, default
-// off). One selector per engine lane keeps hysteresis/online state independent across rows; the
-// cost table is read once from NINFER_DF2_TREE16_EV_* env (see dflash2_tree16.h). All state is
-// host-only; draft.cpp uses choose_tree16_T with the configured prior/table (decode.cpp owns round
-// timing, outside task-81's scope, so observe() is not called here yet).
+// T16 task-81/86: per-lane EV width selectors for Tree-16 width clipping (NINFER_DF2_TREE16_EV,
+// default off). One selector per engine lane keeps hysteresis/online state independent across rows;
+// the cost table is read once from NINFER_DF2_TREE16_EV_* env (see dflash2_tree16.h). All state is
+// host-only: Forward picks T with choose_tree16_T, Finish records the live width T it actually
+// staged per lane in the feedback router, and decode.cpp feeds back the round's host-measured wall
+// time + accepted drafts after its existing stream wait (see tree16_ev_* below; no new sync).
 strata::spec::Tree16EvSelector& tree16_ev_selector(int lane) {
     static std::array<strata::spec::Tree16EvSelector,
                       ninfer::dflash2::PackDrafter::kMaxSequences>
@@ -90,6 +91,11 @@ strata::spec::Tree16EvSelector& tree16_ev_selector(int lane) {
     const int index =
         (lane >= 0 && lane < static_cast<int>(selectors.size())) ? lane : 0;
     return selectors[static_cast<std::size_t>(index)];
+}
+
+strata::spec::Tree16EvFeedback& tree16_ev_feedback() {
+    static strata::spec::Tree16EvFeedback feedback{};
+    return feedback;
 }
 
 // NINFER_DFLASH_TIMING=1 splits one DFlash context append into CUDA-event intervals and prints them
@@ -2370,6 +2376,11 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                         std::int32_t live = tree_live_pre[static_cast<std::size_t>(row)];
                         if (live < 1 || live > width) { live = width; }
                         tree_live_host[static_cast<std::size_t>(row)] = live;
+                        // T16 task-86: only when EV is on and this lane's tree verify really runs
+                        // (readiness active + scratch granted), record the staged live width T so
+                        // decode.cpp can feed the round's measured time + accepted count to
+                        // Tree16EvSelector::observe(). Host-only; chain rounds record nothing.
+                        tree16_ev_note_tree_round(lane, live);
                         // The tree frame replaces the chain rectangle for this row.
                         CUDA_CHECK(cudaMemcpyAsync(
                             static_cast<std::int32_t*>(verify_ids.data) +
@@ -3060,6 +3071,33 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
 }
 
 } // namespace
+
+// T16 task-86: exported host-only handoff for the EV selector's online feedback. Called by
+// decode.cpp: tree16_ev_round_begin() at the start of each DFlash round, and
+// tree16_ev_observe_round(lane, accepted, round_ms) per active row after the existing round wait.
+void tree16_ev_round_begin() noexcept { tree16_ev_feedback().begin_round(); }
+
+void tree16_ev_note_tree_round(int lane, int live_nodes) noexcept {
+    if (!strata::spec::df2_tree16_ev_enabled()) { return; }
+    tree16_ev_feedback().note_tree_round(lane, live_nodes);
+}
+
+void tree16_ev_observe_round(int lane, int accepted, double round_ms) noexcept {
+    if (!strata::spec::df2_tree16_ev_enabled()) { return; }
+    auto& feedback = tree16_ev_feedback();
+    const int T = feedback.pending_live(lane);
+    if (!feedback.observe_round(lane, tree16_ev_selector(lane), accepted, round_ms)) { return; }
+    static const bool probe = [] {
+        const char* value = std::getenv("NINFER_DF2_TREE16_PROBE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (probe) {
+        const auto& selector = tree16_ev_selector(lane);
+        std::fprintf(stderr, "[tree16] observe lane=%d T=%d ms=%.2f accepted=%d cal=%.3f\n",
+                     lane, T, round_ms, accepted, selector.tree_cal());
+        std::fflush(stderr);
+    }
+}
 
 DFlashFeatureSink dflash_feature_sink(PrefillContext& state,
                                       DFlashFeatureSink::PrefillConsumer consume_prefill) {

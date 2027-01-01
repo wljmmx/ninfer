@@ -687,4 +687,17 @@ struct Tree16RoundMetaCache {
     void touch(int ordinal) noexcept { last_ordinal = ordinal; }
 };
 
+// T16 task-86: host-only online EV observation handoff between draft.cpp (Finish tree staging) and
+// decode.cpp (the round's host timing + accepted counts). draft.cpp owns one Tree16EvSelector per
+// engine lane; Finish records the live tree width T it actually staged per lane and decode.cpp
+// consumes it once per round after its existing round stream wait. Neither call touches the device
+// or adds a D2H copy/synchronization: the pending table is plain host memory and the observed
+// milliseconds are decode.cpp's already-measured round wall time (`seconds * 1000`). EV off or a
+// chain round makes all three no-ops (no pending slot is recorded), so the default path is
+// unchanged. `tree16_ev_observe_round` is called per active row with the row's lane id and the
+// accepted draft count already read from host egress.
+void tree16_ev_round_begin() noexcept;
+void tree16_ev_note_tree_round(int lane, int live_nodes) noexcept;
+void tree16_ev_observe_round(int lane, int accepted, double round_ms) noexcept;
+
 } // namespace ninfer::models::text_arch::execution
