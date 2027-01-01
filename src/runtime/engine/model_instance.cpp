@@ -4125,8 +4125,12 @@ bool ModelInstance::apply_adaptive_hot_set_from_counts(const std::string& bucket
     // the next idle transition re-seat to the decode routes without waiting a minute (release k5
     // chat 126.6/131.5/119.4 -> 150.3/148.2/126.9 tok/s, same accept counts; MTP k3 188.5,
     // DFlash2 k12 143.8/149.7); explicit NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS still wins.
+    // A captured whole-step decode graph bakes the expert seat tables, so every seat transition
+    // releases and recaptures the family; keep those configurations on the 60s cadence.
+    const std::uint64_t default_cooldown_ms =
+        (program != nullptr && program->has_captured_decode_graphs()) ? 60000 : 3000;
     const std::uint64_t cooldown_ms =
-        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", std::uint64_t{3000});
+        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", default_cooldown_ms);
     if (selection.last_switch_ms != 0 && now_ms >= selection.last_switch_ms &&
         now_ms - selection.last_switch_ms < cooldown_ms) {
         return false;
@@ -5260,8 +5264,10 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         }
         return false;
     }
+    const std::uint64_t default_cooldown_ms =
+        (program != nullptr && program->has_captured_decode_graphs()) ? 60000 : 3000;
     const std::uint64_t cooldown_ms =
-        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", std::uint64_t{3000});
+        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", default_cooldown_ms);
     if (selection.last_switch_ms != 0 && now_ms >= selection.last_switch_ms &&
         now_ms - selection.last_switch_ms < cooldown_ms) {
         return false;
