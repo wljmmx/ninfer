@@ -259,3 +259,15 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - `NINFER_PREFETCH_PREDICT=0`：无收益（verify 路径 `predict_next!=nullptr` 使 `ids_pipeline=false`，仍走 blocking `fetch_ids_only`；decode 128.0/130.6，route split ids 0.275-0.348ms）。
   - 回归（build 00:46:47）：state8 no-spec 热集后 **96.4/98.4/95.1/97.8**（coverage 0.9936，active shrink 8→7 后仍 ~96-98）；state1 no-spec 123.0/113.0/111.3（coverage 0.9881）；108K k5 长跑 prefill 3.72-3.74k/4.01-4.02k，同热态 release 旧二进制 3.71k/4.00k → 无回归；长 cached decode release 73.5/79.2/71.7 → 新 build **83.2/85.7/82.1**（+12%）。
 - 剩余杠杆：verify 每层 `fetch_ids_only` 的 ids_ms≈0.26-0.28ms 是阻塞 D2H（pageable 目标排空 compute stream 到 router）等待 GPU router/attention，不是 API 成本；~10-11ms/轮。下一步需让 verify 不必在 FFN 前等 router：评估将 RouteIdsPipeline 真正用于 verify（当前被 predict_next/pred_ring 条件禁用）或 DEVROUTE 预测放置对 verify 的可行性/预测 miss 重做代价；另评估让 decode 热集在首次 decode 后更早重选（现在要等 idle round 2）。目标 state1 k12 180-220 仍未达（当前 127-135 clean）。
+
+## 15. Round 6：DEVROUTE verify 实验（弃用）与热集 cooldown 实验（2027-01-02 01:08）
+
+- **DEVROUTE verify 实验**（临时改 `expert_stream.cpp`：`if (decode_step_)` 的预测记录扩展到 `verification_wide && NINFER_DEVROUTE`；GPU 后已完整回滚，仓库无该改动）：
+  - 原因：`ensure_split` 只在 `decode_step_` 记录 `devroute_prediction_`，verify wide 的 `decode_step_=false`，所以 `NINFER_DEVROUTE=1` 在 k12 verify 上从未进入预测放置（前次无 `[devroute]` 行）。
+  - 结果（v17_s1_d12_devroute2，build 01:03:46，state1 k12 2×128）：`[devroute] layer=... missed=0 still_missing=0`，累计 layers=2832、**missed_layers=0、misses=0**（上一轮 route 列表完全覆盖本轮 104 条 route）；但 decode **13.4 tok/s**、launch avg **336ms**，`[ffn]` 6.2–6.8ms/层、`mask`（ensure_predicted+miss kernel+verdict 等待）6.0–6.6ms，mixer attn 2.0–2.2ms。说明该路径的 host/verdict/放置代价远超收益，**不可用**；预测覆盖本身不是问题，问题在 devroute 分支实现（All-subset routed_swiglu + verdict 等待 + predicted ensure 每层重建）。默认行为未改。
+- **热集 cooldown 实验**（现成 env `NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS`，无代码改动；默认 60000ms，`model_instance.cpp` L5249）：
+  - 默认 60s 使 startup round1（基于 prefill/warmup 热样本）后的解码适配 round2 要等 ~60s；短请求/2.5s 间隔的 benchmark 里 round2 不出现，covered 只偶尔命中。
+  - state1 k12（v18_s1_d12_cool1s，`cooldown=1000`，4×128，2.5s 间隔）：请求间隙依次触发 round3/4/5/6（swaps 3648/609/882/1065，coverage 0.8376→0.9869 / 0.9820→0.9844 / …），`covered` 生效、`[spl]` 后段 0.010–0.068ms/层；decode **128.4**（req#2）→ **143.8**（req#3）→ **149.7**（req#4，accept 33.3%）；req#5 因 accept 降到 21.3% 为 104.6。launch 后段 19.8–41ms（均值仍受 accept 波动影响），相比默认 cooldown 下的 127–135 提升约 +8–11%。
+  - state8 no-spec（v18_s8_nospec_cool1s，`cooldown=1000`，6×128）：热集前 64.2/63.7；round1 后 96.5，active shrink 8→7；round2（coverage 0.9824→0.9908）后 **99.5/100.2/101.8**（此前默认 cooldown 为 96.4/98.4/95.1/97.8）。
+  - 观察：cooldown=1s 时每次 idle 间隙触发一次 hot-set（2ms swap 左右，未见 decode graph release/recapture 行）；是否下调通用默认 cooldown（例如 10-15s）或采用“启动后首次 decode 适配提前、之后保持 60s 节流”的通用策略，需要下一轮在 state1/state8/C1-C8/捕获图/长 prefill 上完整 A/B 后再决定；本轮未改默认。
+- 仍未达：state1 k12 180–220（当前最好 149.7 在 cooldown=1s 下；默认 127–135）；主要剩余是每层 blocking route ids 等待 GPU router/attention（≈0.27ms/层）与 mixer 提交（≈0.2ms/层）。下一步：通用热集初始适配提前策略（安全的 cooldown/触发条件，避免捕获图反复释放）+ 继续寻找 verify 路由等待与 host 提交重叠/消除的可行路径（devroute 需重新设计 mask/verdict 路径才可再考虑）。
