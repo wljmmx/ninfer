@@ -487,6 +487,24 @@ inline bool df2_tree16_ev_enabled() noexcept {
     return on;
 }
 
+// ---- Round 15 (task-90): online observe switch + cold-start bias fix ---------------------------
+// NINFER_DF2_TREE16_EV_OBSERVE (default ON): when explicitly 0/false/off/no the EV selector does
+// not consume online feedback at all -- tree16_ev_note_tree_round/tree16_ev_observe_round still
+// run (pending is consumed and cleared) but Tree16EvSelector::observe is skipped, so ms[T] stays
+// on the static cost prior and tree_cal stays on cfg.tree_cal_prior. choose_tree16_T then depends
+// only on the plan/context/static table/hysteresis state -> deterministic T for a given plan
+// sequence (numerical gates / reproducibility). Unset/empty keeps the default ON (online observe).
+inline bool df2_tree16_ev_observe_value_enabled(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') { return true; }
+    return df2_tree16_ev_value_enabled(value);
+}
+
+inline bool df2_tree16_ev_observe_enabled() noexcept {
+    static const bool on =
+        df2_tree16_ev_observe_value_enabled(std::getenv("NINFER_DF2_TREE16_EV_OBSERVE"));
+    return on;
+}
+
 // ---- Round 14 (task-87): opt-in verify-rectangle trim -------------------------------------------
 // NINFER_DF2_TREE16_TRIM (default off): when the CAL tree path is enabled AND EV is enabled AND the
 // round has a single active row (batch == 1) AND EV chooses a width T with 2 <= T < width = k + 1
@@ -566,6 +584,10 @@ struct Tree16EvSelector {
     Tree16EvConfig cfg;
     double ms[kCtxBuckets][kMaxN + 1] = {};
     int obs[kCtxBuckets][kMaxN + 1] = {};
+    // Round 15 (task-90): warm-up flag per (bucket, T). The first observe() sample for a cell is
+    // recorded here and skipped for ms[] (cold-start / first-round stalls must not seed the cost
+    // table); the next sample becomes the initial anchor. obs[] still counts only real ms samples.
+    int warm[kCtxBuckets][kMaxN + 1] = {};
     int cur_b_ = 0;
     double tree_obs_hit_ = 0.0;
     double tree_obs_raw_ = 0.0;
@@ -595,6 +617,7 @@ struct Tree16EvSelector {
             for (int t = 0; t <= kMaxN; ++t) {
                 ms[b][t] = prior_of(t, b);
                 obs[b][t] = 0;
+                warm[b][t] = 0;
             }
         }
     }
@@ -692,6 +715,12 @@ struct Tree16EvSelector {
     /// (Tree16EvFeedback below, host-only), and decode.cpp calls observe_round() after its existing
     /// round stream wait with the round's host-measured wall time and the accepted draft count
     /// already present in host egress. No new D2H copy or synchronization is added.
+    /// Round 15 (task-90): the FIRST sample for each (bucket, T) is a warm-up sample: it updates
+    /// the accept calibration / miss EWMA below but does NOT touch ms[bucket][T] (keeps the static
+    /// prior). The next sample anchors ms[bucket][T] to its round_ms (obs 0 -> 1), and every later
+    /// sample follows the original Strata EWMA with the existing 1.6x spike filter and 0.12 ms
+    /// monotone re-anchoring. This removes the round-14 cold-start bias (e.g. a first T=8 sample
+    /// of 122-148 ms before steady ~37 ms rounds) without changing the width policy.
     void observe(int T, double round_ms, int accepted = -1, bool is_tree = false,
                  double miss_frac = -1.0) noexcept {
         if (T < 1 || T > kMaxN || !(round_ms > 0.1) || round_ms > 1000.0) { return; }
@@ -711,6 +740,11 @@ struct Tree16EvSelector {
                 (obs[b][T] == 0 && prev == 0.0) ? miss_frac : (0.85 * prev + 0.15 * miss_frac);
             const double spike = std::max(0.0, miss_frac - miss_frac_ema_);
             miss_cost_per_row_ms_ = 0.7 * miss_cost_per_row_ms_ + 0.3 * (spike * 4.0);
+        }
+        // Round 15 (task-90): first-ever ms sample for this (bucket, T) is warm-up only.
+        if (obs[b][T] == 0 && warm[b][T] == 0) {
+            warm[b][T] = 1;
+            return;
         }
         const double max_jump = 12.0;
         if (obs[b][T] >= 1 && round_ms > 1.60 * ms[b][T]) { return; }
@@ -768,13 +802,16 @@ struct Tree16EvFeedback {
     /// ms[bucket][T] EWMA, tree acceptance calibration and spike rejection (Strata semantics:
     /// observed ms is the round wall time, accepted is the host egress accepted-draft count,
     /// is_tree = true). Returns true when a tree round was observed; a chain round returns false.
+    /// `observe_enabled == false` (NINFER_DF2_TREE16_EV_OBSERVE=0/off/false, task-90) still consumes
+    /// and clears the pending slot but skips the selector update entirely, returning false.
     bool observe_round(int lane, Tree16EvSelector& selector, int accepted,
-                       double round_ms) noexcept {
+                       double round_ms, bool observe_enabled = true) noexcept {
         if (lane < 0 || lane >= kMaxLanes) { return false; }
         Pending& slot = pending[static_cast<std::size_t>(lane)];
         const int T = slot.live_nodes;
         if (T < 2) { return false; }
         slot.live_nodes = 0;
+        if (!observe_enabled) { return false; }
         selector.observe(T, round_ms, accepted, /*is_tree=*/true);
         return true;
     }

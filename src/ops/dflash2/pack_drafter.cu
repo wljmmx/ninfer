@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -281,6 +282,11 @@ struct PackDrafter::Impl {
     float* tree_reach_        = nullptr;   // 16
     int tree_rows_            = 0;
     int tree_nodes_           = 0;
+    // T16 task-90: persistent pinned host staging for read_tree16_plan(). The five slot arrays are
+    // copied device->pinned with cudaMemcpyAsync and published by the single existing stream
+    // synchronize; pageable stack destinations made each async copy block/stage in the driver
+    // (WDDM) before the sync. Allocated lazily once per drafter; freed with cudaFreeHost.
+    mutable Tree16HostPlan* tree_plan_host_ = nullptr;
     // Tree-16 verify frame (T16-C): one frame per engine lane, built from the plan by
     // build_tree16_verify_frame() right after select_tree16() for the bound sequence.
     std::int32_t* vf_ids_     = nullptr;   // kMaxSequences * 16
@@ -577,6 +583,7 @@ PackDrafter::~PackDrafter() {
     fr(i.vf_parent_);
     fr(i.vf_valid_);
     fr(i.tree16_scratch_);
+    if (i.tree_plan_host_ != nullptr) { (void)cudaFreeHost(i.tree_plan_host_); }
     fr(i.tag_base_);
     fr(i.tmp_);
     fr(i.graph_anchor_);
@@ -1351,7 +1358,26 @@ bool PackDrafter::read_tree16_plan(Tree16HostPlan& out, cudaStream_t stream,
             throw std::runtime_error("no Tree-16 plan has been selected");
         }
         const std::size_t n = static_cast<std::size_t>(i.tree_nodes_);
-        Tree16HostPlan host;
+        // T16 task-90: stage the five slot arrays in persistent pinned memory. One stream
+        // synchronize publishes all copies; the host plan is then copied into `out` (plain value).
+        // If the pinned allocation fails we fall back to a stack (pageable) destination so
+        // correctness never depends on the optimization.
+        Tree16HostPlan* stage = i.tree_plan_host_;
+        Tree16HostPlan local_fallback{};
+        if (stage == nullptr) {
+            void* raw = nullptr;
+            const cudaError_t alloc =
+                cudaHostAlloc(&raw, sizeof(Tree16HostPlan), cudaHostAllocDefault);
+            if (alloc == cudaSuccess && raw != nullptr) {
+                stage = new (raw) Tree16HostPlan();
+                i.tree_plan_host_ = stage;
+            } else {
+                (void)cudaGetLastError();
+                stage = &local_fallback;
+            }
+        }
+        Tree16HostPlan& host = *stage;
+        host = Tree16HostPlan{};
         host.rows = i.tree_rows_;
         host.nodes = i.tree_nodes_;
         const cudaError_t copy = cudaMemcpyAsync(host.tok, i.tree_tok_, n * sizeof(std::int32_t),

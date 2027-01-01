@@ -131,6 +131,9 @@ Finish capture off；draft tokens k7、1-state guard ArenaCovered、wide on、co
 - trim 仅 `batch==1`；batch>1 的多 lane 混合 T 未裁剪（需要 per-row 矩形/stride 支持）。
 - Tree-16 EV（含 trim）的 timing 驱动 T 选择会改变 state 提交分组/数值分派，greedy 输出跨运行
   可能不同；尚未做 PPL/24-id 数值门禁与宽度无关分派对齐。
-- 长 prompt 下未 trim 的 EV 臂曾出现 `[wddm-governor] enter free≈709–840 MiB`（tree 额外 scratch +
-  长 prefill workspace），trim 不改变该压力；继续观察 WDDM 低带（850 MiB）与 1-state 组合。
+- 长 prompt 下未 trim 的 EV 臂曾出现 `[wddm-governor] enter free≈709–840 MiB`。**round 15 核实
+  更正**：这是 8-state 构造配置的稳态基线余量偏低（StateImage 第二 pass 约 581 MiB 未计入
+  tier-plan、DFlash drafter 首次加载约 519 MiB、tree scratch 懒分配约 53 MiB（grant 70 MiB 已
+  计入）、prefill staging arena 232 MiB），非 tree scratch/长 prefill 瞬时分配；evtrim 臂未触发
+  是 LMCache 缓存命中混淆。详见 `round15-wddm-long-prefill-tree-round15.md`。
 - `read_tree16_plan` D2H+sync、EV observe 初值偏置（首个 T=8 样本 122ms 抬高 ms[T]）等仍为后续项。

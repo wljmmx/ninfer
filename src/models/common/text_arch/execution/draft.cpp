@@ -3164,15 +3164,28 @@ void tree16_ev_observe_round(int lane, int accepted, double round_ms) noexcept {
     if (!strata::spec::df2_tree16_ev_enabled()) { return; }
     auto& feedback = tree16_ev_feedback();
     const int T = feedback.pending_live(lane);
-    if (!feedback.observe_round(lane, tree16_ev_selector(lane), accepted, round_ms)) { return; }
+    const bool observe_on = strata::spec::df2_tree16_ev_observe_enabled();
+    const bool observed =
+        feedback.observe_round(lane, tree16_ev_selector(lane), accepted, round_ms, observe_on);
     static const bool probe = [] {
         const char* value = std::getenv("NINFER_DF2_TREE16_PROBE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    if (probe) {
+    if (!probe) { return; }
+    if (observed) {
         const auto& selector = tree16_ev_selector(lane);
-        std::fprintf(stderr, "[tree16] observe lane=%d T=%d ms=%.2f accepted=%d cal=%.3f\n",
-                     lane, T, round_ms, accepted, selector.tree_cal());
+        // Round 15 (task-90): append the selector's current ms[T] and ms-sample count so the
+        // warm-up sample (raw ms printed, msT unchanged, n still 0) can be told from an update.
+        std::fprintf(stderr,
+                     "[tree16] observe lane=%d T=%d ms=%.2f accepted=%d cal=%.3f msT=%.2f n=%d\n",
+                     lane, T, round_ms, accepted, selector.tree_cal(), selector.est_ms(T),
+                     selector.obs[selector.cur_b_][T]);
+        std::fflush(stderr);
+    } else if (T >= 2 && !observe_on) {
+        // NINFER_DF2_TREE16_EV_OBSERVE off: the pending tree round was consumed without touching
+        // the selector (static cost table / deterministic T).
+        std::fprintf(stderr, "[tree16] observe lane=%d T=%d ms=%.2f accepted=%d skipped=1\n",
+                     lane, T, round_ms, accepted);
         std::fflush(stderr);
     }
 }

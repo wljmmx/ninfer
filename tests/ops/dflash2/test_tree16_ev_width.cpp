@@ -70,6 +70,7 @@ Tree16EvConfig base_cfg() {
 
 void test_ev_env_parsing() {
     using strata::spec::df2_tree16_ev_value_enabled;
+    using strata::spec::df2_tree16_ev_observe_value_enabled;
     check(!df2_tree16_ev_value_enabled(nullptr), "EV env: unset -> off");
     check(!df2_tree16_ev_value_enabled(""), "EV env: empty -> off");
     check(!df2_tree16_ev_value_enabled("0"), "EV env: 0 -> off");
@@ -78,6 +79,17 @@ void test_ev_env_parsing() {
     check(!df2_tree16_ev_value_enabled("no"), "EV env: no -> off");
     check(df2_tree16_ev_value_enabled("1"), "EV env: 1 -> on");
     check(df2_tree16_ev_value_enabled("true"), "EV env: true -> on");
+    // Round 15 (task-90): NINFER_DF2_TREE16_EV_OBSERVE default ON; explicit 0/false/off/no off.
+    check(df2_tree16_ev_observe_value_enabled(nullptr), "observe env: unset -> on (default)");
+    check(df2_tree16_ev_observe_value_enabled(""), "observe env: empty -> on (default)");
+    check(df2_tree16_ev_observe_value_enabled("1"), "observe env: 1 -> on");
+    check(df2_tree16_ev_observe_value_enabled("on"), "observe env: on -> on");
+    check(df2_tree16_ev_observe_value_enabled("true"), "observe env: true -> on");
+    check(!df2_tree16_ev_observe_value_enabled("0"), "observe env: 0 -> off");
+    check(!df2_tree16_ev_observe_value_enabled("false"), "observe env: false -> off");
+    check(!df2_tree16_ev_observe_value_enabled("off"), "observe env: off -> off");
+    check(!df2_tree16_ev_observe_value_enabled("OFF"), "observe env: OFF -> off");
+    check(!df2_tree16_ev_observe_value_enabled("no"), "observe env: no -> off");
 }
 
 void test_cal_gate() {
@@ -195,13 +207,22 @@ void test_width_choice() {
           "EV: zero hysteresis switches to the best width");
 
     // Online observe: EWMA ms[T], tree calibration, spike rejection, monotone re-anchoring.
+    // Round 15 (task-90): the FIRST sample per (bucket, T) is warm-up only for ms[T] (the accept
+    // EWMA still updates); the second sample anchors ms[T]; later samples use the original EWMA.
     Tree16EvSelector osel(base_cfg());
     osel.set_context(1000);
     (void)osel.choose_tree16_T(flat_plan, 13, 0.0);
     const double cal0 = osel.tree_cal();
+    const double prior8 = osel.prior_of(8, 0);
     osel.observe(8, 40.0, 3, true, -1.0);
-    check_near(osel.ms[0][8], 40.0, 1e-9, "EV observe: first ms sample replaces prior");
+    check_near(osel.ms[0][8], prior8, 1e-9,
+               "EV observe: first sample is warm-up, ms[8] keeps the prior");
+    check(osel.obs[0][8] == 0 && osel.warm[0][8] == 1,
+          "EV observe: warm-up sample is flagged and not counted as an ms sample");
     check(osel.tree_cal() < cal0, "EV observe: tree_cal moves toward accepted/raw ratio");
+    osel.observe(8, 40.0, 3, true, -1.0);   // second sample: anchor (obs 0 -> 1)
+    check_near(osel.ms[0][8], 40.0, 1e-9, "EV observe: second sample anchors ms[8]");
+    check(osel.obs[0][8] == 1, "EV observe: anchor sample counts as obs=1");
     osel.observe(8, 100.0, 3, true, -1.0);  // > 1.6x current -> spike rejected
     check_near(osel.ms[0][8], 40.0, 1e-9, "EV observe: single-round spike rejected");
     osel.observe(8, 38.0, 3, true, -1.0);   // obs=1 -> alpha 0.35
@@ -253,12 +274,18 @@ void test_observe_feedback() {
     check_near(sel.ms[0][4], 28.0, 1e-9, "EV feedback: chain lane leaves ms[4] at prior");
     fb.note_tree_round(0, 4);
     check(fb.observe_round(0, sel, 3, 36.0), "EV feedback: tree lane observes its staged T");
-    check_near(sel.ms[0][4], 36.0, 1e-9,
-               "EV feedback: observe ms[0][4] gets the first round sample");
+    check_near(sel.ms[0][4], 28.0, 1e-9,
+               "EV feedback: first round sample is warm-up (ms[4] keeps prior)");
+    check(sel.obs[0][4] == 0, "EV feedback: warm-up sample not counted as ms sample");
     check(sel.tree_obs_hit_ != hit0, "EV feedback: accepted count feeds tree calibration EWMA");
     check(!fb.observe_round(0, sel, 3, 36.0), "EV feedback: pending consumed once per round");
     fb.begin_round();
     check(fb.pending_live(0) == 0, "EV feedback: begin_round clears after observe");
+    fb.note_tree_round(0, 4);
+    check(fb.observe_round(0, sel, 3, 36.0), "EV feedback: second tree round observed");
+    check_near(sel.ms[0][4], 36.0, 1e-9,
+               "EV feedback: second sample anchors ms[0][4] to the round ms");
+    check(sel.obs[0][4] == 1, "EV feedback: anchor sample counts obs=1");
 
     // Synthetic sequence: cheap observed T=2 rounds re-anchor the cost table and change the choice.
     Tree16EvSelector cheap(base_cfg());
@@ -267,10 +294,105 @@ void test_observe_feedback() {
     Tree16EvFeedback cfb;
     cfb.begin_round();
     cfb.note_tree_round(3, 2);
-    check(cfb.observe_round(3, cheap, 1, 10.0), "EV feedback: observed cheap T=2 round");
+    check(cfb.observe_round(3, cheap, 1, 10.0), "EV feedback: observed cheap T=2 round (warm-up)");
+    check_near(cheap.ms[0][2], 25.0, 1e-9, "EV feedback: warm-up keeps ms[2] at prior");
+    check(cheap.choose_tree16_T(decay_plan, 13, 0.0) == 4,
+          "EV feedback: warm-up alone leaves the choice at T=4");
+    cfb.begin_round();
+    cfb.note_tree_round(3, 2);
+    check(cfb.observe_round(3, cheap, 1, 10.0),
+          "EV feedback: second cheap T=2 round anchors ms[2]");
+    check_near(cheap.ms[0][2], 10.0, 1e-9, "EV feedback: second sample anchors ms[0][2]=10");
     const int moved = cheap.choose_tree16_T(decay_plan, 13, 0.0);
     check(moved == 3, "EV feedback: online ms table moves the chosen width (4 -> 3)");
     check(moved >= 2 && moved <= 8, "EV feedback: choice stays inside the conservative palette");
+}
+
+// Round 15 (task-90): OBSERVE=0 static deterministic selection + cold-start first-sample bias fix.
+void test_ev_observe_switch_and_bias() {
+    using strata::spec::Tree16EvFeedback;
+    float decay[16] = {};
+    for (int u = 1; u < 16; ++u) {
+        decay[u] = (u == 1) ? 0.9f : (u == 2) ? 0.5f : (u == 3) ? 0.2f : (u == 4) ? 0.1f
+                   : (u == 5) ? 0.05f : (u == 6) ? 0.03f : 0.02f;
+    }
+    const TreePlan16 decay_plan = make_plan(decay, 13, false);
+
+    // OBSERVE=0: pending is consumed/cleared but the selector is untouched -> static deterministic T.
+    Tree16EvSelector sel(base_cfg());
+    sel.set_context(1000);
+    check(sel.choose_tree16_T(decay_plan, 13, 0.0) == 4, "OBSERVE=0: baseline static choice T=4");
+    const double ms4 = sel.ms[0][4];
+    const double hit0 = sel.tree_obs_hit_;
+    const double raw0 = sel.tree_obs_raw_;
+    const int last_T0 = sel.last_T_;
+    Tree16EvFeedback fb;
+    for (int r = 0; r < 8; ++r) {
+        fb.begin_round();
+        fb.note_tree_round(0, 4);
+        check(!fb.observe_round(0, sel, 1, 36.0, /*observe_enabled=*/false),
+              "OBSERVE=0: pending consumed without updating the selector");
+        check(fb.pending_live(0) == 0, "OBSERVE=0: pending cleared");
+    }
+    check_near(sel.ms[0][4], ms4, 1e-9, "OBSERVE=0: ms[T] stays on the static prior");
+    check_near(sel.tree_obs_hit_, hit0, 1e-12, "OBSERVE=0: accept EWMA hit untouched");
+    check_near(sel.tree_obs_raw_, raw0, 1e-12, "OBSERVE=0: accept EWMA raw untouched");
+    check(sel.last_T_ == last_T0, "OBSERVE=0: last_T_ untouched by skipped observe");
+    check(sel.obs[0][4] == 0 && sel.warm[0][4] == 0, "OBSERVE=0: no ms samples recorded");
+    for (int i = 0; i < 5; ++i) {
+        check(sel.choose_tree16_T(decay_plan, 13, 0.0) == 4,
+              "OBSERVE=0: repeated static choose stays T=4");
+    }
+    Tree16EvSelector a(base_cfg());
+    Tree16EvSelector b(base_cfg());
+    for (Tree16EvSelector* s : {&a, &b}) {
+        s->set_context(1000);
+        for (int i = 0; i < 4; ++i) { (void)s->choose_tree16_T(decay_plan, 50, 0.0); }
+    }
+    check(a.last_T_ == b.last_T_ && a.ms[0][4] == b.ms[0][4] &&
+              a.tree_cal() == b.tree_cal(),
+          "OBSERVE=0: two fresh selectors stay identical (static deterministic T)");
+
+    // Cold-start bias: first sample per (bucket, T) is warm-up only for ms[T].
+    Tree16EvSelector bias(base_cfg());
+    bias.set_context(1000);
+    (void)bias.choose_tree16_T(decay_plan, 13, 0.0);  // sets last_tree_raw_acc_ as Forward does
+    const double prior8 = bias.prior_of(8, 0);
+    const double cal_before = bias.tree_cal();
+    bias.observe(8, 148.0, 3, true, -1.0);  // run-14 style first T=8 sample
+    check_near(bias.ms[0][8], prior8, 1e-9,
+               "observe bias: first 148ms sample leaves ms[8] at the prior");
+    check(bias.obs[0][8] == 0 && bias.warm[0][8] == 1, "observe bias: first sample is warm-up");
+    check(bias.tree_cal() != cal_before, "observe bias: warm-up still updates accept calibration");
+    bias.observe(8, 37.0, 3, true, -1.0);   // second sample anchors ms[8]
+    check_near(bias.ms[0][8], 37.0, 1e-9, "observe bias: second 37ms sample anchors ms[8]=37");
+    check(bias.obs[0][8] == 1, "observe bias: anchor sample counts as obs=1");
+    bias.observe(8, 39.0, 3, true, -1.0);   // obs=1 -> alpha 0.35
+    check_near(bias.ms[0][8], 37.7, 1e-6, "observe bias: later samples follow EWMA alpha 0.35");
+    bias.observe(8, 100.0, 3, true, -1.0);  // 100 > 1.6*37.7 -> spike rejected
+    check_near(bias.ms[0][8], 37.7, 1e-6, "observe bias: late spike still rejected");
+    // T=4 likewise: 32ms cold sample skipped, 29ms anchors.
+    const double ms4_before = bias.ms[0][4];
+    bias.observe(4, 32.0, 2, true, -1.0);
+    check_near(bias.ms[0][4], ms4_before, 1e-9,
+               "observe bias: first T=4 sample leaves ms[4] unchanged");
+    bias.observe(4, 29.0, 2, true, -1.0);
+    check_near(bias.ms[0][4], 29.0, 1e-9, "observe bias: second T=4 sample anchors 29ms");
+    // Warm-up is per context bucket: bucket 1 T=8 starts with its own prior.
+    bias.set_context(4096);
+    const double prior8_b1 = bias.prior_of(8, 1);
+    bias.observe(8, 150.0, 3, true, -1.0);
+    check_near(bias.ms[1][8], prior8_b1, 1e-9, "observe bias: bucket-1 first sample keeps prior");
+    bias.observe(8, 38.0, 3, true, -1.0);
+    check_near(bias.ms[1][8], 38.0, 1e-9, "observe bias: bucket-1 second sample anchors 38ms");
+    // A warm-up sample must not move the chosen width away from the static plan before anchoring.
+    Tree16EvSelector fresh(base_cfg());
+    fresh.set_context(1000);
+    const int static_T = fresh.choose_tree16_T(decay_plan, 13, 0.0);
+    fresh.observe(static_T, 148.0, 1, true, -1.0);
+    const int after_warm = fresh.choose_tree16_T(decay_plan, 13, 0.0);
+    check(after_warm == static_T,
+          "observe bias: warm-up sample does not move the width away from static choice");
 }
 
 } // namespace
@@ -281,11 +403,13 @@ int main() {
     test_width_choice();
     test_linear_prefix();
     test_observe_feedback();
+    test_ev_observe_switch_and_bias();
     if (failures != 0) {
         std::fprintf(stderr, "tree16_ev_width_test: %d failure(s)\n", failures);
         return 1;
     }
     std::printf("tree16_ev_width_test: OK (EV palette/width, GDN/context/hysteresis, observe EWMA, "
-                "observe feedback routing, auto gate and default-off switch)\n");
+                "observe warm-up/OBSERVE switch, feedback routing, auto gate and default-off "
+                "switch)\n");
     return 0;
 }

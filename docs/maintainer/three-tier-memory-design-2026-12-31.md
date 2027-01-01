@@ -1527,3 +1527,36 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   GPU 测试 OK。Tree-16 EV 的 timing 驱动 T 选择本身可致 greedy 输出跨运行偶发不同（d7 run1 vs
   run3 a1 不同，未 trim 亦然），trim 另加宽度依赖数值分派；非状态/commit 错误，但需逐位一致的
   场景应保持 chain + TRIM off。发布 v1.4.7-rtx4090（默认行为同 v1.4.6）。
+
+## 24. Round 15：trim 残余收尾 — EV observe 首样本偏置修复、OBSERVE 开关、数值对照、WDDM 低点核实（2027-01-01）
+
+- **EV observe 修复（默认 on）**：`Tree16EvSelector` 每 (bucket,T) 第一条 ms 样本只做 warm-up 不进
+  `ms[T]`（accept/miss EWMA 照旧更新），第二条锚定后恢复原 EWMA/尖峰/跳变过滤；修复前首个 T=8
+  样本 122–148ms 抬高 ms[8] 致 EV 偏向 T=4。`[tree16] observe` 行新增 `msT=.. n=..`：实测首条
+  `T=8 ms=51.64 ... msT=34.00 n=0`，随后 `ms=33.43 msT=33.43 n=1`。新增 env
+  `NINFER_DF2_TREE16_EV_OBSERVE`（默认 on；=0 关闭 observe，selector 仅静态成本 → 给定 plan 确定性
+  选 T，供数值门禁/复现）；`evobs0` 臂全部 `skipped=1`（obs=0）。
+- **read_tree16_plan**：改为持久 pinned host staging（cudaHostAlloc；失败回退 pageable）+ 单次
+  sync；EV off 不读；每行一次 sync 保留（host EV 决策必需，彻底去除需设备侧 EV 或 Forward 重排）。
+- **GPU A/B（短 greedy 42/128，round15 build）**：d12 ev 99.3/94.5 → **evtrim 110.5/113.2
+  （+11%/+20%，accept 21.8/22.5% vs 22.5/22.3%）**；d7 ev 109.0/86.0 vs evtrim 107.3/86.5（持平，
+  observe 修复后不再出现 round14 的 B 下降）；仍低于 chain 短 A（d7 124.8、d12 120.6）→ Tree-16/
+  EV/TRIM 默认仍 off。round 中位数：d12 trim T=4(W=4) 22.9ms vs ev T=4(W=13) 30.6ms（−25%）；
+  d7 trim T=4 29.0 vs 31.1ms。observe=0 静态 EV：d12 evtrim 105.8/104.7 vs ev 101.7/89.7。
+- **数值/确定性**：OBSERVE=0 下同臂重复请求 a1==a2 逐位可复现（evstat/evtrimstat d7&d12、
+  chain 亦然）；trim vs untrim 在 OBSERVE=0 下输出仍不同（a1/b1/并发，math/长 prompt 两侧一致），
+  即 W 变化触发宽度依赖 GEMM 分派/舍入差异，非状态错误；chain 输出与 round14 构建逐位一致
+  （d7 a1 7fa9691d/b1 f50a94cd、d12 a1 2bde45d4/b1 cfa5d5d4）。canonical 24-id/PPL CLI 金标
+  本轮受阻：35B q4native/abliterated artifact 的 `ninfer.exe`/`ninfer-perplexity.exe` 在
+  `[ple] window` 后 0xC0000005 崩溃（fp8/rk4v4、--no-cuda-graph、profile、prefill-stage 环境变量
+  均复现；27B artifact CLI 正常；serve 正常）→ 单开任务定位；trim 数值校验以 serve 确定性对照为准。
+- **WDDM 低点（wddm-pin 核实，不改码）**：709–840 MiB 是 8-state 构造稳态基线余量偏低：
+  StateImage slot-major pool 1152MiB（16×72MiB）vs tier-plan fixed state 571.4MiB（8 张）→
+  约 581MiB 未计入；DFlash2 pack drafter 首次加载 ≈519MiB；tree16 scratch 懒分配 ≈53MiB（grant
+  70MiB 已计入 fixed）；prefill staging arena 一次性 232MiB（`162.4MiB/layer` 是累计流量不是占用）。
+  ev_d7 708.9 在冷 9963 prefill 期间（3.1s 足够 3×200ms 采样）；`[pivot] uploads=2903(2177MB)` 在
+  enter 之后且不新增显存；ev_d12 840.2 在短 prompt tree EV decode 尾段；evtrim 未触发是 LMCache
+  9957/9963 命中混淆（无冷 prefill）。无 tree 的历史 eager 臂同样 727–838MiB。建议保持现状由
+  WDDM governor 安全处理；后续加 `[mem-trace]` 诊断 + 冷缓存重跑 evtrim，评估 StateImage 第二 pass
+  按需映射/计价修正或 1-state/EC 权衡；稳态 free 0.7–0.9GiB < high=1100 可能反复 enter/release。
+- 发布 v1.4.8-rtx4090（默认同 v1.4.7；observe 首样本修复默认生效，新 OBSERVE 开关默认 on）。
