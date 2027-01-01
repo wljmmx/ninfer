@@ -304,3 +304,15 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
 - **无投机 state1**（同计数 prompt）：C8 recipe decode 113.5/121.1，C1 recipe（EC14900，`--max-concurrency 1`）118.5；开 `NINFER_HOST_LEG_LAYER_GRAPH=1`（host-leg 单列层图）后 C8 123.7/122.8/125.3、C1 123.5/121.3。**仍 <130**。隔离 serve 的 C1/部分首请求出现 total 2.4–2.9s 但 engine-wall 仅 0.4–0.5s（decode 指标被压低至 56 tok/s 左右），steady req#3–4 才回到 118–125。
 - **探针对比**：计数 prompt k12 state1 与 state8 探针臂的 `[layer]` 均 0.45–0.46ms/层（mixer 0.14 + ffn 0.31–0.32）、launch 稳态 22–25ms，host 提交成本相同；state8 解码指标差异来自 prompt cache/TTFT 口径与 geometry 下 checkpoint 命中差异，不是 host 层成本变快。
 - **状态**：live 已恢复为更新后的 release（pid **103296**，free 2133.6MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off）；manifest task228 livePid 已更新。代码 master `f8a91503c`（文档）/代码 `bdf3913ce`，repo-current master 已同步。
+
+## 19. Round 10：无投机 state1 时序探针与 >130 缺口（2027-01-02 01:48）
+
+- **时序探针**（C8 state1 无投机，计数 prompt，`NINFER_STAGE_TIMING=1 NINFER_DECODE_GPU_GRAPH=1 NINFER_HOST_LEG_LAYER_GRAPH=1 NINFER_LAYER_GRAPH_REPORT=1`，v27）：decode 稳态 `[layer]` columns=1 **0.13–0.14ms/层**（mixer 0.03 + ffn 0.10；`[ffn]` route/ensure/mask/device/cpu=0、shared 0.1），40 层 host 提交约 **5.3ms/token**，layer graph `captures=40 replays=40`（每层 host_leg_form 包裹 routed_swiglu）；实际每 token 墙 ~8.1–8.2ms → **主要是 GPU/每 token 计算**（40 层 attention+MoE GEMM），host 提交已不是瓶颈。计数 prompt no-spec 稳态：C8 113.5/121.1（v24/v27），C1 118.5（v24 C1）。
+- **组合尝试**：
+  - C8 + `NINFER_HOST_LEG_LAYER_GRAPH=1`（v26）：123.7/122.8/125.3（req#1 有 2.9s total/0.5s engine-wall 的启动停顿）。
+  - C1(EC14900) + `NINFER_HOST_LEG_LAYER_GRAPH=1`（v26）：123.5/121.3（req#1/#2 有 2.4–2.7s total 停顿）。
+  - C1 + `NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS=60000`（v30）：119.2/127.0；再加 layer graph 6 次请求（v31）：119.5/119.7/125.3/120.3（req#1/#2 仍 2.4–2.8s 停顿）。
+  - compact R4b + EC14500 + layer graph（v28）：119.1/119.3（coverage 0.9999/1.0000），无增益。
+  - C1 Fibonacci 256-token（v29，cooldown=3000）：72.5/116.4/61.5（req#1/#3 有 ~2s 停顿）。
+- **发现的风险**：C1 no-spec 捕获 whole-step ordinary graph families=8；hot-set idle 过渡会触发 `release_decode_graphs_for_memory` + `recapture_decode_graphs_for_memory`，日志见多次 `decode graphs recaptured ... ordinary graph families=8`，其中一次 `decode graph recapture failed: bad allocation (eager until restart)`；首请求/重捕期间总墙多出 ~2s（decode 指标被压低到 56–61）。默认 cooldown=3000 会让这种重捕更频繁；live DFlash2（eager，无 decode graph family）不受影响，但 C1/no-spec 捕获图模式需要后续把“热集早期适配”限定在不触发捕获图频繁重捕的条件（或热集过渡不释放整步图）。
+- **结论**：无投机 state1 稳态仍 **119–127 tok/s**（最好 127.0），未稳定 >130；剩余 ~0.4–0.8ms/token 在 GPU token 计算，需要 kernel/attention/MoE 级优化或更优执行形式。live 已恢复（pid **104208**，free 2132.5MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off）；manifest task228 livePid 已更新。代码 master `9cc40d59a`（文档）/`bdf3913ce`（代码）。
