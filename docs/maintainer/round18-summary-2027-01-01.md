@@ -217,3 +217,14 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
   - **运行中 1→8 grow compact=1（排队 burst 8）**：`admission-pre grow: QSA compact index geometry epoch change active=1 target=8; retained checkpoint/prefix cache entries invalidated` → `admission-pre grow active=1->8 queued=6` → `[graph] ordinary family captured ... batches=8 profiles=64`；burst wall 最大 ~4.4s（非 compact 之前约 3.3–3.8s，+~0.6s），after_burst lanes=8、free 2204.6、WDDM off；QSA slots 32768/131072（small growth 的 slots 在 non-idle 未变，idle 后 `QSA geometry change slots 32768->16384 window131072->32768 index_rows16->16`）；无 OOM/WDDM。
   - 1M（blocks_per_row=262144）仅 host 纯函数/planner 单测通过（state1 825MiB/state2 1650/state4 3300/state8 6600；1→8 grow index峰值 5857.5MiB + state images）；未做 1M GPU 长跑（SSD KV spill 场景待专门窗口验证）。
   - 剩余 GPU 门禁：active shrink 跨 bucket（5→4/4→3/3→2/2→1 或 idle shrink 8→1）与 retained cache 失效后 resident 请求正确性；merged prefill/continuous batch 跨 bucket；1M/C8×1M SSD spill 场景 prefill/decode 与 WDDM/OOM；默认 full 未把 index_device 计入 fixed（opt-in compact 才计，保持既有默认账目）。
+
+
+## 12. R4b 追加 GPU 门禁（idle/active shrink）与 compact+EC 实验（2027-01-01 23:52）
+
+- **state4 启动 compact=1 idle shrink 跨 bucket 验证**（v10_s4_shrink_compact，spec none，dwell0，adaptive off）：startup index_rows=8/16 mapped_lanes=4 → leaf 660MiB+coarse165=825MiB（[qsa-stream] index_total_mib=660.0；[tier-plan] priced into VRAM fixed 825.0），QSA 16384/32768；`active shrink base=4->3 sustained_low=20111ms resident=none released=124MiB index_rows_change=0 graphs=preserved`（同 bucket4）；`idle state resize: QSA compact index geometry epoch change target_lanes=2; retained checkpoint/prefix cache entries invalidated` → `idle shrink base=3->2` → QSA small growth slots 16384->32768 window 32768->131072 index_rows 4->4；再 `QSA compact index geometry epoch change target_lanes=1` → `idle shrink base=2->1` → index_rows=2；final lanes=1 free **3910.3MiB**、pool 12782.25、WDDM off，无 OOM/崩溃。跨 bucket 的 active shrink（如 5→4）未单独实跑，代码走同一 resize_state_image_slots→resize_index_rows 路径。
+- **compact + 显式 EC 对 state1 no-spec chat 的影响**（r18_adapt same-prompt 128 tokens ×4，adaptive on，hot-set 8192）：
+  - compact EC12800：req#4/#5 = **115.6/117.2**，coverage 0.8392→0.9936，free end 3752.2MiB、pool 12782.25。
+  - compact EC14500：**126.9/130.5**，coverage 0.8526→0.9943，free end 2215.9MiB、pool 14463.75。
+  - compact EC15000：119.7/115.7（prefill 287/289 vs 208/211，波动/输出路径差异；coverage 0.8728→0.9964），free end 2331.7、pool 14968.5。
+  - 结论：compact 释放的 ~1.44GiB 让它可以在 state1 把 EC 从 12800 提到 14500 同时保留 free≈2.2GiB（不触发 WDDM），chat no-spec 约 +10%（117→127–130，接近 >130）；EC15000 未见进一步提升（需重复 A/B 确认噪声）。当前 S1 ceiling 仍固定在启动 baseline，不会自动把 compact 释放的 VRAM 转 EC；若要让默认吃到，需要改纯状态 EC ceiling 策略（对称、按 compact index 释放 + state credit，并保留 1M grow prefill reserve），属后续 controller 任务。
+- 1M（blocks_per_row=262144）仍仅 host 单测/planner 验证；C8×1M 的 SSD KV spill 实际 GPU 场景、active shrink 跨 bucket、merged prefill/continuous batch 跨 bucket 仍待门禁。
