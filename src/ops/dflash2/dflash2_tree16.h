@@ -62,9 +62,42 @@ inline bool df2_tree16_cal_value_enabled(const char* value) {
     return value != nullptr && value[0] != '\0' && df2_tree16_cal_env_truthy(value);
 }
 
+/// Round 10 changed the default to OFF; round 11 keeps it OFF while EV width clipping is A/B'd.
+/// This is the single switch to flip when lead restores default ON: an unset env then enables the
+/// tree globally (same as a truthy explicit env) and the round-aware auto gate
+/// `df2_tree16_cal_allowed` (draft_conf<=0, k>=8, greedy/no-grammar) restricts each round in
+/// draft.cpp. decode.cpp's bypass precheck and model_instance.cpp's scratch request follow
+/// `df2_tree16_cal_enabled()`; they do not yet consult k/draft_conf, so with the default flipped
+/// they may bypass/request for rounds draft.cpp later keeps on chain (correct but eager); see
+/// docs/maintainer/tree16-ev-width-round11.md for the required follow-up edits.
+inline constexpr bool kTree16CalAutoDefaultOn = false;
+
 inline bool df2_tree16_cal_enabled() {
-    static const bool on = df2_tree16_cal_value_enabled(df2_tree16_cal_env_value());
+    static const bool on = [] {
+        const char* value = df2_tree16_cal_env_value();
+        return value != nullptr ? df2_tree16_cal_value_enabled(value) : kTree16CalAutoDefaultOn;
+    }();
     return on;
+}
+
+/// Round 11 (task-81): ninfer semantics for Strata's `df2_tree16_cal_allowed` auto gate.
+/// Strata: an explicit STRATA_DF2_TREE16_CAL env ALWAYS wins; with no explicit env, Tree-16 is
+/// auto-allowed only when draft_conf <= 0 && requested width >= 8. ninfer has no --draft-conf
+/// CLI; the corresponding inputs are `state.execution.draft_conf` (>0 when draft_conf pruning is
+/// active) and `--draft-tokens` k, plus the round's greedy/no-grammar facts (tree verification is
+/// greedy-only). `explicit_env_set` means the operator set NINFER_DF2_TREE16_CAL (or its STRATA
+/// alias) at all, even to an empty/falsy value.
+inline constexpr bool df2_tree16_cal_allowed(bool explicit_env_set, bool draft_conf_positive,
+                                             int draft_tokens, bool greedy_no_grammar) noexcept {
+    return explicit_env_set ||
+           (!draft_conf_positive && draft_tokens >= 8 && greedy_no_grammar);
+}
+
+inline bool df2_tree16_cal_round_enabled(const char* cal_env_value, bool draft_conf_positive,
+                                         int draft_tokens, bool greedy_no_grammar) noexcept {
+    if (cal_env_value != nullptr) { return df2_tree16_cal_value_enabled(cal_env_value); }
+    return kTree16CalAutoDefaultOn &&
+           df2_tree16_cal_allowed(false, draft_conf_positive, draft_tokens, greedy_no_grammar);
 }
 
 /// True only when the calibrated Tree-16 switch is on and the engine runs the DFlash2 speculative
@@ -425,6 +458,248 @@ inline constexpr bool cal_tree16_server_ev_enabled(bool cal_tree_active, bool di
                                                    bool draft_conf_set, double draft_conf) {
     return cal_tree_active && !dink_on && !(draft_conf_set && draft_conf <= 0.0);
 }
+
+// ---- Round 11 (task-81): EV tree-width clipping -----------------------------------------------
+// Port of Strata v0.2.48's Rtx30SpecSelector::choose_tree16_T + generate.cpp choose_cal_tree16_T
+// (palette {2,3,4,6,8,12,16}), adapted to ninfer's TreePlan16 (cap <= 16) and a configurable cost
+// table because ninfer has no measured 4090 ms[T] prior yet. Pure host/header-only: inputs are
+// the selector plan's per-node reach[u], cost priors / online ms[T] by context bucket, the GDN
+// rejection penalty and hysteresis; output is a width T in the palette <= min(cap, plan.T,
+// max_width). `NINFER_DF2_TREE16_EV` (default off) gates the use in draft.cpp; `NINFER_DF2_TREE16_EV_MAXT`
+// defaults to a conservative 8 (palette {2,3,4,6,8}), 16 restores the full palette.
+
+inline bool df2_tree16_ev_value_enabled(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0' || value[0] == '0') { return false; }
+    const auto iequals = [](const char* a, const char* b) noexcept {
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a++;
+            if (ca >= 'A' && ca <= 'Z') { ca = static_cast<char>(ca - 'A' + 'a'); }
+            if (ca != *b++) { return false; }
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return !(iequals(value, "false") || iequals(value, "off") || iequals(value, "no"));
+}
+
+inline bool df2_tree16_ev_enabled() noexcept {
+    static const bool on = df2_tree16_ev_value_enabled(std::getenv("NINFER_DF2_TREE16_EV"));
+    return on;
+}
+
+inline double df2_tree16_ev_env_double(const char* name, double fallback, double lo,
+                                       double hi) noexcept {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') { return fallback; }
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (end == value || *end != '\0' || !std::isfinite(parsed)) { return fallback; }
+    return std::clamp(parsed, lo, hi);
+}
+
+inline int df2_tree16_ev_env_int(const char* name, int fallback, int lo, int hi) noexcept {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') { return fallback; }
+    char* end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < lo || parsed > hi) { return fallback; }
+    return static_cast<int>(parsed);
+}
+
+struct Tree16EvConfig {
+    double hyst_margin = 0.015;            // Strata default 1.5%
+    double gdn_recover_ms_per_rej = 0.06;  // GDN rejection recovery penalty per expected rejection
+    double base_ms = 22.0;                 // ninfer round-cost prior at T=0 (ms; fixed part)
+    double step_ms = 1.5;                  // prior marginal cost per tree node (ms)
+    double tree_cal_prior = 0.75;          // prior tree_cal = EWMA accepted / EWMA raw reach sum
+    int max_width = 8;                     // conservative palette cap {2,3,4,6,8}; 16 = full palette
+};
+
+inline Tree16EvConfig df2_tree16_ev_config_from_env() noexcept {
+    Tree16EvConfig c;
+    c.hyst_margin =
+        df2_tree16_ev_env_double("NINFER_DF2_TREE16_EV_HYST", c.hyst_margin, 0.0, 0.25);
+    c.gdn_recover_ms_per_rej = df2_tree16_ev_env_double(
+        "NINFER_DF2_TREE16_EV_GDN_MS", c.gdn_recover_ms_per_rej, 0.0, 2.0);
+    c.base_ms = df2_tree16_ev_env_double("NINFER_DF2_TREE16_EV_BASE_MS", c.base_ms, 0.0, 200.0);
+    c.step_ms = df2_tree16_ev_env_double("NINFER_DF2_TREE16_EV_STEP_MS", c.step_ms, 0.0, 20.0);
+    c.tree_cal_prior =
+        df2_tree16_ev_env_double("NINFER_DF2_TREE16_EV_CAL", c.tree_cal_prior, 0.05, 1.05);
+    c.max_width = df2_tree16_ev_env_int("NINFER_DF2_TREE16_EV_MAXT", c.max_width, 2, 16);
+    return c;
+}
+
+struct Tree16EvSelector {
+    static constexpr int kMaxN = 16;
+    static constexpr int kCtxBuckets = 3;  // 0: <3K, 1: 3K..12K, 2: >=12K (Strata thresholds)
+
+    Tree16EvConfig cfg;
+    double ms[kCtxBuckets][kMaxN + 1] = {};
+    int obs[kCtxBuckets][kMaxN + 1] = {};
+    int cur_b_ = 0;
+    double tree_obs_hit_ = 0.0;
+    double tree_obs_raw_ = 0.0;
+    double miss_frac_ema_ = 0.0;
+    double miss_cost_per_row_ms_ = 0.0;
+    int last_T_ = 0;
+    mutable double last_tree_raw_acc_ = 0.0;
+
+    Tree16EvSelector() : cfg{} { reset(); }
+    explicit Tree16EvSelector(Tree16EvConfig config) : cfg(config) { reset(); }
+
+    static constexpr int ctx_bucket_of(std::int64_t pos) noexcept {
+        if (pos < 3072) { return 0; }
+        if (pos < 12288) { return 1; }
+        return 2;
+    }
+
+    void reset() noexcept {
+        cur_b_ = 0;
+        last_T_ = 0;
+        miss_frac_ema_ = 0.0;
+        miss_cost_per_row_ms_ = 0.0;
+        tree_obs_raw_ = 2.0;
+        tree_obs_hit_ = 2.0 * std::clamp(cfg.tree_cal_prior, 0.05, 1.05);
+        last_tree_raw_acc_ = 0.0;
+        for (int b = 0; b < kCtxBuckets; ++b) {
+            for (int t = 0; t <= kMaxN; ++t) {
+                ms[b][t] = prior_of(t, b);
+                obs[b][t] = 0;
+            }
+        }
+    }
+
+    double prior_of(int t, int b = -1) const noexcept {
+        const int idx = std::clamp(t, 0, kMaxN);
+        const int bb = (b >= 0 && b < kCtxBuckets) ? b : cur_b_;
+        const double base = cfg.base_ms + cfg.step_ms * static_cast<double>(idx);
+        const double ctx_add =
+            (bb == 0) ? 0.0 : (bb == 1 ? (0.45 + 0.12 * idx) : (1.10 + 0.25 * idx));
+        return base + ctx_add;
+    }
+
+    void set_context(std::int64_t pos) noexcept {
+        const int b = ctx_bucket_of(pos);
+        if (b != cur_b_) {
+            cur_b_ = b;
+            last_T_ = 0;
+        }
+    }
+
+    double tree_cal() const noexcept {
+        return std::clamp(tree_obs_hit_ / std::max(0.10, tree_obs_raw_), 0.05, 1.05);
+    }
+
+    double est_ms(int T) const noexcept {
+        const int b = cur_b_;
+        if (T < 1) { return ms[b][1]; }
+        if (T > kMaxN) { return ms[b][kMaxN] + cfg.step_ms * static_cast<double>(T - kMaxN); }
+        return ms[b][T];
+    }
+
+    double effective_ms(int T, double ec, double draft_ms_saved = 0.0) const noexcept {
+        const double base = std::max(0.5, est_ms(T) - draft_ms_saved);
+        const double exp_rej = std::max(0.0, static_cast<double>(T) - ec);
+        const double gdn_pen =
+            (T >= 4) ? (cfg.gdn_recover_ms_per_rej * exp_rej) : 0.0;
+        const double miss_pen =
+            (T >= 2) ? (miss_cost_per_row_ms_ * static_cast<double>(T - 1)) : 0.0;
+        return base + gdn_pen + miss_pen;
+    }
+
+    /// Optimal prefix size T* in the Strata calibrated EV palette {2,3,4,6,8,12,16}, clamped to
+    /// cap, plan.T and cfg.max_width. Hysteresis sticks with the previous width while the best
+    /// rate is within (1+hyst_margin) of the previous width's rate. Updates last_T_ (the chosen
+    /// width) so repeated calls across rounds implement hysteresis without a separate observe().
+    int choose_tree16_T(const TreePlan16& plan, int cap, double draft_ms_saved = 0.0) noexcept {
+        const int lim = std::min({cap, plan.T, kMaxN, std::clamp(cfg.max_width, 2, kMaxN)});
+        last_tree_raw_acc_ = 0.0;
+        if (lim <= 1) {
+            last_T_ = std::max(1, lim);
+            return last_T_;
+        }
+        const double tc = tree_cal();
+        double rates[kMaxN + 1] = {};
+        double raw_acc_at[kMaxN + 1] = {};
+        double raw_acc = 0.0;
+        double ec = 1.0;
+        int max_eval = 2;
+        for (int t = 2; t <= lim; ++t) {
+            const double r = std::clamp(static_cast<double>(plan.reach[t - 1]), 0.0, 1.0);
+            if (t > 2 && r <= 1e-4) { break; }
+            raw_acc += r;
+            raw_acc_at[t] = raw_acc;
+            ec += std::clamp(r * tc, 0.0, 1.0);
+            rates[t] = ec / effective_ms(t, ec, draft_ms_saved);
+            max_eval = t;
+        }
+        static constexpr int kPalette[] = {2, 3, 4, 6, 8, 12, 16};
+        int best_T = 2;
+        double best_rate = rates[2];
+        bool have_last = false;
+        for (const int b : kPalette) {
+            if (b > lim || b > max_eval) { break; }
+            if (b == last_T_) { have_last = true; }
+            if (rates[b] > best_rate) {
+                best_rate = rates[b];
+                best_T = b;
+            }
+        }
+        int chosen = best_T;
+        if (cfg.hyst_margin > 0.0 && have_last && last_T_ >= 2 && last_T_ <= max_eval &&
+            best_T != last_T_) {
+            if (best_rate <= rates[last_T_] * (1.0 + cfg.hyst_margin)) { chosen = last_T_; }
+        }
+        last_tree_raw_acc_ = raw_acc_at[chosen];
+        last_T_ = chosen;
+        return chosen;
+    }
+
+    /// Online update (Strata Rtx30SpecSelector::observe): EWMA of ms[bucket][T], tree acceptance
+    /// calibration (accepted drafts vs the last chosen raw reach sum), optional miss fraction and
+    /// single-round graph/OS spike rejection. draft.cpp currently runs with the static prior cost
+    /// table (round timing is owned by decode.cpp, outside task-81's write scope); host tests pin
+    /// this API for a later timing handoff.
+    void observe(int T, double round_ms, int accepted = -1, bool is_tree = false,
+                 double miss_frac = -1.0) noexcept {
+        if (T < 1 || T > kMaxN || !(round_ms > 0.1) || round_ms > 1000.0) { return; }
+        last_T_ = T;
+        const int b = cur_b_;
+        if (accepted >= 0 && T >= 2) {
+            if (is_tree && last_tree_raw_acc_ > 0.05) {
+                const double a_d =
+                    static_cast<double>(std::clamp(accepted, 0, T - 1));
+                tree_obs_hit_ = 0.88 * tree_obs_hit_ + 0.12 * a_d;
+                tree_obs_raw_ = 0.88 * tree_obs_raw_ + 0.12 * last_tree_raw_acc_;
+            }
+        }
+        if (miss_frac >= 0.0 && miss_frac <= 1.0) {
+            const double prev = miss_frac_ema_;
+            miss_frac_ema_ =
+                (obs[b][T] == 0 && prev == 0.0) ? miss_frac : (0.85 * prev + 0.15 * miss_frac);
+            const double spike = std::max(0.0, miss_frac - miss_frac_ema_);
+            miss_cost_per_row_ms_ = 0.7 * miss_cost_per_row_ms_ + 0.3 * (spike * 4.0);
+        }
+        const double max_jump = 12.0;
+        if (obs[b][T] >= 1 && round_ms > 1.60 * ms[b][T]) { return; }
+        if (obs[b][T] == 0 && T >= 2 && round_ms > ms[b][T - 1] + max_jump) { return; }
+        const double alpha = (obs[b][T] < 4) ? 0.35 : 0.12;
+        ms[b][T] = (obs[b][T] == 0) ? round_ms : ((1.0 - alpha) * ms[b][T] + alpha * round_ms);
+        ++obs[b][T];
+        double off_sum = 0.0;
+        int off_n = 0;
+        for (int u = 1; u <= kMaxN; ++u) {
+            if (obs[b][u] > 0) {
+                off_sum += (ms[b][u] - prior_of(u, b));
+                ++off_n;
+            }
+        }
+        const double shift = (off_n > 0) ? (off_sum / static_cast<double>(off_n)) : 0.0;
+        for (int u = 1; u <= kMaxN; ++u) {
+            if (obs[b][u] == 0) { ms[b][u] = std::max(1.0, prior_of(u, b) + shift); }
+            if (u >= 2 && ms[b][u] < ms[b][u - 1] + 0.12) { ms[b][u] = ms[b][u - 1] + 0.12; }
+        }
+    }
+};
 
 // ---- GPU selector slot contract (T16-B) --------------------------------------------------------
 // The GPU selector (`df2_select_tree16_calibrated`) writes a fixed set of slots in best-first order:

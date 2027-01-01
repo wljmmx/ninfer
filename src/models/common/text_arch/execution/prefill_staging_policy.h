@@ -118,4 +118,37 @@ inline constexpr std::size_t kArenaAlignBytes = std::size_t{8} << 20;
     return capacity <= free_bytes && free_bytes - capacity >= reserve_bytes;
 }
 
+// task-83: prefill staging contract kept free after a small-state QSA grow.
+//   reserve_mib          staging free-VRAM reserve (default 978)
+//   arena_mib            the arena actually granted/observed (232 with the round-10 32 MiB
+//                        slack), or the budget cap before the first staging observation
+//   budget_cap_mib       process staging cap (default 384; 0 = unbounded) — only clamps the
+//                        observed arena, never charged in addition to it
+//   workspace_margin_mib first cold prefill chunk workspace margin (default 320)
+[[nodiscard]] inline constexpr std::uint64_t prefill_keep_mib(
+    std::uint64_t reserve_mib, std::uint64_t arena_mib, std::uint64_t budget_cap_mib,
+    std::uint64_t workspace_margin_mib) noexcept {
+    std::uint64_t arena = arena_mib;
+    // No staging observation yet: fall back to the process budget cap (default 384 MiB).
+    if (arena == 0) arena = budget_cap_mib != 0 ? budget_cap_mib : 384ULL;
+    if (budget_cap_mib != 0 && arena > budget_cap_mib) arena = budget_cap_mib;
+    return reserve_mib + arena + workspace_margin_mib;
+}
+
+// task-83: device bytes required before growing QSA stream slots current -> target, mirroring
+// state_profile_qsa_headroom(): net slot delta + one old layer (the resize peak) + keep_mib.
+// Returns 0 when slots do not grow (window-only growth needs no device headroom).
+[[nodiscard]] inline constexpr std::uint64_t qsa_growth_need_device_bytes(
+    std::uint64_t current_slots, std::uint64_t target_slots, std::uint64_t unit_bytes,
+    std::uint64_t layers, std::uint64_t keep_mib) noexcept {
+    if (target_slots <= current_slots || unit_bytes == 0) return 0;
+    const std::uint64_t delta = (target_slots - current_slots) * unit_bytes;
+    const std::uint64_t old_layer = layers == 0 ? 0 : (current_slots * unit_bytes) / layers;
+    const std::uint64_t keep_bytes =
+        keep_mib > (std::numeric_limits<std::uint64_t>::max() >> 20)
+            ? std::numeric_limits<std::uint64_t>::max()
+            : (keep_mib << 20);
+    return saturating_add(saturating_add(delta, old_layer), keep_bytes);
+}
+
 } // namespace ninfer::prefill_staging

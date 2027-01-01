@@ -2928,6 +2928,21 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                          finish != nullptr ? 1 : 0, what, ms);
             std::fflush(stderr);
         };
+        // task-80: per-stage host/GPU wall split around the captured Finish body. The existing
+        // NINFER_SPEC_ROUND_TIMING stamps give cumulative points; this line isolates the
+        // captured-only host steps (spec_verify_device_prepare, QSA pre-pin, PLE stage, upload
+        // server, graph launch, device wait) and also works for the eager arm (prepare/PLE zero).
+        const bool capture_timing = std::getenv("NINFER_DFLASH_CAPTURE_TIMING") != nullptr;
+        const auto capture_ms = [](Clock::time_point a, Clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        double capture_prepare_ms = 0.0;
+        double capture_prepin_ms  = 0.0;
+        double capture_ple_ms     = 0.0;
+        double capture_upload_start_ms = 0.0;
+        double capture_launch_ms  = 0.0;
+        double capture_wait_ms    = 0.0;
+        double capture_upload_stop_ms = 0.0;
         round_stamp("ingress");
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
@@ -3094,9 +3109,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             const bool hybrid_rejects_profile =
                 chosen == nullptr ||
                 !dflash2_finish_graph_frontier_allowed(chosen->max);
-            if (!hybrid_rejects_profile &&
-                speculative_finish_graphs.covers(graph_batch, maximum_frontier) &&
-                execution::spec_verify_device_prepare(parameters, device.stream)) {
+            const bool force_eager_replay = dflash2_finish_graph_replay_forced_eager();
+            const bool covers_profile =
+                !hybrid_rejects_profile &&
+                speculative_finish_graphs.covers(graph_batch, maximum_frontier);
+            const auto prepare_begin = Clock::now();
+            const bool device_prepared =
+                !force_eager_replay && covers_profile &&
+                execution::spec_verify_device_prepare(parameters, device.stream);
+            if (capture_timing) { capture_prepare_ms = capture_ms(prepare_begin, Clock::now()); }
+            if (device_prepared) {
                 if (chosen == nullptr) {
                     throw std::logic_error("DFlash graph profile coverage is incomplete");
                 }
@@ -3107,6 +3129,15 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                     1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
                            capacity, static_cast<std::uint64_t>(chosen->max) +
                                          draft_window + 1ULL))};
+            } else if (force_eager_replay) {
+                static bool told_force_eager = false;
+                if (!told_force_eager) {
+                    told_force_eager = true;
+                    std::fprintf(stderr,
+                                 "[spec-finish] hybrid diagnostic: NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER "
+                                 "keeps the captured family but runs DFlash2 Finish eagerly\n");
+                    std::fflush(stderr);
+                }
             } else if (chosen != nullptr && hybrid_rejects_profile) {
                 static bool told_hybrid = false;
                 if (!told_hybrid) {
@@ -3200,6 +3231,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             }
         }
         if (finish != nullptr) {
+            const auto prepin_begin = capture_timing ? Clock::now() : Clock::time_point{};
             auto* qsa_runtime = decoder->text_kv.qsa_stream_runtime();
             if (qsa_runtime != nullptr && qsa_runtime->enabled()) {
                 std::vector<std::int32_t> qsa_rows(lanes.size());
@@ -3227,10 +3259,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                     }
                 }
             }
+            if (capture_timing) { capture_prepin_ms = capture_ms(prepin_begin, Clock::now()); }
         }
         round_stamp("qsa_prepin_done");
         const bool spec_ple_finish = finish != nullptr && ple != nullptr && ple->present();
         if (spec_ple_finish) {
+            const auto ple_begin = capture_timing ? Clock::now() : Clock::time_point{};
             std::vector<std::int32_t> ids(lanes.size() * width);
             std::vector<std::int32_t> slots(lanes.size());
             std::vector<std::uint32_t> live(lanes.size());
@@ -3258,16 +3292,25 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             ple->stage().set_capture_embedding(true);
             ple->stage().begin(window, device.execution_view(), /*defer_ready=*/false);
             ple->window_opened(static_cast<std::int32_t>(width), /*deferred=*/true);
+            if (capture_timing) { capture_ple_ms = capture_ms(ple_begin, Clock::now()); }
         }
         round_stamp("ple_staged");
         trace("forward");
         UploadServerRound finish_upload_server;
-        if (finish != nullptr) { finish_upload_server.start(); }
+        if (finish != nullptr) {
+            const auto upload_begin = capture_timing ? Clock::now() : Clock::time_point{};
+            finish_upload_server.start();
+            if (capture_timing) {
+                capture_upload_start_ms = capture_ms(upload_begin, Clock::now());
+            }
+        }
         {
+            const auto launch_begin = capture_timing ? Clock::now() : Clock::time_point{};
             ::SpecVerifyGraphScope verify_scope(finish != nullptr);
             execution::dflash_decode_batch(schedule_state, batch, draft_window, finish_envelopes,
                                            target_envelope, finish,
                                            execution::SpeculativePhase::Finish);
+            if (capture_timing) { capture_launch_ms = capture_ms(launch_begin, Clock::now()); }
         }
         round_stamp("finish_queued");
         if (spec_ple_finish) { ple->stage().set_capture_embedding(false); }
@@ -3275,12 +3318,35 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         submit_range.reset();
         timing.begin_wait();
         {
+            const auto wait_begin = capture_timing ? Clock::now() : Clock::time_point{};
             nvtx::ScopedRange wait_range(nvtx::Name::DecodeDFlashWait, nvtx::Category::Control,
                                          static_cast<std::uint64_t>(lanes.size()));
             wait_decode_stream(device.stream);
+            if (capture_timing) { capture_wait_ms = capture_ms(wait_begin, Clock::now()); }
         }
         round_stamp("device_done");
-        finish_upload_server.stop();
+        {
+            const auto stop_begin = capture_timing ? Clock::now() : Clock::time_point{};
+            finish_upload_server.stop();
+            if (capture_timing) {
+                capture_upload_stop_ms = capture_ms(stop_begin, Clock::now());
+            }
+        }
+        if (finish != nullptr && std::getenv("NINFER_POOL_ADMIT_CHECK") != nullptr) {
+            // task-80 diagnostic: replay the host admission rule over the shadow set and report
+            // device/host disagreements (including a device seat/admit drop at 7K captured).
+            execution::graph_pool_admit_check(device.stream);
+        }
+        if (capture_timing) {
+            std::fprintf(stderr,
+                         "[spec-finish-t] round=%llu graph=%d prepare=%.3f prepin=%.3f ple=%.3f "
+                         "upload_start=%.3f launch=%.3f wait=%.3f upload_stop=%.3f ms\n",
+                         static_cast<unsigned long long>(round_timing_id), finish != nullptr ? 1 : 0,
+                         capture_prepare_ms, capture_prepin_ms, capture_ple_ms,
+                         capture_upload_start_ms, capture_launch_ms, capture_wait_ms,
+                         capture_upload_stop_ms);
+            std::fflush(stderr);
+        }
         trace("sync");
         timing.end_wait();
         if (ple != nullptr && ple->present() && ple->window_deferred()) {

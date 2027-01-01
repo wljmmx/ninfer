@@ -1411,3 +1411,45 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   binary 验证 6 臂全部 `arena on: 232/248 MiB`、0 denied、64K prefill 3.3–3.9k。见
   `prefill-after-idle-round10.md`、`prefill-staging-arena-round10-task77.md`。
 - **Round 10 总览**：`round10-hybrid-tree16-acceptance-prefill-2027-01-01.md`。
+
+## 20. Round 11：captured Finish 根因、Tree-16 EV 宽度/自动门禁、≥256k d7、growth-defer 验证（2027-01-01）
+
+- **captured Finish T=1 慢根因（task-80）**：captured 路径走 `ffn.cpp` 的 device-only verify
+  placement（`spec_verify_place`：每层 admit→seat→expand→mask3→masked routed_swiglu，并按层
+  发布 seat mirror + `moe_doorbell_wait_ready` 等 host upload 服务把 host-complement 专家经
+  PCIe 上传 GPU 池）；本模型 pool 16080 / host complement 14640，宽 verify 每层 104 route values，
+  41 层 ≈ +30–40 ms/轮。eager Finish 走 host-known split + `split_host_routed_ffn` CPU-half
+  （launch 段 ~40–48 ms，GPU wait≈0）。GPU 诊断（`NINFER_DFLASH_CAPTURE_TIMING=1`）：captured
+  短轮 `wait=35.8–77.0 ms`（prepare≈1.5–2.1、ple≈0.9–1.5、launch≈0.5–1.3），7K captured 轮
+  `wait=43.9–232.9 ms`；eager `launch=40–48 ms, wait=0.002 ms`。同布局对照 C(MAX=2047) vs
+  D(+FORCE_EAGER)：短 44.1 vs 86.1 tok/s；E(MAX=8191) vs E2(+FORCE_EAGER)：7K 17.8 vs 48.8；
+  full-KV+trim576 自身代价很小（A vs B 短 79.1→77.9）。7K accept 本轮 17.5%≈eager 15.2%
+  （round 10 的 6.4% 未复现）。**默认 hybrid 保持 off**（T=1 eager + device index）；修复需
+  ffn/expert_stream 的 graph-safe host-complement 验证路径（L 级）；高阈值桶（8191+）不启用。
+  新增诊断：`NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER`、`NINFER_DFLASH_CAPTURE_TIMING`、
+  `NINFER_POOL_ADMIT_CHECK`。见 `captured-finish-t1-rootcause-round11.md`。
+- **Tree-16 EV 宽度 + 自动门禁（task-81/82）**：`df2_tree16_cal_allowed = explicit ||
+  (!draft_conf_positive && draft_tokens>=8 && greedy_no_grammar)`，`kTree16CalAutoDefaultOn=false`；
+  `NINFER_DF2_TREE16_EV`（默认 off）实现 `Tree16EvSelector`（palette {2,3,4,6,8}，MAXT=16 放开
+  12/16，默认 max_width=8，reach/成本先验/GDN 惩罚/1.5% 迟滞/EWMA observe），
+  `build_tree16_verify_frame(node_limit)` 只激活前 T 节点。GPU（暖机）：短链 d12 120.1/29.7%、
+  满宽 tree 90.3/24.7%、**EV d12 101.6/23.1%**；d7 满宽 103.3/39.3%、**EV d7 111.0/39.2%**；
+  EV 比满宽 +8–15% decode，但仍低于链（-15% decode、-6.5pp accept）→ **Tree-16 默认保持 OFF**，
+  EV/SINK 为 opt-in。audit-3 的 tree 捕获方案（按 T 宽度独立树图 + mapped 元数据 + 独立
+  commit 图；ninfer 需先解决 GDN/PLE/QSA host 规划/同步与 per-lane frame）建议先过 G0（task-80
+  修复 captured Finish）再投入，且预期收益有限。见 `tree16-ev-width-round11.md`、
+  `tree16-capture-plan-round11.md`。
+- **d7 vs d12 ≥256k（task-84）**：257,774-token prompt（总 257,822）：d12 prefill 2.85k /
+  decode 58.2 / accept 11.5% (27/234)；d7 prefill 3.12k / decode 66.6 / accept 20.1% (27/134)。
+  230,242-token：d12 2.95k/49.7/13.1% vs d7 3.21k/60.2/16.1%。**k7 默认在 ≥256k 仍成立**；
+  task50 的 262k k12 结论未复现。
+- **growth-defer 验证（task-83）**：live 现场（v1.4.3 旧 1682 公式）：pool 13632、free
+  1373–1509，`QSA preflight refused free=1436.2 need_device=2155872256 staging_keep_mib=1682`，
+  几何保持 16384/32768，冷 59,538 prompt prefill 4.01k、denied=0。tier-ssd 修正 keep 按实际
+  授予 arena 计算：978+232+320=**1530**（无观测回退 1682），floor 跟随；16384→32768 need=1904
+  （1996488704）；退避 5→10→20→40→60s 且 RetryBackoff 每周期只打一次。GPU 验证：defer 臂
+  （slots=2 + QSA_STREAM_SLOTS=16384 + EC=13700）free 1555.6 / need 1888（keep 1514，arena 216）
+  → refused、backoff 5000/10000、几何保持 16384/32768、冷 prefill **4.03k**、denied=0；growth 臂
+  （同 env 无 EC 覆盖，free 2211）growth 放行 32768/131072、冷 prefill **3.84k**、denied=0。
+  见 `prefill-growth-defer-verify-round11.md`。
+- **Round 11 总览**：`round11-captured-finish-tree16-ev-256k-growth-2027-01-01.md`。

@@ -44,6 +44,12 @@ inline constexpr std::uint32_t kDflash2FinishGraphDefaultMaxFrontier = 2047;
 [[nodiscard]] std::uint32_t dflash2_finish_graph_max_frontier();
 [[nodiscard]] bool dflash2_finish_graph_frontier_allowed(std::uint32_t frontier);
 [[nodiscard]] bool dflash2_finish_graph_capture_requested();
+// task-80 diagnostic/A-B control: keep the captured Finish family (and the T=1 full-KV+trim
+// graph plan) alive, but force the runtime Finish selection to finish == nullptr. This compares
+// the captured replay against the exact eager body under the same capture/memory layout for
+// short frontiers where no MAX_FRONTIER threshold can separate capture from replay.
+//   NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER: unset/empty/0/false/off/no -> off; truthy -> on.
+[[nodiscard]] bool dflash2_finish_graph_replay_forced_eager();
 
 [[nodiscard]] execution::MtpCausalAttentionEnvelopes
 mtp_causal_attention_envelopes(std::uint32_t max_frontier, std::uint32_t k, std::uint32_t capacity);

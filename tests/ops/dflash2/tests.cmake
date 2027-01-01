@@ -29,3 +29,11 @@ ninfer_add_op_test(ninfer_tree16_round_cache_test
 ninfer_add_op_test(ninfer_tree16_tail_sink_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_tail_sink.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: T16 task-81 EV tree-width clipping (Strata Rtx30SpecSelector port: palette/cap,
+# reach decay, GDN rejection penalty, context buckets, hysteresis, online ms EWMA) and the ninfer
+# auto gate (explicit env wins; unset stays OFF until kTree16CalAutoDefaultOn flips, then
+# draft_conf<=0 && k>=8 && greedy/no-grammar).
+ninfer_add_op_test(ninfer_tree16_ev_width_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_ev_width.cpp"
+  LIBRARIES ninfer_ops)

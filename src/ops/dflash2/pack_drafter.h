@@ -238,9 +238,13 @@ public:
     // the frame is stored per engine lane, so a batched Forward keeps one frame per row. Requires a
     // successful select_tree16(). Does not alter the chain verify path: tree attention/state/
     // accept are the T16-C..E gaps in docs/maintainer/dflash2-tree16-t16c-verify-frame.md.
+    // T16 task-81 (EV width clipping): `max_columns` remains the verify rectangle width (the
+    // Finish readiness contract requires frame.columns == width); optional `node_limit` (0 =
+    // historical full plan) caps the number of live plan nodes materialised into the frame, so an
+    // EV-chosen T < width gets T live nodes plus inert tail columns [T, width).
     bool build_tree16_verify_frame(const std::int32_t* base_position,
                                    const std::int32_t* base_rope_position, int max_columns,
-                                   cudaStream_t stream, std::string& err);
+                                   cudaStream_t stream, std::string& err, int node_limit = 0);
 
     // Device view of the frame built for `sequence` (all-null / zero when none was built).
     [[nodiscard]] Tree16VerifyFrameView tree16_verify_frame(int sequence) const;

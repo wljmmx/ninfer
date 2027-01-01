@@ -113,9 +113,12 @@ inline void tree16_visible_matrix(const Tree16VerifyFrame& frame, std::uint8_t* 
     }
 }
 
-// Policy gate for a Tree-16 verify round (T16-E policy half): greedy-only, no grammar mask, and
-// FullCap width (the calibrated EV width selector needs an Rtx30SpecSelector equivalent and a
-// log_z_tail producer, neither of which ninfer has yet). Non-greedy rows must stay on the chain
+// Policy gate for a Tree-16 verify round (T16-E policy half): greedy-only and no grammar mask.
+// Width: round 11 (task-81) adds the host EV width selector (dflash2_tree16.h Tree16EvSelector,
+// Strata Rtx30SpecSelector port) so the plan can be a prefix T <= cap <= 16 instead of FullCap;
+// the verify rectangle stays at `width` columns (k+1) with [T, width) inert tail columns and
+// `plan_fits` still requires width <= 16 and a valid plan. The selector's log_z_tail producer is
+// wired as an opt-in (NINFER_DF2_TREE16_SINK default off). Non-greedy rows must stay on the chain
 // verifier: stochastic tree verification needs depth-keyed exp-race sampling (Gumbel draws keyed by
 // token and depth) and per-node ancestor penalty histories, which ninfer's sampler does not have.
 // An explicit zero / non-positive temperature is greedy; the caller evaluates `all_rows_greedy`

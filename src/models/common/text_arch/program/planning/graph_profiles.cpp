@@ -155,6 +155,16 @@ bool dflash2_finish_graph_capture_requested() {
     return dflash2_finish_graph_hybrid_enabled() && dflash2_finish_graph_max_frontier() > 0;
 }
 
+bool dflash2_finish_graph_replay_forced_eager() {
+    const char* const text = std::getenv("NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER");
+    if (text == nullptr || *text == '\0') { return false; }
+    std::string lowered(text);
+    for (char& ch : lowered) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return !(lowered == "0" || lowered == "false" || lowered == "off" || lowered == "no");
+}
+
 execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,
                                                                       std::uint32_t k,
                                                                       std::uint32_t capacity) {

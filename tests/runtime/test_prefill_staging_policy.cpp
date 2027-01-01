@@ -10,6 +10,7 @@
 //   * a replacement is budget-admitted against other arenas only;
 //   * a free check that fails preserves the existing arena (decision is taken before any free).
 #include "models/common/text_arch/execution/prefill_staging_policy.h"
+#include "core/controller_mode.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -100,6 +101,51 @@ int main() {
     expect(free_allows(1178 * MiB, 200 * MiB, reserve), "legacy 200 + 978 boundary is admitted");
     expect(free_allows(1177 * MiB, 200 * MiB, reserve) == false,
            "legacy 200 + 978 one MiB short is denied");
+
+    // --- task-83: state-profile QSA growth headroom guard -----------------------------
+    // Keep = reserve + granted arena (not the process budget cap) + workspace margin.
+    expect(prefill_keep_mib(978, 232, 384, 320) == 1530,
+           "granted 232 MiB arena: keep = 978 + 232 + 320 = 1530 MiB");
+    expect(prefill_keep_mib(978, 0, 384, 320) == 1682,
+           "before staging observation the budget-cap fallback keeps 1682 MiB");
+    expect(prefill_keep_mib(978, 200, 384, 320) == 1498,
+           "slack 0 arena 200 MiB gives keep 1498 MiB");
+    expect(prefill_keep_mib(978, 0, 0, 320) == 1682,
+           "unbounded budget with no observation falls back to the 384 MiB cap");
+    expect(prefill_keep_mib(978, 300, 256, 320) == 1554,
+           "observed arena is clamped to the process budget cap");
+
+    // Live v1.4.3 evidence: current 16384 -> 32768, unit 21760 B (2176 B * 10 layers).
+    // 1682-era guard: need = 340 + 34 + 1682 = 2056 MiB = 2155872256 B (matches the refusal log).
+    expect(qsa_growth_need_device_bytes(16384, 32768, 21760, 10, 1682) == 2155872256ULL,
+           "1682-era live need = 2056 MiB matches the v1.4.3 refusal log");
+    // Refined guard with the granted 232 MiB arena: need = 340 + 34 + 1530 = 1904 MiB.
+    const std::uint64_t live_need = qsa_growth_need_device_bytes(16384, 32768, 21760, 10, 1530);
+    expect(live_need == 1996488704ULL, "live 16384->32768 need = 1904 MiB (1996488704 B)");
+    expect(live_need > 1509ULL * MiB,
+           "live max refused free 1509.6 MiB is still below 1904 MiB (defers)");
+    expect(live_need > 1436ULL * MiB, "live free 1436.2 MiB still defers");
+
+    // armA (state=2, startup 4096/32768): 595 MiB slot delta + 8.5 MiB old layer + keep.
+    const std::uint64_t armA_old = qsa_growth_need_device_bytes(4096, 32768, 21760, 10, 1682);
+    expect(armA_old == 2396520448ULL, "1682-era armA need = 2285.5 MiB");
+    expect(armA_old > 2170ULL * MiB,
+           "1682-era guard blocks armA growth at free 2170.6 MiB (gap found in task-83)");
+    const std::uint64_t armA_new = qsa_growth_need_device_bytes(4096, 32768, 21760, 10, 1530);
+    expect(armA_new == 2237136896ULL, "refined armA need = 2133.5 MiB");
+    expect(armA_new <= 2170ULL * MiB, "refined guard allows armA growth at free 2170.6 MiB");
+    // Window-only target (no slot delta) needs no device headroom.
+    expect(qsa_growth_need_device_bytes(32768, 32768, 21760, 10, 1530) == 0,
+           "same-slots grow needs zero device bytes");
+
+    // --- task-83: headroom-refusal retry backoff (reuses the state-profile ladder) ---
+    expect(ninfer::qsa_state_profile_retry_delay_ms(1) == 5000, "refusal 1 -> 5 s");
+    expect(ninfer::qsa_state_profile_retry_delay_ms(2) == 10000, "refusal 2 -> 10 s");
+    expect(ninfer::qsa_state_profile_retry_delay_ms(3) == 20000, "refusal 3 -> 20 s");
+    expect(ninfer::qsa_state_profile_retry_delay_ms(4) == 40000, "refusal 4 -> 40 s");
+    expect(ninfer::qsa_state_profile_retry_delay_ms(5) == 60000, "refusal 5 -> 60 s");
+    expect(ninfer::qsa_state_profile_retry_delay_ms(6) == 60000, "refusal 6 stays capped at 60 s");
+    expect(ninfer::qsa_state_profile_retry_delay_ms(100) == 60000, "large count capped at 60 s");
 
     if (failures != 0) {
         std::fprintf(stderr, "prefill_staging_policy: %d failure(s)\n", failures);

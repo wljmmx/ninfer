@@ -42,6 +42,7 @@ void set_env(const char* name, const char* value) {
 void clear_finish_env() {
     set_env("NINFER_DFLASH2_FINISH_GRAPH_HYBRID", nullptr);
     set_env("NINFER_DFLASH2_FINISH_GRAPH_MAX_FRONTIER", nullptr);
+    set_env("NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER", nullptr);
 }
 
 const GraphExecutionProfile* profile_for(const std::vector<GraphExecutionProfile>& profiles,
@@ -78,6 +79,8 @@ int main() {
           "default opt-in max frontier is 2047");
     check(!dflash2_finish_graph_capture_requested(),
           "default does not request the T1 full-KV graph plan");
+    check(!dflash2_finish_graph_replay_forced_eager(),
+          "task-80 FORCE_EAGER replay diagnostic is off by default");
     check(dflash2_finish_graph_frontier_allowed(0) &&
               dflash2_finish_graph_frontier_allowed(2047) &&
               dflash2_finish_graph_frontier_allowed(262143),
@@ -109,6 +112,22 @@ int main() {
                   !dflash2_finish_graph_frontier_allowed(8191) &&
                   !dflash2_finish_graph_frontier_allowed(262143),
               "hybrid opt-in default allows only frontiers up to 2047");
+    }
+    // task-80: the replay-only force-eager diagnostic parses independently of the hybrid gate; it
+    // leaves capture/memory untouched and only turns the runtime Finish selection eager.
+    for (const char* off : {"0", "false", "FALSE", "off", "no", ""}) {
+        clear_finish_env();
+        set_env("NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER", off);
+        check(!dflash2_finish_graph_replay_forced_eager(),
+              "falsy/empty NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER keeps captured replay");
+    }
+    for (const char* on : {"1", "true", "on", "yes"}) {
+        clear_finish_env();
+        set_env("NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER", on);
+        check(dflash2_finish_graph_replay_forced_eager(),
+              "truthy NINFER_DFLASH2_FINISH_GRAPH_FORCE_EAGER forces eager Finish replay");
+        check(!dflash2_finish_graph_hybrid_enabled(),
+              "FORCE_EAGER alone does not enable the hybrid full-KV capture plan");
     }
 
     // Threshold parsing and boundary matrix (hybrid enabled).

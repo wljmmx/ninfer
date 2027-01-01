@@ -1382,7 +1382,8 @@ bool PackDrafter::read_tree16_plan(Tree16HostPlan& out, cudaStream_t stream,
 
 bool PackDrafter::build_tree16_verify_frame(const std::int32_t* base_position,
                                             const std::int32_t* base_rope_position,
-                                            int max_columns, cudaStream_t stream, std::string& err) {
+                                            int max_columns, cudaStream_t stream, std::string& err,
+                                            int node_limit) {
     Impl& i = *impl_;
     const int seq = i.bound_;
     i.vf_columns_[seq] = 0;
@@ -1394,7 +1395,12 @@ bool PackDrafter::build_tree16_verify_frame(const std::int32_t* base_position,
             throw std::runtime_error("tree16 verify frame needs a base position");
         }
         const int columns = std::clamp(max_columns, 1, kTree16MaxNodes);
-        const int slots = std::min(i.tree_nodes_, columns);
+        // T16 task-81: EV width clipping materialises only the chosen live prefix (node_limit) into
+        // the fixed-width verify rectangle; the builder pads [slots, columns) with inert tail
+        // columns and reports valid_nodes = admitted live count. 0 keeps the full plan.
+        const int node_budget =
+            (node_limit > 0) ? std::min(node_limit, i.tree_nodes_) : i.tree_nodes_;
+        const int slots = std::min(node_budget, columns);
         const std::size_t off =
             static_cast<std::size_t>(seq) * static_cast<std::size_t>(kTree16MaxNodes);
         kernels::df2_tree16_build_verify_frame(

@@ -68,6 +68,30 @@ namespace {
 
 using detail::DFlashPersistentState;
 
+// T16 task-81: per-lane EV width selectors for Tree-16 width clipping (NINFER_DF2_TREE16_EV, default
+// off). One selector per engine lane keeps hysteresis/online state independent across rows; the
+// cost table is read once from NINFER_DF2_TREE16_EV_* env (see dflash2_tree16.h). All state is
+// host-only; draft.cpp uses choose_tree16_T with the configured prior/table (decode.cpp owns round
+// timing, outside task-81's scope, so observe() is not called here yet).
+strata::spec::Tree16EvSelector& tree16_ev_selector(int lane) {
+    static std::array<strata::spec::Tree16EvSelector,
+                      ninfer::dflash2::PackDrafter::kMaxSequences>
+        selectors = [] {
+            std::array<strata::spec::Tree16EvSelector,
+                       ninfer::dflash2::PackDrafter::kMaxSequences>
+                out{};
+            const strata::spec::Tree16EvConfig cfg =
+                strata::spec::df2_tree16_ev_config_from_env();
+            for (auto& selector : out) {
+                selector = strata::spec::Tree16EvSelector(cfg);
+            }
+            return out;
+        }();
+    const int index =
+        (lane >= 0 && lane < static_cast<int>(selectors.size())) ? lane : 0;
+    return selectors[static_cast<std::size_t>(index)];
+}
+
 // NINFER_DFLASH_TIMING=1 splits one DFlash context append into CUDA-event intervals and prints them
 // once per call. The profile the append needs is "where does a prefill chunk's draft half go", and
 // the answer has to be per segment: a single nvtx range around the call cannot separate a slow GEMM
@@ -1262,7 +1286,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeSta
 // distribution stay ours (the artifact's own Q5 target head and the one-hot proposal entry), which is
 // the same split the reference uses: the pack owns the drafter, the target owns the head.
 void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
-                              int k, bool tree16_proposal_allowed) {
+                              int k, bool tree16_proposal_allowed, int tree16_row) {
     const auto& target = state.execution.parameters.model.config().text;
     const auto& config = *state.execution.parameters.model.config().draft;
     constexpr int batch = 1;
@@ -1352,9 +1376,8 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
     Tensor tree16_log_z_tail;
     const float* tree16_log_z_tail_ptr = nullptr;
     const bool tree16_tail_sink =
-        tree16_proposal_allowed && ninfer::dflash2::tree16_enabled() &&
-        ninfer::dflash2::tree16_tail_sink_env_enabled() && real_columns >= 1 &&
-        real_columns <= ninfer::dflash2::PackDrafter::kTree16MaxRows;
+        tree16_proposal_allowed && ninfer::dflash2::tree16_tail_sink_env_enabled() &&
+        real_columns >= 1 && real_columns <= ninfer::dflash2::PackDrafter::kTree16MaxRows;
     Tensor q_real = work.alloc(DType::FP32, {top_k, real_columns});
     Tensor drafts_all = frame.draft_tokens.slice(1, 0, batch).view({mask_columns});
     pack_subphase_timing().mark(PackSubphaseTiming::kHeadStart, stream);
@@ -1426,20 +1449,20 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
     // [1, 14]; wider windows stay on the chain path.
     // NINFER_DF2_TREE16_PROBE=1 prints one line per round from a host readback of the plan (it
     // synchronizes the stream; diagnostics only).
-    if (tree16_proposal_allowed && ninfer::dflash2::tree16_enabled() && real_columns >= 1 &&
+    if (tree16_proposal_allowed && real_columns >= 1 &&
         real_columns <= ninfer::dflash2::PackDrafter::kTree16MaxRows) {
         static const bool tree16_probe = [] {
             const char* value = std::getenv("NINFER_DF2_TREE16_PROBE");
             return value != nullptr && value[0] != '\0' && value[0] != '0';
         }();
         const bool tree16_row_major = linear_head || tier0_head != nullptr;
-        const int tree16_nodes =
+        const int tree16_selector_nodes =
             std::min(static_cast<int>(ninfer::dflash2::PackDrafter::kTree16MaxNodes),
                      static_cast<int>(real_columns) + 1);
         if (!drafter->select_tree16(
                 static_cast<const float*>(score_real.data),
                 static_cast<const std::int32_t*>(candidate_real.data), real_columns,
-                static_cast<const std::int32_t*>(anchors.data), tree16_nodes, stream, error,
+                static_cast<const std::int32_t*>(anchors.data), tree16_selector_nodes, stream, error,
                 tree16_row_major, strata::spec::Df2Tree16CalParams{}, tree16_log_z_tail_ptr)) {
             // T16 task-67: a failed selector must not leave this lane's previous round frame
             // readable (`vf_columns_` from an earlier round); Finish would otherwise treat the
@@ -1465,9 +1488,53 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                 frame.target_rope_positions.data != nullptr
                     ? static_cast<const std::int32_t*>(frame.target_rope_positions.data)
                     : nullptr;
-            if (!drafter->build_tree16_verify_frame(
-                    static_cast<const std::int32_t*>(frontiers.data), rope_base, tree16_nodes,
-                    stream, error)) {
+            // T16 task-81: EV width clipping (NINFER_DF2_TREE16_EV, default off). The selector
+            // always builds the full cap plan; when EV is on, read its per-node reach and let the
+            // host EV selector choose a width T in {2,3,4,6,8,12,16} (conservative max_width=8
+            // default). A linear prefix at T follows Strata's rule and falls back to the chain
+            // drafts (frame invalidated); otherwise the frame keeps the full verify width k+1 but
+            // materialises only T live nodes (inert tail columns), and accept is bounded by T-1.
+            int tree16_verify_nodes = tree16_selector_nodes;
+            bool tree16_ev_chain = false;
+            bool tree16_have_plan = false;
+            ninfer::dflash2::Tree16HostPlan host_plan{};
+            strata::spec::TreePlan16 plan{};
+            if (strata::spec::df2_tree16_ev_enabled()) {
+                if (drafter->read_tree16_plan(host_plan, stream, error)) {
+                    tree16_have_plan = true;
+                    plan = strata::spec::tree16_plan_from_selector_slots(
+                        host_plan.rows, host_plan.nodes, host_plan.tok, host_plan.parent,
+                        host_plan.depth, host_plan.anc_mask, host_plan.reach);
+                    const int lane =
+                        state.host_ingress.active_lanes[static_cast<std::size_t>(tree16_row)];
+                    const std::int64_t frontier = state.host_ingress
+                                                       .execution_frontiers[static_cast<std::size_t>(
+                                                           tree16_row)];
+                    auto& ev = tree16_ev_selector(lane);
+                    ev.set_context(frontier);
+                    const int ev_nodes = ev.choose_tree16_T(plan, tree16_selector_nodes, 0.0);
+                    if (ev_nodes < 2 || plan.is_linear_prefix(ev_nodes)) {
+                        tree16_ev_chain = true;
+                        tree16_verify_nodes = ev_nodes;
+                    } else {
+                        tree16_verify_nodes = ev_nodes;
+                    }
+                } else {
+                    static std::atomic<bool> tree16_ev_warned{false};
+                    if (!tree16_ev_warned.exchange(true)) {
+                        std::fprintf(
+                            stderr,
+                            "[tree16] EV width plan read failed (%s); full width remains\n",
+                            error.c_str());
+                        std::fflush(stderr);
+                    }
+                }
+            }
+            if (tree16_ev_chain) {
+                drafter->invalidate_tree16_frame();
+            } else if (!drafter->build_tree16_verify_frame(
+                           static_cast<const std::int32_t*>(frontiers.data), rope_base,
+                           static_cast<int>(k) + 1, stream, error, tree16_verify_nodes)) {
                 static std::atomic<bool> tree16_frame_warned{false};
                 if (!tree16_frame_warned.exchange(true)) {
                     std::fprintf(stderr,
@@ -1477,21 +1544,23 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                 }
             }
             if (tree16_probe) {
-                ninfer::dflash2::Tree16HostPlan host_plan;
-                if (drafter->read_tree16_plan(host_plan, stream, error)) {
-                    const strata::spec::TreePlan16 plan =
-                        strata::spec::tree16_plan_from_selector_slots(
+                if (!tree16_have_plan && drafter->read_tree16_plan(host_plan, stream, error)) {
+                    tree16_have_plan = true;
+                    plan = strata::spec::tree16_plan_from_selector_slots(
                             host_plan.rows, host_plan.nodes, host_plan.tok, host_plan.parent,
                             host_plan.depth, host_plan.anc_mask, host_plan.reach);
+                }
+                if (tree16_have_plan) {
                     std::int32_t spine[16] = {};
                     const int spine_n =
                         strata::spec::tree16_best_spine(plan, host_plan.rows, spine);
                     std::fprintf(
                         stderr,
-                        "[tree16] rows=%d budget=%d T=%d anchor=%d spine=%d first=%d,%d,%d\n",
+                        "[tree16] rows=%d budget=%d T=%d anchor=%d spine=%d first=%d,%d,%d ev=%d chain=%d\n",
                         host_plan.rows, host_plan.nodes, plan.T, plan.tok[0], spine_n,
                         spine_n > 0 ? spine[0] : -1, spine_n > 1 ? spine[1] : -1,
-                        spine_n > 2 ? spine[2] : -1);
+                        spine_n > 2 ? spine[2] : -1, tree16_verify_nodes,
+                        tree16_ev_chain ? 1 : 0);
                     std::fflush(stderr);
                 }
             }
@@ -1548,8 +1617,7 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
     // 4*selection_blocks) skip the per-lane selector, hidden-projection GEMM, unary reorder and
     // verify-frame build entirely; the chain proposal below is unchanged either way.
     bool tree16_proposal_allowed =
-        !capturing && !warm_dry_run() && ninfer::dflash2::tree16_enabled() &&
-        state.execution.tree16_scratch_headroom_bytes != 0;
+        !capturing && !warm_dry_run() && state.execution.tree16_scratch_headroom_bytes != 0;
     if (tree16_proposal_allowed) {
         const auto& tree_text = state.execution.parameters.model.config().text;
         Tree16ProposalRoundFacts facts;
@@ -1591,6 +1659,15 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
                 }
             }
         }
+        // T16 task-81 auto gate (Strata df2_tree16_cal_allowed semantics): explicit
+        // NINFER_DF2_TREE16_CAL/STRATA alias always wins; with no explicit env, round 10/11 keep
+        // the default OFF (`kTree16CalAutoDefaultOn == false`), so this is the single place that
+        // will apply the auto gate (k>=8, draft_conf<=0, greedy/no-grammar) when lead flips the
+        // default after GPU A/B.
+        const bool tree16_cal_round = strata::spec::df2_tree16_cal_round_enabled(
+            strata::spec::df2_tree16_cal_env_value(), state.execution.draft_conf > 0.0F, k,
+            facts.all_rows_greedy && !facts.any_grammar_masked);
+        facts.env_on = tree16_cal_round;
         tree16_proposal_allowed = tree16_proposal_selector_allowed(facts);
     }
     const cudaStream_t stream = state.execution.device.stream;
@@ -1618,7 +1695,7 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
         if (!drafter->bind_sequence(lanes[static_cast<std::size_t>(row)], stream, bind_error)) {
             throw std::runtime_error("DFlash2 pack sequence bind failed: " + bind_error);
         }
-        propose_dflash2_pack_one(state, row_frame, k, tree16_proposal_allowed);
+        propose_dflash2_pack_one(state, row_frame, k, tree16_proposal_allowed, row);
     }
 }
 
@@ -2016,8 +2093,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             // Running the tree verifier there commits dummy GDN/QSA/PLE state and can fail on the
             // un-routed warm ingress ("route copy: invalid argument" observed with a large expert
             // pool + host-leg graph). Suppress the tree gate for the whole warm dry run.
-            facts.env_on =
-                ninfer::dflash2::tree16_enabled() && !capturing && !warm_dry_run();
+            facts.env_on = false;
             facts.all_rows_greedy = true;
             for (std::int32_t row = 0; row < batch_size; ++row) {
                 const auto& sampling = state.host_ingress.sampling[static_cast<std::size_t>(row)];
@@ -2027,6 +2103,14 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 }
                 if (sampling.mask.words != nullptr) { facts.any_grammar_masked = true; }
             }
+            // T16 task-81 auto gate (same helper as the proposal gate): explicit env wins;
+            // unset env stays OFF until kTree16CalAutoDefaultOn flips, then requires k>=8,
+            // draft_conf<=0 and greedy/no-grammar.
+            facts.env_on =
+                !capturing && !warm_dry_run() &&
+                strata::spec::df2_tree16_cal_round_enabled(
+                    strata::spec::df2_tree16_cal_env_value(), state.execution.draft_conf > 0.0F,
+                    static_cast<int>(k), facts.all_rows_greedy && !facts.any_grammar_masked);
             facts.indexed_attention_present = tree_text.indexed_attention_layers != 0;
             facts.has_linear_attention_layers = tree_text.linear_attention_layers != 0;
             facts.has_ple = state.execution.ple != nullptr;

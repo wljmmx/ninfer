@@ -28,6 +28,7 @@
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "text/grammar.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
+#include "models/common/text_arch/execution/prefill_staging_policy.h"
 #include "models/common/text_arch/execution/ffn.h"
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/param_bus.h"
@@ -3073,15 +3074,19 @@ public:
         if (budget == 0) {
             budget = state_profile_qsa_env_u64("NINFER_PREFILL_HOST_STAGE_BUDGET_MIB", 384U);
         }
-        if (budget == 0) {
-            // Budget 0 means unbounded; size the reservation from the largest observed arena.
-            const std::uint64_t observed =
-                std::max<std::uint64_t>(obs.arena_bytes, obs.peak_arena_bytes) >> 20;
-            budget = observed + 32U;
-        }
+        // task-83: charge the arena actually granted (observed bytes; 232 MiB with the round-10
+        // slack) instead of the full 384 MiB process budget cap. The 1682-era formula
+        // over-reserved 152 MiB and blocked the 4096->32768 small-state grow at free~2170
+        // (need 595+8.5+1682 = 2285.5 MiB). With the granted arena keep = 978+232+320 = 1530:
+        //   16384->32768 live: need 340+34+1530 = 1904 MiB > free 1373..1509 -> still defers;
+        //   4096->32768 armA: need 595+8.5+1530 = 2133.5 MiB <= free~2170 -> growth allowed.
+        // Before the first staging observation (or with an unbounded budget and no observation)
+        // fall back to the budget cap / 384 MiB default, reproducing the conservative 1682.
+        const std::uint64_t observed =
+            std::max<std::uint64_t>(obs.arena_bytes, obs.peak_arena_bytes) >> 20;
         const std::uint64_t margin =
             state_profile_qsa_env_u64("NINFER_STATE_PROFILE_QSA_PREFILL_MARGIN_MIB", 320U);
-        return reserve + budget + margin;
+        return ninfer::prefill_staging::prefill_keep_mib(reserve, observed, budget, margin);
     }
 
     // task-96: steady-free floor while the QSA small-state profile is active. Default 1400 MiB
@@ -3204,18 +3209,15 @@ public:
         const bool have_free = cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
         if (have_free) free_mib_out = static_cast<double>(free_bytes) / 1048576.0;
         if (slots_growth) {
-            const std::uint64_t delta =
-                (static_cast<std::uint64_t>(target_slots) - current_slots) * unit;
-            const std::uint64_t old_layer =
-                current_slots * unit / std::max<std::uint64_t>(1U, capacity.layers);
             const std::uint64_t margin_mib = state_profile_qsa_env_u64(
                 "NINFER_STATE_PROFILE_QSA_DEVICE_MARGIN_MIB", 100U);
             const std::uint64_t wddm_floor_mib = static_cast<std::uint64_t>(
                 std::max(0.0, wddm_low_mib_ + static_cast<double>(margin_mib)));
             const std::uint64_t keep_mib = std::max<std::uint64_t>(
                 wddm_floor_mib, state_profile_qsa_prefill_keep_mib());
-            const std::uint64_t reserve = keep_mib * 1048576ULL;
-            need_device_bytes = delta + old_layer + reserve;
+            need_device_bytes = ninfer::prefill_staging::qsa_growth_need_device_bytes(
+                current_slots, static_cast<std::uint64_t>(target_slots), unit,
+                static_cast<std::uint64_t>(capacity.layers), keep_mib);
             device_ok = have_free && free_bytes >= need_device_bytes;
         }
         if (window_growth) {
@@ -3229,10 +3231,16 @@ public:
     void state_profile_qsa_log_defer(ninfer::QsaStateProfileDefer reason, std::uint32_t lanes,
                                      std::int32_t target_slots, std::uint64_t target_window) {
         const std::uint64_t now = monotonic_ms();
-        if (reason == state_profile_qsa_last_defer_ &&
-            now >= state_profile_qsa_last_defer_log_ms_ &&
-            now - state_profile_qsa_last_defer_log_ms_ < 5000) {
-            return;
+        if (reason == state_profile_qsa_last_defer_) {
+            // task-83: RetryBackoff is logged once per backoff episode; the next actual retry
+            // attempt switches the reason to DeviceHeadroom/HostHeadroom/... and logs again. With
+            // the 5->10->20->40->60 s backoff this bounds idle logging to ~3 lines per backoff
+            // interval instead of 3 lines every 5 s. Other reasons keep the 5 s throttle.
+            if (reason == ninfer::QsaStateProfileDefer::RetryBackoff) { return; }
+            if (now >= state_profile_qsa_last_defer_log_ms_ &&
+                now - state_profile_qsa_last_defer_log_ms_ < 5000) {
+                return;
+            }
         }
         state_profile_qsa_last_defer_ = reason;
         state_profile_qsa_last_defer_log_ms_ = now;
@@ -3319,6 +3327,7 @@ public:
         if (state_profile_qsa_wddm_suspend_ && !wddm_suspended) {
             // task-88: after WDDM release/recovery completes wait a full cooldown before allowing
             // the profile to grow again; never apply a pre-pressure intent on the release tick.
+            state_profile_qsa_headroom_refusals_ = 0;
             state_profile_qsa_dwell_until_ms_ =
                 now + state_profile_qsa_env_u64(
                           "NINFER_STATE_PROFILE_QSA_WDDM_COOLDOWN_MS", 30000U);
@@ -3333,6 +3342,8 @@ public:
             !state_ec_dynamic_eligible_) {
             state_profile_qsa_pending_.store(false, std::memory_order_release);
             state_profile_qsa_hold_since_ms_ = 0;
+            state_profile_qsa_headroom_refusals_ = 0;
+            state_profile_qsa_retry_at_ms_ = 0;
             return;
         }
         const std::uint32_t lanes = instance_.program->state_image_active_base_slots();
@@ -3355,6 +3366,8 @@ public:
             state_profile_qsa_pending_.store(false, std::memory_order_release);
             state_profile_qsa_log_at_target(lanes, target_slots, target_window);
             state_profile_qsa_hold_since_ms_ = 0;
+            state_profile_qsa_headroom_refusals_ = 0;
+            state_profile_qsa_retry_at_ms_ = 0;
             // task-90: optional floor only for the active small-state profile (not for the
             // construction profile at state>=3, and cleared while WDDM pressure/recovery owns
             // memory). Pending growth keeps the hard hold instead.
@@ -3379,6 +3392,7 @@ public:
             }
         } else {
             state_profile_qsa_hold_since_ms_ = 0;
+            state_profile_qsa_headroom_refusals_ = 0;
         }
         headroom_sync.hold = state_profile_qsa_hold_headroom_;
         ninfer::QsaStateProfileGate gate;
@@ -3459,17 +3473,26 @@ public:
             state_profile_qsa_log_defer(defer, lanes, target_slots, target_window);
             if (defer == ninfer::QsaStateProfileDefer::DeviceHeadroom ||
                 defer == ninfer::QsaStateProfileDefer::HostHeadroom) {
+                // task-83: exponential backoff for repeated headroom refusals, reusing the
+                // state-profile retry ladder (5, 10, 20, 40, 60, 60 ... s). Reset on a
+                // successful resize, at_target, profile disable, restore-to-construction and
+                // WDDM resume so a later episode starts at 5 s again.
+                ++state_profile_qsa_headroom_refusals_;
+                const std::uint64_t backoff_ms = ninfer::qsa_state_profile_retry_delay_ms(
+                    state_profile_qsa_headroom_refusals_);
+                state_profile_qsa_retry_at_ms_ = now + backoff_ms;
                 std::fprintf(stderr,
                              "[state-profile] QSA preflight refused: free=%.1f MiB "
                              "need_device=%llu need_host=%llu staging_keep_mib=%llu state_lanes=%u "
-                             "target(slots=%d window=%llu)\n",
+                             "target(slots=%d window=%llu) backoff=%llu ms refusals=%u\n",
                              free_mib, static_cast<unsigned long long>(need_device),
                              static_cast<unsigned long long>(need_host),
                              static_cast<unsigned long long>(state_profile_qsa_prefill_keep_mib()),
                              lanes, target_slots,
-                             static_cast<unsigned long long>(target_window));
+                             static_cast<unsigned long long>(target_window),
+                             static_cast<unsigned long long>(backoff_ms),
+                             state_profile_qsa_headroom_refusals_);
                 std::fflush(stderr);
-                state_profile_qsa_retry_at_ms_ = now + 5000;
             }
             return;
         }
@@ -3482,6 +3505,7 @@ public:
                 // so the state-profile retry backoff grows like any other failed resize.
                 state_profile_qsa_failures_ =
                     qsa_resize_ssd::next_state_profile_failures(state_profile_qsa_failures_);
+                state_profile_qsa_headroom_refusals_ = 0;
                 const std::uint64_t delay =
                     ninfer::qsa_state_profile_retry_delay_ms(state_profile_qsa_failures_);
                 state_profile_qsa_retry_at_ms_ = now + delay;
@@ -3498,6 +3522,7 @@ public:
             }
             state_profile_qsa_retry_at_ms_ = 0;
             state_profile_qsa_failures_ = 0;
+            state_profile_qsa_headroom_refusals_ = 0;
             // The applied geometry is the settled runtime baseline for later live mode changes
             // and for the no-saved-baseline WDDM release path; construction_* stays untouched for
             // the state>=3 restore target.
@@ -3551,6 +3576,7 @@ public:
             }
         } catch (const std::exception& error) {
             ++state_profile_qsa_failures_;
+            state_profile_qsa_headroom_refusals_ = 0;
             const std::uint64_t delay =
                 ninfer::qsa_state_profile_retry_delay_ms(state_profile_qsa_failures_);
             state_profile_qsa_retry_at_ms_ = now + delay;
@@ -9638,6 +9664,7 @@ private:
     std::uint32_t state_profile_qsa_parked_lanes_ = 0;
     std::uint32_t state_profile_qsa_last_logged_lanes_ = 0;
     std::uint32_t state_profile_qsa_failures_ = 0;
+    std::uint32_t state_profile_qsa_headroom_refusals_ = 0;
     bool state_profile_qsa_hold_headroom_ = false;
     std::uint64_t state_profile_qsa_hold_since_ms_ = 0;
     bool state_profile_qsa_wddm_suspend_ = false;
