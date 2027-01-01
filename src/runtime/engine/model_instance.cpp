@@ -6563,8 +6563,11 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
     // (16384 in Auto/Performance/Stable) from controller_recipe_qsa_stream_slots_default();
     // every other tier, context and variant keeps the 8192/4096 caps below.
     // task-56: the q4native C8 262k vision true-8 auto-safe near scene (state_images=8, EC12800)
-    // takes its own measured 16K knee (controller_recipe_c8_qsa_stream_slots_default). Its
-    // low/state1, full, non-vision and other-context forms keep the 4096/8192/auto logic below.
+    // takes its own measured 16K knee (controller_recipe_c8_qsa_stream_slots_default). An
+    // operator state-slot override below 8 no longer opts out of that knee: the first prefill
+    // still runs at 16384/32768 and the state-profile small-band growth later raises it to
+    // 32768/131072. Its low, full, non-vision and other-context forms keep the 4096/8192/auto
+    // logic below.
     // The 32768-block host-tier window is owned by qsa_host_tier_policy and is unchanged.
     {
         const auto recipe = ninfer::controller_recipe_startup();
@@ -6572,8 +6575,9 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
             models::text_arch::detail::device_state_image_slots(options.max_concurrency);
         // task-102/R5: unified q4native 262k QSA slot default for every ladder concurrency.
         // C3/C4 -> 16384; C5..C7 -> vision 16384 / non-vision 8192; C8 keeps the task-56 rule
-        // (near vision true-8 -> 16384, else vision 4096 / non-vision 8192). Returns 0 outside
-        // the applied recipe; the legacy c>=4 fallback below is then byte-for-byte unchanged.
+        // (near vision -> 16384 even with an operator state-slot override below 8, else vision
+        // 4096 / non-vision 8192). Returns 0 outside the applied recipe; the legacy c>=4 fallback
+        // below is then byte-for-byte unchanged.
         const std::uint32_t q4_default =
             ninfer::controller_recipe_q4native_stream_slots_default(
                 recipe, options.max_concurrency, options.max_context, options.enable_vision,

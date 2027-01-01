@@ -723,22 +723,27 @@ struct ControllerRecipeStartup {
 // 16384 held min WDDM free 963.3 MiB (> LOW 850), WDDM enter 0, recapture/fatal 0, state base
 // 8/8, EC pool constant 12782.25 MiB; the extra slot storage is +255 MiB (4096 -> 16384).
 // Only this validated scene gets the 16K default: the applied q4native recipe must be C5..C8,
-// 262k, vision, auto-safe near, with true-C state_image_slots recorded AND the effective Device
-// state images still >= C (an operator state-slot override opts out). C8 keeps its exact task-56
-// contract; task-102/R5 extends the same true-C near knee to C5..C7. C8 low (state1), C8 full
-// (auto_safe=false), non-vision scenes, every other context and other variants return 0 and keep
-// the engine 4096/8192/auto logic. The 32768-block host-tier window, the merge gate, EC, state
-// slots and the headroom policy are not read or changed here.
+// 262k, vision, auto-safe near, with true-C state_image_slots recorded. The operator state-slot
+// override no longer opts out: with a state=1 launch the first prefill still runs at the 16K
+// knee (16384 slots / 32768-block Auto window) instead of a 4096 transient; the state-profile
+// small-band growth later raises it to 32768/131072, and the canonical construction restore
+// target is 16384 as before. C8 keeps its exact task-56 contract; task-102/R5 extends the same
+// true-C near knee to C5..C7. C8 low (state1), C8 full (auto_safe=false), non-vision scenes,
+// every other context and other variants return 0 and keep the engine 4096/8192/auto logic.
+// The 32768-block host-tier window, the merge gate, EC, state slots and the headroom policy are
+// not read or changed here.
 [[nodiscard]] inline constexpr std::uint32_t controller_recipe_c8_qsa_stream_slots_default(
     const ControllerRecipeStartup& startup, std::uint32_t concurrency,
     std::uint32_t max_context, bool enable_vision,
     std::uint32_t effective_state_image_slots) noexcept {
+    // effective_state_image_slots is kept in the signature for callers/API compatibility; an
+    // operator state-slot override below 8 no longer disables the near-vision 16K knee.
+    static_cast<void>(effective_state_image_slots);
     if (!startup.applied || startup.variant != ControllerRecipeVariant::Q4Native ||
         !startup.auto_safe || startup.auto_safe_tier != ControllerRecipeAutoSafeTier::Near ||
         startup.concurrency < 5U || startup.concurrency > 8U ||
         concurrency != startup.concurrency || max_context != 262144U ||
-        !enable_vision || startup.state_image_slots < startup.concurrency ||
-        effective_state_image_slots < startup.concurrency) {
+        !enable_vision || startup.state_image_slots < startup.concurrency) {
         return 0U;
     }
     return 16384U;
@@ -746,8 +751,9 @@ struct ControllerRecipeStartup {
 
 // task-102/R5: the full q4native 262k QSA startup-slot default. C3/C4 take the measured 16K C4
 // knee; C5..C7 take vision 16K / non-vision 8192; C8 keeps its task-56 contract exactly (near
-// vision true-8 -> 16K, otherwise vision 4096 / non-vision 8192). Returns 0 outside the applied
-// q4native 262k scene (the caller keeps its legacy 4096/8192/auto logic).
+// vision -> 16K regardless of an operator state-slot override below 8, otherwise vision 4096 /
+// non-vision 8192). Returns 0 outside the applied q4native 262k scene (the caller keeps its
+// legacy 4096/8192/auto logic).
 [[nodiscard]] inline constexpr std::uint32_t controller_recipe_q4native_stream_slots_default(
     const ControllerRecipeStartup& startup, std::uint32_t concurrency,
     std::uint32_t max_context, bool enable_vision,
@@ -771,10 +777,10 @@ struct ControllerRecipeStartup {
 
 // task-102/R1: canonical QSA geometry restored when the state-profile returns to the construction
 // band (lanes >= 3). It is a pure function of the applied recipe/scene, NOT of the startup
-// operator state-slot override: a state=1 launch (which legitimately opts the startup QSA
-// allocation down to 4096) must still restore 16384/32768 for the C8 near-vision scene once the
-// engine really holds >=8 lanes, matching an 8-lane startup. Returns 0 when no canonical target
-// is owned (caller falls back to the actual construction capacity).
+// operator state-slot override: a state=1 launch starts at the same 16K near-vision knee and
+// must still restore 16384/32768 for the C8 near-vision scene once the engine really holds >=8
+// lanes, matching an 8-lane startup. Returns 0 when no canonical target is owned (caller falls
+// back to the actual construction capacity).
 [[nodiscard]] inline constexpr std::uint32_t controller_recipe_qsa_restore_slots_default(
     const ControllerRecipeStartup& startup, std::uint32_t concurrency,
     std::uint32_t max_context, bool enable_vision) noexcept {

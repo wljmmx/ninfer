@@ -14,8 +14,8 @@
     enable_vision)`：纯 recipe/scene 函数，不看 operator 物理 state override。
     C8 near vision（`startup.state_image_slots>=8`）→ 16384；C4/C3 → 16384；C5..C7 → vision 16384
     / 非 vision 8192；C8 full/low 或非 vision → 4096/8192。
-  - 保留启动期 16K opt-out：`controller_recipe_q4native_stream_slots_default(..., effective)`
-    C8 near vision effective=1 → 4096。
+  - ~~保留启动期 16K opt-out~~（**已由 §7 撤销**：C8 near vision 在 operator state override
+    使 effective < 8 时启动期也使用 16K knee 16384；显式 `NINFER_QSA_STREAM_SLOTS` env 仍优先）。
 - `core/controller_mode.h`：
   - 新增 `qsa_state_profile_restore_window_blocks(mode,n_blocks)`（当前 mode 的
     `qsa_host_tier_window_cap` 并 clamp 到 n_blocks）。
@@ -85,11 +85,11 @@
   - `controller_recipe_qsa_stream_slots_default` 泛化到 C3/C4 → 16384；
     `controller_recipe_c8_qsa_stream_slots_default` 泛化到 C5..C8 near vision true-C → 16384；
     新增 `controller_recipe_q4native_stream_slots_default`（启动实际值）：
-    C3/C4→16384；C5..C7→vision 16384 / 非vision 8192；C8→near vision true-8 16384，否则
-    vision 4096 / 非vision 8192。
+    C3/C4→16384；C5..C7→vision 16384 / 非vision 8192；C8→near vision 16384（**§7 起不再受
+    operator state override 影响**），否则 vision 4096 / 非vision 8192。
 - `model_instance.cpp`：QSA 默认块改用 `controller_recipe_q4native_stream_slots_default`；
-  C3 现在也写 `NINFER_QSA_STREAM_SLOTS=16384`；C5..C7 vision 写 16384 / 非 vision 8192；C8 保持
-  task-56（effective state slots=1 仍 opt-out 为 4096）。
+  C3 现在也写 `NINFER_QSA_STREAM_SLOTS=16384`；C5..C7 vision 写 16384 / 非 vision 8192；C8 near
+  vision 启动默认 16384（§7 起 effective state slots=1 不再 opt-out 为 4096）。
 - 测试：`tests/test_controller_recipe.cpp` 原 C=3 unsupported 改为 1..8 supported，并逐 C 断言
   Auto/Perf/Stable、near/low、名称、env、QSA 默认与 restore target、dummy 规则等。
 
@@ -309,3 +309,46 @@
   到 repo-current 后，重新增量构建 `ninfer-serve` 与 recipe/state_ec/headroom/telemetry/qsa
   eager pin 测试并运行，全部 exit 0；exe 时间与大小同 §5.3（2027-01-01 21:57:03，
   475,470,848 bytes）。heat 默认改通用层后 recipe 测试新增的 heat 用例也在同一构建中通过。
+
+## 7. 再追加：C8 near vision 启动 QSA 默认统一 16K（2027-01-01 22:18 GPU 定位）
+
+- **问题**：C8 q4native near vision（262k recipe applied）在 operator state override
+  （`NINFER_STATE_IMAGE_DEVICE_SLOTS=1` 等，effective_state_base_slots < 8）时，启动期
+  QSA 默认被 `controller_recipe_c8_qsa_stream_slots_default` 的
+  `effective_state_image_slots < startup.concurrency` 条件 opt-out，回退到 4096
+  （`[qsa-tier-plan] slots=4096 slots_source=explicit`；state-profile small growth 到
+  idle 才改 32768/131072）。若首请求在 growth 前到达，prefill 用 4096 且
+  `slots_cover_visible=0`，可能退化。
+- **修复（通用，小改）**：`controller_recipe_c8_qsa_stream_slots_default` 的 near+vision
+  分支不再要求 `effective_state_image_slots >= startup.concurrency`；参数保留（API 兼容）。
+  即 C8 near vision（auto-safe near、state_image_slots>=8、262k、vision）启动默认恒为
+  **16384 / 32768（Auto window）**，与 state-profile canonical construction restore 目标
+  一致；随后 small-band growth 到 32768/131072（state1/C1/C2 等效）。不再出现 4096 瞬态。
+  保持：non-vision 8192、full/low 4096；显式 `NINFER_QSA_STREAM_SLOTS` env 仍优先
+  （set_env_default 不覆盖 operator env）。
+- **依据（lead GPU 定位）**：prefill 回归主因不是 QSA/decode 改动而是 DFlash2 k12 的
+  16-row pack（workspace +95MiB；k5 行=8）：state1 long 108K spec none adaptive on prefill
+  3.95k/4.21k、adaptive off 4.05k/4.30k、adaptive off+KV cap16 4.06k/4.29k；DFlash2 k5
+  3.89k/4.12k；DFlash2 k12 **3.45k/3.63k**（live k12 同样 3.42/3.62）→ 后续 live 改回 k5
+  保 prefill。state8 16K 实测 prefill 3.79–3.95k 达标。
+- **测试更新**（`tests/test_controller_recipe.cpp`）：原 effective=1 opt-out 4096 断言改为
+  16384；新增 C8 near vision effective slots 1..7 循环均 16384（c8 helper 与 q4native
+  helper 各一组）；保留 effective=8 → 16384、non-vision（8/1）→ 8192/0(c8 helper)/8192、
+  full（8/1）→ 0、low(1) → 4096、C3/C4 16K、C5..C7 vision16K/nonvision8192、其它 context
+  (131072/1048576) → 0、其它 variant、未 applied recipe 等用例。g++ 运行
+  `controller recipe: ok`。
+- **模型注释**：`controller_recipe.h`（c8 helper、q4native helper、restore helper 注释）与
+  `model_instance.cpp`（QSA 默认块注释）更新：operator state override 不再 opt-out 启动
+  16K；首请求前不再有 4096 瞬态。
+- **构建/测试（repo-current）**：同步 `controller_recipe.h`、`model_instance.cpp`、
+  `tests/test_controller_recipe.cpp` 后增量构建：
+  - `ninfer-serve` exit 0，`build-win/apps/ninfer-serve.exe` **2027-01-01 22:20:38**，
+    475,470,848 bytes。
+  - PASS exit 0：`ninfer_controller_recipe_test`（controller recipe: ok）、
+    `ninfer_three_tier_telemetry_test`（all checks passed）、`ninfer_qsa_eager_pin_test`
+    （QSA eager pin cursor: PASS）、`ninfer_state_ec_dynamic_test`（OK）、
+    `ninfer_controller_headroom_test`（all checks passed）。
+  - 预期 live 日志：operator override state1 下 `[defaults] q4native C8/262k ... QSA stream
+    slots -> 16384 ... (task-102/R5 ladder / task-56 16K knee; NINFER_QSA_STREAM_SLOTS env
+    wins)`，随后 `[qsa-tier-plan] ... slots=16384 slots_source=explicit ...`（非 GPU 运行，
+    待 lead GPU 核对）；显式 env 仍显示 operator 给定 slots。

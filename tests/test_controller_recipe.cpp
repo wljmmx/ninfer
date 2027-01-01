@@ -539,8 +539,16 @@ int main() {
                   controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 1048576, true, 8) ==
                       0,
               "task-56 other C8 contexts keep the original 4096/auto QSA logic");
-        check(controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 262144, true, 1) == 0,
-              "task-56 an effective state1 (state-slot override) opts out of the C8 16K default");
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 262144, true, 1) ==
+                  16384,
+              "task-56/R1 follow-up: an effective state1 (operator state-slot override) still "
+              "takes the C8 near-vision 16K default");
+        for (std::uint32_t effective = 1; effective <= 7; ++effective) {
+            check(controller_recipe_c8_qsa_stream_slots_default(c8_true8, 8, 262144, true,
+                                                                effective) == 16384,
+                  "task-56/R1 follow-up: C8 near vision startup QSA default stays 16K for "
+                  "effective state slots 1..7");
+        }
         ControllerRecipeStartup c8_low = c8_true8;
         c8_low.auto_safe_tier = ControllerRecipeAutoSafeTier::Low;
         c8_low.state_image_slots = 1;
@@ -549,7 +557,9 @@ int main() {
         ControllerRecipeStartup c8_full = c8_true8;
         c8_full.auto_safe = false;
         c8_full.auto_safe_tier = ControllerRecipeAutoSafeTier::Full;
-        check(controller_recipe_c8_qsa_stream_slots_default(c8_full, 8, 262144, true, 8) == 0,
+        check(controller_recipe_c8_qsa_stream_slots_default(c8_full, 8, 262144, true, 8) == 0 &&
+                  controller_recipe_c8_qsa_stream_slots_default(c8_full, 8, 262144, true, 1) ==
+                      0,
               "task-56 C8 full (EC15300/state8, auto_safe=false) keeps the original 4096 QSA auto");
         ControllerRecipeStartup c8_not_applied = c8_true8;
         c8_not_applied.applied = false;
@@ -570,10 +580,11 @@ int main() {
               "task-56 keeps the C8 QSA host-tier window at 32768 blocks (policy unchanged)");
     }
 
-    // task-102/R1/R5: generalized QSA startup defaults and the canonical state-profile restore
-    // target. The startup default keeps the operator state-slot opt-out (C8 near vision with
-    // effective state slots 1 -> 4096); the restore target is the recipe/scene canonical 16384,
-    // so a state=1 launch that grows to 8 lanes restores the same geometry as an 8-lane startup.
+    // task-102/R1/R5 + follow-up: generalized QSA startup defaults and the canonical state-profile
+    // restore target. C8 near vision takes the 16K knee at startup even with an operator
+    // state-slot override (effective state slots < 8), so the first prefill never runs at a 4096
+    // transient; the restore target is the same recipe/scene canonical 16384, matching an 8-lane
+    // startup. Non-vision/full/low still keep 8192/4096/4096.
     {
         ControllerRecipeStartup c8_near{};
         c8_near.applied = true;
@@ -587,8 +598,16 @@ int main() {
                   c8_near, 8, 262144, true, 8) == 16384,
               "task-102/R1: C8 near vision true-8 startup QSA slots = 16384");
         check(controller_recipe_q4native_stream_slots_default(
-                  c8_near, 8, 262144, true, 1) == 4096,
-              "task-102/R1: C8 near vision state=1 startup opts out of 16K (4096)");
+                  c8_near, 8, 262144, true, 1) == 16384,
+              "task-102/R1 follow-up: C8 near vision state=1 startup takes the 16K knee (not 4096)");
+        for (std::uint32_t effective = 1; effective <= 7; ++effective) {
+            check(controller_recipe_q4native_stream_slots_default(c8_near, 8, 262144, true,
+                                                                  effective) == 16384,
+                  "task-102/R1 follow-up: C8 near vision effective state slots 1..7 startup QSA = 16K");
+        }
+        check(controller_recipe_q4native_stream_slots_default(
+                  c8_near, 8, 262144, false, 1) == 8192,
+              "task-102/R1: C8 non-vision state=1 keeps 8192 startup QSA slots");
         check(controller_recipe_q4native_stream_slots_default(
                   c8_near, 8, 262144, false, 8) == 8192,
               "task-102/R1: C8 non-vision keeps 8192 startup QSA slots");
