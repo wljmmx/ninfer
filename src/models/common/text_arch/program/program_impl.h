@@ -714,9 +714,11 @@ public:
     // verify stays on the chain verifier). Filled from Program's constructor (thread-local
     // hand-off) and copied into ExecutionCore at the decode/graph construction sites.
     std::uint64_t tree16_scratch_headroom_bytes = 0;
-    // A vision pool shrink replans the static host-seat table while decode graphs are released.
-    // Recapturing whole-step families against that replanned partition has been observed to fault
-    // during capture; keep the released graphs eager for the rest of this process.
+    // One-way "eager until restart" flag. Set by explicit disable_decode_graph_recapture() and
+    // by recapture_decode_graphs_impl() when a skip is permanent (static host-leg partition
+    // unavailable, or prepare_graphs() declined to capture any family). Transient refusals (QSA
+    // flush, StateImage capture-slot/host pressure, capture exceptions) leave it clear so the
+    // engine can retry. Once set, deferred recapture stops and the engine stays eager.
     bool graph_recapture_disabled = false;
     const bool causal_scoring;
     const std::size_t kv_payload_bytes;

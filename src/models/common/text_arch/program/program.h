@@ -941,9 +941,11 @@ public:
     // task-70: return unused CUDA graph-pool blocks cached by repeated release/recapture cycles
     // to the OS. Safe at any quiescent/idle point; blocks still used by live graph execs stay.
     void trim_cuda_graph_memory_for_idle() noexcept;
-    // Legacy one-way guard kept for callers that explicitly refuse recapture. The static-seat
-    // replan no longer calls it: after the QSA host-tier window flush and the partition rebuild the
-    // idle recapture is safe. Idempotent.
+    // One-way guard for a variant that can no longer capture whole-step graphs. The static-seat
+    // replan no longer calls this explicitly: after the QSA host-tier window flush and the
+    // partition rebuild the idle recapture is safe. It is also latched by the permanent skip
+    // branches inside recapture_decode_graphs_impl() (host-leg partition unavailable or no family
+    // captured); transient refusal/failure paths do not latch it. Idempotent.
     void disable_decode_graph_recapture() noexcept;
     [[nodiscard]] bool decode_graph_recapture_disabled() const noexcept;
     // The expert pool just moved (WDDM idle shrink): rebuild/materialise the static seat and

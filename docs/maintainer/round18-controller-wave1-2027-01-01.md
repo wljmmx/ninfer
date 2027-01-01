@@ -352,3 +352,62 @@
     slots -> 16384 ... (task-102/R5 ladder / task-56 16K knee; NINFER_QSA_STREAM_SLOTS env
     wins)`，随后 `[qsa-tier-plan] ... slots=16384 slots_source=explicit ...`（非 GPU 运行，
     待 lead GPU 核对）；显式 env 仍显示 operator 给定 slots。
+
+## 8. 再追加：deferred pool-graph recapture 永久 skip 重试循环修复（2027-01-01 22:28）
+
+- **live 现象**：DFlash2 k5/k12、C8 state1 auto、整步图已捕获、adaptive hot-set re-seat 后：
+  `[ctl] deferred pool-graph recapture starting: capacity 12782 MiB ...` →
+  `[wddm-governor] recapturing whole-step decode graphs ...` →
+  `[spec-finish] host-complement gate: T=1 captured Finish disabled` →
+  `[graph] speculative family NOT captured` →
+  `[graph/wddm] decode graph recapture skipped: no decode graph family captured (eager until restart)`
+  每 5 s 重试；期间 QSA 小状态生长一直 `deferred: reason=capturing`。
+- **根因**：`Program::recapture_decode_graphs_impl` 的两处永久 skip 分支
+  （`host_leg_graph_mode && !repivoted` 的 static host-leg partition unavailable；
+  `!has_captured_decode_graphs()` 的 prepare_graphs 未捕获任何 family）只置
+  `decode_graphs_released=true`，未置 `graph_recapture_disabled`（即
+  `decode_graph_recapture_disabled()`）。engine 的 `try_recapture_deferred_pool_graphs_idle`
+  每 5 s 重跑 `resize_expert_pool_checked`，resize 仍返回 released → `pending` 保留 →
+  永久循环；`state_profile_qsa_capturing()` 因 `pool_graph_recapture_pending_` 为真持续阻断
+  QSA 小状态生长。
+- **实现（通用，无模型特例）**：
+  - `src/models/common/text_arch/program/program.cpp`：上述两处永久 skip 分支在
+    `clear_all(); decode_graphs_released=true;` 后同时置
+    `impl_->graph_recapture_disabled = true`，保留原日志。`decode_graph_recapture_disabled()`
+    语义（one-way eager until restart，WDDM recovery 保持 baseline/backoff、
+    apply_pending_vision_recapture 清 pending、note_recapture_pending_if_released 不排 pending）
+    不变。transient 分支不置位：QSA host-tier flush refused（headroom 返回后重试）、
+    StateImage capture-slot 等待、host reserve/异常 catch 仍保持可重试。
+  - `src/runtime/engine/pool_graph_recapture_policy.h`（新，host-testable 纯逻辑）：
+    `should_schedule_pending(released, disabled)`、`after_attempt(...)`（返回
+    pending/retry_at/completed/stopped_permanently_disabled；disabled+released → 清
+    pending、retry_at=0、stopped，且以后不再排 5 s 重试）与
+    `qsa_state_profile_capturing(pending, vision_pending, any_capture_decision)`。
+  - `src/runtime/engine/engine_core.h`：
+    - `try_recapture_deferred_pool_graphs_idle()`：入口若 program
+      `decode_graph_recapture_disabled()` 为真则清 `pending/retry_at`（released 时打印
+      `[ctl] deferred pool-graph recapture stopped: decode graph recapture permanently disabled
+      (eager until restart)`）；resize 后经 `after_attempt`：若仍 released 且 disabled → 清
+      pending/retry_at 并打印同一 stopped 日志（不再设 now+5000）；catch 分支同样在
+      disabled+released 时清 pending/打印 stopped，否则保留 5 s 重试。
+    - `note_recapture_pending_if_released` 改用 `should_schedule_pending`；
+      active headroom resize（~4739）、resize 异常路径（~4782）、slow-dial pool resize（~6090）
+      的 set-pending 点均加 disabled 守卫。
+    - `state_profile_qsa_capturing()` 改用纯 helper；pending 清除后 QSA resize 不再被
+      `reason=capturing` 阻塞（仍需 vision pending / capture decision 为 false）。
+  - `program_impl.h` / `program.h` 注释同步说明永久 skip 会置位、transient 不置位。
+- **测试**：`tests/runtime/test_qsa_resize_refusal.cpp` 新增 deferred recapture 纯策略用例：
+  released+enabled 才排 pending；released+disabled 不排；transient 保留 pending 且
+  retry=now+5000；永久 skip 清 pending/retry_at=0 且后续 now 不再重排 5 s；captured →
+  completed 清 pending；QSA capturing gate 在 pending 时 true、清除后 false，vision pending/
+  capture decision 仍 true。g++ 与 MSVC exe 均输出 `qsa_resize_refusal: ALL PASS`。
+- **构建/测试（repo-current）**：同步 `pool_graph_recapture_policy.h`、`engine_core.h`、
+  `program.cpp`、`program.h`、`program_impl.h`、`test_qsa_resize_refusal.cpp` 后增量构建：
+  - `ninfer-serve` exit 0，`build-win/apps/ninfer-serve.exe` **2027-01-01 22:31:21**，
+    475,471,360 bytes。
+  - PASS exit 0：`ninfer_qsa_resize_refusal_test`（ALL PASS）、`ninfer_controller_recipe_test`
+    （controller recipe: ok）、`ninfer_three_tier_telemetry_test`、`ninfer_qsa_eager_pin_test`、
+    `ninfer_state_ec_dynamic_test`、`ninfer_controller_headroom_test`、
+    `ninfer_wddm_recovery_test`（WDDM pressure recovery state machine: all checks passed）。
+- **未做**：GPU 实机验证（待 lead 在 adaptive on、k5 下确认：无 5 s 循环、QSA growth 正常、
+  hot-set 生效、prefill 3.8–4.1k、短/长 decode）。R4b 未动（另派 agent）。

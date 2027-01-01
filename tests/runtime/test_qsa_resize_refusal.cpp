@@ -151,6 +151,51 @@ int main() {
                "fallback token text is pinned");
     }
 
+    // ---- deferred pool-graph recapture retry policy: a permanent skip stops the retry loop ----
+    {
+        namespace recapture = ninfer::runtime::pool_graph_recapture;
+        expect(recapture::should_schedule_pending(true, false),
+               "released graphs with recapture enabled schedule a deferred pending retry");
+        expect(!recapture::should_schedule_pending(true, true),
+               "permanently disabled recapture never schedules a pending retry");
+        expect(!recapture::should_schedule_pending(false, false) &&
+                   !recapture::should_schedule_pending(false, true),
+               "captured graphs never schedule a pending retry");
+
+        const auto transient = recapture::after_attempt(true, false, 1000);
+        expect(transient.pending && !transient.completed &&
+                   !transient.stopped_permanently_disabled &&
+                   transient.retry_at_ms == 1000 + recapture::kRetryBackoffMs &&
+                   recapture::kRetryBackoffMs == 5000,
+               "transient recapture failure keeps pending with the 5 s backoff");
+
+        const auto permanent = recapture::after_attempt(true, true, 1000);
+        expect(!permanent.pending && permanent.retry_at_ms == 0 &&
+                   permanent.stopped_permanently_disabled && !permanent.completed,
+               "permanent recapture skip clears pending and the retry time");
+        const auto permanent_later = recapture::after_attempt(true, true, 6000);
+        expect(!permanent_later.pending && permanent_later.retry_at_ms == 0 &&
+                   permanent_later.stopped_permanently_disabled,
+               "permanent recapture skip never reschedules a 5 s retry");
+        const auto recaptured = recapture::after_attempt(false, true, 1000);
+        expect(!recaptured.pending && recaptured.retry_at_ms == 0 && recaptured.completed &&
+                   !recaptured.stopped_permanently_disabled,
+               "recaptured graphs clear pending as completed");
+
+        // QSA state-profile resize gate: a pending pool-graph recapture blocks as capturing;
+        // once the permanent skip clears pending, small-band QSA growth is unblocked.
+        expect(recapture::qsa_state_profile_capturing(true, false, false),
+               "pending deferred recapture makes QSA resize see capturing");
+        expect(!recapture::qsa_state_profile_capturing(permanent.pending, false, false),
+               "after permanent skip clears pending, QSA resize is no longer blocked by capturing");
+        expect(recapture::qsa_state_profile_capturing(false, true, false),
+               "vision recapture pending still blocks QSA resize");
+        expect(recapture::qsa_state_profile_capturing(false, false, true),
+               "a recorded capture decision still blocks QSA resize");
+        expect(!recapture::qsa_state_profile_capturing(false, false, false),
+               "QSA resize gate is clear when nothing is capturing");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "qsa_resize_refusal: %d failure(s)\n", failures);
         return 1;

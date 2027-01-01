@@ -801,6 +801,10 @@ bool Program::recapture_decode_graphs_impl(const char* owner_tag) noexcept {
         if (host_leg_graph_mode && !repivoted) {
             clear_all();
             impl_->decode_graphs_released = true;
+            // Permanent skip: the static host-leg partition cannot exist for this pool geometry,
+            // so every retry would take this same branch. Latch the one-way "eager until restart"
+            // flag; EngineCore's deferred recapture stops instead of retrying every 5 s forever.
+            impl_->graph_recapture_disabled = true;
             (void)cudaGetLastError();
             std::fprintf(stderr,
                          "[%s] decode graph recapture skipped: static host-leg partition "
@@ -817,6 +821,10 @@ bool Program::recapture_decode_graphs_impl(const char* owner_tag) noexcept {
         if (!has_captured_decode_graphs()) {
             clear_all();
             impl_->decode_graphs_released = true;
+            // prepare_graphs() declined capture (the permanent host-leg partition is unavailable),
+            // not a transient capture failure. There is no family to retry for: mark recapture
+            // permanently disabled so the deferred idle loop stops (eager until restart).
+            impl_->graph_recapture_disabled = true;
             std::fprintf(stderr,
                          "[%s] decode graph recapture skipped: no decode graph family captured "
                          "(eager until restart)\n",

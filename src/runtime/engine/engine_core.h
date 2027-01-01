@@ -20,6 +20,7 @@
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/wddm_pressure_recovery.h"
+#include "runtime/engine/pool_graph_recapture_policy.h"
 #include "runtime/engine/worker_thread_policy.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
@@ -3188,12 +3189,12 @@ public:
     }
 
     [[nodiscard]] bool state_profile_qsa_capturing() const noexcept {
-        if (pool_graph_recapture_pending_ ||
-            vision_recapture_pending_.load(std::memory_order_acquire)) {
-            return true;
-        }
-        return std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
-                           [](const auto& decision) { return decision.has_value(); });
+        const bool any_capture_decision =
+            std::any_of(capture_decisions_.begin(), capture_decisions_.end(),
+                        [](const auto& decision) { return decision.has_value(); });
+        return pool_graph_recapture::qsa_state_profile_capturing(
+            pool_graph_recapture_pending_,
+            vision_recapture_pending_.load(std::memory_order_acquire), any_capture_decision);
     }
 
     // task-87: the idle quiescent check. The caller may be outside the queue lock, so inspect the
@@ -4736,7 +4737,8 @@ public:
             models::text_arch::execution::discard_layer_graph_captures();
             const bool graphs_released = instance_.program->decode_graphs_released();
             if (graphs_released) { instance_.expert_pool_pinned = false; }
-            pool_graph_recapture_pending_ = graphs_released;
+            pool_graph_recapture_pending_ = pool_graph_recapture::should_schedule_pending(
+                graphs_released, instance_.program->decode_graph_recapture_disabled());
             pool_graph_recapture_retry_at_ms_ = 0;
             controller.reset_prefill_merge_epoch("expert pool headroom active resize");
             std::fprintf(stderr,
@@ -4777,7 +4779,8 @@ public:
             pending_pool_resize_mb_.store(0.0, std::memory_order_release);
             bus.note_value("expert_pool_mb", current_mb);
             if (instance_.program != nullptr &&
-                instance_.program->decode_graphs_released()) {
+                instance_.program->decode_graphs_released() &&
+                !instance_.program->decode_graph_recapture_disabled()) {
                 instance_.expert_pool_pinned = false;
                 pool_graph_recapture_pending_ = true;
                 pool_graph_recapture_retry_at_ms_ = 0;
@@ -4821,8 +4824,9 @@ public:
     // host-low/program-gate refusal.
     void note_recapture_pending_if_released(bool graphed) noexcept {
         if (!graphed && instance_.program != nullptr &&
-            instance_.program->decode_graphs_released() &&
-            !instance_.program->decode_graph_recapture_disabled()) {
+            pool_graph_recapture::should_schedule_pending(
+                instance_.program->decode_graphs_released(),
+                instance_.program->decode_graph_recapture_disabled())) {
             pool_graph_recapture_pending_ = true;
             pool_graph_recapture_retry_at_ms_ = 0;
         }
@@ -4884,6 +4888,20 @@ public:
 
     void try_recapture_deferred_pool_graphs_idle() {
         if (!pool_graph_recapture_pending_ || instance_.program == nullptr) { return; }
+        if (instance_.program->decode_graph_recapture_disabled()) {
+            // A permanent recapture skip (or an explicit legacy disable) can land while a deferred
+            // retry is already pending. It can never succeed: retire the pending bit and its
+            // backoff now so the state-profile QSA resize gate stops reporting reason=capturing.
+            pool_graph_recapture_pending_ = false;
+            pool_graph_recapture_retry_at_ms_ = 0;
+            if (instance_.program->decode_graphs_released()) {
+                std::fprintf(stderr,
+                             "[ctl] deferred pool-graph recapture stopped: decode graph recapture "
+                             "permanently disabled (eager until restart)\n");
+                std::fflush(stderr);
+            }
+            return;
+        }
         if (wddm_governor_active_ || wddm_recovery_.recovery_pending()) { return; }
         if (!instance_.program->decode_graphs_released()) {
             pool_graph_recapture_pending_ = false;
@@ -4940,21 +4958,39 @@ public:
             std::fflush(stderr);
             (void)resize_expert_pool_checked(current, /*allow_graph_release=*/true,
                                              /*drop_retained_context=*/false);
-            if (!instance_.program->decode_graphs_released()) {
-                pool_graph_recapture_pending_ = false;
+            const auto decision = pool_graph_recapture::after_attempt(
+                instance_.program->decode_graphs_released(),
+                instance_.program->decode_graph_recapture_disabled(), now);
+            pool_graph_recapture_pending_ = decision.pending;
+            pool_graph_recapture_retry_at_ms_ = decision.retry_at_ms;
+            if (decision.completed) {
                 std::fprintf(stderr,
                              "[ctl] deferred pool-graph recapture completed at idle "
                              "(capacity %.0f MiB)\n",
                              static_cast<double>(current >> 20));
                 std::fflush(stderr);
-            } else {
-                pool_graph_recapture_retry_at_ms_ = now + 5000;
+            } else if (decision.stopped_permanently_disabled) {
+                std::fprintf(stderr,
+                             "[ctl] deferred pool-graph recapture stopped: decode graph recapture "
+                             "permanently disabled (eager until restart)\n");
+                std::fflush(stderr);
             }
         } catch (const std::exception& error) {
-            pool_graph_recapture_retry_at_ms_ = now + 5000;
-            std::fprintf(stderr,
-                         "[ctl] deferred pool-graph recapture deferred: %s\n", error.what());
-            std::fflush(stderr);
+            if (instance_.program != nullptr &&
+                instance_.program->decode_graphs_released() &&
+                instance_.program->decode_graph_recapture_disabled()) {
+                pool_graph_recapture_pending_ = false;
+                pool_graph_recapture_retry_at_ms_ = 0;
+                std::fprintf(stderr,
+                             "[ctl] deferred pool-graph recapture stopped: decode graph recapture "
+                             "permanently disabled (eager until restart)\n");
+                std::fflush(stderr);
+            } else {
+                pool_graph_recapture_retry_at_ms_ = now + 5000;
+                std::fprintf(stderr,
+                             "[ctl] deferred pool-graph recapture deferred: %s\n", error.what());
+                std::fflush(stderr);
+            }
         }
     }
 
@@ -6087,7 +6123,10 @@ public:
             // host-reserve refusal in Program::recapture...), hand recovery to the deferred
             // idle retry instead of leaving the engine eager forever. WDDM pressure/recovery is
             // excluded by try_recapture_deferred while that state machine owns the geometry.
-            if (instance_.program != nullptr && instance_.program->decode_graphs_released()) {
+            if (instance_.program != nullptr &&
+                pool_graph_recapture::should_schedule_pending(
+                    instance_.program->decode_graphs_released(),
+                    instance_.program->decode_graph_recapture_disabled())) {
                 pool_graph_recapture_pending_ = true;
                 pool_graph_recapture_retry_at_ms_ = 0;
             }
