@@ -2846,6 +2846,15 @@ public:
                 }
                 std::fflush(stderr);
             }
+            // Same capture-slot precondition as the hot-set idle transition: the recapture
+            // below records through a dry run that reserves a Device StateImage slot. Retained
+            // checkpoints survive the non-geometry branch, so open a slot before releasing the
+            // graphs or the dry run can fail with std::bad_alloc and leave the engine eager.
+            if (instance_.program->decode_graphs_enabled() &&
+                instance_.program->state_image_elastic_enabled() &&
+                !instance_.program->state_image_recapture_slot_available()) {
+                (void)release_state_image_capture_slot_locked("QSA host-tier resize");
+            }
             if (!instance_.program->release_decode_graphs_for_memory()) {
                 throw std::runtime_error(
                     "decode graph release failed; refusing QSA host-tier resize (graphs may "
@@ -6301,6 +6310,18 @@ public:
             resources_.release_all(*instance_.program);
         }
         const auto idle_t2 = std::chrono::steady_clock::now();
+        // A graph recapture dry run reserves a real Device StateImage base slot. A seat-only
+        // transition preserves retained contexts, so an unreferenced DeviceOnly (or host-backed)
+        // checkpoint replica can fill the set at this idle point; calling the recapture without
+        // opening a slot first makes the dry run throw std::bad_alloc, leaves the engine eager
+        // and only the deferred idle retry recovers. We already hold resize/execution/queue
+        // locks and proved idle above, so use the locked cleaner directly
+        // (open_state_image_capture_slot_idle would try to re-lock them).
+        if (instance_.program->decode_graphs_enabled() &&
+            instance_.program->state_image_elastic_enabled() &&
+            !instance_.program->state_image_recapture_slot_available()) {
+            (void)release_state_image_capture_slot_locked("hot-set idle transition");
+        }
         instance_.program->release_decode_graphs_for_memory();
         models::text_arch::execution::discard_layer_graph_captures();
         const auto idle_t3 = std::chrono::steady_clock::now();
