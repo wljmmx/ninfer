@@ -1560,3 +1560,40 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   WDDM governor 安全处理；后续加 `[mem-trace]` 诊断 + 冷缓存重跑 evtrim，评估 StateImage 第二 pass
   按需映射/计价修正或 1-state/EC 权衡；稳态 free 0.7–0.9GiB < high=1100 可能反复 enter/release。
 - 发布 v1.4.8-rtx4090（默认同 v1.4.7；observe 首样本修复默认生效，新 OBSERVE 开关默认 on）。
+
+## 25. Round 17：35B q4native CLI 崩溃修复 + 长跑 WDDM/内存稳定性（2027-01-01）
+
+- **CLI 0xC0000005 根因/修复**：round12 `ffn.cpp split_moe_ffn` 无条件求值
+  `moe.stream->host_leg_decode(columns)`；clean-env 35B q4native CLI 专家全设备常驻
+  （weights=20013, ec_req=0, Host=0B）→ `moe.stream==nullptr` → 首个 MoE FFN 空解引用。
+  新增 `moe_split_policy.h` `moe_resident_static_partition(...)`（stream 为空短路 false）+
+  `streaming && moe.stream->host_leg_decode(columns)` + adaptive 计数 `moe.stream != nullptr`
+  防御；默认/规划/数值路径不变。GPU clean-env 验证：24-id
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  与 PPL `1441 0.161607 1.175399` 均与 task126 金标逐位一致（exit 0，tier-plan 仍
+  weights=20013/avail=1635/ec_req=0）。
+- **长跑 WDDM 级联修复**：`wddm_governor_enter` 不再立即 park shrink/QSA，只置
+  `wddm_force_cache_drop_`；tick 在 drop 完成且刷新后的 free 仍 `<low` 才 shrink+QSA；
+  free `<low+150MiB` 提前请求 retained-cache 释放（`NINFER_WDDM_EARLY_DROP_MARGIN_MIB`）；
+  `PoolHeadroomPolicy` 增 `reserve_mib` 默认 **384MiB**（`NINFER_POOL_HEADROOM_RESERVE_MIB`），
+  trigger=high+hyst+reserve（auto 1748）、落点 high+reserve（1684）。根因：长 agent 会话
+  retained context/prefix/checkpoint/LMCache 设备副本累积约 2.25GiB → free=0 → 3×512MiB
+  shrink，每步触发 vision-reclaim static replan/30720 experts 重装 4-5s/pivot/QSA 缩容，release
+  后 recovery 17.7s repivot；pool dial 此前在 free 1652 即 grow（12782→13134→13502→13749→14204）
+  且每步 vision-reclaim。修复后 live 长跑探针（107,926 tokens ×4，100% checkpoint hit）：cold
+  TTFT 30.7s/prefill 3.65k/decode 74.1；cached TTFT 1.0-1.1s/total 2.4-2.5s/decode 70.8-77.7；
+  88 样本 wddm_active=0、enter=0、vision_reclaim=0、pool_up=0；runtime free 1091.8-1638，
+  host free 16.97-19.83GB，Private 峰值 52.87GB。测试后 idle 一次 +70MiB growth（12782→12852）
+  触发一次 idle vision-reclaim（free 1754.6≥1748），无 WDDM 级联（见残余）。
+- **主机内存余量**：`host_context_budget_derived_bytes(free, arena, reserve=8192, floor=4096)
+  = max(floor, min(free/2, free−arena−reserve))`（`host_arena_budget.h`；`NINFER_HOST_RAM_RESERVE_MIB`
+  默认 8192/0=旧行为；显式 `--host-context-mib`/Windows ceiling/lazy pin 语义不变）；live 启动
+  budget 由旧 ~24288 → **20909 MiB**，arena+budget 后保留 8GiB 给 OS/LMCache/其他进程；262K/
+  8 lanes 需求远小于新 budget（host KV ~163MiB、QSA window 680MiB+table 40MiB 已计入）。
+- **测试**：`ninfer_controller_headroom_test`、`ninfer_prefill_staging_policy_test`（+11 条）、
+  `ninfer_host_arena_budget_test`（+budget 断言）、`tree16_ev_width`、`tree16_trim`、
+  `tree16_state`(1,078,454)、`qsa_tree16`、`dflash2_finish_graph_hybrid` 全部 PASS。
+- **发布**：按用户指示本轮只提交 master，不生成/推送 release（未 tag/manifest/SHA256SUMS/
+  GitHub release；live 运行本地新构建 pid 89536，release 目录 exe 已为验证替换但 manifest 仍
+  v1.4.8，待用户确认后再发布）。残余：pool dial idle 小幅 growth 仍触发一次 vision-reclaim；
+  host KV pin 上限少 531MiB（极大 spill 场景更早 cap）；需 262K+8 并发长压测与旧 host 日志复核。

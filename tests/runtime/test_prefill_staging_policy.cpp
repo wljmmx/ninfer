@@ -10,6 +10,7 @@
 //   * a replacement is budget-admitted against other arenas only;
 //   * a free check that fails preserves the existing arena (decision is taken before any free).
 #include "models/common/text_arch/execution/prefill_staging_policy.h"
+#include "models/common/text_arch/execution/moe_split_policy.h"
 #include "core/controller_mode.h"
 
 #include <cstdint>
@@ -197,6 +198,34 @@ int main() {
            "relaxed live grow need = 1324 MiB (1388314624 B)");
     expect(1388314624ULL < 1373ULL * MiB,
            "relaxed need 1324 MiB is below the live free range 1373-1600 MiB");
+
+    // --- task-93: MoE resident static-partition admission (round-12 null-stream regression) ---
+    // Clean-env 35B q4native: experts fully device-resident -> moe.stream == nullptr. The decision
+    // must be false without dereferencing the stream (the bug evaluated host_leg_decode first).
+    using ninfer::models::text_arch::execution::moe_resident_static_partition;
+    expect(!moe_resident_static_partition(false, false, nullptr, false, false, 1024),
+           "null stream (q4native all-resident CLI) is never a static partition");
+    expect(!moe_resident_static_partition(false, true, nullptr, false, false, 1024),
+           "null stream stays false even if host_leg_decode were true");
+    expect(!moe_resident_static_partition(false, true, "1", false, false, 1024),
+           "null stream stays false even with NINFER_HOST_LEG_PREFILL set");
+    // Stream present (E2/precision host-tier, serve, EC pool): original semantics preserved.
+    expect(moe_resident_static_partition(true, true, "1", false, false, 1024),
+           "host-leg stream + NINFER_HOST_LEG_PREFILL -> static partition");
+    expect(moe_resident_static_partition(true, true, "", false, false, 1024),
+           "env present but empty still counts as set (getenv != nullptr)");
+    expect(moe_resident_static_partition(true, true, nullptr, true, true, 16),
+           "host-leg stream + wide verify + verify_host_leg -> static partition");
+    expect(!moe_resident_static_partition(true, true, nullptr, true, true, 1),
+           "wide verify requires columns > 1");
+    expect(!moe_resident_static_partition(true, true, nullptr, false, true, 16),
+           "no verification pass -> no verify static partition");
+    expect(!moe_resident_static_partition(true, true, nullptr, true, false, 16),
+           "verify_host_leg disabled -> no verify static partition");
+    expect(!moe_resident_static_partition(true, false, "1", true, true, 16),
+           "host_leg_decode false -> no static partition even with env");
+    expect(!moe_resident_static_partition(true, false, nullptr, false, false, 1024),
+           "non-host-leg stream -> false");
 
     if (failures != 0) {
         std::fprintf(stderr, "prefill_staging_policy: %d failure(s)\n", failures);

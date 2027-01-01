@@ -1,6 +1,7 @@
 #include "models/common/text_arch/execution/ffn.h"
 
 #include "models/common/text_arch/execution/expert_stream.h"
+#include "models/common/text_arch/execution/moe_split_policy.h"
 #include "models/common/text_arch/execution/expert_prefetch.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/cpu_path_policy.h"
@@ -3623,10 +3624,13 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // NINFER_HOST_LEG_PREFILL=1: the startup pivot has published one address per expert and
             // materialised every pool expert once, so ensure() would re-stream bytes that are already
             // resident. The resident prefill skips it and reads the published partition.
-            const bool static_partition =
-                moe.stream->host_leg_decode(columns) &&
-                (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr ||
-                 (::verification_pass() && columns > 1 && verify_host_leg_enabled()));
+            // task-93: moe.stream is null when the experts are fully device-resident (q4native
+            // clean-env CLI, ec_req=0). Only query host_leg_decode when the stream exists; the
+            // pre-round-12 form checked NINFER_HOST_LEG_PREFILL first and short-circuited.
+            const bool static_partition = moe_resident_static_partition(
+                streaming, streaming ? moe.stream->host_leg_decode(columns) : false,
+                std::getenv("NINFER_HOST_LEG_PREFILL"), ::verification_pass(),
+                verify_host_leg_enabled(), columns);
             if (streaming && !static_partition &&
                 !moe.stream->ensure(routes.ids.data, top_k, columns, stream)) {
                 throw std::runtime_error(moe.split->parameter +
@@ -3667,7 +3671,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 ninfer::expert_profile_selection().variant.rfind("qwen4exp-", 0) == 0;
             const bool q4native_host_leg =
                 host_leg_form && ninfer::expert_profile_selection().variant == "q4native";
-            if ((columns <= 8 || (::verification_pass() && columns > 1)) &&
+            if (moe.stream != nullptr &&
+                (columns <= 8 || (::verification_pass() && columns > 1)) &&
                 ninfer::expert_route_adaptive_enabled() &&
                 (static_partition || precision_variant || q4x_variant || q4native_host_leg)) {
                 const auto route_count = static_cast<std::size_t>(top_k) * columns;

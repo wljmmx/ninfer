@@ -537,6 +537,29 @@ void test_wddm_graph_admission_hook_scope() {
           "scope destructor restores the previous hook");
 }
 
+// task-94 (round 17): derived host-context budget leaves an explicit host-RAM margin beside the
+// pinned host expert arena.
+void test_host_context_budget_derived_ram_reserve() {
+    using ninfer::runtime::host_context_budget_derived_bytes;
+    const std::uint64_t free_host = 48577 * kMib;
+    const std::uint64_t arena     = 19000 * kMib;
+    const std::uint64_t reserve   = 8192 * kMib;
+    check(host_context_budget_derived_bytes(free_host, arena, reserve) == 21385 * kMib,
+          "task-94: 48577 MiB free - 19000 arena - 8192 reserve caps the derived budget at 21385 MiB");
+    check(host_context_budget_derived_bytes(free_host, arena, 0) == free_host / 2,
+          "task-94: reserve 0 restores the legacy half-of-free 24288 MiB budget");
+    check(host_context_budget_derived_bytes(free_host, 0, reserve) == free_host / 2,
+          "task-94: without a named arena the half-of-free cap still wins when not binding");
+    check(host_context_budget_derived_bytes(60000 * kMib, arena, reserve) == 30000 * kMib,
+          "task-94: the half-of-free cap still bounds a large box");
+    check(host_context_budget_derived_bytes(30000 * kMib, arena, reserve) == 4096 * kMib,
+          "task-94: the 4 GiB default KV floor is preserved when the remainder is smaller");
+    check(host_context_budget_derived_bytes(0, arena, reserve) == 0,
+          "task-94: an unmeasured free-RAM reading returns 0 (no derived budget)");
+    check(host_context_budget_derived_bytes(free_host, arena, reserve, 0) == 21385 * kMib,
+          "task-94: the reserve cap is independent of the floor when the floor is not binding");
+}
+
 } // namespace
 
 int main() {
@@ -566,6 +589,7 @@ int main() {
     test_wddm_oom_shrink_and_regrow_arithmetic();
     test_wddm_graph_and_restore_headroom();
     test_wddm_graph_admission_hook_scope();
+    test_host_context_budget_derived_ram_reserve();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

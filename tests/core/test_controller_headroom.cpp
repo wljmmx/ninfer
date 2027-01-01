@@ -72,6 +72,56 @@ int main() {
     // task-23's QSA trade is paired with the static-replan pool step; unit tests exercise that
     // opt-in mode explicitly.
     _putenv_s("NINFER_WDDM_STATIC_REPLAN", "1");
+    // Legacy expectations below pin the bare-band planner; the default-on 384 MiB growth
+    // reserve (task-92) is verified explicitly in its own block.
+    _putenv_s("NINFER_POOL_HEADROOM_RESERVE_MIB", "0");
+
+    // ---- task-92: pool growth reserve + WDDM drop-before-shrink/task-29 early drop ----
+    {
+        const auto reserved =
+            pool_headroom_policy_for(ControllerMode::Auto, 1100.0, 384.0);
+        require(reserved.allow_growth && reserved.reserve_mib == 384.0 &&
+                    reserved.low_mib == 1200.0 && reserved.high_mib == 1300.0 &&
+                    reserved.trigger_mib() == 1748.0,
+                "task-92: 384 MiB reserve must raise the auto growth trigger to 1748 MiB "
+                "(high 1300 + hysteresis 64 + reserve 384)");
+        // Live v1.4.8 startup sample: free 1652.5 MiB grew the pool by 352 MiB through a
+        // vision-reclaim static-seat replan. With the reserve it must not grow at all.
+        const auto live_startup = plan_pool_headroom_growth(reserved, 1652.5, 12782.0, 15999.0);
+        require(!live_startup.grow && live_startup.trigger_mib == 1748.0,
+                "task-92: free 1652.5 MiB must not grow past the 384 MiB safety reserve");
+        // A step preserves the reserve after landing: free 1900 -> step = 1900-1300-384.
+        const auto cushioned = plan_pool_headroom_growth(reserved, 1900.0, 12782.0, 15999.0);
+        require(cushioned.grow && cushioned.step_mb == 216.0 &&
+                    cushioned.target_mb == 12998.0,
+                "task-92: a 1900 MiB sample must leave 1300+384 free after the step");
+        const auto at_trigger = plan_pool_headroom_growth(reserved, 1748.0, 12782.0, 15999.0);
+        require(at_trigger.grow && at_trigger.step_mb == 64.0 &&
+                    at_trigger.target_mb == 12846.0,
+                "task-92: at the raised trigger the planner takes exactly the 64 MiB hysteresis");
+        const auto capped = plan_pool_headroom_growth(reserved, 1748.0, 12782.0, 12790.0);
+        require(!capped.grow, "task-92: reserve planner must respect the pool ceiling");
+        // Explicit reserve 0 restores the legacy band.
+        require(pool_headroom_policy_for(ControllerMode::Auto, 1100.0, 0.0).trigger_mib() ==
+                    1364.0,
+                "task-92: reserve 0 must restore the legacy 1364 MiB trigger");
+
+        // WDDM ordering helpers: shrink/QSA pressure waits for the retained-cache drop.
+        require(!wddm_shrink_allowed(true),
+                "task-92: pool shrink/QSA must wait while the retained-cache drop is pending");
+        require(wddm_shrink_allowed(false),
+                "task-92: pool shrink/QSA must be allowed after the cache drop completed");
+        require(wddm_early_cache_drop_due(999.0, 850.0, 150.0),
+                "task-92: free below low+margin must request the early retained-cache drop");
+        require(!wddm_early_cache_drop_due(1000.0, 850.0, 150.0),
+                "task-92: free at low+margin must not request the early drop");
+        require(wddm_early_cache_drop_due(0.0, 850.0, 150.0),
+                "task-92: free=0.0 must request the early retained-cache drop");
+        require(!wddm_early_cache_drop_due(500.0, 850.0, 0.0),
+                "task-92: early drop margin 0 must disable the early trigger");
+        require(!wddm_early_cache_drop_due(-1.0, 850.0, 150.0),
+                "task-92: a failed (-1) free sample must not trigger the early drop");
+    }
 
     // ---- mode bands and the pure one-step planner ----
     {

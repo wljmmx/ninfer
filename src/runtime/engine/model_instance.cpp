@@ -3688,8 +3688,27 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         const auto free_host = current_free_host_bytes();
         if (free_host != 0) {
             constexpr std::size_t kFloor   = 4ULL << 30;
-            constexpr std::size_t kDivisor = 2;
-            std::size_t           budget   = std::max(kFloor, free_host / kDivisor);
+            // task-94 (round 17): the derived host-context budget must leave an explicit host-RAM
+            // margin beside the pinned host expert arena. Live v1.4.8 derived 24,288 MiB (1/2 of
+            // 48,577 MiB free) while the recipe separately pinned a 19,000 MiB expert arena ->
+            // 43.3 GiB claimed, leaving ~5 GiB before long-run pinned extents grow. Cap the
+            // derived budget at free_host - arena - reserve (default reserve 8 GiB; env
+            // NINFER_HOST_RAM_RESERVE_MIB, 0 restores the legacy half-of-free value). An explicit
+            // --host-context-mib never reaches this branch, and the budget stays a lazy cap.
+            std::uint64_t host_arena_bytes = 0;
+            if (const char* arena_mb = std::getenv("NINFER_EXPERT_HOST_ARENA_MB");
+                arena_mb != nullptr && *arena_mb != '\0') {
+                char* arena_end = nullptr;
+                const unsigned long long mib = std::strtoull(arena_mb, &arena_end, 10);
+                if (arena_end != arena_mb && mib <= (~0ULL >> 20)) {
+                    host_arena_bytes = static_cast<std::uint64_t>(mib) << 20;
+                }
+            }
+            const std::uint64_t host_ram_reserve_bytes = host_ram_reserve_bytes_from_env();
+            std::size_t           budget               = static_cast<std::size_t>(
+                host_context_budget_derived_bytes(free_host, host_arena_bytes,
+                                                  host_ram_reserve_bytes,
+                                                  static_cast<std::uint64_t>(kFloor)));
             constexpr double      kMib     = 1024.0 * 1024.0;
             // e24c03943 host KV pin ceiling: the derived default is capped by the host RAM left
             // after the OS reserve, the Windows commit limit and the WDDM shared-memory budget
@@ -3726,11 +3745,14 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             cache.host_capacity_bytes = budget;
             host_context_budget_was_derived = true;
             std::fprintf(stderr,
-                         "[host-context] budget: %.0f MiB (derived: 1/%zu of %.0f MiB free physical "
-                         "RAM, floor %.0f MiB; pre-arena figure - the tier-plan re-solves it with "
+                         "[host-context] budget: %.0f MiB (derived: min(1/2 of %.0f MiB free "
+                         "physical RAM, free - host expert arena %llu MiB - host RAM reserve "
+                         "%llu MiB), floor %.0f MiB; pre-arena figure - the tier-plan re-solves it with "
                          "the host arena/QSA claims at construct; --host-context-mib overrides it)\n",
-                         static_cast<double>(budget) / kMib, kDivisor,
+                         static_cast<double>(budget) / kMib,
                          static_cast<double>(free_host) / kMib,
+                         static_cast<unsigned long long>(host_arena_bytes >> 20),
+                         static_cast<unsigned long long>(host_ram_reserve_bytes >> 20),
                          static_cast<double>(kFloor) / kMib);
             std::fflush(stderr);
         }

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
@@ -392,6 +393,48 @@ inline std::uint64_t host_kv_saturating_add(std::uint64_t a, std::uint64_t b) no
     return a > std::numeric_limits<std::uint64_t>::max() - b
                ? std::numeric_limits<std::uint64_t>::max()
                : a + b;
+}
+
+// task-94 (round 17): derived host-context budget must leave an explicit host-RAM margin for
+// Windows / LMCache / other processes when the host expert arena is already pinned beside it.
+// Live v1.4.8: free physical 48,577 MiB, derived budget 24,288 MiB (1/2 free) + host expert
+// arena 19,000 MiB = 43.3 GiB claimed, leaving only ~5 GiB of headroom before long-run pinned
+// extents grow. The default reserve is 8 GiB (env NINFER_HOST_RAM_RESERVE_MIB, 0 restores the
+// legacy half-of-free behaviour). Only the DERIVED default goes through this helper; an explicit
+// --host-context-mib always wins and the budget remains a lazy cap (nothing is pinned up front).
+inline constexpr std::uint64_t kDefaultHostRamReserveMib = 8192;
+inline constexpr std::uint64_t kDerivedHostContextFloorBytes = 4ull << 30;
+
+[[nodiscard]] inline std::uint64_t host_ram_reserve_bytes_from_env() noexcept {
+    static const std::uint64_t value = [] {
+        const char* text = std::getenv("NINFER_HOST_RAM_RESERVE_MIB");
+        if (text == nullptr || *text == '\0') { return kDefaultHostRamReserveMib << 20; }
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(text, &end, 10);
+        if (end == text) { return kDefaultHostRamReserveMib << 20; }
+        if (mib > (~0ULL >> 20)) { return ~0ULL; }
+        return static_cast<std::uint64_t>(mib) << 20;
+    }();
+    return value;
+}
+
+// Derived host-context budget (bytes):
+//   min(free_host / 2, max(0, free_host - host_expert_arena - reserve))
+// floored at 4 GiB (the historical KV floor; on very small boxes the floor can override the
+// reserve, which is the documented caller-visible floor). host_arena_bytes == 0 when the arena
+// is not named in the environment yet; the reserve still caps the budget when it is binding.
+[[nodiscard]] inline std::uint64_t host_context_budget_derived_bytes(
+    std::uint64_t free_host_bytes, std::uint64_t host_expert_arena_bytes,
+    std::uint64_t reserve_bytes,
+    std::uint64_t floor_bytes = kDerivedHostContextFloorBytes) noexcept {
+    if (free_host_bytes == 0) { return 0; }
+    const std::uint64_t half = free_host_bytes / 2;
+    const std::uint64_t claimed =
+        host_kv_saturating_add(host_expert_arena_bytes, reserve_bytes);
+    const std::uint64_t after_reserve =
+        free_host_bytes > claimed ? free_host_bytes - claimed : 0;
+    const std::uint64_t capped = std::min(half, after_reserve);
+    return std::max(floor_bytes, capped);
 }
 
 inline std::uint64_t host_kv_budget_ceiling(const HostKvBudgetFacts& facts) {

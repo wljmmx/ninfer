@@ -5567,6 +5567,17 @@ public:
             pending_pool_resize_mb_.load(std::memory_order_acquire) <= 0.0) {
             if (release_retained_context_checked()) {
                 wddm_force_cache_drop_.store(false, std::memory_order_release);
+                // task-92: the pressure entry no longer parks a shrink before this drop. Refresh
+                // the free sample here so the next governor tick decides pool shrink / QSA
+                // pressure from the post-drop number instead of the pre-drop free=0.0 sample.
+                refresh_device_free_sample_after_resize();
+                wddm_low_count_ = 0;
+                std::fprintf(stderr,
+                             "[wddm-governor] retained cache drop complete: free=%.1fMiB "
+                             "(low=%.0f high=%.0f); pressure shrink/QSA are gated on this fresh "
+                             "sample\n",
+                             wddm_free_mib_, wddm_low_mib_, wddm_high_mib_);
+                std::fflush(stderr);
             }
         }
         apply_pending_expert_pool_resize();
@@ -8010,6 +8021,20 @@ private:
             std::max(64.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_STEP_MIB", 512.0));
         wddm_pool_floor_mib_ =
             std::max(1024.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_POOL_FLOOR_MIB", 1024.0));
+        // task-92: release retained caches proactively when free comes within this margin of
+        // LOW (default 150 MiB), before 3 low samples enter pressure. "0" disables the early
+        // drop; negative/invalid values fall back to the default.
+        {
+            constexpr double kDefaultEarlyDropMarginMib = 150.0;
+            const char* text = std::getenv("NINFER_WDDM_EARLY_DROP_MARGIN_MIB");
+            double margin = kDefaultEarlyDropMarginMib;
+            if (text != nullptr && *text != '\0') {
+                char* end = nullptr;
+                const double parsed = std::strtod(text, &end);
+                if (end != text && parsed >= 0.0) { margin = parsed; }
+            }
+            wddm_early_drop_margin_mib_ = margin;
+        }
         if (instance_.program != nullptr) {
             const auto qsa = instance_.program->qsa_stream_capacity();
             if (qsa.enabled) {
@@ -8178,8 +8203,10 @@ private:
                          "loop runtime keeps effective mode %s (requested=%s) and concurrency %u "
                          "(mode/clamp unchanged); safety action: invalidate all retained loop "
                          "prefix/checkpoint/StateImage/sidecar caches at the next idle contract "
-                         "(cold recompute) and request a real expert-pool shrink; graph release "
-                         "is recaptured after pressure release when the baseline is restored. "
+                         "(cold recompute) and refresh the free sample; expert-pool shrink and "
+                         "QSA pressure resize are deferred until after that drop and requested "
+                         "only if free is still below low; graph release is recaptured after "
+                         "pressure release when the baseline is restored. "
                          "Compare T1/T2 against stock at the same shrunk-pool capacity, not the "
                          "old unshrunk baseline.\n",
                          free_mib, wddm_low_mib_, wddm_trigger_samples_,
@@ -8189,16 +8216,19 @@ private:
         } else {
             std::fprintf(stderr,
                          "[wddm-governor] enter free=%.1fMiB < low=%.0fMiB for %u sample(s): "
-                         "effective mode %s->stable (requested=%s), concurrency %u->1; pool "
-                         "shrink requested pending idle contract\n",
+                         "effective mode %s->stable (requested=%s), concurrency %u->1; retained "
+                         "cache drop first at the idle contract, pool shrink/QSA pressure "
+                         "deferred until the post-drop free sample is still below low\n",
                          free_mib, wddm_low_mib_, wddm_trigger_samples_,
                          ninfer::controller_mode_name(previous_effective),
                          ninfer::controller_mode_name(requested_mode_), wddm_saved_concurrency_);
         }
         std::fflush(stderr);
         wddm_force_cache_drop_.store(true, std::memory_order_release);
-        wddm_governor_request_shrink(free_mib, now);
-        request_qsa_pressure_resize(true);
+        // task-92: do NOT request the pool shrink / QSA pressure resize here. They are gated on
+        // wddm_force_cache_drop_ in wddm_governor_tick(), so the retained-cache drop and its
+        // fresh free sample happen first. The old ordering parked a 3x512 MiB shrink from the
+        // pre-drop sample (free=0.0) and cascaded vision-reclaim static-seat replans/refills.
     }
 
     void wddm_governor_release(double free_mib, std::uint64_t now) {
@@ -8298,6 +8328,19 @@ private:
         wddm_free_mib_ = free_mib;
         try {
             if (!wddm_governor_active_) {
+                // task-92: drop retained checkpoints before free crosses LOW, so the idle
+                // contract can hand their device residency back and the next sample reflects it.
+                if (models::text_arch::execution::wddm_early_cache_drop_due(
+                        free_mib, wddm_low_mib_, wddm_early_drop_margin_mib_) &&
+                    !wddm_force_cache_drop_.load(std::memory_order_acquire)) {
+                    wddm_force_cache_drop_.store(true, std::memory_order_release);
+                    std::fprintf(stderr,
+                                 "[wddm-governor] early retained-cache drop requested: "
+                                 "free=%.1fMiB < low=%.0f + margin=%.0f "
+                                 "(idle contract; no pressure entry yet)\n",
+                                 free_mib, wddm_low_mib_, wddm_early_drop_margin_mib_);
+                    std::fflush(stderr);
+                }
                 if (free_mib < wddm_low_mib_) {
                     if (++wddm_low_count_ >= wddm_trigger_samples_) {
                         wddm_governor_enter(free_mib, now);
@@ -8307,8 +8350,13 @@ private:
                 }
             } else if (free_mib < wddm_low_mib_) {
                 wddm_high_count_ = 0;
-                wddm_governor_request_shrink(free_mib, now);
-                request_qsa_pressure_resize(true);
+                // task-92: wait for the retained-cache drop + fresh free sample before paying
+                // for a pool shrink / QSA pressure resize.
+                if (models::text_arch::execution::wddm_shrink_allowed(
+                        wddm_force_cache_drop_.load(std::memory_order_acquire))) {
+                    wddm_governor_request_shrink(free_mib, now);
+                    request_qsa_pressure_resize(true);
+                }
             } else if (free_mib >= wddm_high_mib_) {
                 if (++wddm_high_count_ >= wddm_release_samples_) {
                     wddm_governor_release(free_mib, now);
@@ -9760,6 +9808,8 @@ private:
     double wddm_step_mib_ = 512.0;
     double wddm_pool_floor_mib_ = 1024.0;
     double wddm_free_mib_ = -1.0;
+    // task-92: proactive retained-cache drop margin above LOW (0 disables the early trigger).
+    double wddm_early_drop_margin_mib_ = 150.0;
     std::uint32_t wddm_low_count_ = 0;
     std::uint32_t wddm_high_count_ = 0;
     std::uint64_t wddm_last_sample_ms_ = 0;

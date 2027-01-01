@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <span>
@@ -602,11 +603,40 @@ struct PoolHeadroomPolicy {
     double low_mib = -1.0;   // never plan a step that lands below this steady free floor
     double high_mib = -1.0;  // the step's free target (the "high" edge of the band)
     double hysteresis_mib = 0.0;
-    [[nodiscard]] double trigger_mib() const noexcept { return high_mib + hysteresis_mib; }
+    // task-92 (v1.4.9): extra free VRAM that must remain above high_mib after a headroom
+    // step. Retained checkpoints / device replicas and other runtime caches are invisible
+    // to an idle sample until they accumulate during a long session; growing the pool to the
+    // bare 1300 MiB edge left the live v1.4.8 run with ~2 GiB of retained device residency and
+    // free=0.0 MiB, which then cascaded into repeated 1536 MiB pool shrinks (each one triggers
+    // vision-reclaim static-seat replan + 30720-expert refill + repivot). The reserve keeps a
+    // cushion above the band after a step; it does not lower the user's ~1300 MiB free target.
+    double reserve_mib = 0.0;
+    [[nodiscard]] double trigger_mib() const noexcept {
+        return high_mib + hysteresis_mib + reserve_mib;
+    }
 };
 
+// Default safety reserve for the growth trigger (MiB). 384 MiB prevents the live v1.4.8
+// startup sample (1652.5 MiB free, trigger 1364) from growing the pool through a
+// static-seat replan; override with NINFER_POOL_HEADROOM_RESERVE_MIB (0 restores the legacy
+// bare-band planner for A/B).
+inline constexpr double kDefaultPoolHeadroomReserveMib = 384.0;
+
+[[nodiscard]] inline double pool_headroom_reserve_mib_from_env() noexcept {
+    static const double value = [] {
+        const char* text = std::getenv("NINFER_POOL_HEADROOM_RESERVE_MIB");
+        if (text == nullptr || *text == '\0') { return kDefaultPoolHeadroomReserveMib; }
+        char* end = nullptr;
+        const double parsed = std::strtod(text, &end);
+        if (end == text || !(parsed >= 0.0)) { return kDefaultPoolHeadroomReserveMib; }
+        return parsed;
+    }();
+    return value;
+}
+
 [[nodiscard]] inline PoolHeadroomPolicy pool_headroom_policy_for(
-    ninfer::ControllerMode mode, double wddm_high_mib) noexcept {
+    ninfer::ControllerMode mode, double wddm_high_mib,
+    double reserve_mib = 0.0) noexcept {
     if (mode == ninfer::ControllerMode::Stable || !(wddm_high_mib > 0.0)) { return {}; }
     constexpr double kAutoLowMiB = 1200.0; // measured multi-request trough near LOW850 at 1229
     constexpr double kAutoHighMiB = 1300.0; // keeps the concurrent-run trough around 900 MiB
@@ -615,14 +645,15 @@ struct PoolHeadroomPolicy {
     constexpr double kPressureSafetyMib = 16.0;
     constexpr double kAutoHysteresisMib = 64.0;
     constexpr double kPerformanceHysteresisMib = 32.0;
+    const double reserve = reserve_mib > 0.0 ? reserve_mib : 0.0;
     const double auto_low = std::max(kAutoLowMiB, wddm_high_mib + kPressureSafetyMib);
     const double auto_high = auto_low + (kAutoHighMiB - kAutoLowMiB);
     if (mode == ninfer::ControllerMode::Auto) {
-        return PoolHeadroomPolicy{true, auto_low, auto_high, kAutoHysteresisMib};
+        return PoolHeadroomPolicy{true, auto_low, auto_high, kAutoHysteresisMib, reserve};
     }
     const double perf_low = std::max(kPerformanceLowMiB, wddm_high_mib + kPressureSafetyMib);
     const double perf_high = perf_low + (kPerformanceHighMiB - kPerformanceLowMiB);
-    return PoolHeadroomPolicy{true, perf_low, perf_high, kPerformanceHysteresisMib};
+    return PoolHeadroomPolicy{true, perf_low, perf_high, kPerformanceHysteresisMib, reserve};
 }
 
 // One bounded free-headroom step. `free_mib` is the governor's latest sample (never a peak),
@@ -646,7 +677,9 @@ struct PoolHeadroomPlan {
     if (!(pool_mb > 0.0) || !(pool_ceiling_mb > pool_mb)) { return plan; }
     constexpr double kMaxStepMib = 1024.0;
     constexpr double kMinStepMib = 32.0;
-    double step = std::min(kMaxStepMib, free_mib - policy.high_mib);
+    // The step lands at high_mib + reserve_mib, never at the bare high edge: the reserve is
+    // headroom kept for retained caches/unpriced runtime residency, not pool capacity.
+    double step = std::min(kMaxStepMib, free_mib - policy.high_mib - policy.reserve_mib);
     step = std::min(step, pool_ceiling_mb - pool_mb);
     // Whole MiB: the engine's resize path truncates the bus value to MiB, and a fractional target
     // would only round-trip through note_value as a different number on the next window.
@@ -656,6 +689,27 @@ struct PoolHeadroomPlan {
     plan.step_mb = step;
     plan.target_mb = std::floor(pool_mb) + step;
     return plan;
+}
+
+// task-92: WDDM pressure ordering. A pressure entry used to set the retained-cache drop and
+// immediately park a pool shrink + QSA pressure resize. With free=0.0 MiB the shrink step was
+// computed as 3x512=1536 MiB; each applied step ran a vision-reclaim static-seat replan,
+// 30720-expert host-arena refill and a multi-second repivot, and the next low sample queued
+// another one before the retained caches had been dropped. Drop retained context/prefix/
+// checkpoint/StateImage caches at the next idle contract first, refresh the free sample, and
+// only request the shrink / QSA pressure resize when the fresh sample is still below LOW.
+[[nodiscard]] inline constexpr bool wddm_shrink_allowed(bool cache_drop_pending) noexcept {
+    return !cache_drop_pending;
+}
+
+// task-92: proactive retained-cache drop before free crosses LOW. The live v1.4.8 long agent
+// session accumulated ~2 GiB of retained context/prefix/checkpoint device residency and only
+// then crossed LOW850 (3 samples -> enter at free=0.0). Releasing retained caches at the next
+// idle contract once free is within margin of LOW lets the freed VRAM be re-sampled before a
+// pressure entry or any pool shrink. margin_mib == 0 disables the early trigger.
+[[nodiscard]] inline constexpr bool wddm_early_cache_drop_due(double free_mib, double low_mib,
+                                                             double margin_mib) noexcept {
+    return margin_mib > 0.0 && free_mib >= 0.0 && free_mib < low_mib + margin_mib;
 }
 
 // task-80: a parked headroom target may be based on an older state/credit ceiling or an older
@@ -1784,7 +1838,8 @@ public:
         // task-90: recapture dry runs and a pending state-profile grow must not consume free
         // bytes; the existing EC pool is never shrunk (no EC/QSA trade).
         if (dials_suspended) { return {}; }
-        PoolHeadroomPolicy policy = pool_headroom_policy_for(mode, signals.device_high_mib);
+        PoolHeadroomPolicy policy = pool_headroom_policy_for(
+            mode, signals.device_high_mib, pool_headroom_reserve_mib_from_env());
         if (!policy.allow_growth) { return policy; }
         if (pool_headroom_hold || pool_headroom_burst_hold) {
             policy.allow_growth = false;
