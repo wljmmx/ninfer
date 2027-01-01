@@ -85,3 +85,33 @@ C8 全并发单 lane ≥60、state=1 无 MTP/DFlash2 ≥130、开 MTP/DFlash2 �
   host-leg 场景受 captured 慢路径与 WDDM 限制；后续需减少每轮 host launch（层图/融合/图捕获
   修复）或优化 verify 宽度与接受率（k6 已 >22%）。
 - C8 冷启动 prefill 重叠窗口 per-lane 仍 33–73；需 prefill/decode 资源隔离开关或并发调度策略。
+
+
+## 6. 追加（继续调查：k5/k6、MTP 图、state=1 no-spec 130 差距、PLE preset 负结果）
+
+- DFlash2 长上下文扫描（108K cached，state=1，QSA 32768/131072）：
+  - k7：70.1 tok/s / accept 20.8%；k6：70.7 / 22.2%；**k5：77.1 / 28.5%**；k4 短 115.9/96.5 更慢。
+  - 短 42/128：k7 129.7/45.7%；k6 128.1/48.7%（B 113.4/46.7%）；**k5 130.0/108.8 tok/s，accept 58.0/52.6%**。
+    `k5 + NINFER_DEVROUTE=1` 短 A **132.9**（B 111.9）、长 76.1（28.5%）——DEVROUTE 噪声级。
+  - **live 改为 k5**（pid 23556，state=1，QSA 32768/131072，free≈2376MiB，pool 12782，WDDM off）。
+- MTP k3 整步图：`NINFER_KV_NO_HOST_RESIDENCY=1 + MTP_SPEC_COST=0 + EC=11000 + STATE_PROFILE_QSA=0 + state=1`
+  成功捕获 `speculative family captured backend=mtp mode=round profiles=24，+28.1MiB`、无 WDDM、free≈1.8GiB；
+  但短 decode **69.7/57.2**（accept 64.3/59.6）低于 eager MTP k3 98.9/91.1（图内 host-leg GPU alias 慢）。
+  MTP eager k3 未超过 DFlash2 k5；MTP/DFlash2 长期均未达 >130。
+- state=1 无投机 ≥130 的进一步证据：
+  - `NINFER_HOST_LEG=0`（动态 split）：短 49.7/44.5、host 18ms/gpu 18.5ms，更慢；static host-leg 是正收益。
+  - EC 扫描（eager）：EC12800 66.5/57.8 gpu≈13.2ms；EC14900 75.1/62.7 gpu≈12.6；EC16000 79.2/68.6 gpu≈12.0ms/
+    host≈10.9ms（每 +1GiB EC ≈ −0.4–0.5ms GPU；host_submit 仍 ~10.5–11ms）。
+  - C1 + `NINFER_LOOP_AUTOLOAD=0` + `--kv-capacity 262144`（显式）：`[kv-tier] logical=4096 resident=4096`
+    → `[graph] ordinary family captured`（loop_loaded=0，batches=1 profiles=8）：host_submit≈0.9–1.1ms，但 gpu_span
+    仍 10.8–11.6ms、短 decode 87.3/67.8；canonical q4native artifact 同配置 86.7/81.1（非 artifact 差异）。
+    C1 配方自动 KV 4682 页（resident 4096）会跳过图；修复三 env 的 C1 短 75.1/62.7，仍远低于 130。
+  - 历史 §184（Dec20 build b785e264c，prompt 261,553，C1 EC16000/slots65536/window524288/图）为
+    gpu_span 7.36ms / decode 133.6–137.2。当前同配置（C1+LOOP_AUTOLOAD=0+显式 kv262144+EC16000+slots65536）：
+    短 89.8/82.0（gpu 9.2–10.8ms）；108K cached 94.2（gpu 8.7–12.6ms，prefill 2.45k、free624 偏紧、WDDM 未 enter）。
+    → 12/20→现在存在约 **2–3ms GPU 步体回归**（`[decode-gpu] mean≈9.5–10ms`）；QSA 仅 ~1ms、pin/图/host 已排除；
+    候选为 Dec26–31 的 linear/Q5/route/GDN/tier closeout 提交，需旧 build A/B 或逐项 revert 定位。
+  - PLE verify window 预置（opt-in `NINFER_PLE_VERIFY_PRESET=1`）：k5 短 129.1/107.1（accept 不变）vs 130.0/108.8，
+    launch 仍 24–48ms，无收益；未启用并已撤回该改动。
+- 结论更新：C8 纯 decode、live 长上下文 66–77、DFlash2 accept>22% (k5 28.5%) 已达成；state=1 no-spec ≥130 与
+  开启投机 >130 仍未达，当前最大可行动项是定位 12/20→现在 ~2–3ms GPU 步体回归（旧可跑 C1 7.36ms/135）。
