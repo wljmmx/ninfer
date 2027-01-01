@@ -449,6 +449,15 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                 "qsa_mix: Tree-16 QSA tree-aware verify device path is not available");
         } else {
             const Tree16AttentionBinding& tb = *tree16_attention_;
+            // task-89 (Tree-16 verify rectangle trim): `width` is the active verify width
+            // (active_sequence_width_ == tb.columns == T: W = k+1 untrimmed, or the EV-selected
+            // T < k+1 under the trim, batch == 1). Every scratch table, the raw/rope record
+            // tensors, gather, masked attention and the output gate below are sized by `width`;
+            // the scratch view's columns (and qsa_tree16_stream_info().columns) follow this W,
+            // and qsa_tree16_acquire_scratch reuses its maximum-width allocation across W changes
+            // (only the view offsets and holder.view.columns change). The round meta cache key
+            // includes `width`, so a W change with the same frame pointers cannot reuse stale
+            // host metadata or skip the scratch-table uploads.
             if (streamed) {
                 if (!qd::qsa_tree16_streamed_device_ready)
                     throw std::logic_error(

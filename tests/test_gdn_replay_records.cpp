@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
 #    include <malloc.h>
 #endif
 #include <memory>
@@ -14,7 +14,7 @@
 
 namespace {
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
 using AlignedBacking = std::unique_ptr<void, decltype(&_aligned_free)>;
 
 AlignedBacking make_backing(std::size_t bytes) {

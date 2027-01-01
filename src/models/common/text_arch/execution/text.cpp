@@ -748,9 +748,19 @@ void DFlashFeatureSink::begin(const Tensor& value) {
         throw std::logic_error("DFlash feature sink is incomplete");
     }
     captured_mask = 0;
-    active_tokens = batch ? batch_width * batch_size : value.ne[1];
-    if (value.ne[1] != active_tokens) {
-        throw std::logic_error("DFlash batch feature source has an invalid width");
+    if (batch) {
+        const std::int32_t columns = value.ne[1];
+        // Round 14 (task-87) verify trim: a single-row round may capture a rectangle narrower than
+        // the pending_features capacity (W = trim width <= batch_width). Multi-row rounds and
+        // non-trim rounds keep the full batch_width * batch_size rectangle.
+        const bool full = columns == batch_width * batch_size;
+        const bool trimmed = batch_size == 1 && columns >= 2 && columns < batch_width;
+        if (!full && !trimmed) {
+            throw std::logic_error("DFlash batch feature source has an invalid width");
+        }
+        active_tokens = columns;
+    } else {
+        active_tokens = value.ne[1];
     }
 }
 
@@ -766,10 +776,21 @@ void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream
         throw std::logic_error("DFlash feature capture shape is invalid");
     }
     if (batch_features != nullptr) {
-        Tensor source = value.view({value.ne[0], batch_width, batch_size});
         Tensor target =
             batch_features->slice(0, static_cast<std::int32_t>(index) * value.ne[0], value.ne[0]);
-        ops::scatter_bf16_batch(source, *batch_lanes, *batch_valid_columns, target, stream);
+        if (value.ne[1] == batch_width * batch_size) {
+            Tensor source = value.view({value.ne[0], batch_width, batch_size});
+            ops::scatter_bf16_batch(source, *batch_lanes, *batch_valid_columns, target, stream);
+        } else {
+            // T16 task-87 verify trim: source rectangle width W < batch_width (batch_size == 1).
+            // Keep the destination's [D, batch_width, capacity] layout and real column/lane
+            // strides; advertise ne[1] = W so scatter_bf16_batch copies only columns [0, W) from
+            // the trimmed rectangle into the lane's row of pending_features.
+            Tensor source = value.view({value.ne[0], value.ne[1], 1});
+            target.ne[1] = source.ne[1];
+            target.ne[2] = 1;
+            ops::scatter_bf16_batch(source, *batch_lanes, *batch_valid_columns, target, stream);
+        }
         captured_mask |= 1U << index;
         return;
     }
@@ -795,8 +816,10 @@ void DFlashFeatureSink::capture_positions(const Tensor& source, cudaStream_t str
         throw std::logic_error("DFlash target call did not publish every feature layer");
     }
     if (batch_features != nullptr) {
-        if (source.dtype != DType::I32 || source.ne[0] != batch_width ||
-            source.ne[1] != batch_size) {
+        const bool full = source.ne[0] == batch_width && source.ne[1] == batch_size;
+        const bool trimmed =
+            batch_size == 1 && source.ne[1] == 1 && source.ne[0] == active_tokens;
+        if (source.dtype != DType::I32 || !(full || trimmed)) {
             throw std::logic_error("DFlash batch feature positions are invalid");
         }
         return;

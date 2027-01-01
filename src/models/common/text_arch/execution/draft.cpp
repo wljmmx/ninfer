@@ -1292,7 +1292,8 @@ void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeSta
 // distribution stay ours (the artifact's own Q5 target head and the one-hot proposal entry), which is
 // the same split the reference uses: the pack owns the drafter, the target owns the head.
 void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
-                              int k, bool tree16_proposal_allowed, int tree16_row) {
+                              int k, bool tree16_proposal_allowed, int tree16_row,
+                              int tree16_batch) {
     const auto& target = state.execution.parameters.model.config().text;
     const auto& config = *state.execution.parameters.model.config().draft;
     constexpr int batch = 1;
@@ -1536,11 +1537,22 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                     }
                 }
             }
+            // T16 task-87: opt-in verify-rectangle trim (NINFER_DF2_TREE16_TRIM, default off). Only
+            // when the CAL tree path + EV are active, the batch has one row, EV chose a non-linear
+            // width T with 2 <= T < width and the linear-prefix chain fallback did not fire: build
+            // the frame with max_columns = T and node_limit = T (frame.columns = T, valid_nodes = T)
+            // so Finish can run the whole target verify at W = T columns. All other rounds build
+            // the existing max_columns = width frame with node_limit = EV width (inert tail).
+            const int tree16_rect_width = strata::spec::df2_tree16_trim_rect_width(
+                strata::spec::df2_tree16_trim_enabled(), strata::spec::df2_tree16_cal_enabled(),
+                strata::spec::df2_tree16_ev_enabled(), tree16_batch, static_cast<int>(k) + 1,
+                tree16_have_plan ? tree16_verify_nodes : (static_cast<int>(k) + 1),
+                tree16_ev_chain);
             if (tree16_ev_chain) {
                 drafter->invalidate_tree16_frame();
             } else if (!drafter->build_tree16_verify_frame(
                            static_cast<const std::int32_t*>(frontiers.data), rope_base,
-                           static_cast<int>(k) + 1, stream, error, tree16_verify_nodes)) {
+                           tree16_rect_width, stream, error, tree16_verify_nodes)) {
                 static std::atomic<bool> tree16_frame_warned{false};
                 if (!tree16_frame_warned.exchange(true)) {
                     std::fprintf(stderr,
@@ -1562,11 +1574,11 @@ void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecode
                         strata::spec::tree16_best_spine(plan, host_plan.rows, spine);
                     std::fprintf(
                         stderr,
-                        "[tree16] rows=%d budget=%d T=%d anchor=%d spine=%d first=%d,%d,%d ev=%d chain=%d\n",
+                        "[tree16] rows=%d budget=%d T=%d anchor=%d spine=%d first=%d,%d,%d ev=%d chain=%d trim=%d\n",
                         host_plan.rows, host_plan.nodes, plan.T, plan.tok[0], spine_n,
                         spine_n > 0 ? spine[0] : -1, spine_n > 1 ? spine[1] : -1,
                         spine_n > 2 ? spine[2] : -1, tree16_verify_nodes,
-                        tree16_ev_chain ? 1 : 0);
+                        tree16_ev_chain ? 1 : 0, tree16_rect_width);
                     std::fflush(stderr);
                 }
             }
@@ -1701,7 +1713,7 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
         if (!drafter->bind_sequence(lanes[static_cast<std::size_t>(row)], stream, bind_error)) {
             throw std::runtime_error("DFlash2 pack sequence bind failed: " + bind_error);
         }
-        propose_dflash2_pack_one(state, row_frame, k, tree16_proposal_allowed, row);
+        propose_dflash2_pack_one(state, row_frame, k, tree16_proposal_allowed, row, batch);
     }
 }
 
@@ -2082,6 +2094,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         std::size_t tree_kv_layer_stride_bytes = 0;
         std::int32_t tree_gdn_state_copies = 0;
         bool tree_gdn_commit_round = false;
+        // T16 task-87: target verify rectangle width for this round. width = k + 1 is the draft
+        // capacity and stays the chain path's rectangle; an opt-in trim round (batch == 1, CAL+EV,
+        // 2 <= T < width) overrides this with W = T once the tree gate + scratch are active.
+        std::int32_t tree_verify_width = width;
         {
             const auto& tree_text = state.execution.parameters.model.config().text;
             const int tree_head_dim =
@@ -2266,6 +2282,13 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 facts.env_on = tree16_host_possible;
             }
             if (facts.plan_fits) {
+                // T16 task-87: a trimmed frame (columns W < width) is accepted only on an opt-in
+                // trim round (trim env + EV + CAL, single row). Every other mismatch and every
+                // non-trim / batch > 1 round keeps the existing frame.columns == width contract.
+                const bool tree16_trim_round =
+                    strata::spec::df2_tree16_trim_enabled() &&
+                    strata::spec::df2_tree16_ev_enabled() &&
+                    strata::spec::df2_tree16_cal_enabled();
                 for (std::int32_t row = 0; row < batch_size; ++row) {
                     // The tree verifier always evaluates the full `width` node rectangle and
                     // df2_tree16_accept_greedy may license up to `width` tokens (root + width-1
@@ -2287,7 +2310,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                     }
                     tree_frames[static_cast<std::size_t>(row)] =
                         tree_drafter->tree16_verify_frame(lane);
-                    if (tree_frames[static_cast<std::size_t>(row)].columns != width ||
+                    if (!tree16_frame_columns_allowed(
+                            tree_frames[static_cast<std::size_t>(row)].columns, width,
+                            tree16_trim_round, batch_size) ||
                         tree_frames[static_cast<std::size_t>(row)].ids == nullptr ||
                         tree_frames[static_cast<std::size_t>(row)].parent == nullptr) {
                         facts.plan_fits = false;
@@ -2349,11 +2374,17 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 } else {
                     const auto tree_scratch = tree_drafter->tree16_scratch();
                     const cudaStream_t stream = state.execution.device.stream;
+                    // T16 task-87: the verify rectangle width W for the active tree round. Only a
+                    // single-row trimmed frame can differ from width (frame.columns = T = W); every
+                    // other active tree round stages the full width columns (EV inert tail or no EV).
+                    tree_verify_width = (batch_size == 1 && !tree_frames.empty())
+                                            ? tree_frames[0].columns
+                                            : width;
                     tree_forward_rows.resize(static_cast<std::size_t>(batch_size));
                     tree_accept_rows.resize(static_cast<std::size_t>(batch_size));
                     tree_live_host.resize(static_cast<std::size_t>(batch_size));
                     tree_parents_host.resize(static_cast<std::size_t>(batch_size) *
-                                             static_cast<std::size_t>(width));
+                                             static_cast<std::size_t>(tree_verify_width));
                     tree_gdn_scratch.resize(static_cast<std::size_t>(batch_size));
                     tree_gdn_state_copies = tree_gdn_geometry.valid ? tree_plan.state_copies : 0;
                     // T16 task-78: batch the per-row parent-plan readback into one synchronize.
@@ -2363,8 +2394,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                         const ninfer::dflash2::Tree16VerifyFrameView& view =
                             tree_frames[static_cast<std::size_t>(row)];
                         CUDA_CHECK(cudaMemcpyAsync(
-                            tree_parents_host.data() + static_cast<std::size_t>(row) * width,
-                            view.parent, static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            tree_parents_host.data() +
+                                static_cast<std::size_t>(row) * tree_verify_width,
+                            view.parent,
+                            static_cast<std::size_t>(tree_verify_width) * sizeof(std::int32_t),
                             cudaMemcpyDeviceToHost, stream));
                     }
                     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2374,7 +2407,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                         const ninfer::dflash2::Tree16VerifyFrameView& view =
                             tree_frames[static_cast<std::size_t>(row)];
                         std::int32_t live = tree_live_pre[static_cast<std::size_t>(row)];
-                        if (live < 1 || live > width) { live = width; }
+                        if (live < 1 || live > tree_verify_width) { live = tree_verify_width; }
                         tree_live_host[static_cast<std::size_t>(row)] = live;
                         // T16 task-86: only when EV is on and this lane's tree verify really runs
                         // (readiness active + scratch granted), record the staged live width T so
@@ -2385,19 +2418,20 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                         CUDA_CHECK(cudaMemcpyAsync(
                             static_cast<std::int32_t*>(verify_ids.data) +
                                 static_cast<std::size_t>(row) * width,
-                            view.ids, static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            view.ids,
+                            static_cast<std::size_t>(tree_verify_width) * sizeof(std::int32_t),
                             cudaMemcpyDeviceToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(
                             static_cast<std::int32_t*>(target_positions.data) +
                                 static_cast<std::size_t>(row) * width,
                             view.cache_positions,
-                            static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            static_cast<std::size_t>(tree_verify_width) * sizeof(std::int32_t),
                             cudaMemcpyDeviceToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(
                             static_cast<std::int32_t*>(target_rope.data) +
                                 static_cast<std::size_t>(row) * width,
                             view.rope_positions,
-                            static_cast<std::size_t>(width) * sizeof(std::int32_t),
+                            static_cast<std::size_t>(tree_verify_width) * sizeof(std::int32_t),
                             cudaMemcpyDeviceToDevice, stream));
                         CUDA_CHECK(cudaMemcpyAsync(
                             static_cast<std::int32_t*>(valid_columns.data) + row,
@@ -2412,7 +2446,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                         tree_forward_rows[static_cast<std::size_t>(row)] = {
                             view.ids,       view.cache_positions, view.rope_positions,
                             view.visible,   view.valid_nodes,     kv_k,
-                            kv_v,           width,                live};
+                            kv_v,           tree_verify_width,    live};
                         tree_accept_rows[static_cast<std::size_t>(row)] = {view.ids, view.parent};
                     }
                 }
@@ -2421,17 +2455,52 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         {
             nvtx::ScopedRange target_range(nvtx::Name::DecodeDFlashTarget, nvtx::Category::DFlash,
                                            static_cast<std::uint64_t>(width) * batch_size);
+            // T16 task-87: trimmed verify-rectangle views (batch == 1, active tree round, W = T).
+            // For every non-trim round these aliases are the full-width tensors unchanged. For a
+            // trim round the leading W columns of the single row are contiguous views (size-1 dims
+            // keep the capacity stride, which Tensor::is_contiguous ignores), so target verify,
+            // acceptance and all tree commits run with W columns while the round buffers and host
+            // egress keep their width = k + 1 layout.
+            const std::int32_t tree_columns = tree_verify_width;
+            const bool tree_trim_active = !tree_forward_rows.empty() && tree_columns < width;
+            Tensor verify_ids_rect =
+                tree_trim_active ? verify_ids.slice(0, 0, tree_columns) : verify_ids;
+            Tensor target_positions_rect =
+                tree_trim_active ? target_positions.slice(0, 0, tree_columns) : target_positions;
+            Tensor target_rope_rect =
+                tree_trim_active ? target_rope.slice(0, 0, tree_columns) : target_rope;
+            Tensor target_hidden_rect =
+                tree_trim_active ? target_hidden.slice(1, 0, tree_columns) : target_hidden;
+            Tensor target_logits_rect =
+                tree_trim_active ? target_logits.slice(1, 0, tree_columns) : target_logits;
+            Tensor target_tokens_rect =
+                tree_trim_active ? target_tokens.slice(0, 0, tree_columns) : target_tokens;
+            Tensor licensed_tokens_rect =
+                tree_trim_active ? licensed_tokens.slice(0, 0, tree_columns) : licensed_tokens;
+            // Host valid-columns mirror: trim rounds advertise W for row 0 (device valid_columns is
+            // H2D'd with live = W above, which the eager PLE/QSA paths read). The mirror is only
+            // consumed by the captured QSA host-metadata branch (trim rounds are eager), but keep it
+            // consistent with the trimmed rectangle.
+            std::vector<std::int32_t> host_verify_valid_rect;
+            std::span<const std::int32_t> host_valid_span(host_verify_valid);
+            if (tree_trim_active) {
+                host_verify_valid_rect = host_verify_valid;
+                if (!host_verify_valid_rect.empty()) {
+                    host_verify_valid_rect[0] = tree_columns;
+                }
+                host_valid_span = std::span<const std::int32_t>(host_verify_valid_rect);
+            }
             TargetVerifyFrameView verify{
-                .ids                     = verify_ids,
-                .cache_positions         = target_positions,
-                .rope_positions          = target_rope,
+                .ids                     = verify_ids_rect,
+                .cache_positions         = target_positions_rect,
+                .rope_positions          = target_rope_rect,
                 .valid_columns           = valid_columns,
                 .kv_table_rows           = text_rows,
                 .state_source_slots      = state_sources,
                 .state_destination_slots = state_destinations,
-                .target_hidden           = target_hidden,
-                .target_logits           = target_logits,
-                .target_tokens           = target_tokens,
+                .target_hidden           = target_hidden_rect,
+                .target_logits           = target_logits_rect,
+                .target_tokens           = target_tokens_rect,
                 .drafts                  = drafts,
                 .current_extents         = extents,
                 .candidate_ids           = frame.candidate_ids.data
@@ -2441,7 +2510,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                     frame.proposal_q.data ? frame.proposal_q.slice(2, 0, batch_size) : Tensor{},
                 .frontiers       = frontiers,
                 .anchors         = anchors,
-                .licensed_tokens = licensed_tokens,
+                .licensed_tokens = licensed_tokens_rect,
                 .licensed_counts = licensed_counts,
                 .accepted_drafts = accepted,
                 .selected_hidden = selected_hidden,
@@ -2457,7 +2526,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             .mask_positions = static_cast<std::int32_t>(k) + 1,
             .feature_sink    = &sink,
             .host_cache_positions = host_verify_positions,
-            .host_valid_columns   = host_verify_valid,
+            .host_valid_columns   = host_valid_span,
             .host_table_rows      = host_verify_rows,
             .loop_cd_flags        = &loop_cd_flags,
             .tree_rows            = std::span<const Tree16AcceptRow>(tree_accept_rows),
@@ -2521,23 +2590,30 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                  tree_gdn_commit_round ? 1 : 0);
                     std::fflush(stderr);
                 }
-                Tensor tree_path = state.execution.work.alloc(DType::I32, {width, batch_size});
-                Tensor tree_emitted = state.execution.work.alloc(DType::I32, {width, batch_size});
+                // T16 task-87: the accepted-path recompute, commits and QSA/GDN strides all use
+                // the round's verify rectangle width tree_columns (W = T on a trim round, width
+                // otherwise); the host egress tokens stay in their width-strided row layout (for
+                // the single trimmed row the row-0 offset is 0, so the W tokens land at [0, W)).
+                Tensor tree_path =
+                    state.execution.work.alloc(DType::I32, {tree_columns, batch_size});
+                Tensor tree_emitted =
+                    state.execution.work.alloc(DType::I32, {tree_columns, batch_size});
                 const auto* tree_targets =
-                    static_cast<const std::int32_t*>(target_tokens.data);
+                    static_cast<const std::int32_t*>(target_tokens_rect.data);
                 for (std::int32_t row = 0; row < batch_size; ++row) {
                     strata::kernels::df2_tree16_accept_greedy(
                         tree_accept_rows[static_cast<std::size_t>(row)].ids,
                         tree_accept_rows[static_cast<std::size_t>(row)].parent,
-                        tree_targets + static_cast<std::size_t>(row) * width, width, width,
+                        tree_targets + static_cast<std::size_t>(row) * tree_columns, tree_columns,
+                        tree_columns,
                         static_cast<std::int32_t*>(tree_path.data) +
-                            static_cast<std::size_t>(row) * width,
+                            static_cast<std::size_t>(row) * tree_columns,
                         static_cast<std::int32_t*>(tree_emitted.data) +
-                            static_cast<std::size_t>(row) * width,
+                            static_cast<std::size_t>(row) * tree_columns,
                         static_cast<std::int32_t*>(accepted.data) + row,
                         static_cast<std::int32_t*>(licensed_counts.data) + row,
-                        static_cast<std::int32_t*>(licensed_tokens.data) +
-                            static_cast<std::size_t>(row) * width,
+                        static_cast<std::int32_t*>(licensed_tokens_rect.data) +
+                            static_cast<std::size_t>(row) * tree_columns,
                         stream);
                 }
                 if (std::getenv("NINFER_DF2_TREE16_PROBE") != nullptr) {
@@ -2555,13 +2631,13 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                                cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(
                         probe_paths.data(), tree_path.data,
-                        static_cast<std::size_t>(width) * static_cast<std::size_t>(batch_size) *
-                            sizeof(std::int32_t),
+                        static_cast<std::size_t>(tree_columns) *
+                            static_cast<std::size_t>(batch_size) * sizeof(std::int32_t),
                         cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(
                         probe_emitted.data(), tree_emitted.data,
-                        static_cast<std::size_t>(width) * static_cast<std::size_t>(batch_size) *
-                            sizeof(std::int32_t),
+                        static_cast<std::size_t>(tree_columns) *
+                            static_cast<std::size_t>(batch_size) * sizeof(std::int32_t),
                         cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                     for (std::int32_t row = 0; row < batch_size; ++row) {
@@ -2569,20 +2645,22 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                      probe_counts[static_cast<std::size_t>(row)]);
                         for (std::int32_t k = 0;
                              k < probe_counts[static_cast<std::size_t>(row)] &&
-                             k < width;
+                             k < tree_columns;
                              ++k) {
                             std::fprintf(stderr, "%s%d",
                                          k == 0 ? "" : ",",
-                                         probe_paths[static_cast<std::size_t>(row) * width + k]);
+                                         probe_paths[static_cast<std::size_t>(row) * tree_columns +
+                                                     k]);
                         }
                         std::fprintf(stderr, " tokens=");
                         for (std::int32_t k = 0;
                              k < probe_counts[static_cast<std::size_t>(row)] &&
-                             k < width;
+                             k < tree_columns;
                              ++k) {
                             std::fprintf(stderr, "%s%d",
                                          k == 0 ? "" : ",",
-                                         probe_emitted[static_cast<std::size_t>(row) * width + k]);
+                                         probe_emitted[static_cast<std::size_t>(row) * tree_columns +
+                                                       k]);
                         }
                         std::fprintf(stderr, "\n");
                     }
@@ -2667,9 +2745,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                             k_scratch, v_scratch, cache.k_pages.data, cache.v_pages.data,
                             static_cast<const std::int32_t*>(cache.block_tables.data), table_row,
                             static_cast<const std::int32_t*>(tree_path.data) +
-                                static_cast<std::size_t>(row) * width,
+                                static_cast<std::size_t>(row) * tree_columns,
                             static_cast<const std::int32_t*>(licensed_counts.data) + row,
-                            tr.cache_positions, tree_head_dim, tree_kv_heads, width, 1,
+                            tr.cache_positions, tree_head_dim, tree_kv_heads, tree_columns, 1,
                             cache.block_tables.ne[0], stream);
                     }
                 }
@@ -2695,7 +2773,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                             state.host_ingress
                                 .state_destination_slots[static_cast<std::size_t>(row)],
                             static_cast<const std::int32_t*>(tree_path.data) +
-                                static_cast<std::size_t>(row) * width,
+                                static_cast<std::size_t>(row) * tree_columns,
                             host_counts[static_cast<std::size_t>(row)]};
                     }
                     tree16_gdn_commit_path(state.execution.linear_attention,
@@ -2773,7 +2851,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                         args.licensed_counts =
                             static_cast<const std::int32_t*>(licensed_counts.data);
                         args.table_rows = static_cast<const std::int32_t*>(text_rows.data);
-                        args.columns = width;
+                        args.columns = tree_columns;
                         if (state.text_cache.storage() == KvCacheStorage::BFloat16) {
                             tree_qsa_k_rows.resize(static_cast<std::size_t>(batch_size));
                             tree_qsa_v_rows.resize(static_cast<std::size_t>(batch_size));

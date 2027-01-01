@@ -8,6 +8,7 @@
 #include "models/common/text_arch/execution/tree16_gdn.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -331,12 +332,137 @@ void test_validation() {
     CHECK(plan.steps[0].node == 0 && plan.steps[0].restore_slot == -1);
 }
 
+// Round 14: verify-rectangle trim (NINFER_DF2_TREE16_TRIM, batch == 1, CAL+EV). The launch-time
+// GdnReplayRecordSpec.width stays k+1 while the rectangle is W = T < k+1: tree16_gdn_verify accepts
+// spec.width >= columns for batch == 1, rejects a narrower plane for batch > 1, and trims the
+// record layer's width axis to [0, columns) with the original strides so the first W columns sit
+// at the same addresses the full-width capture would write.
+void test_record_trim() {
+    using namespace ninfer;
+    // Rule table: (spec_width = launch-time draft width k+1, verify width columns, batch).
+    CHECK(tree16_gdn_record_trim_allowed(16, 16, 1)); // default W = k+1
+    CHECK(tree16_gdn_record_trim_allowed(16, 16, 4));
+    CHECK(tree16_gdn_record_trim_allowed(16, 16, 8));
+    CHECK(tree16_gdn_record_trim_allowed(16, 9, 1));  // trimmed W=9 < k+1=16, batch 1
+    CHECK(tree16_gdn_record_trim_allowed(16, 2, 1));
+    CHECK(tree16_gdn_record_trim_allowed(16, 15, 1));
+    CHECK(tree16_gdn_record_trim_allowed(8, 8, 1));
+    CHECK(tree16_gdn_record_trim_allowed(8, 4, 1));
+    CHECK(!tree16_gdn_record_trim_allowed(16, 9, 2)); // trim only with batch == 1
+    CHECK(!tree16_gdn_record_trim_allowed(16, 9, 8));
+    CHECK(!tree16_gdn_record_trim_allowed(16, 15, 2));
+    CHECK(!tree16_gdn_record_trim_allowed(8, 4, 2));
+    CHECK(!tree16_gdn_record_trim_allowed(9, 16, 1)); // rectangle wider than record plane
+    CHECK(!tree16_gdn_record_trim_allowed(16, 1, 1)); // verify width must be in [2,16]
+    CHECK(!tree16_gdn_record_trim_allowed(16, 0, 1));
+    CHECK(!tree16_gdn_record_trim_allowed(16, 17, 1));
+    CHECK(!tree16_gdn_record_trim_allowed(16, 9, 0));
+    CHECK(!tree16_gdn_record_trim_allowed(16, 9, 9));
+
+    // Synthetic layer in the GdnReplayRecordLayer shapes:
+    //   conv [C, width, rows] BF16; key [key_dim, qk_heads, width, rows] BF16;
+    //   value [key_dim, value_heads, width, rows] BF16; gate [2, value_heads, width, rows] FP32.
+    constexpr std::int32_t C = 12, K = 4, Hq = 2, Hv = 4, width = 16, rows = 1;
+    std::vector<std::uint16_t> conv(static_cast<std::size_t>(C) * width * rows);
+    std::vector<std::uint16_t> key(static_cast<std::size_t>(K) * Hq * width * rows);
+    std::vector<std::uint16_t> value(static_cast<std::size_t>(K) * Hv * width * rows);
+    std::vector<float> gate(static_cast<std::size_t>(2) * Hv * width * rows);
+    GdnReplayRecordLayer full;
+    full.conv  = Tensor(conv.data(), DType::BF16, {C, width, rows});
+    full.key   = Tensor(key.data(), DType::BF16, {K, Hq, width, rows});
+    full.value = Tensor(value.data(), DType::BF16, {K, Hv, width, rows});
+    full.gate  = Tensor(gate.data(), DType::FP32, {2, Hv, width, rows});
+    CHECK(full.conv.is_contiguous());
+    CHECK(full.key.is_contiguous());
+    CHECK(full.value.is_contiguous());
+    CHECK(full.gate.is_contiguous());
+
+    // W == spec.width (default k+1): the helper is the identity (same views, strides and bases).
+    {
+        const GdnReplayRecordLayer same = tree16_gdn_trim_record_layer(full, width);
+        CHECK(same.conv.data == full.conv.data && same.conv.ne[1] == width);
+        CHECK(same.key.data == full.key.data && same.key.ne[2] == width);
+        CHECK(same.value.data == full.value.data && same.value.ne[2] == width);
+        CHECK(same.gate.data == full.gate.data && same.gate.ne[2] == width);
+        for (int d = 0; d < 4; ++d) {
+            CHECK(same.conv.nb[d] == full.conv.nb[d] && same.key.nb[d] == full.key.nb[d]);
+            CHECK(same.value.nb[d] == full.value.nb[d] && same.gate.nb[d] == full.gate.nb[d]);
+        }
+    }
+
+    for (const std::int32_t W : {2, 9, 15}) {
+        const GdnReplayRecordLayer trimmed = tree16_gdn_trim_record_layer(full, W);
+        // Shapes: only the width axis shrinks; rows stays 1.
+        CHECK(trimmed.conv.ne[0] == C && trimmed.conv.ne[1] == W && trimmed.conv.ne[2] == rows);
+        CHECK(trimmed.key.ne[0] == K && trimmed.key.ne[1] == Hq && trimmed.key.ne[2] == W &&
+              trimmed.key.ne[3] == rows);
+        CHECK(trimmed.value.ne[0] == K && trimmed.value.ne[1] == Hv && trimmed.value.ne[2] == W &&
+              trimmed.value.ne[3] == rows);
+        CHECK(trimmed.gate.ne[0] == 2 && trimmed.gate.ne[1] == Hv && trimmed.gate.ne[2] == W &&
+              trimmed.gate.ne[3] == rows);
+        // Strides and base pointers are preserved (slice start 0 keeps nb; width extent shortened).
+        for (int d = 0; d < 4; ++d) {
+            CHECK(trimmed.conv.nb[d] == full.conv.nb[d]);
+            CHECK(trimmed.key.nb[d] == full.key.nb[d]);
+            CHECK(trimmed.value.nb[d] == full.value.nb[d]);
+            CHECK(trimmed.gate.nb[d] == full.gate.nb[d]);
+        }
+        CHECK(trimmed.conv.data == full.conv.data);
+        CHECK(trimmed.key.data == full.key.data);
+        CHECK(trimmed.value.data == full.value.data);
+        CHECK(trimmed.gate.data == full.gate.data);
+        // With rows == 1 the trimmed views still count as contiguous (Tensor::is_contiguous()
+        // skips unit dimensions), but the row stride keeps spanning the launch-time spec.width
+        // (k+1): the capture kernel addresses base + flat * width elements and never reads the
+        // strides, which is what makes the trimmed capture work. Pin both facts here.
+        CHECK(trimmed.conv.is_contiguous());
+        CHECK(trimmed.key.is_contiguous());
+        CHECK(trimmed.value.is_contiguous());
+        CHECK(trimmed.gate.is_contiguous());
+        CHECK(trimmed.conv.nb[2] == static_cast<std::int64_t>(C) * width * 2);
+        CHECK(trimmed.key.nb[3] == static_cast<std::int64_t>(K) * Hq * width * 2);
+        CHECK(trimmed.value.nb[3] == static_cast<std::int64_t>(K) * Hv * width * 2);
+        CHECK(trimmed.gate.nb[3] == static_cast<std::int64_t>(2) * Hv * width * 4);
+        // First W columns sit at the same addresses as in the full-width plane (batch == 1):
+        // conv column stride is nb[1]; key/value/gate column stride is nb[2] (gate's per-column
+        // pair (g,beta) per head is contiguous inside that column).
+        CHECK(full.conv.nb[1] == static_cast<std::int64_t>(C) * 2);
+        CHECK(full.key.nb[2] == static_cast<std::int64_t>(K) * Hq * 2);
+        CHECK(full.value.nb[2] == static_cast<std::int64_t>(K) * Hv * 2);
+        CHECK(full.gate.nb[2] == static_cast<std::int64_t>(2) * Hv * 4);
+        for (std::int32_t col = 0; col < W; ++col) {
+            const auto col_base = [col](const Tensor& t, int dim) {
+                return reinterpret_cast<std::uintptr_t>(
+                           static_cast<const std::uint8_t*>(t.data)) +
+                       static_cast<std::size_t>(col) * static_cast<std::size_t>(t.nb[dim]);
+            };
+            CHECK(col_base(trimmed.conv, 1) == col_base(full.conv, 1));
+            CHECK(col_base(trimmed.key, 2) == col_base(full.key, 2));
+            CHECK(col_base(trimmed.value, 2) == col_base(full.value, 2));
+            CHECK(col_base(trimmed.gate, 2) == col_base(full.gate, 2));
+            // The capture kernel's dense index for row 0 is flat = 0*width + col = col: the same
+            // offsets as the full-width plane's first W columns.
+            CHECK(col * full.conv.nb[1] ==
+                  static_cast<std::int64_t>(col) * static_cast<std::int64_t>(trimmed.conv.nb[1]));
+        }
+    }
+
+    // Commit extent: the fold reads records with the launch-time spec.width row stride; a trimmed
+    // accepted path commits licensed_count <= W <= spec.width, so the existing bound still admits it.
+    CHECK(tree16_gdn_commit_extent_allowed(16, 0));
+    CHECK(tree16_gdn_commit_extent_allowed(16, 9));
+    CHECK(tree16_gdn_commit_extent_allowed(16, 16));
+    CHECK(!tree16_gdn_commit_extent_allowed(16, 17));
+    CHECK(!tree16_gdn_commit_extent_allowed(16, -1));
+}
+
 } // namespace
 
 int main() {
     test_geometry();
     test_trees();
     test_validation();
+    test_record_trim();
     if (failures == 0) { std::printf("tree16 gdn: ok\n"); }
     return failures == 0 ? 0 : 1;
 }

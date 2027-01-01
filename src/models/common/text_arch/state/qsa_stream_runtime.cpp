@@ -1538,6 +1538,10 @@ bool qsa_stream_tree_commit(QsaStreamRuntime& runtime, int layer,
         return false;
     QsaStreamLayerRuntime& sl = runtime.layer(static_cast<std::uint32_t>(layer));
     const auto info = ops::detail::qsa::qsa_tree16_stream_info();
+    // task-89: info.columns is the active verify width W of the most recent tree scratch
+    // acquisition (Tree-16 trim: W = T <= k+1, batch == 1; W = k+1 untrimmed). The commit
+    // kernels read the path with this row stride and the staged columns are laid out with the
+    // same W, so args.columns must be exactly W; the metadata cache below is keyed on it too.
     if (!info.ready || info.storage != runtime.storage() || info.kv_heads != runtime.kv_heads() ||
         info.layers <= layer || args.path == nullptr || args.licensed_counts == nullptr ||
         args.table_rows == nullptr || args.columns <= 0 || args.columns != info.columns ||

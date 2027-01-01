@@ -487,6 +487,36 @@ inline bool df2_tree16_ev_enabled() noexcept {
     return on;
 }
 
+// ---- Round 14 (task-87): opt-in verify-rectangle trim -------------------------------------------
+// NINFER_DF2_TREE16_TRIM (default off): when the CAL tree path is enabled AND EV is enabled AND the
+// round has a single active row (batch == 1) AND EV chooses a width T with 2 <= T < width = k + 1
+// (and the linear-prefix chain fallback did not fire), the target verify rectangle itself runs
+// with W = T columns instead of width columns with an inert tail. The frame builder then gets
+// max_columns = T and node_limit = T (frame.columns = T, valid_nodes = T); Finish, accept and all
+// commits use W. Every other path (trim env off, CAL/EV off, batch > 1, T == width, linear-prefix
+// fallback, chain verifier) keeps the existing width = k + 1 rectangle bit-for-bit.
+inline bool df2_tree16_trim_value_enabled(const char* value) noexcept {
+    return df2_tree16_ev_value_enabled(value);
+}
+
+inline bool df2_tree16_trim_enabled() noexcept {
+    static const bool on = df2_tree16_trim_value_enabled(std::getenv("NINFER_DF2_TREE16_TRIM"));
+    return on;
+}
+
+/// Width of the target verify rectangle for one tree round. `width` is the draft-window capacity
+/// (k + 1); `ev_nodes` is the width EV chose (T); `linear_prefix` is the EV chain-fallback flag.
+/// Returns T only when trim is active (trim env + CAL tree round + EV on), batch == 1, EV chose a
+/// non-linear T with 2 <= T < width; otherwise returns `width` unchanged.
+[[nodiscard]] inline constexpr int df2_tree16_trim_rect_width(bool trim_on, bool cal_on,
+                                                              bool ev_on, int batch_size,
+                                                              int width, int ev_nodes,
+                                                              bool linear_prefix) noexcept {
+    if (!(trim_on && cal_on && ev_on) || batch_size != 1 || linear_prefix) { return width; }
+    if (ev_nodes < 2 || ev_nodes > 16 || ev_nodes >= width) { return width; }
+    return ev_nodes;
+}
+
 inline double df2_tree16_ev_env_double(const char* name, double fallback, double lo,
                                        double hi) noexcept {
     const char* value = std::getenv(name);

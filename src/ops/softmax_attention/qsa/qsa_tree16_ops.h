@@ -49,11 +49,16 @@
 namespace ninfer::ops::detail::qsa {
 
 // Raw scratch view returned by qsa_tree16_acquire_scratch. All pointers are device memory owned
-// by the process-global QSA tree scratch (reused across rounds; reallocated only on geometry
-// change). The scratch is intentionally QSA-owned: no change to Tree16AttentionBinding or the
-// PackDrafter scratch plan is required. Non-streamed: 2 pages/row (~4.6 MiB rk4v4 / ~3.4 MiB BF16
-// for 8 lanes / 40 layers / 16 cols). Streamed shadow (task-66): pages_per_row = logical_pages
-// covering [0, base+columns) (~9 MiB rk4v4 / ~33.5 MiB BF16 worst case at the 2048-token limit).
+// by the process-global QSA tree scratch (reused across rounds). task-89: the holder reserves the
+// capacity of the maximum width (16 columns) for the held storage/head geometry, so a per-round
+// change of the active verify width W = columns (Tree-16 verify rectangle trim, W = T <= k+1,
+// batch == 1) reuses the same allocation and only recomputes the view offsets and
+// holder.view.columns = W; it reallocates only when the capacity would grow or the storage,
+// head_dim or kv_heads change. The scratch is intentionally QSA-owned: no change to
+// Tree16AttentionBinding or the PackDrafter scratch plan is required. Non-streamed: 2 pages/row
+// (~4.6 MiB rk4v4 / ~3.4 MiB BF16 for 8 lanes / 40 layers / 16 cols). Streamed shadow (task-66):
+// pages_per_row = logical_pages covering [0, base+columns) (~9 MiB rk4v4 / ~33.5 MiB BF16 worst
+// case at the 2048-token limit).
 struct QsaTree16ScratchView {
     void* k_pages = nullptr;      // [pages][kv_heads][64][head_dim] BF16 staging K
     void* v_pages = nullptr;      // [pages][kv_heads][64][head_dim] FP16 staging V
@@ -88,7 +93,10 @@ struct QsaTree16ScratchView {
 // Acquires (or reuses) the QSA tree scratch for the given geometry. Returns a view with null
 // pointers and a reason in `error` on failure. Geometry validation: columns 1..16, batch 1..8,
 // head_dim == 256, kv_heads 1..2, layers 1..256, logical_pages 1..4096, table_rows_cap 1..64,
-// pages_per_row 1..64, storage BFloat16 or RotatedInt4KeyInt4ValueGroup64.
+// pages_per_row 1..64, storage BFloat16 or RotatedInt4KeyInt4ValueGroup64. `columns` is the
+// active verify width W (under the trim W = T < k+1); the view's `columns` and
+// qsa_tree16_stream_info().columns always reflect the width of the most recent acquisition, so
+// the streamed accept commit helper's args.columns == info.columns check follows the active W.
 [[nodiscard]] QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int batch,
                                                              int head_dim, int kv_heads,
                                                              int logical_pages,

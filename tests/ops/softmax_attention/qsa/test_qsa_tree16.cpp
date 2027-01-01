@@ -468,6 +468,318 @@ void commit_cases() {
     }
 }
 
+// task-89 (Tree-16 verify rectangle trim): the verify rectangle width W = T = tb.columns
+// (batch == 1) can be any value in [1, k+1 <= 16] selected per round by the EV policy. The QSA
+// tree frame/plan/remap/reference/commit contract is exercised at W < 16 with no inert tail
+// columns (T == W), plus one mixed shape (W = 8, T = 5) where the tail stays inert.
+void trimmed_width_cases() {
+    const int hd = 4;
+    const int kvh = 1;
+    const int qh = 2;
+    const int base = 11;
+    const int limit = qsa_tree16_dense_subset_visible_limit(512);
+    for (int W : {1, 2, 3, 4, 6, 8, 13, 16}) {
+        std::vector<int> chain_parents(static_cast<std::size_t>(W));
+        chain_parents[0] = -1;
+        for (int u = 1; u < W; ++u) chain_parents[static_cast<std::size_t>(u)] = u - 1;
+        const QsaTree16Frame chain = make_frame(chain_parents, W, base);
+        check(chain.columns == W && chain.T == W, "trim W: chain frame columns == T == W");
+        check(qsa_tree16_validate_frame(chain, base) == QsaTree16FrameError::None,
+              "trim W: chain frame validates");
+        check(qsa_tree16_validate_frame(chain, base, base + W) == QsaTree16FrameError::None,
+              "trim W: chain frame fits base + T capacity");
+        check(qsa_tree16_validate_frame(chain, base, base + W - 1) ==
+                  QsaTree16FrameError::CapacityExceeded,
+              "trim W: capacity tracks T = W, not the untrimmed width");
+        QsaTree16Plan plan;
+        check(qsa_tree16_build_plan(chain, base, plan), "trim W: chain plan builds");
+        check(plan.columns == W && plan.T == W && plan.base_position == base,
+              "trim W: plan columns/T/base carry W");
+        bool chain_ok = true;
+        for (int u = 0; u < W; ++u) {
+            if (plan.node[u].depth != u || plan.node[u].chain_length != u + 1 ||
+                plan.node[u].staging_cell != base + u ||
+                plan.node[u].logical_position != base + u ||
+                plan.node[u].chain_columns[u] != u) {
+                chain_ok = false;
+            }
+        }
+        check(chain_ok, "trim W: chain node plan (depth/staging/logical/chain column)");
+        check(qsa_tree16_plan_within_dense_subset(plan, 512),
+              "trim W: chain plan inside the dense subset");
+        // Dense-subset boundary uses base + T (= base + W trimmed), not base + columns of the
+        // untrimmed rectangle.
+        {
+            QsaTree16Plan edge;
+            const QsaTree16Frame edge_frame = make_frame(chain_parents, W, limit - W);
+            check(qsa_tree16_build_plan(edge_frame, limit - W, edge),
+                  "trim W: edge plan builds");
+            check(qsa_tree16_plan_within_dense_subset(edge, 512),
+                  "trim W: base + T == 4*S is inside the dense subset");
+            QsaTree16Plan beyond;
+            const QsaTree16Frame beyond_frame = make_frame(chain_parents, W, limit + 1 - W);
+            check(qsa_tree16_build_plan(beyond_frame, limit + 1 - W, beyond),
+                  "trim W: beyond plan builds");
+            check(!qsa_tree16_plan_within_dense_subset(beyond, 512),
+                  "trim W: base + T == 4*S + 1 is outside the dense subset");
+        }
+        // Reference attention / selection remap at the trimmed width: a chain frame's dense
+        // tree reference equals the chain reference for every node, and selecting all candidate
+        // blocks maps to the node's dense cells.
+        {
+            KVTables kv(base, W, kvh, hd);
+            QueryTables qt(qh, hd);
+            std::vector<float> tree_out, chain_out;
+            bool ref_ok = true;
+            for (int node = 0; node < W; ++node) {
+                QsaTree16ReferenceInputs in = make_inputs(plan, kv, qt, node, false);
+                if (!qsa_tree16_reference_attention_dense(in, tree_out) ||
+                    !qsa_tree16_reference_attention_chain(in, node + 1, chain_out) ||
+                    tree_out != chain_out) {
+                    ref_ok = false;
+                }
+            }
+            check(ref_ok, "trim W: chain dense tree reference == chain reference");
+            QsaTree16ReferenceInputs in = make_inputs(plan, kv, qt, W - 1, false);
+            const int blocks_n = (base + W) / 4;
+            std::vector<int> all_blocks(static_cast<std::size_t>(blocks_n));
+            for (int g = 0; g < blocks_n; ++g) {
+                all_blocks[static_cast<std::size_t>(g)] = g;
+            }
+            const QsaTree16SelectionPlan sel =
+                qsa_tree16_remap_selection(plan, W - 1, all_blocks.data(), blocks_n);
+            const std::vector<int> dense = qsa_tree16_dense_cells(plan, W - 1);
+            check(qsa_tree16_selection_cells(sel) == dense,
+                  "trim W: all-blocks selection remap equals dense cells");
+            std::vector<float> sparse_out, direct_out;
+            check(qsa_tree16_reference_attention_sparse(in, sel, sparse_out) &&
+                      qsa_tree16_reference_attention_cells(in, dense, direct_out) &&
+                      sparse_out == direct_out,
+                  "trim W: sparse reference equals dense cells");
+        }
+        // Accept commit plan at the trimmed width: a full-width accepted path spans all W
+        // nodes, a shorter prefix is accepted too, and the destination cells stay base + k.
+        {
+            std::vector<int> full_path(static_cast<std::size_t>(W));
+            for (int k = 0; k < W; ++k) full_path[static_cast<std::size_t>(k)] = k;
+            QsaTree16CommitPlan commit;
+            check(qsa_tree16_build_commit_plan(plan, full_path.data(), W, commit),
+                  "trim W: full-width accept path");
+            check(commit.accepted_tokens == W &&
+                      commit.accepted_path_mask == ((1u << W) - 1u),
+                  "trim W: full-width commit mask");
+            bool cells_ok = true;
+            for (int k = 0; k < W; ++k) {
+                if (commit.source_cells[k] != base + k ||
+                    commit.destination_cells[k] != base + k) {
+                    cells_ok = false;
+                }
+            }
+            check(cells_ok, "trim W: full-width commit cells");
+            if (W >= 2) {
+                check(qsa_tree16_build_commit_plan(plan, full_path.data(), W - 1, commit) &&
+                          commit.accepted_tokens == W - 1,
+                      "trim W: prefix accept path");
+            }
+        }
+    }
+    // Mixed shape at a trimmed width: columns W = 8 but only T = 5 live nodes; tail columns
+    // [5, 8) stay inert and cannot be accepted. Non-identity commit paths (0,3,4) move cells
+    // base+3/base+4 to base+1/base+2 by ascending memmove.
+    {
+        const QsaTree16Frame frame = make_frame({-1, 0, 1, 0, 3}, 8, 10);
+        check(frame.columns == 8 && frame.T == 5, "trim tail: frame columns=8 T=5");
+        check(qsa_tree16_validate_frame(frame, 10) == QsaTree16FrameError::None,
+              "trim tail: frame validates");
+        QsaTree16Plan plan;
+        check(qsa_tree16_build_plan(frame, 10, plan), "trim tail: plan builds");
+        check(plan.columns == 8 && plan.T == 5, "trim tail: plan carries columns=8 T=5");
+        QsaTree16CommitPlan commit;
+        const int with_tail[3] = {0, 3, 5};
+        check(!qsa_tree16_build_commit_plan(plan, with_tail, 3, commit),
+              "trim tail: tail column cannot be accepted");
+        const int ok_path[3] = {0, 3, 4};
+        check(qsa_tree16_build_commit_plan(plan, ok_path, 3, commit),
+              "trim tail: live path accepted");
+        check(commit.source_cells[0] == 10 && commit.source_cells[1] == 13 &&
+                  commit.source_cells[2] == 14,
+              "trim tail: commit sources base+0/3/4");
+        check(commit.destination_cells[0] == 10 && commit.destination_cells[1] == 11 &&
+                  commit.destination_cells[2] == 12,
+              "trim tail: commit destinations base+0/1/2");
+        constexpr int cells_n = 20;
+        std::vector<std::uint8_t> buffer(static_cast<std::size_t>(cells_n) * 4u, 0u);
+        for (int c = 0; c < cells_n; ++c) {
+            const std::uint32_t marker = 0x3000u + static_cast<std::uint32_t>(c);
+            std::memcpy(buffer.data() + static_cast<std::size_t>(c) * 4u, &marker, 4u);
+        }
+        check(qsa_tree16_apply_commit(commit, buffer.data(), 4u),
+              "trim tail: apply commit");
+        auto marker_at = [&](int c) {
+            std::uint32_t m = 0;
+            std::memcpy(&m, buffer.data() + static_cast<std::size_t>(c) * 4u, 4u);
+            return m;
+        };
+        check(marker_at(10) == 0x3000u + 10u, "trim tail: dest 10 = root");
+        check(marker_at(11) == 0x3000u + 13u, "trim tail: dest 11 = source 13");
+        check(marker_at(12) == 0x3000u + 14u, "trim tail: dest 12 = source 14");
+        check(marker_at(13) == 0x3000u + 13u, "trim tail: rejected cell untouched");
+        check(marker_at(14) == 0x3000u + 14u, "trim tail: tail/out-of-range cell untouched");
+    }
+}
+
+// task-89: host layout planner for the QSA tree scratch (qsa_tree16_scratch_layout). Pins the
+// capacity-reuse contract of qsa_tree16_acquire_scratch: the holder reserves the maximum-width
+// (columns == 16) capacity for the held storage/head geometry, so any per-round trimmed width
+// W in [1, 16] fits in the held bytes (no cudaFree/cudaMalloc on W changes) and the layout for W
+// is a valid, aligned, non-overlapping partition. The actual cudaMalloc/cudaFree reuse and the
+// view pointer update are GPU-side behavior and are not exercised by this host test.
+void scratch_layout_cases() {
+    using ninfer::KvCacheStorage;
+    struct Geometry {
+        const char* name;
+        int layers;
+        int batch;
+        int kv_heads;
+        int logical_pages;
+        int table_rows_cap;
+        int pages_per_row;
+    };
+    const Geometry geometries[] = {
+        {"non-streamed BF16-ish", 40, 1, 1, 3, 1, 2},
+        {"streamed shadow", 40, 1, 1, 32, 8, 32},
+        {"batch8 non-streamed", 40, 8, 2, 40, 8, 2},
+    };
+    const KvCacheStorage storages[] = {KvCacheStorage::BFloat16,
+                                       KvCacheStorage::RotatedInt4KeyInt4ValueGroup64};
+    for (const KvCacheStorage storage : storages) {
+        const bool rk4v4 = storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+        for (const Geometry& g : geometries) {
+            std::size_t previous_total = 0;
+            std::size_t total_at_16 = 0;
+            std::size_t fixed_offsets[6] = {0, 0, 0, 0, 0, 0};
+            bool offsets_stable = true;
+            for (int W = 1; W <= kQsaTree16MaxColumns; ++W) {
+                QsaTree16ScratchLayout l{};
+                const std::string tag = std::string(g.name) + " W=" + std::to_string(W);
+                check(qsa_tree16_scratch_layout(g.layers, W, g.batch, 256, g.kv_heads,
+                                                g.logical_pages, g.table_rows_cap,
+                                                g.pages_per_row, storage, l),
+                      "scratch layout valid (" + tag + ")");
+                const std::size_t offsets[] = {
+                    l.k_pages,     l.v_pages,        l.k_scales,     l.v_scales,
+                    l.index_keys,  l.block_tables,   l.stage_positions, l.offsets_zero,
+                    l.base_positions, l.raw_records, l.rope_records, l.kv_stage};
+                for (const std::size_t offset : offsets) {
+                    if ((offset & 255u) != 0u || offset > l.total_bytes) {
+                        check(false, "scratch layout alignment/range (" + tag + ")");
+                    }
+                }
+                check(l.pages == g.pages_per_row * g.batch, "scratch pages (" + tag + ")");
+                check(l.raw_layer_bytes == 128LL * W * g.batch * 2, "raw layer bytes (" + tag + ")");
+                check(l.rope_layer_bytes == 3LL * W * g.batch * 4, "rope layer bytes (" + tag + ")");
+                const std::int64_t expected_stage =
+                    rk4v4 ? static_cast<std::int64_t>(g.batch) * g.kv_heads * W *
+                                kQsaTree16Rk4v4CellBytes
+                          : 0;
+                check(l.kv_stage_layer_bytes == expected_stage,
+                      "kv stage layer bytes (" + tag + ")");
+                // Non-overlap in layout order (zero-byte regions may share an offset).
+                const std::size_t kv_bytes =
+                    static_cast<std::size_t>(l.pages) *
+                    (rk4v4 ? 128u * 64u * static_cast<std::size_t>(g.kv_heads)
+                           : 256u * 64u * static_cast<std::size_t>(g.kv_heads) * 2u);
+                const std::size_t scale_bytes =
+                    rk4v4 ? static_cast<std::size_t>(l.pages) * 64u *
+                                static_cast<std::size_t>(g.kv_heads) * 8u
+                          : 0u;
+                const std::size_t index_bytes = static_cast<std::size_t>(l.pages) * 4096u;
+                const std::size_t table_bytes =
+                    static_cast<std::size_t>(g.table_rows_cap) * g.logical_pages * 4u;
+                const std::size_t positions_bytes =
+                    static_cast<std::size_t>(W) * g.batch * 4u;
+                const std::size_t scalar_bytes = static_cast<std::size_t>(g.batch) * 4u;
+                bool ordered = l.v_pages >= l.k_pages + kv_bytes;
+                ordered = ordered && l.k_scales >= l.v_pages + kv_bytes &&
+                          l.v_scales >= l.k_scales + scale_bytes &&
+                          l.index_keys >= l.v_scales + scale_bytes &&
+                          l.block_tables >= l.index_keys + index_bytes &&
+                          l.stage_positions >= l.block_tables + table_bytes &&
+                          l.offsets_zero >= l.stage_positions + positions_bytes &&
+                          l.base_positions >= l.offsets_zero + scalar_bytes &&
+                          l.raw_records >= l.base_positions + scalar_bytes &&
+                          l.rope_records >=
+                              l.raw_records + static_cast<std::size_t>(g.layers) *
+                                                  static_cast<std::size_t>(l.raw_layer_bytes) &&
+                          l.kv_stage >=
+                              l.rope_records + static_cast<std::size_t>(g.layers) *
+                                                   static_cast<std::size_t>(l.rope_layer_bytes) &&
+                          l.total_bytes >=
+                              l.kv_stage + static_cast<std::size_t>(g.layers) *
+                                               static_cast<std::size_t>(l.kv_stage_layer_bytes);
+                check(ordered, "scratch layout regions ordered/non-overlapping (" + tag + ")");
+                check(l.total_bytes >= previous_total, "scratch total monotonic in W (" + tag + ")");
+                previous_total = l.total_bytes;
+                if (W == kQsaTree16MaxColumns) total_at_16 = l.total_bytes;
+                const std::size_t fixed[] = {l.k_pages, l.v_pages, l.k_scales, l.v_scales,
+                                             l.index_keys, l.block_tables};
+                if (W == 1) {
+                    for (int i = 0; i < 6; ++i) fixed_offsets[i] = fixed[i];
+                } else {
+                    for (int i = 0; i < 6; ++i) {
+                        if (fixed[i] != fixed_offsets[i]) offsets_stable = false;
+                    }
+                }
+            }
+            // Column-independent paged regions keep their offsets across W; the maximum-width
+            // total is the capacity the holder reserves, so every trimmed W fits it.
+            check(offsets_stable, "scratch paged-region offsets independent of W");
+            check(total_at_16 >= previous_total && total_at_16 > 0,
+                  "scratch capacity reserved at W=16 covers every W");
+            for (int W : {1, 2, 3, 4, 6, 8, 13}) {
+                QsaTree16ScratchLayout l{};
+                check(qsa_tree16_scratch_layout(g.layers, W, g.batch, 256, g.kv_heads,
+                                                g.logical_pages, g.table_rows_cap,
+                                                g.pages_per_row, storage, l) &&
+                          l.total_bytes <= total_at_16,
+                      "trimmed W fits the W=16 scratch capacity (" + std::string(g.name) + ")");
+            }
+        }
+    }
+    // Invalid geometries are rejected and clear the output.
+    {
+        QsaTree16ScratchLayout l{};
+        auto expect_invalid = [&](int layers, int columns, int batch, int head_dim, int kv_heads,
+                                  int logical_pages, int table_rows_cap, int pages_per_row,
+                                  KvCacheStorage storage, const char* label) {
+            l.total_bytes = 123u;
+            check(!qsa_tree16_scratch_layout(layers, columns, batch, head_dim, kv_heads,
+                                             logical_pages, table_rows_cap, pages_per_row,
+                                             storage, l) &&
+                      l.total_bytes == 0,
+                  std::string("scratch layout rejects ") + label);
+        };
+        const KvCacheStorage bf16 = KvCacheStorage::BFloat16;
+        expect_invalid(0, 4, 1, 256, 1, 4, 1, 2, bf16, "layers 0");
+        expect_invalid(257, 4, 1, 256, 1, 4, 1, 2, bf16, "layers 257");
+        expect_invalid(40, 0, 1, 256, 1, 4, 1, 2, bf16, "columns 0");
+        expect_invalid(40, 17, 1, 256, 1, 4, 1, 2, bf16, "columns 17");
+        expect_invalid(40, 4, 0, 256, 1, 4, 1, 2, bf16, "batch 0");
+        expect_invalid(40, 4, 9, 256, 1, 4, 1, 2, bf16, "batch 9");
+        expect_invalid(40, 4, 1, 128, 1, 4, 1, 2, bf16, "head_dim 128");
+        expect_invalid(40, 4, 1, 256, 0, 4, 1, 2, bf16, "kv_heads 0");
+        expect_invalid(40, 4, 1, 256, 3, 4, 1, 2, bf16, "kv_heads 3");
+        expect_invalid(40, 4, 1, 256, 1, 0, 1, 2, bf16, "logical_pages 0");
+        expect_invalid(40, 4, 1, 256, 1, 4097, 1, 2, bf16, "logical_pages 4097");
+        expect_invalid(40, 4, 1, 256, 1, 4, 0, 2, bf16, "table_rows_cap 0");
+        expect_invalid(40, 4, 1, 256, 1, 4, 65, 2, bf16, "table_rows_cap 65");
+        expect_invalid(40, 4, 1, 256, 1, 4, 1, 0, bf16, "pages_per_row 0");
+        expect_invalid(40, 4, 1, 256, 1, 4, 1, 65, bf16, "pages_per_row 65");
+        expect_invalid(40, 4, 1, 256, 1, 4, 1, 2, KvCacheStorage::Int8Group64,
+                       "unsupported storage");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -496,6 +808,8 @@ int main() {
     selection_remap();
     reference_consistency();
     commit_cases();
+    trimmed_width_cases();
+    scratch_layout_cases();
     if (failures != 0) {
         std::fprintf(stderr, "qsa tree16: FAIL (%d checks)\n", failures);
         return 1;
@@ -504,6 +818,7 @@ int main() {
         "OK qsa_tree16 (frame validation; chain/staging plan; selection remap + ancestor append; "
         "dense/sparse chain-consistency + sibling isolation; accept commit plan in place; "
         "dense-subset visible limit; device_ready=true; rk4v4 ready + cell layout; "
-        "streamed ready)\n");
+        "streamed ready; task-89 trimmed W<16 frame/plan/remap/reference/commit; "
+        "scratch layout capacity reuse)\n");
     return 0;
 }

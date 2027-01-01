@@ -175,6 +175,19 @@ enum class Tree16VerifyGate : std::uint8_t {
     return Tree16VerifyGate::Ready;
 }
 
+// Round 14 (task-87): Finish pre-gate acceptance rule for the frame's `columns`. Non-trim rounds
+// keep the existing contract `frame.columns == width`. A trim round (trim env + CAL tree round +
+// EV, single active row) also accepts a trimmed frame with 2 <= frame.columns < width; its
+// frame.columns IS the round's verify rectangle width W. The trimmed frame is used only when the
+// tree readiness gate and scratch allocation succeed; if they fall back to the chain verifier the
+// full-width rectangle is used unchanged (the frame is never consulted).
+[[nodiscard]] inline constexpr bool tree16_frame_columns_allowed(
+    std::int32_t frame_columns, std::int32_t width, bool trim_round,
+    std::int32_t batch_size) noexcept {
+    if (frame_columns == width) { return true; }
+    return trim_round && batch_size == 1 && frame_columns >= 2 && frame_columns < width;
+}
+
 [[nodiscard]] inline constexpr const char* tree16_verify_gate_reason(
     Tree16VerifyGate gate) noexcept {
     switch (gate) {

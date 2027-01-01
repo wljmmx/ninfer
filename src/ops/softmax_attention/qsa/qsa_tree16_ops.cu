@@ -26,6 +26,8 @@ namespace {
 constexpr int kTreeColumns = 16;
 constexpr int kTreeLanes = 8;
 constexpr int kTreeLayers = 256;
+static_assert(kTreeColumns == kQsaTree16MaxColumns,
+              "QSA tree scratch capacity width must match the frame/plan column cap");
 
 struct TreeLayerMeta {
     const void* index_key_norm = nullptr;
@@ -46,8 +48,6 @@ TreeScratchHolder& tree_scratch_holder() {
     static TreeScratchHolder holder;
     return holder;
 }
-
-std::size_t align256(std::size_t value) { return (value + 255u) & ~std::size_t(255u); }
 
 void check_cuda(cudaError_t status, const char* what) {
     if (status != cudaSuccess)
@@ -1138,96 +1138,75 @@ QsaTree16ScratchView qsa_tree16_acquire_scratch(int layers, int columns, int bat
     if (storage != KvCacheStorage::BFloat16 && !rk4v4)
         return fail("unsupported QSA tree scratch storage (BF16 or rk4v4 only)");
 
-    const int pages = pages_per_row * batch;
-    const std::size_t kv_page_bytes =
-        rk4v4 ? static_cast<std::size_t>(128) * 64u * static_cast<std::size_t>(kv_heads)
-              : static_cast<std::size_t>(head_dim) * 64u * static_cast<std::size_t>(kv_heads) * 2u;
-    const std::size_t kv_bytes = static_cast<std::size_t>(pages) * kv_page_bytes;
-    const std::size_t scale_bytes =
-        rk4v4 ? static_cast<std::size_t>(pages) * 64u * static_cast<std::size_t>(kv_heads) * 4u * 2u
-              : 0u;
-    const std::size_t index_bytes = static_cast<std::size_t>(pages) * 16u * 128u * 2u;
-    const std::size_t table_bytes =
-        static_cast<std::size_t>(table_rows_cap) * static_cast<std::size_t>(logical_pages) * 4u;
-    const std::size_t positions_bytes =
-        static_cast<std::size_t>(columns) * static_cast<std::size_t>(batch) * 4u;
-    const std::size_t scalar_bytes = static_cast<std::size_t>(batch) * 4u;
-    const std::int64_t raw_layer =
-        static_cast<std::int64_t>(128) * columns * batch * 2;
-    const std::int64_t rope_layer = static_cast<std::int64_t>(3) * columns * batch * 4;
-    const std::size_t raw_bytes = static_cast<std::size_t>(layers) * raw_layer;
-    const std::size_t rope_bytes = static_cast<std::size_t>(layers) * rope_layer;
-    const std::int64_t kv_stage_layer =
-        rk4v4 ? static_cast<std::int64_t>(batch) * kv_heads * columns *
-                    kQsaTree16Rk4v4CellBytes
-              : 0;
-    const std::size_t kv_stage_bytes = static_cast<std::size_t>(layers) * kv_stage_layer;
-
-    std::size_t cursor = 0;
-    const auto take = [&](std::size_t bytes) {
-        const std::size_t offset = cursor;
-        cursor = align256(cursor + bytes);
-        return offset;
-    };
-    const std::size_t off_k = take(kv_bytes);
-    const std::size_t off_v = take(kv_bytes);
-    const std::size_t off_ks = take(scale_bytes);
-    const std::size_t off_vs = take(scale_bytes);
-    const std::size_t off_index = take(index_bytes);
-    const std::size_t off_table = take(table_bytes);
-    const std::size_t off_pos = take(positions_bytes);
-    const std::size_t off_offsets = take(scalar_bytes);
-    const std::size_t off_base = take(scalar_bytes);
-    const std::size_t off_raw = take(raw_bytes);
-    const std::size_t off_rope = take(rope_bytes);
-    const std::size_t off_stage = take(kv_stage_bytes);
-    const std::size_t total = std::max<std::size_t>(cursor, 256u);
+    // task-89 (Tree-16 verify rectangle trim): the layout math lives in qsa_tree16.h so the host
+    // tests can pin it. The holder reserves the capacity of the maximum width
+    // (columns == kQsaTree16MaxColumns) for the held storage/head geometry, because the trim path
+    // varies the active verify width W = columns in [1, 16] per round and must not
+    // cudaFree/cudaMalloc (cudaFree synchronizes) when only W changes: a new geometry whose total
+    // fits the held allocation only recomputes the view offsets and updates holder.view (including
+    // holder.view.columns = W, which qsa_tree16_stream_info() and the stream commit kernels read).
+    QsaTree16ScratchLayout layout{};
+    if (!qsa_tree16_scratch_layout(layers, columns, batch, head_dim, kv_heads, logical_pages,
+                                   table_rows_cap, pages_per_row, storage, layout)) {
+        return fail("invalid QSA tree scratch geometry");
+    }
+    QsaTree16ScratchLayout capacity_layout{};
+    if (!qsa_tree16_scratch_layout(layers, kQsaTree16MaxColumns, batch, head_dim, kv_heads,
+                                   logical_pages, table_rows_cap, pages_per_row, storage,
+                                   capacity_layout)) {
+        return fail("invalid QSA tree scratch capacity geometry");
+    }
+    if (layout.total_bytes > capacity_layout.total_bytes) {
+        return fail("QSA tree scratch layout exceeds its maximum-column capacity");
+    }
 
     auto& holder = tree_scratch_holder();
     std::lock_guard<std::mutex> lock(holder.mutex);
-    const bool same_geometry =
-        holder.view.k_pages != nullptr && holder.view.layers == layers &&
-        holder.view.columns == columns && holder.view.batch == batch &&
-        holder.view.head_dim == head_dim && holder.view.kv_heads == kv_heads &&
-        holder.view.logical_pages == logical_pages && holder.view.table_rows_cap == table_rows_cap &&
-        holder.view.pages_per_row == pages_per_row && holder.view.storage == storage;
-    if (!same_geometry) {
+    // Reuse the held allocation when the storage/head geometry is compatible and the held bytes
+    // cover the maximum width of the new geometry. Geometry changes beyond `columns` (layers,
+    // batch, pages, table/row caps) are safe to reuse too: every offset is recomputed from the
+    // base below and the view is fully overwritten; only a different storage, head_dim or
+    // kv_heads (or a capacity growth) reallocates. TreeLayerMeta holds host pointers, so the
+    // recorded layer metadata stays valid across a reuse (it is only cleared on realloc, as
+    // before).
+    const bool compatible = holder.allocation != nullptr &&
+                            holder.view.head_dim == head_dim &&
+                            holder.view.kv_heads == kv_heads &&
+                            holder.view.storage == storage;
+    if (!compatible || holder.allocation_bytes < capacity_layout.total_bytes) {
         if (holder.allocation != nullptr) {
             (void)cudaFree(holder.allocation);
             holder.allocation = nullptr;
             holder.allocation_bytes = 0;
         }
         void* allocation = nullptr;
-        const cudaError_t status = cudaMalloc(&allocation, total);
+        const cudaError_t status = cudaMalloc(&allocation, capacity_layout.total_bytes);
         if (status != cudaSuccess) {
             (void)cudaGetLastError();
             return fail("cudaMalloc for the QSA tree scratch failed");
         }
         holder.allocation = allocation;
-        holder.allocation_bytes = total;
+        holder.allocation_bytes = capacity_layout.total_bytes;
         for (auto& meta : holder.meta) meta = TreeLayerMeta{};
-    } else if (holder.allocation_bytes < total) {
-        // Same geometry implies the same size; defensive only.
-        return fail("QSA tree scratch geometry/size mismatch");
     }
     auto* base = static_cast<std::uint8_t*>(holder.allocation);
     QsaTree16ScratchView view{};
-    view.k_pages = base + off_k;
-    view.v_pages = base + off_v;
-    view.k_scales = rk4v4 ? base + off_ks : nullptr;
-    view.v_scales = rk4v4 ? base + off_vs : nullptr;
-    view.index_keys = base + off_index;
-    view.block_tables = reinterpret_cast<std::int32_t*>(base + off_table);
-    view.stage_positions = reinterpret_cast<std::int32_t*>(base + off_pos);
-    view.offsets_zero = reinterpret_cast<std::int32_t*>(base + off_offsets);
-    view.base_positions = reinterpret_cast<std::int32_t*>(base + off_base);
-    view.raw_records = base + off_raw;
-    view.rope_records = base + off_rope;
-    view.kv_stage = rk4v4 ? base + off_stage : nullptr;
-    view.kv_stage_layer_bytes = kv_stage_layer;
-    view.raw_layer_bytes = raw_layer;
-    view.rope_layer_bytes = rope_layer;
-    view.pages = pages;
+    view.k_pages = base + layout.k_pages;
+    view.v_pages = base + layout.v_pages;
+    view.k_scales = rk4v4 ? base + layout.k_scales : nullptr;
+    view.v_scales = rk4v4 ? base + layout.v_scales : nullptr;
+    view.index_keys = base + layout.index_keys;
+    view.block_tables = reinterpret_cast<std::int32_t*>(base + layout.block_tables);
+    view.stage_positions = reinterpret_cast<std::int32_t*>(base + layout.stage_positions);
+    view.offsets_zero = reinterpret_cast<std::int32_t*>(base + layout.offsets_zero);
+    view.base_positions = reinterpret_cast<std::int32_t*>(base + layout.base_positions);
+    view.raw_records = base + layout.raw_records;
+    view.rope_records = base + layout.rope_records;
+    view.kv_stage = rk4v4 ? base + layout.kv_stage : nullptr;
+    view.kv_stage_layer_bytes = layout.kv_stage_layer_bytes;
+    view.raw_layer_bytes = layout.raw_layer_bytes;
+    view.rope_layer_bytes = layout.rope_layer_bytes;
+    view.pages = layout.pages;
     view.pages_per_row = pages_per_row;
     view.logical_pages = logical_pages;
     view.table_rows_cap = table_rows_cap;

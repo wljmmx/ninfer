@@ -242,6 +242,10 @@ public:
     // Finish readiness contract requires frame.columns == width); optional `node_limit` (0 =
     // historical full plan) caps the number of live plan nodes materialised into the frame, so an
     // EV-chosen T < width gets T live nodes plus inert tail columns [T, width).
+    // T16 task-87 (opt-in verify trim, NINFER_DF2_TREE16_TRIM): on a trim round the caller passes
+    // `max_columns = node_limit = T` (the EV-chosen width, 2 <= T < width) so the frame itself has
+    // columns = T and valid_nodes = T with no inert tail; Finish then runs the whole target verify
+    // at W = T columns. Non-trim rounds keep max_columns = width and node_limit = EV width.
     bool build_tree16_verify_frame(const std::int32_t* base_position,
                                    const std::int32_t* base_rope_position, int max_columns,
                                    cudaStream_t stream, std::string& err, int node_limit = 0);

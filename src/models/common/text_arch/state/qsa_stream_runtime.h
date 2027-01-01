@@ -289,11 +289,19 @@ private:
 // quantized cells from verify).
 // `before`/`after` are the persistent tail state views at the source/destination state slots.
 // Returns false when the layer is not a streamed QSA layer or the QSA tree scratch does not match.
+// task-89 (Tree-16 verify rectangle trim): `columns` is the active verify width W of the round
+// (W = T = k+1 untrimmed, or the EV-selected T < k+1 under the trim; batch == 1 only). It must
+// equal qsa_tree16_stream_info().columns, which follows the most recent
+// qsa_tree16_acquire_scratch(columns = W) call; the scratch view, the gathered KV columns, the
+// path row stride and the leaf/tail commit kernels all use this same W. For BF16 the per-row
+// kv_k_rows/kv_v_rows pointers stay offset by the capacity `kv_layer_stride_bytes`, and each
+// layer's first W columns are contiguous, so the stride change does not affect addressing. For
+// batch > 1 the caller keeps the untrimmed width k+1 (path row stride = columns).
 struct QsaStreamTreeCommitArgs {
-    const std::int32_t* path = nullptr;            // device [batch][columns] row-major
+    const std::int32_t* path = nullptr;            // device [batch][columns] row-major (W)
     const std::int32_t* licensed_counts = nullptr; // device [batch]
     const std::int32_t* table_rows = nullptr;      // device [batch]
-    int columns = 0;
+    int columns = 0;                               // active verify width W (== info.columns)
     void* const* kv_k_rows = nullptr;
     void* const* kv_v_rows = nullptr;
     std::size_t kv_layer_stride_bytes = 0;

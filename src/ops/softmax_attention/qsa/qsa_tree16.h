@@ -127,6 +127,108 @@ qsa_tree16_dense_subset_visible_limit(int selection_blocks) noexcept {
     return selection_blocks > 0 ? selection_blocks * 4 : 0;
 }
 
+// task-89 (Tree-16 verify rectangle trim): host layout planner for the process-global QSA tree
+// scratch. `qsa_tree16_acquire_scratch` in qsa_tree16_ops.cu computes every view offset and the
+// total byte count with this function. With the opt-in trim the active verify width
+// `W = columns = active_sequence_width_ = tb.columns = T` may change every round (EV-selected
+// tree width, batch == 1), so the acquisition path reserves the capacity of
+// kQsaTree16MaxColumns for the held storage/head geometry and reuses it for any W <= 16 by
+// recomputing this layout and updating the view (no cudaFree/cudaMalloc per width change).
+// Everything except the paged regions and the block table scales with `columns`; offsets are
+// 256-byte aligned in the order below, matching QsaTree16ScratchView.
+struct QsaTree16ScratchLayout {
+    std::size_t total_bytes = 0;
+    std::size_t k_pages = 0;
+    std::size_t v_pages = 0;
+    std::size_t k_scales = 0;
+    std::size_t v_scales = 0;
+    std::size_t index_keys = 0;
+    std::size_t block_tables = 0;
+    std::size_t stage_positions = 0;
+    std::size_t offsets_zero = 0;
+    std::size_t base_positions = 0;
+    std::size_t raw_records = 0;
+    std::size_t rope_records = 0;
+    std::size_t kv_stage = 0;
+    std::int64_t raw_layer_bytes = 0;
+    std::int64_t rope_layer_bytes = 0;
+    std::int64_t kv_stage_layer_bytes = 0;
+    int pages = 0;
+};
+
+// Validates the geometry (same ranges as qsa_tree16_acquire_scratch: layers 1..256, columns
+// 1..16, batch 1..8, head_dim == 256, kv_heads 1..2, logical_pages 1..4096, table_rows_cap 1..64,
+// pages_per_row 1..64, storage BFloat16 or RotatedInt4KeyInt4ValueGroup64) and fills the layout.
+// Pure host code (no CUDA), shared by the acquisition path and the host tests.
+[[nodiscard]] inline bool qsa_tree16_scratch_layout(
+    int layers, int columns, int batch, int head_dim, int kv_heads, int logical_pages,
+    int table_rows_cap, int pages_per_row, KvCacheStorage storage,
+    QsaTree16ScratchLayout& out) noexcept {
+    out = QsaTree16ScratchLayout{};
+    if (layers < 1 || layers > 256 || columns < 1 || columns > kQsaTree16MaxColumns ||
+        batch < 1 || batch > 8 || head_dim != 256 || kv_heads < 1 || kv_heads > 2 ||
+        logical_pages < 1 || logical_pages > 4096 || table_rows_cap < 1 || table_rows_cap > 64 ||
+        pages_per_row < 1 || pages_per_row > 64) {
+        return false;
+    }
+    const bool rk4v4 = storage == KvCacheStorage::RotatedInt4KeyInt4ValueGroup64;
+    if (storage != KvCacheStorage::BFloat16 && !rk4v4) return false;
+    const auto align = [](std::size_t value) { return (value + 255u) & ~std::size_t(255u); };
+    const int pages = pages_per_row * batch;
+    const std::size_t kv_page_bytes =
+        rk4v4 ? static_cast<std::size_t>(128) * 64u * static_cast<std::size_t>(kv_heads)
+              : static_cast<std::size_t>(head_dim) * 64u * static_cast<std::size_t>(kv_heads) *
+                    2u;
+    const std::size_t kv_bytes = static_cast<std::size_t>(pages) * kv_page_bytes;
+    const std::size_t scale_bytes =
+        rk4v4 ? static_cast<std::size_t>(pages) * 64u * static_cast<std::size_t>(kv_heads) * 4u *
+                    2u
+              : 0u;
+    const std::size_t index_bytes = static_cast<std::size_t>(pages) * 16u * 128u * 2u;
+    const std::size_t table_bytes =
+        static_cast<std::size_t>(table_rows_cap) * static_cast<std::size_t>(logical_pages) * 4u;
+    const std::size_t positions_bytes =
+        static_cast<std::size_t>(columns) * static_cast<std::size_t>(batch) * 4u;
+    const std::size_t scalar_bytes = static_cast<std::size_t>(batch) * 4u;
+    const std::int64_t raw_layer = static_cast<std::int64_t>(128) * columns * batch * 2;
+    const std::int64_t rope_layer = static_cast<std::int64_t>(3) * columns * batch * 4;
+    const std::size_t raw_bytes =
+        static_cast<std::size_t>(layers) * static_cast<std::size_t>(raw_layer);
+    const std::size_t rope_bytes =
+        static_cast<std::size_t>(layers) * static_cast<std::size_t>(rope_layer);
+    const std::int64_t kv_stage_layer =
+        rk4v4 ? static_cast<std::int64_t>(batch) * kv_heads * columns *
+                    kQsaTree16Rk4v4CellBytes
+              : 0;
+    const std::size_t kv_stage_bytes =
+        static_cast<std::size_t>(layers) * static_cast<std::size_t>(kv_stage_layer);
+
+    std::size_t cursor = 0;
+    const auto take = [&](std::size_t bytes) {
+        const std::size_t offset = cursor;
+        cursor = align(cursor + bytes);
+        return offset;
+    };
+    out.k_pages = take(kv_bytes);
+    out.v_pages = take(kv_bytes);
+    out.k_scales = take(scale_bytes);
+    out.v_scales = take(scale_bytes);
+    out.index_keys = take(index_bytes);
+    out.block_tables = take(table_bytes);
+    out.stage_positions = take(positions_bytes);
+    out.offsets_zero = take(scalar_bytes);
+    out.base_positions = take(scalar_bytes);
+    out.raw_records = take(raw_bytes);
+    out.rope_records = take(rope_bytes);
+    out.kv_stage = take(kv_stage_bytes);
+    out.total_bytes = std::max<std::size_t>(cursor, 256u);
+    out.raw_layer_bytes = raw_layer;
+    out.rope_layer_bytes = rope_layer;
+    out.kv_stage_layer_bytes = kv_stage_layer;
+    out.pages = pages;
+    return true;
+}
+
 // Host-side frame for one verify row. Same field contract as Tree16VerifyFrame in
 // execution/tree16_verify.h; duplicated here so this header has no dependency on execution/.
 struct QsaTree16Frame {

@@ -22,6 +22,13 @@
 //   * per-column ReplaySSM records (qkv projection, post-conv key/value, {g,beta}) are written into
 //     the existing GdnReplayRecords layer for this GDN layer (the spec-verify buffer, width =
 //     verify width, rows = max_concurrency), so the accepted path can be folded from records.
+//   * verify-rectangle trim (NINFER_DF2_TREE16_TRIM, batch == 1, CAL+EV): the rectangle can be
+//     narrower than the draft width (tree.columns = W = T < k+1) while the launch-time
+//     GdnReplayRecordSpec.width stays k+1. tree16_gdn_verify accepts spec.width >= tree.columns and,
+//     when narrower, only batch == 1; the record layer's width axis is trimmed to [0, columns)
+//     with its strides preserved (row 0 starts at the plane base, so the first `columns` columns
+//     have exactly the addresses a full-width capture would write). The commit fold keeps reading
+//     the records with the spec.width row stride and path columns in [0, W).
 //
 // Accept side: tree16_gdn_commit_path replays each row's accepted path record columns
 // path[0..licensed_count) in path order through every GDN layer from the persistent source slot into
@@ -124,6 +131,42 @@ struct Tree16GdnGeometry {
                : 0;
 }
 
+// Record-plane rule for a verify rectangle of `columns` over a ReplaySSM record plane of
+// `spec_width` (launch-time GdnReplayRecordSpec.width = draft_window + 1):
+//   * the rectangle is never wider than the record plane;
+//   * a narrower rectangle is the opt-in verify trim (batch == 1, CAL+EV): only batch == 1 is
+//     allowed, because the single record row is dense in the width axis and its first `columns`
+//     columns sit at the same addresses as the full-width plane. With batch > 1 the record rows are
+//     `spec_width` apart and the dense capture kernel (flat = row * width + col) would write the
+//     wrong rows, so that combination is rejected instead of silently corrupting records.
+[[nodiscard]] inline bool tree16_gdn_record_trim_allowed(std::int32_t spec_width,
+                                                        std::int32_t columns,
+                                                        std::int32_t batch) noexcept {
+    return columns >= 2 && columns <= static_cast<int>(kTree16VerifyColumns) && batch >= 1 &&
+           batch <= 8 && spec_width >= columns && (spec_width == columns || batch == 1);
+}
+
+// Trims one GDN layer's record planes to the verify rectangle's width axis [0, columns):
+//   conv       [C, width, rows]            -> [C, columns, rows]            (dim 1)
+//   key/value  [128, H, width, rows]       -> [128, H, columns, rows]       (dim 2)
+//   gate       [2, Hv, width, rows]        -> [2, Hv, columns, rows]        (dim 2)
+// Tensor::slice keeps every stride and offset the same and only shortens the width extent, so the
+// base pointer is unchanged and, for batch == 1, column col sits at the same address as in the
+// full-width plane. The trimmed views are therefore not contiguous for rows == 1 (the row stride
+// still spans spec.width) - the capture kernel addresses the record planes through the base pointer
+// and `width`, never through the strides, which is why it may consume these views for batch == 1.
+// `columns` equal to the plane width returns the layer unchanged.
+[[nodiscard]] inline GdnReplayRecordLayer tree16_gdn_trim_record_layer(
+    const GdnReplayRecordLayer& layer, std::int32_t columns) {
+    if (layer.conv.ne[1] == columns) { return layer; }
+    GdnReplayRecordLayer trimmed;
+    trimmed.conv  = layer.conv.slice(1, 0, columns);
+    trimmed.key   = layer.key.slice(2, 0, columns);
+    trimmed.value = layer.value.slice(2, 0, columns);
+    trimmed.gate  = layer.gate.slice(2, 0, columns);
+    return trimmed;
+}
+
 // Host DFS schedule for one row: steps[k].node are the live tree columns [0, live_nodes), each
 // visited exactly once, with restore/save slots in [0, stack_peak). Returns false on an invalid
 // parent array / width / live count (tree16_build_dfs_schedule contract: parent[0] == -1 and
@@ -201,6 +244,13 @@ struct Tree16GdnCommitRow {
     const std::int32_t* path      = nullptr; // device I32 [licensed_count], accepted node columns
     std::int32_t licensed_count   = 0;       // accepted + 1, in [0, records.spec.width]
 };
+
+// A committed extent (accepted + 1) must stay inside the record plane the fold reads with the
+// launch-time `spec.width` row stride; the accepted path columns are in [0, licensed_count) <= W.
+[[nodiscard]] inline bool tree16_gdn_commit_extent_allowed(std::int32_t spec_width,
+                                                           std::int32_t licensed_count) noexcept {
+    return licensed_count >= 0 && licensed_count <= spec_width;
+}
 
 // Accepted-path fold: replays records along path[0..licensed_count) for every row through every GDN
 // layer, source_slot -> destination_slot. commit 0 is a no-op for the row. Only the accepted path is

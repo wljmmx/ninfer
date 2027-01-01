@@ -530,6 +530,26 @@ void gated_delta_net_tree_capture_records(const Tensor& qkv, const Tensor& key, 
         records.value.ne[1] != value_heads || value_dim * value_heads != value_width) {
         throw std::invalid_argument(std::string(kOp) + ": record head geometry does not match");
     }
+    // The capture kernel addresses every record plane densely (flat column = row * width + col).
+    // A trimmed plane (width < GdnReplayRecordSpec.width) keeps the full-width row stride and is
+    // only valid with batch == 1, where row 0 starts at the plane base; reject it for batch > 1
+    // instead of writing rows at the wrong stride. Full-width batch > 1 planes are unchanged.
+    if (batch > 1) {
+        const bool dense =
+            records.conv.nb[2] ==
+                static_cast<std::int64_t>(conv_channels) * width * sizeof(std::uint16_t) &&
+            records.key.nb[3] ==
+                static_cast<std::int64_t>(key_dim) * qk_heads * width * sizeof(std::uint16_t) &&
+            records.value.nb[3] ==
+                static_cast<std::int64_t>(value_dim) * value_heads * width *
+                    sizeof(std::uint16_t) &&
+            records.gate.nb[3] ==
+                static_cast<std::int64_t>(2) * value_heads * width * sizeof(float);
+        if (!dense) {
+            throw std::invalid_argument(std::string(kOp) +
+                                        ": a narrowed record plane requires batch == 1");
+        }
+    }
     detail::gated_delta_net::GdnTreeRecordColumnsArgs args{};
     args.qkv            = static_cast<const __nv_bfloat16*>(qkv.data);
     args.key            = static_cast<const __nv_bfloat16*>(key.data);

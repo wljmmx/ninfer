@@ -57,8 +57,14 @@ void tree16_gdn_verify(const Tensor& hidden, const GdnParameters& parameters, co
     require(tree.records != nullptr, "tree verify needs the ReplaySSM record planes");
     const GdnReplayRecordSpec& spec = tree.records->spec;
     require(tree.record_layer >= 0 && tree.record_layer < spec.layers, "record layer out of range");
-    require(spec.width == tree.columns && spec.record_capacity >= tree.batch,
-            "record plane does not match the verify rectangle");
+    // Default verify width equals the record plane width (W = k+1). Under the opt-in rectangle
+    // trim (batch == 1, CAL+EV) the rectangle is narrower than the launch-time draft width k+1, so
+    // spec.width >= tree.columns is accepted for batch == 1; a narrower plane with batch > 1 is
+    // rejected (the dense capture kernel would write wrong record rows).
+    require(spec.record_capacity >= tree.batch &&
+                tree16_gdn_record_trim_allowed(spec.width, tree.columns, tree.batch),
+            "record plane does not match the verify rectangle "
+            "(a narrower verify width requires batch == 1)");
     require(spec.conv_channels == geometry.conv_channels && spec.qk_heads == geometry.key_heads &&
                 spec.value_heads == geometry.value_heads && spec.key_dim == kGdnStateDim &&
                 spec.value_dim == kGdnStateDim,
@@ -193,10 +199,15 @@ void tree16_gdn_verify(const Tensor& hidden, const GdnParameters& parameters, co
     }
 
     // Per-column records for the accepted-path fold: pre-conv projection, post-conv key/value and
-    // the control columns. Only live columns are written.
+    // the control columns. Only live columns are written. Under the verify trim (batch == 1,
+    // tree.columns < spec.width) the layer is trimmed to [0, columns) on its width axis with the
+    // original strides: row 0 starts at the plane base and the first `columns` columns are the same
+    // addresses a full-width capture would fill.
     std::int32_t live[8] = {};
     for (std::int32_t row = 0; row < batch; ++row) { live[row] = tree.rows[row].plan->live_nodes; }
-    const GdnReplayRecordLayer layer_records = tree.records->layer(tree.record_layer, batch);
+    const GdnReplayRecordLayer full_records = tree.records->layer(tree.record_layer, batch);
+    const GdnReplayRecordLayer layer_records =
+        tree16_gdn_trim_record_layer(full_records, columns);
     ops::gated_delta_net_tree_capture_records(qkv, key_out, value_out, g, beta, layer_records,
                                               columns, batch, live, execution.stream);
 }
@@ -214,7 +225,10 @@ void tree16_gdn_commit_path(const LinearAttentionStatePool& state, const GdnRepl
         require(rows[row].source_slot >= 0 && rows[row].source_slot < slots &&
                     rows[row].destination_slot >= 0 && rows[row].destination_slot < slots,
                 "commit slot out of range");
-        require(rows[row].licensed_count >= 0 && rows[row].licensed_count <= records.spec.width,
+        // spec.width is the launch-time draft width (k+1); an accepted path trimmed to W <= k+1 has
+        // licensed_count <= W <= spec.width and the fold reads its path columns with the unchanged
+        // spec.width row stride.
+        require(tree16_gdn_commit_extent_allowed(records.spec.width, rows[row].licensed_count),
                 "commit extent out of range");
         require(rows[row].licensed_count == 0 || rows[row].path != nullptr,
                 "a positive commit needs a device path");

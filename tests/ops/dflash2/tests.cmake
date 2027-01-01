@@ -37,3 +37,10 @@ ninfer_add_op_test(ninfer_tree16_tail_sink_test
 ninfer_add_op_test(ninfer_tree16_ev_width_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_ev_width.cpp"
   LIBRARIES ninfer_ops)
+
+# Host-only: T16 task-87 opt-in verify-rectangle trim (NINFER_DF2_TREE16_TRIM default off): trim
+# env parsing, W=T rule (CAL+EV+trim+batch==1+2<=T<width+non-linear), Finish frame-columns gate,
+# trimmed frame geometry (columns=T, no inert tail) and accept boundaries at active_T=T.
+ninfer_add_op_test(ninfer_tree16_trim_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tree16_trim.cpp"
+  LIBRARIES ninfer_ops)

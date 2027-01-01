@@ -1507,3 +1507,23 @@ QSA backing 每文件 2 GiB 余量、显式 operator env 永远优先。
   `GdnReplayRecordSpec.width==width` 硬阻塞 + round_buffers/QSA/target_verification 契约；
   估算 EV T=8 可省 ~20% round，建议另立 batch=1 先行任务）。
 - **Round 13 总览**：`round13-eval-observe-c1-stability-2027-01-01.md`；`tree16-ev-observe-round13.md`。
+
+## 23. Round 14：Tree-16 verify 矩形 trim（opt-in，batch==1）（2027-01-01）
+
+- **实现**：`NINFER_DF2_TREE16_TRIM`（默认 off）在 CAL+EV、`batch==1`、EV 选 `2<=T<width` 且非链
+  回退时把 Finish verify 矩形从 width=k+1 裁到 W=T（frame.columns=T、valid_nodes=T、无 inert
+  tail）。`draft.cpp` 用 batch==1 连续视图把 ids/positions/rope/target_hidden/target_logits/
+  target_tokens/licensed_tokens 接到 W；accept/KV commit/GDN commit path/QSA stream commit 的
+  columns/stride=W；`text.cpp` 仅 DFlashFeatureSink 接受 trim 矩形。GDN：`tree16_gdn_verify`
+  允许 `spec.width>=columns`（仅 batch==1），trimmed record layer view（保留 stride），未改 kernel；
+  QSA：`qsa_tree16_acquire_scratch` 按 16 列预留容量 + 复用同一分配（按 active W 重算 view，
+  `stream_info.columns=W`），未改 kernel；`qsa_layer`/`qsa_stream_runtime` 仅核对注释。
+- **GPU A/B（短 greedy 42/128）**：d12 ev 96.0/95.2 → **evtrim 105.7/105.5（约 +10%，accept
+  23.0/22.5% vs 22.5/22.3%）**；d7 ev 96.0/100.1 → evtrim 103.6/94.0（A +8%/B −6%，EV observe
+  反馈使 T=4 rounds 30.4→29.0ms(−5%)、选择分布变化）；d12 T=4 round 30.4→23.0ms(−23%)。
+  `[qsa-tree16] stream_commit_kv columns=4/6/8` 证明 trim 生效；仍低于 chain 短 prompt A
+  （d12 105.7 vs 120.9、d7 103.6 vs 121.9）→ **Tree-16/EV/TRIM 默认均保持 off**，trim 为 opt-in。
+- **正确性**：顺序/重复/9,963-token 长 prompt/2 并发全部无错误；batch=2 不 trim；gdn replay fold
+  GPU 测试 OK。Tree-16 EV 的 timing 驱动 T 选择本身可致 greedy 输出跨运行偶发不同（d7 run1 vs
+  run3 a1 不同，未 trim 亦然），trim 另加宽度依赖数值分派；非状态/commit 错误，但需逐位一致的
+  场景应保持 chain + TRIM off。发布 v1.4.7-rtx4090（默认行为同 v1.4.6）。
