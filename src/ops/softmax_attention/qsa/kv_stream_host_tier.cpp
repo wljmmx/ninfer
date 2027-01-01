@@ -614,6 +614,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       pager_batch_blocks_(other.pager_batch_blocks_),
       window_release_(other.window_release_), window_release_pending_(other.window_release_pending_),
       slot_guard_(std::move(other.slot_guard_)), pin_epoch_(other.pin_epoch_),
+      mapping_epoch_(other.mapping_epoch_),
       file_backed_(other.file_backed_), backing_sparse_(other.backing_sparse_),
       growth_mode_(other.growth_mode_), ssd_dir_source_(other.ssd_dir_source_),
       ssd_root_(std::move(other.ssd_root_)), ssd_dir_(std::move(other.ssd_dir_)),
@@ -642,6 +643,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.window_release_ = nullptr;
     other.window_release_pending_ = false;
     other.pin_epoch_ = 0;
+    other.mapping_epoch_ = 0;
     other.file_backed_ = false;
     other.backing_sparse_ = false;
     other.growth_mode_ = ninfer::runtime::SsdGrowthMode::fixed_on_create;
@@ -677,6 +679,7 @@ void KvStreamHostTier::reset() {
     std::fill_n(slot_dirty_, window_blocks_, std::uint8_t(0));
     clock_ = 0;
     pinned_count_ = 0;
+    ++mapping_epoch_;
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
@@ -976,6 +979,8 @@ void KvStreamHostTier::release_slot(std::uint32_t slot) {
     slot_table_host_[old] = -1;
     slot_block_[slot] = -1;
     if (pinned_count_ > 0) --pinned_count_;
+    // task-98: a live mapping was removed (pin_block_host()/pin_blocks() victims included).
+    ++mapping_epoch_;
 }
 
 std::int32_t KvStreamHostTier::pin_block_host(std::uint64_t global) {
@@ -1327,6 +1332,9 @@ KvStreamHostWindowResize KvStreamHostTier::resize_window(std::uint64_t new_windo
         std::max<std::uint32_t>(pager_batch_blocks_, 1U), window_blocks_));
     if (clock_ >= window_blocks_) clock_ = 0;
     publish_mapping();
+    // A resize re-keys the window even when every retained mapping kept its slot index; force
+    // incremental pin cursors to fall back to a full pin.
+    ++mapping_epoch_;
     g_window_epoch.fetch_add(1, std::memory_order_release);
     result.retained_blocks = retained;
     result.flushed_blocks = flushed;

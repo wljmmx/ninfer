@@ -38,6 +38,22 @@ private:
     bool replan_allowed_ = false;
 };
 
+// task-98: eviction-aware eager incremental pin cache (qsa_eager_pin_incremental_step).
+// `tier_identity` is the KvStreamHostTier pointer; `mapping_epoch` is that tier's eviction/resize
+// epoch; `window_epoch` is the process-wide resize/drop epoch. Any of these or the row geometry
+// changing resets prefix to zero (full re-pin). See the helper for the pin-time epoch check.
+struct QsaEagerPinCache {
+    const void* tier_identity = nullptr;
+    std::uint64_t window_epoch = 0;
+    std::uint64_t mapping_epoch = 0;
+    std::uint64_t table_rows = 0;
+    std::uint64_t blocks_per_row = 0;
+    std::uint32_t passes = 0;
+    std::uint32_t lane_slots = 0;
+    std::uint32_t max_concurrency = 0;
+    std::vector<std::uint64_t> prefix;
+};
+
 // One indexed QSA layer's streamed-KV authority. The host pool is the full 4-token-block KV store,
 // the device state owns the residency map plus resident slots, and direct_index is the GPU-resident
 // index-key plane [global block][128 BF16] consumed by the streamed indexer.
@@ -69,16 +85,13 @@ struct QsaStreamLayerRuntime {
     float* index_coarse_scales = nullptr;
     bool index_coarse_host = false; // coarse plane in mapped pinned host memory (opt-in)
     [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
-    // Eager host-tier direct-path incremental pin cache (qsa_eager_pin_incremental_step below):
-    // the longest visible prefix already pinned per table row for the current window epoch. Only
-    // maintained while this layer's pinned window covers the whole block table (so pin_blocks()
-    // can never evict a mapped block) and NINFER_HL_PIN_INCREMENTAL is on. Every successful window
-    // resize and every drop_window_mappings() bumps the process-wide window epoch; a stale epoch
-    // resets the prefix before the next pin. The captured path keeps its own copy in decode.cpp;
-    // this one removes the O(rows*visible) host rebuild on the eager path (host-fetch or explicitly
-    // eager decode) as well.
-    std::uint64_t eager_pin_window_epoch = 0;
-    std::vector<std::uint64_t> eager_pin_prefix;
+    // Eager host-tier direct-path incremental pin cache (qsa_eager_pin_incremental_step below).
+    // task-98: keyed by tier identity + window epoch + tier mapping/eviction epoch + active row
+    // geometry. The pinned window may be smaller than the block table (live 131072 < 1048576):
+    // evictions inside pin_blocks() advance the tier mapping epoch, which invalidates the cached
+    // prefix and falls back to a full pin on the next step. The captured path keeps its own copy
+    // in decode.cpp with the same epoch checks.
+    QsaEagerPinCache eager_pin_cache;
 };
 
 // One step of the eager host-tier direct-branch incremental pin plan (qsa_layer.cpp). The cached
@@ -127,6 +140,78 @@ inline void qsa_eager_pin_incremental_step(std::uint64_t& cached_window_epoch,
             const std::uint64_t row = row_base + lane;
             if (row >= table_rows) continue; // defensive
             auto& pinned = cached_prefix[static_cast<std::size_t>(row)];
+            if (pinned < visible_blocks) pinned = visible_blocks;
+        }
+    }
+}
+
+// task-98: eviction-aware eager incremental pin cursor. Same growth/rollback/failure contract
+// as the full-window helper above, but also keyed on the per-tier mapping/eviction epoch and the
+// active row geometry:
+//   * any tier mapping epoch change (resize/drop, or any victim evicted by pin_blocks()) clears
+//     the cached prefix so the next step re-pins the whole visible prefix;
+//   * if the epoch moves during this step's pin(), the advances are not committed and the prefix
+//     is cleared, because the newly pinned tail may have evicted earlier prefix blocks;
+//   * geometry changes (tier object, table rows, blocks/row, pass/lane/concurrency layout) reset
+//     the prefix.
+// The window may be smaller than the block table: pin_blocks() itself is always safe (it flushes
+// victims and protects the current batch), and conservative direct mode guarantees the visible
+// prefix fits the window so most steps only pin the per-token tail.
+template <class PinBlocksFn, class MappingEpochFn>
+inline void qsa_eager_pin_incremental_step(QsaEagerPinCache& cache, const void* tier_identity,
+                                           std::uint64_t window_epoch, std::uint64_t table_rows,
+                                           std::uint64_t blocks_per_row,
+                                           std::uint64_t visible_blocks, std::uint32_t passes,
+                                           std::uint32_t lane_slots,
+                                           std::uint32_t max_concurrency, PinBlocksFn&& pin,
+                                           MappingEpochFn&& mapping_epoch_now) {
+    const std::uint64_t mapping_before = mapping_epoch_now();
+    const bool shape_same =
+        cache.tier_identity == tier_identity && cache.window_epoch == window_epoch &&
+        cache.mapping_epoch == mapping_before && cache.table_rows == table_rows &&
+        cache.blocks_per_row == blocks_per_row && cache.passes == passes &&
+        cache.lane_slots == lane_slots && cache.max_concurrency == max_concurrency &&
+        cache.prefix.size() == static_cast<std::size_t>(table_rows);
+    if (!shape_same) {
+        // Build before publishing the new identity/epoch: on bad_alloc the old keys stay stale so
+        // the next call retries the reset instead of trusting a half-reset prefix vector.
+        cache.prefix.assign(static_cast<std::size_t>(table_rows), std::uint64_t{0});
+        cache.tier_identity = tier_identity;
+        cache.window_epoch = window_epoch;
+        cache.mapping_epoch = mapping_before;
+        cache.table_rows = table_rows;
+        cache.blocks_per_row = blocks_per_row;
+        cache.passes = passes;
+        cache.lane_slots = lane_slots;
+        cache.max_concurrency = max_concurrency;
+    }
+    std::vector<std::uint64_t> pins;
+    for (std::uint32_t pass = 0; pass < passes; ++pass) {
+        const std::uint64_t row_base = static_cast<std::uint64_t>(pass) * max_concurrency;
+        for (std::uint32_t lane = 0; lane < lane_slots; ++lane) {
+            const std::uint64_t row = row_base + lane;
+            if (row >= table_rows) continue;
+            const std::uint64_t pinned = cache.prefix[static_cast<std::size_t>(row)];
+            for (std::uint64_t block = pinned; block < visible_blocks; ++block) {
+                pins.push_back(row * blocks_per_row + block);
+            }
+        }
+    }
+    if (!pins.empty()) {
+        pin(pins.data(), pins.size());
+        const std::uint64_t mapping_after = mapping_epoch_now();
+        if (mapping_after != mapping_before) {
+            std::fill(cache.prefix.begin(), cache.prefix.end(), std::uint64_t{0});
+            cache.mapping_epoch = mapping_after;
+            return;
+        }
+    }
+    for (std::uint32_t pass = 0; pass < passes; ++pass) {
+        const std::uint64_t row_base = static_cast<std::uint64_t>(pass) * max_concurrency;
+        for (std::uint32_t lane = 0; lane < lane_slots; ++lane) {
+            const std::uint64_t row = row_base + lane;
+            if (row >= table_rows) continue;
+            auto& pinned = cache.prefix[static_cast<std::size_t>(row)];
             if (pinned < visible_blocks) pinned = visible_blocks;
         }
     }

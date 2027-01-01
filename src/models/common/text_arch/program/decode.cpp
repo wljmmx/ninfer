@@ -1317,12 +1317,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     }
                 }
                 // NINFER_HL_PIN_INCREMENTAL=1 (default off): the captured host-leg step re-pinned
-                // every visible block of every row on every token. When the pinned window holds the
-                // whole block table (window_blocks >= n_blocks) pin_blocks() can never evict a
-                // pinned block, so a row's pinned visible prefix only grows: remember that prefix per
-                // layer/table row and pin only its new tail. This removes the O(rows*visible) union
-                // build + two scan passes per layer that at 8x262k costs ~12 ms of a 33 ms token and
-                // adds no slots (the full prefix was already pinned on the previous step).
+                // every visible block of every row on every token. task-98: incremental pin now
+                // also applies when the pinned window is smaller than the block table (live
+                // 131072 < 1048576) by keying each layer's cached prefix on the tier's
+                // mapping/eviction epoch. Any eviction inside pin_blocks() (or a resize/drop)
+                // advances the epoch and clears the prefix, so the next step falls back to a full
+                // re-pin. This removes the O(rows*visible) union build + two scan passes per layer
+                // when the visible prefix fits the window.
                 static const bool pin_incremental = [] {
                     const char* value = std::getenv("NINFER_HL_PIN_INCREMENTAL");
                     if (value == nullptr || value[0] == '\0') { return false; }
@@ -1332,17 +1333,6 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 }();
                 const std::uint64_t table_rows = stream_runtime->table_rows();
                 bool incremental = pin_incremental && per_row > 0 && table_rows > 0;
-                if (incremental) {
-                    for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
-                        auto& layer = stream_runtime->layer(index);
-                        if (!layer.tiered()) { continue; }
-                        if (layer.host_tier->window_blocks() <
-                            static_cast<std::uint64_t>(stream_runtime->n_blocks())) {
-                            incremental = false;
-                            break;
-                        }
-                    }
-                }
                 if (incremental) {
                     for (const auto& entry : pin_plan) {
                         if (entry.first < 0 ||
@@ -1361,6 +1351,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         // task-18: a runtime window rebuild keeps the same host_tier object but
                         // drops mappings/slot indices, so the cached prefix counts must reset.
                         std::uint64_t window_epoch = 0;
+                        // task-98: per-layer mapping/eviction epoch; a victim eviction inside
+                        // pin_blocks() (including one caused by another row) invalidates that
+                        // layer's cached prefix and forces a full re-pin.
+                        std::vector<std::uint64_t> mapping_epochs;
                         // The prefix vectors are sized by the table geometry the cache was built
                         // for. A freshly constructed runtime that happens to land on the same
                         // addresses (same owner/tier pointers, same layer count) must still be a
@@ -1377,6 +1371,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     bool shape_ok =
                         pin_prefix_state.owner == stream_runtime &&
                         pin_prefix_state.tiers.size() == static_cast<std::size_t>(layers) &&
+                        pin_prefix_state.mapping_epochs.size() ==
+                            static_cast<std::size_t>(layers) &&
                         pin_prefix_state.table_rows == table_rows &&
                         pin_prefix_state.blocks_per_row == per_row &&
                         pin_prefix_state.window_epoch == window_epoch;
@@ -1399,10 +1395,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         std::vector<const void*> tiers(static_cast<std::size_t>(layers), nullptr);
                         std::vector<std::vector<std::uint64_t>> prefix(
                             static_cast<std::size_t>(layers));
+                        std::vector<std::uint64_t> mapping_epochs(
+                            static_cast<std::size_t>(layers), 0);
                         for (std::uint32_t index = 0; index < layers; ++index) {
                             auto& layer = stream_runtime->layer(index);
                             if (layer.tiered()) {
                                 tiers[index] = layer.host_tier.get();
+                                mapping_epochs[index] = layer.host_tier->mapping_epoch();
                                 prefix[index].assign(static_cast<std::size_t>(table_rows), 0);
                             }
                         }
@@ -1411,6 +1410,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         pin_prefix_state.blocks_per_row = per_row;
                         pin_prefix_state.tiers = std::move(tiers);
                         pin_prefix_state.prefix = std::move(prefix);
+                        pin_prefix_state.mapping_epochs = std::move(mapping_epochs);
                         pin_prefix_state.window_epoch = window_epoch;
                     }
                     std::vector<std::uint64_t> pins;
@@ -1418,6 +1418,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         auto& layer = stream_runtime->layer(index);
                         if (!layer.tiered()) { continue; }
                         auto& prefix = pin_prefix_state.prefix[index];
+                        const std::uint64_t mapping_before =
+                            layer.host_tier->mapping_epoch();
+                        if (pin_prefix_state.mapping_epochs[index] != mapping_before) {
+                            std::fill(prefix.begin(), prefix.end(), std::uint64_t{0});
+                            pin_prefix_state.mapping_epochs[index] = mapping_before;
+                        }
                         pins.clear();
                         // Advance the cached prefix only after pin_blocks() returned normally.
                         // pin_blocks() skips blocks that are already mapped, so a failed batch
@@ -1439,6 +1445,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         }
                         if (!pins.empty()) {
                             layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                            const std::uint64_t mapping_after =
+                                layer.host_tier->mapping_epoch();
+                            if (mapping_after != mapping_before) {
+                                // A victim was evicted while pinning (possibly an earlier block of
+                                // this cached prefix): do not publish the advances; the next step
+                                // starts from zero and re-pins the full visible prefix.
+                                std::fill(prefix.begin(), prefix.end(), std::uint64_t{0});
+                                pin_prefix_state.mapping_epochs[index] = mapping_after;
+                                continue;
+                            }
                         }
                         for (const auto& advance : advances) {
                             prefix[advance.first] =

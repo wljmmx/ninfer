@@ -1086,13 +1086,13 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                 }
             }
             if (direct_allowed) {
-                // Pin the visible prefix. When the window covers the whole block table the per-row
-                // prefix only grows (nothing can evict it), so under the recipe's incremental-pin
-                // switch remember the pinned prefix per row and pin only the new tail. Eager decode
-                // has no captured host pre-pin to do this, and rebuilding the full prefix every
-                // token/layer was a measured multi-millisecond cost at 262K. The captured path keeps
-                // its own incremental cache in decode.cpp; both caches reset on the process-wide
-                // window epoch bumped by every resize/drop of the host-tier window.
+                // Pin the visible prefix. task-98: incremental pin is also safe when the pinned
+                // window is smaller than the block table (live 131072 < 1048576). The cache is
+                // keyed on window epoch + tier mapping/eviction epoch + active row geometry; any
+                // eviction/resize/drop moves an epoch and falls back to a full re-pin. The eager
+                // direct branch's conservative condition keeps active visible blocks within the
+                // window, so normal token growth only pins the new tail. The captured path keeps
+                // its own cache in decode.cpp with the same epoch checks.
                 const auto blocks_per_row =
                     static_cast<std::uint64_t>(stream_runtime->blocks_per_row());
                 static const bool eager_pin_incremental = [] {
@@ -1102,21 +1102,20 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase p
                     const long parsed = std::strtol(value, &end, 10);
                     return end != value && parsed != 0;
                 }();
-                const bool incremental =
-                    eager_pin_incremental &&
-                    tier->window_blocks() >=
-                        static_cast<std::uint64_t>(stream_runtime->n_blocks());
+                const bool incremental = eager_pin_incremental;
                 if (incremental) {
-                    // The helper advances the per-row prefix only after pin_blocks() returns, so a
-                    // failed pin leaves the old prefix and the next step re-issues the same tail.
+                    // The helper advances the per-row prefix only after pin_blocks() returns and
+                    // the tier mapping epoch is unchanged; a failed/evicting pin leaves/clears the
+                    // prefix so the next step re-issues full or tail pins safely.
                     text_arch::qsa_eager_pin_incremental_step(
-                        stream_layer->eager_pin_window_epoch, stream_layer->eager_pin_prefix,
+                        stream_layer->eager_pin_cache, tier,
                         ops::detail::qsa::qsa_host_tier_window_epoch(),
                         stream_runtime->table_rows(), blocks_per_row, visible_blocks,
                         active_rows.passes, active_rows.lane_slots, active_rows.max_concurrency,
                         [tier, s](const std::uint64_t* globals, std::size_t count) {
                             tier->pin_blocks(globals, count, s);
-                        });
+                        },
+                        [tier]() { return tier->mapping_epoch(); });
                 } else {
                     std::vector<std::uint64_t> pins;
                     pins.reserve(static_cast<std::size_t>(total_rows * visible_blocks));

@@ -162,6 +162,13 @@ public:
     [[nodiscard]] std::uint64_t n_blocks() const noexcept { return n_blocks_; }
     [[nodiscard]] std::uint64_t block_bytes() const noexcept { return block_bytes_; }
     [[nodiscard]] std::uint64_t window_blocks() const noexcept { return window_blocks_; }
+    // task-98: mapping/eviction epoch. Incremented whenever an existing window mapping can be
+    // removed or re-keyed: release_slot() with a live victim (including the evictions performed
+    // inside pin_blocks()/pin_block_host()), reset()/drop_window_mappings(), and resize_window().
+    // Incremental pin cursors key their cached prefix on this value together with the process-wide
+    // window epoch; any change forces a full re-pin. A free-slot allocation adds a mapping without
+    // removing any other, so it does not bump the epoch.
+    [[nodiscard]] std::uint64_t mapping_epoch() const noexcept { return mapping_epoch_; }
     [[nodiscard]] std::uint64_t backing_bytes() const noexcept { return n_blocks_ * block_bytes_; }
     [[nodiscard]] std::uint64_t window_bytes() const noexcept {
         return window_blocks_ * block_bytes_;
@@ -363,6 +370,7 @@ private:
     // mapping before the upload kernel reads it).
     std::vector<std::uint64_t> slot_guard_;
     std::uint64_t pin_epoch_ = 0;
+    std::uint64_t mapping_epoch_ = 0;
 
     // task-37: SSD-tier backing state.
     bool file_backed_ = false;          // a Windows file mapping owns backing_ (not malloc)

@@ -23,6 +23,7 @@
 #include <vector>
 
 using ninfer::models::text_arch::qsa_eager_pin_incremental_step;
+using ninfer::models::text_arch::QsaEagerPinCache;
 
 namespace {
 
@@ -44,6 +45,21 @@ struct PinRecorder {
     void operator()(const std::uint64_t* globals, std::size_t count) {
         ++calls;
         if (throw_now) throw std::runtime_error("pin_blocks failed");
+        pinned.insert(pinned.end(), globals, globals + count);
+    }
+};
+
+struct EvictPinRecorder {
+    std::vector<std::uint64_t> pinned;
+    std::size_t calls = 0;
+    std::uint64_t* mapping_epoch = nullptr;
+    bool evict_now = false;
+    bool throw_now = false;
+
+    void operator()(const std::uint64_t* globals, std::size_t count) {
+        ++calls;
+        if (evict_now && mapping_epoch != nullptr) { ++*mapping_epoch; }
+        if (throw_now) throw std::runtime_error("pin_blocks failed after eviction");
         pinned.insert(pinned.end(), globals, globals + count);
     }
 };
@@ -202,6 +218,94 @@ void empty_geometry_is_inert() {
     check(prefix.empty(), "an empty table clears the stale prefix shape");
 }
 
+// task-98: partial-window incremental pin is safe under the tier mapping/eviction epoch.
+void eviction_aware_incremental_pin() {
+    constexpr std::uint64_t table_rows = 4, blocks_per_row = 8;
+    constexpr std::uint32_t passes = 1, lanes = 2, stride = 4;
+    int tier_a = 0, tier_b = 0;
+    QsaEagerPinCache cache;
+    std::uint64_t mapping_epoch = 1;
+    const auto epoch_now = [&]() { return mapping_epoch; };
+    const auto step = [&](EvictPinRecorder& rec, std::uint64_t window_epoch, std::uint64_t visible,
+                          const void* tier, std::uint32_t lane_count = 2,
+                          std::uint32_t max_conc = 4) {
+        qsa_eager_pin_incremental_step(cache, tier, window_epoch, table_rows, blocks_per_row,
+                                       visible, passes, lane_count, max_conc, rec, epoch_now);
+    };
+
+    EvictPinRecorder first;
+    step(first, 7, 3, &tier_a);
+    check(first.pinned == Prefix{0, 1, 2, 8, 9, 10} && cache.prefix == Prefix{3, 3, 0, 0},
+          "evictable helper first step pins the full visible prefix");
+
+    EvictPinRecorder grow;
+    step(grow, 7, 5, &tier_a);
+    check(grow.pinned == Prefix{3, 4, 11, 12} && cache.prefix == Prefix{5, 5, 0, 0},
+          "partial window growth pins only the new tail while the mapping epoch is stable");
+
+    // pin_blocks() evicts a victim while pinning the new tail: the epoch advances inside the
+    // pin, so the helper must not publish the advances and clears the cached prefix.
+    EvictPinRecorder evicting;
+    evicting.mapping_epoch = &mapping_epoch;
+    evicting.evict_now = true;
+    step(evicting, 7, 6, &tier_a);
+    check(evicting.pinned == Prefix{5, 13}, "the evicting step still pins the requested tail");
+    check(cache.prefix == Prefix{0, 0, 0, 0} && cache.mapping_epoch == 2,
+          "an eviction inside pin_blocks clears the prefix and records the new epoch");
+
+    EvictPinRecorder full_repin;
+    step(full_repin, 7, 6, &tier_a);
+    check(full_repin.pinned ==
+              Prefix{0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13},
+          "the step after an eviction re-pins the whole visible prefix");
+    check(cache.prefix == Prefix{6, 6, 0, 0}, "the full re-pin republishes the prefix");
+
+    // A mapping epoch bump from another row / a demand-path eviction between steps also forces
+    // a full re-pin even though the visible prefix did not grow.
+    ++mapping_epoch;
+    EvictPinRecorder external_evict;
+    step(external_evict, 7, 6, &tier_a);
+    check(external_evict.pinned ==
+              Prefix{0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13},
+          "an external mapping epoch bump forces a full re-pin");
+
+    // Window epoch change (resize/drop_window_mappings) still resets the cursor.
+    ++mapping_epoch;
+    EvictPinRecorder window_bump;
+    step(window_bump, 8, 6, &tier_a);
+    check(window_bump.pinned.size() == 12, "a window epoch bump re-pins the full prefix");
+
+    // A different tier object or a changed active-row geometry resets the cursor even at the same
+    // epoch and visible prefix.
+    EvictPinRecorder other_tier;
+    step(other_tier, 8, 6, &tier_b);
+    check(other_tier.pinned.size() == 12, "a different tier identity resets the cursor");
+    EvictPinRecorder wider;
+    step(wider, 8, 6, &tier_b, 4, stride);
+    check(wider.pinned ==
+              Prefix{0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 24, 25, 26,
+                     27, 28, 29},
+          "newly active rows pin their full visible prefix after a geometry change");
+    check(cache.prefix == Prefix{6, 6, 6, 6}, "the wider row geometry publishes the new prefix");
+
+    // A throwing pin that also evicted: the exception propagates and the next step sees the
+    // changed epoch and falls back to the full prefix.
+    EvictPinRecorder failing;
+    failing.mapping_epoch = &mapping_epoch;
+    failing.evict_now = true;
+    failing.throw_now = true;
+    bool threw = false;
+    try {
+        step(failing, 8, 7, &tier_b, 4, stride);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "a throwing evicting pin propagates");
+    EvictPinRecorder retry;
+    step(retry, 8, 7, &tier_b, 4, stride);
+    check(retry.pinned.size() == 4 * 7, "a throwing evicting pin retries as a full re-pin");
+}
+
 } // namespace
 
 int main() {
@@ -210,6 +314,7 @@ int main() {
     active_rows_grow_and_multi_pass();
     pin_failure_keeps_the_prefix();
     empty_geometry_is_inert();
+    eviction_aware_incremental_pin();
     if (failures == 0) {
         std::printf("QSA eager pin cursor: PASS\n");
         return 0;

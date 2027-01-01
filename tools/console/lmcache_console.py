@@ -1294,6 +1294,14 @@ class Launcher:
         "NINFER_PROMPT_WARM": ("enum", ("0", "1")),
         "NINFER_CONSOLE_TUNED": ("enum", ("0", "1")),
         "NINFER_CONTROLLER_RECIPE": ("enum", ("0", "1")),
+        # Round 18: operator-selectable startup state-image count / state-profile QSA dwell
+        # timings (used by the live state=1 launch to reach the 32768/131072 geometry before
+        # the first long request). Bounded; unknown values still rejected.
+        "NINFER_STATE_IMAGE_DEVICE_SLOTS": ("int", 1, 8),
+        "NINFER_STATE_PROFILE_QSA_SMALL_DWELL_MS": ("int", 0, 600000),
+        "NINFER_STATE_PROFILE_QSA_STATE_QUIET_MS": ("int", 0, 600000),
+        "NINFER_STATE_PROFILE_QSA_DWELL_MS": ("int", 0, 600000),
+        "NINFER_STATE_PROFILE_QSA_RESTORE_DWELL_MS": ("int", 0, 600000),
     }
 
     @classmethod
@@ -1316,6 +1324,13 @@ class Launcher:
             if spec[0] == "enum":
                 if text not in spec[1]:
                     raise ValueError(f"{name} must be one of {list(spec[1])}, got {text!r}")
+            elif spec[0] == "int":
+                try:
+                    number = int(text)
+                except ValueError:
+                    raise ValueError(f"{name} must be an integer, got {text!r}") from None
+                if number < spec[1] or number > spec[2]:
+                    raise ValueError(f"{name} must be in [{spec[1]}, {spec[2]}], got {text!r}")
             elif spec[0] == "profile":
                 if not text or len(text) > 4096 or "\n" in text or "\r" in text:
                     raise ValueError("NINFER_EXPERT_PROFILE must be one non-empty path line")
