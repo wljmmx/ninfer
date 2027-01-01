@@ -3962,8 +3962,49 @@ void ExpertStream::refresh_split_placement(cudaStream_t stream) {
     // Same gate ensure_split() uses for the per-step publication (decode-only here; an eager
     // prefill chunk keeps the ordinary dynamic path).
     if (!decode_step_) { return; }
+    // Stream-level fast path: with permanent host seats, no prefetch region and no active ring,
+    // the pool's slot map and the host seat map can only move through the global generations
+    // below. When all three are unchanged since the last all-fast refresh, every run's Device
+    // table is still exact and no hold re-arm is needed (permanent seats never move).
+    const bool global_fast =
+        refresh_all_fast_ && host_->static_seats() && !ring_layer_active_ &&
+        cache_->prefetch_slots_per_bank() == 0 &&
+        host_->slot_generation() == refresh_fast_host_slots_ &&
+        host_->layout_generation() == refresh_fast_host_layout_ &&
+        cache_->layout_generation() == refresh_fast_cache_layout_;
+    if (global_fast) {
+        return;
+    }
+    const auto host_layout = host_->layout_generation();
+    bool all_fast = true;
     for (std::size_t index = 0; index < split_.size(); ++index) {
+        auto& run = split_[index];
+        // Fast path: the Device tables published for this run are still exact when the pool's
+        // expert->slot map, the prefetch region and this bank's host seat map all kept the same
+        // generation since the last full publication, the last publication addressed the host
+        // tier, and neither the CPU-only set nor the ring changed. Re-arm the rotating slot holds
+        // (begin_layer releases them per layer) and skip the O(experts) rescan + snapshot.
+        const bool fast_skip =
+            run.published && run.pub_placement_host && !run.pub_ring_active &&
+            !ring_layer_active_ && split_cpu_only_[index].empty() &&
+            run.pub_step == cache_->step_generation(run.bank) &&
+            run.pub_hot == cache_->hot_generation(run.bank) &&
+            run.pub_prefetch == cache_->prefetch_generation(run.bank) &&
+            run.pub_host_slot == host_->bank_slot_generation(run.bank) &&
+            run.pub_host_layout == host_layout;
+        if (fast_skip) {
+            if (!run.placed_slots.empty()) { host_->hold_slots(run.placed_slots); }
+            continue;
+        }
+        all_fast = false;
         publish_split_run(index, stream, /*placement_mode=*/true);
+    }
+    refresh_all_fast_ = all_fast && host_->static_seats() && !ring_layer_active_ &&
+                        cache_->prefetch_slots_per_bank() == 0;
+    if (refresh_all_fast_) {
+        refresh_fast_host_slots_ = host_->slot_generation();
+        refresh_fast_host_layout_ = host_->layout_generation();
+        refresh_fast_cache_layout_ = cache_->layout_generation();
     }
 }
 
@@ -4270,9 +4311,16 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
     run.pub_hot      = cache_->hot_generation(run.bank);
     run.pub_step     = cache_->step_generation(run.bank);
     run.pub_prefetch = cache_->prefetch_generation(run.bank);
+    run.pub_host_slot   = host_ != nullptr ? host_->bank_slot_generation(run.bank) : 0;
+    run.pub_host_layout = host_ != nullptr ? host_->layout_generation() : 0;
+    run.pub_placement_host = placement_mode && tier_usable;
+    run.pub_ring_active    = ring_layer_active_;
     run.table_hot      = run.pub_hot;
     run.table_step     = run.pub_step;
     run.table_prefetch = run.pub_prefetch;
+    // Any explicit publication (in particular a prefill/ring one with placement_mode=false)
+    // invalidates the stream-level all-fast cache; the next graph decode refresh re-validates.
+    refresh_all_fast_ = false;
 }
 
 void ExpertStream::flush_pending_expands(cudaStream_t stream) {

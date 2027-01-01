@@ -824,8 +824,24 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         submit_range.emplace(nvtx::Name::DecodeOrdinarySubmit, nvtx::Category::Decode,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
-        const bool o1_graph = std::getenv("NINFER_O1_GRAPH") != nullptr &&
-                              std::getenv("NINFER_O1_SKIP") != nullptr;
+        static const bool o1_graph = [] {
+            return std::getenv("NINFER_O1_GRAPH") != nullptr &&
+                   std::getenv("NINFER_O1_SKIP") != nullptr;
+        }();
+        // Windows std::getenv walks the environment block (~4us here): every diagnostic switch
+        // read on the per-token path is resolved once, not once per token.
+        static const bool o1_debug_on     = std::getenv("NINFER_O1_DEBUG") != nullptr;
+        static const bool o1_slots_on     = std::getenv("NINFER_O1_SLOTS") != nullptr;
+        static const bool o1_index_state_on = std::getenv("NINFER_O1_INDEX_STATE") != nullptr;
+        static const bool o1_kv_meta_on   = std::getenv("NINFER_O1_KV_META") != nullptr;
+        static const bool o1_qsa_full_on  = std::getenv("NINFER_O1_QSA_FULL_STATE") != nullptr;
+        static const bool graph_expert_timing_on =
+            std::getenv("NINFER_EXPERT_TIMING") != nullptr;
+        static const bool pool_admit_check_on =
+            std::getenv("NINFER_POOL_ADMIT_CHECK") != nullptr;
+        static const bool pool_mask_readback_on =
+            std::getenv("NINFER_POOL_MASK_READBACK") != nullptr;
+        static const bool state_dump_on = std::getenv("NINFER_STATE_DUMP") != nullptr;
         // P4.2c: NINFER_HOST_LEG_GRAPH whole-token capture of the resident host-leg decode body.
         // The captured body still needs the host work a replay cannot do: the QSA block pinning
         // below and the permanent partition re-arm before the launch. Both stay outside the graph.
@@ -937,7 +953,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             // that a memory curve quietly turned off. One line, once - the alternative is inferring
             // it from a throughput number, which is exactly how "the graph is on" survived several
             // reports without being true.
-            if (std::getenv("NINFER_EXPERT_TIMING") != nullptr) {
+            if (graph_expert_timing_on) {
                 static bool announced = false;
                 if (!announced) {
                     announced = true;
@@ -1004,7 +1020,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             // port (sm_89): whether an ordinary step already runs with the two state slots apart
             // decides how O1's replay is built: apart means "discard the step" is free, in place
             // means it has to put 61.4 MiB back first.
-            if (std::getenv("NINFER_O1_SLOTS") != nullptr) {
+            if (o1_slots_on) {
                 static std::uint64_t shown = 0;
                 if (shown++ < 8) {
                     std::fprintf(stderr, "[o1c] ordinary step row=%zu read=%d write=%d fork=%d\n", row,
@@ -1174,7 +1190,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 o1_armed = true;
             }
             execution::o1_arm_skip(o1_armed);
-            if (std::getenv("NINFER_O1_DEBUG") != nullptr && !o1_armed) {
+            if (o1_debug_on && !o1_armed) {
                 static int unarmed_shown = 0;
                 if (unarmed_shown++ < 6) {
                     std::fprintf(stderr,
@@ -1190,7 +1206,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // 0.4-0.8 ms, which leaves 3.8 ms unexplained - so measure the round instead of inferring it:
         // how long the host spent enqueueing, how long the Device was busy (start of the first kernel
         // to the end of the last, gaps included), and how long the synchronise then waited.
-        const bool stage_timing = std::getenv("NINFER_STAGE_TIMING") != nullptr;
+        static const bool stage_timing = std::getenv("NINFER_STAGE_TIMING") != nullptr;
         static cudaEvent_t stage_begin = nullptr;
         static cudaEvent_t stage_end   = nullptr;
         // port (sm_89): where the 19.4 GiB pool's latched cudaErrorInvalidValue comes from. The first
@@ -1199,8 +1215,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // cornered. Each checkpoint drains the error (that is what cudaGetLastError does) and prints
         // the first four occurrences; off unless NINFER_DEBUG_LATCH is set, because draining a failure
         // has to be a decision.
-        const bool latch_debug = std::getenv("NINFER_DEBUG_LATCH") != nullptr;
-        const auto latch_check = [latch_debug](const char* where) {
+        static const bool latch_debug = std::getenv("NINFER_DEBUG_LATCH") != nullptr;
+        const auto latch_check = [](const char* where) {
             if (!latch_debug) { return; }
             static std::uint64_t reported = 0;
             const cudaError_t latched     = cudaGetLastError();
@@ -1223,7 +1239,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // P4.4''(b) scoping (NINFER_TOKEN_PHASE): the host leg of a token is split here - the gap
         // since the previous round returned (engine commit/emit + next-round setup), the PLE stage,
         // the graph launch, the synchronise, and the post-sync bookkeeping.
-        const bool token_phase = std::getenv("NINFER_TOKEN_PHASE") != nullptr;
+        static const bool token_phase = std::getenv("NINFER_TOKEN_PHASE") != nullptr;
         static Clock::time_point phase_last_return{};
         const auto ph_entry = Clock::now();
         const double ph_outside_ms =
@@ -1524,7 +1540,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // set (mask 188 pool-only -> 208/206 with host placements, and the set changes per step);
         // a replayed step calls no ensure. Re-run the id-free placement publication for every split
         // MoE layer here, outside the capture, right before the launch.
-        if (std::getenv("NINFER_HOST_SLOTS_DUMP") != nullptr) {
+        static const bool host_slots_dump_on =
+            std::getenv("NINFER_HOST_SLOTS_DUMP") != nullptr;
+        static const bool mask_count_on = std::getenv("NINFER_MASK_COUNT") != nullptr;
+        if (host_slots_dump_on) {
             std::size_t placed = 0;
             std::uint64_t slot_hash = 1469598103934665603ULL;
             for (const auto& layer : parameters.text.layers) {
@@ -1548,7 +1567,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
                     moe != nullptr && moe->split.has_value() && moe->stream != nullptr) {
                     moe->stream->refresh_split_placement(device.stream);
-                    if (std::getenv("NINFER_MASK_COUNT") != nullptr) {
+                    if (mask_count_on) {
                         int ones = 0;
                         std::uint64_t mask_hash = 1469598103934665603ULL;
                         for (const auto value : moe->stream->split_mask_host(
@@ -1576,7 +1595,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 }
             }
             static bool refreshed_announced = false;
-            if (!refreshed_announced && std::getenv("NINFER_O1_DEBUG") != nullptr) {
+            if (!refreshed_announced && o1_debug_on) {
                 refreshed_announced = true;
                 std::fprintf(stderr,
                              "[doorbell-graph] refresh_split_placement: %zu MoE streams / step\n",
@@ -1652,10 +1671,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         latch_check("after sync");
         // Graph-native pool admission prototype validation: after a graph step, replay the host
         // admission rule over the shadow set from the device state + the ids the kernel saved.
-        if (executable != nullptr && std::getenv("NINFER_POOL_ADMIT_CHECK") != nullptr) {
+        if (executable != nullptr && pool_admit_check_on) {
             execution::graph_pool_admit_check(device.stream);
         }
-        if (executable != nullptr && std::getenv("NINFER_POOL_MASK_READBACK") != nullptr) {
+        if (executable != nullptr && pool_mask_readback_on) {
             for (const auto& layer : parameters.text.layers) {
                 if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
                     moe != nullptr && moe->split.has_value() && moe->stream != nullptr) {
@@ -1784,7 +1803,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // PLE history, and the paged-KV page-score planes. Two runs that differ only in whether a
         // step is eager or a graph replay can be compared line by line to find what the captured
         // body computes differently.
-        if (std::getenv("NINFER_STATE_DUMP") != nullptr) {
+        if (state_dump_on) {
             static std::uint64_t dump_step = 0;
             ++dump_step;
             const auto fnv = [](const void* data, const std::size_t size) {
@@ -1915,7 +1934,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             }
         }
         if (o1_replay) {
-            if (std::getenv("NINFER_O1_DEBUG") != nullptr) {
+            if (o1_debug_on) {
                 static std::uint64_t replays = 0;
                 std::fprintf(stderr, "[o1k] replay %llu: armed step was dirty on %u routes\n",
                              static_cast<unsigned long long>(++replays), step_verdict);
@@ -1927,13 +1946,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             if (o1_qsa_tail_snapshot) {
                 decoder->text_kv.copy_qsa_tail_from(o1_qsa_tail_snapshot->p, device.stream);
             }
-            if (std::getenv("NINFER_O1_INDEX_STATE") != nullptr && o1_index_snapshot) {
+            if (o1_index_state_on && o1_index_snapshot) {
                 auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
                 if (stream_runtime != nullptr && stream_runtime->enabled()) {
                     stream_runtime->copy_index_snapshot_from(o1_index_snapshot->p, device.stream);
                 }
             }
-            if (std::getenv("NINFER_O1_KV_META") != nullptr && o1_kv_meta_snapshot) {
+            if (o1_kv_meta_on && o1_kv_meta_snapshot) {
                 auto& tables = decoder->text_kv.execution_tables();
                 const Tensor& score = tables.page_score_matrix();
                 const Tensor& peak  = tables.page_score_peak_matrix();
@@ -1954,7 +1973,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             {
                 auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
                 if (stream_runtime != nullptr && stream_runtime->enabled()) {
-                    if (std::getenv("NINFER_O1_QSA_FULL_STATE") != nullptr &&
+                if (o1_qsa_full_on &&
                         o1_qsa_stream_snapshot) {
                         stream_runtime->copy_replay_snapshot_from(o1_qsa_stream_snapshot->p,
                                                                   device.stream);
@@ -1988,7 +2007,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // skip cannot resolve without replaying the token.
         {
             static std::uint64_t steps = 0, dirty = 0, routes = 0, skipped = 0;
-            if (std::getenv("NINFER_O1_DEBUG") != nullptr) {
+            if (o1_debug_on) {
                 std::fprintf(stderr, "[o1s] step=%llu verdict=%u armed=%d token=%d\n",
                              static_cast<unsigned long long>(steps + 1), step_verdict,
                              int(o1_armed), int(ordinary_host_egress->sampled_tokens[0]));

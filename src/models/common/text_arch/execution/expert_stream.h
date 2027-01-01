@@ -883,6 +883,13 @@ private:
         std::uint64_t pub_hot = 0;
         std::uint64_t pub_step = 0;
         std::uint64_t pub_prefetch = 0;
+        // Host-tier slot/layout generations and mode of the last full publication, so a
+        // graph-doorbell decode step can skip the 256-expert rescan when neither the pool's
+        // slot map nor this bank's host seats moved since that publication.
+        std::uint64_t pub_host_slot = 0;
+        std::uint64_t pub_host_layout = 0;
+        bool pub_placement_host = false;
+        bool pub_ring_active = false;
         bool published = false;
         bool attached = false;
         // Per-run residency the last publication carried, so an eviction is observable.
@@ -927,6 +934,13 @@ private:
     // needs, so it turns the leg off for that call rather than reading a stale half.
     bool ring_view_on_ = false;
     bool ring_layer_active_ = false;
+    // Graph decode placement fast path: the last refresh verified every run without a publish,
+    // with permanent host seats, no ring layer active and no prefetch region, at these global
+    // generations. Nothing can have moved until one of the generations changes.
+    bool refresh_all_fast_ = false;
+    std::uint64_t refresh_fast_host_slots_ = 0;
+    std::uint64_t refresh_fast_host_layout_ = 0;
+    std::uint64_t refresh_fast_cache_layout_ = 0;
     // V13 P3f: "fed" now lives on ExpertCache (ring_layer_fed/mark_ring_layer_fed) - the model owns
     // several ExpertStreams, and a per-stream bitmap made each of them feed every layer.
     std::array<SplitRun, 3> split_{};
