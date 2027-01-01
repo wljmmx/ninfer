@@ -103,3 +103,16 @@ staging guard ArenaCovered；新增 Tree-16 EV 在线 observe（opt-in）与 EV 
 - captured Finish 在本 host-complement 模型上仍无图内快路径（host-leg 负结果，见 round 12）；
   保持默认 off + 门禁。
 - 1-state 下 cover 208 MiB 为经验值；WDDM/长 prompt 观察正常（186k prompt、3 并发往返）。
+
+## 6. Live 验证（v1.4.6-rtx4090，2027-01-01 12:25）
+
+- 发布后 live 重启 v1.4.6（engine pid 74004，`--draft-tokens 7`，默认 Tree-16/hybrid off、
+  guard=ArenaCovered）；启动时短 greedy 42/128 为 125.1 / 123.6 tok/s、45.7%、denied=0。
+- 空闲约 7 分钟后 state lanes 8→1，自动切 1-state 再次生效：
+  `QSA staging guard=arena-covered arena=232 MiB cover=208 MiB covers=1 staging_keep_mib=0
+  effective_keep_mib=950 need_device=1388314624` →
+  `runtime resize: slots 16384 -> 32768, window 32768 -> 131072` →
+  `QSA small-state growth ... free_before=1651.5 MiB free_after=1239.6 MiB`；runtime
+  `qsa_stream_slots=32768 / qsa_stream_window_blocks=131072 / state_image_active_base_slots=1`。
+- 切 1-state 后短 greedy 42/128：**162.1 tok/s / 45.7%**（首请求），第二次（85.7% prefix cache
+  命中）129.0 tok/s / 36.8%；denied=0、wddm enter=0；free≈1247 MiB、pool≈13782。
