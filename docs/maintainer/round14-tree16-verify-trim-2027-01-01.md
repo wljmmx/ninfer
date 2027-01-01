@@ -119,8 +119,12 @@ Finish capture off；draft tokens k7、1-state guard ArenaCovered、wide on、co
 
 - Round 14 commits：见 `manifest.json` task223 与 GitHub release **v1.4.7-rtx4090**；默认行为与
   v1.4.6 完全一致，新增 opt-in trim。
-- live 重启 v1.4.7（同一默认参数，draft tokens 7、1-state guard ArenaCovered），确认健康与短
-  greedy 探针。
+- live 重启 v1.4.7（engine pid 86556，同一默认参数，draft tokens 7、1-state guard ArenaCovered）：
+  启动时短 greedy 42/128 为 118.4 / 123.0 tok/s（45.7%）、denied=0；空闲约 7 分钟 state lanes
+  8→1 后自动切 1-state（`guard=arena-covered arena=232 cover=208 keep=0 need=1324` →
+  `runtime resize 16384→32768 / window→131072`，free 1663.6→1233.2 MiB），随后短 greedy 42/128
+  为 **153.1 tok/s / 45.7%**，第二次（85.7% prefix cache 命中）125.7 tok/s / 36.8%；denied=0、
+  wddm enter=0，runtime `slots=32768 / window=131072 / state_lanes=1`。
 
 ## 6. 残余
 
