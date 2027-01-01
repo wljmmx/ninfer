@@ -342,3 +342,15 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
 - **warmed C1 no-spec**（v38：warmup 8 tok + 8s idle 后 4×128，计数 prompt，C1 recipe 无 extra tokenfast 开关）：warmup req decode 123.2；随后 req#2/#3 仍出现 `devwait 2.0s`（whole-step graph capture/recapture + 首次 hot-set round1），decode 58.4/55.2；round1 coverage 0.7927→0.9993；req#4/#5 稳态 **129.1 / 122.9**（与之前 C1+tokenfast 6 请求的 125.7/118.5/127.3/126.1 及单次 130.4 一致）。
 - 结论：无投机 state1 所有可用配置开关（C1/C8 recipe、token_fast=1/2、host-leg layer graph、whole-step graph、QSA 16K/32K vs 32K/131K、compact+EC14500、cooldown 3000/60000、warmup/空闲）均试过；稳态平台 **~119–129 tok/s**，单次最高 130.4（±4% 波动）。与 >130 目标差约 0–5%，根因是 token GPU 时间 ~8.0ms（要求 ≤7.69ms），需要 MoE GEMV / QSA gqa kernel 级优化，不是配置/调度/host 提交问题。
 - 本轮无代码改动；live 已恢复 pid **91560**（free 2133MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
+
+## 23. Round 14：MoE token kernel 调优开关 A/B（均未稳定过 130）
+
+- `token_swiglu.cu`（q4native decode token kernel）已有 opt-in 调优：`NINFER_MOE_TOKEN_TIGHT=1`（gate_up `__launch_bounds__(Paths*32,6)` → 48 warps/SM）、`NINFER_MOE_TOKEN_DEDUP=1`（按 expert 排序 route 调度）、`NINFER_MOE_TOKEN_SHARE=1`（同 expert 权重 shared staging，T=1 top8 互异时 group=1 预计无益未测）、`NINFER_MOE_TOKEN_PATHS=4`（alternate tiling，注释称 C8 默认 Contributions 更快）、`NINFER_MOE_DOWN_ROWS`。C8 recipe 默认 `MOE_TOKEN_FAST=1`（Paths=Contributions, Fast=1）。
+- C8 no-spec state1 计数 prompt 4×128（req#1 均 ~49.6 启动停顿；req#2–4 稳态）：
+  - `NINFER_MOE_TOKEN_TIGHT=1`：117.3 / 122.5 / **129.2**
+  - `NINFER_MOE_TOKEN_DEDUP=1`：115.4 / 125.5 / 120.9
+  - `NINFER_MOE_TOKEN_PATHS=4`：123.1 / 116.6 / 122.5
+  - `NINFER_MOE_TOKEN_FAST=0`：120.2 / 124.3 / 119.8
+  - 基线（C8 默认）：113.5 / 121.1（另一轮带 layer graph 122.8–125.3）
+- 结论：四个变体均在 116–129 的 run-to-run 噪声内，TIGHT 单次 129.2 最好但无稳定 >130。结合 r12/r13：无投机 state1 稳态平台 ~119–129 tok/s（单次最高 130.4），token GPU ~8.0ms vs 目标 ≤7.69ms；所有配置/调度/host/kernel 开关（recipe、token_fast/PATHS/TIGHT/DEDUP、layer graph、whole-step graph、QSA 窗口、compact+EC、cooldown、warmup）已试尽，进一步提升需真正改写 MoE GEMV 或 QSA gqa kernel 以削减 ~5–8% GPU 时间，非本轮可完成的开关调优。
+- 本轮无代码改动；live 已恢复 pid **85380**（free 2130.8MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；release 727c29943 不变），manifest task229 livePid 已更新。
