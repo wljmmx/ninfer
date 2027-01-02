@@ -180,6 +180,21 @@ serve 参数（除注明外）：隔离端口 11439，`--kv-dtype fp8 --max-cont
 - 本文件；`round18-summary-2027-01-01.md` 追加 §30 指向本文件
 - release/live 更新见 `R:\infer-a3b-release-20261224-final7\manifest.json` 的 task232（及既有 task231 保存）
 
+## 7. 发布与 live 恢复
+
+- 代码+文档提交：`b2bfb27b8`（`perf-regress-2027-01-01` → `origin/master` 已推送；12 files changed,
+  1633 insertions(+), 15 deletions(-)）。
+- release `R:\infer-a3b-release-20261224-final7` 更新为 **v1.4.11-rtx4090**（manifest task232；
+  备份 `manifest.task231.bak.json`；SHA256SUMS 140 行）：
+  - `ninfer-serve.exe` `0f1956cfa02d0567…`、`ninfer.exe` `cbbe95110e1c2cde…`、
+    `ninfer-perplexity.exe` `b33223bec4b48372…`、`ninfer_bench.exe` `3c683830338388c6…`
+    （即 08:47 构建产物；`build-win` 与 release 一致）。
+- live qwen4 已由 console API 恢复：**engine pid 99664**（console pid 85568）、release exe 新版本、
+  qwen4 abliterated q4native 262K/C8 rk4v4 DFlash2 k5 `--vision --wddm-evictable-budget`、state1；
+  `/health` ok；runtime `free_mib=2212.7`、`expert_pool_mib=12782.25`、`qsa_stream_slots=32768`、
+  `qsa_stream_window_blocks=131072`、`wddm_active=false`；短 chat 48 tokens 0.65s 输出 1..48 正常；
+  manifest task232/liveLaunch 已写 livePid/liveConsolePid/liveNotes。
+
 ## 6. 残余限制与建议
 
 1. **host 容量**：Flash-Next 65% 专家在 host（GGML IQ3），无投机 decode 的 host 提交（~9.8ms/token）+
