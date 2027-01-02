@@ -119,6 +119,11 @@ ninfer_add_test(ninfer_prefill_last_layer_prune_test
 ninfer_add_test(ninfer_tier_budget_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_tier_budget.cpp")
 
+# Model-derived default expert-pool budget (Qwen4 family defaults): pure arithmetic over routed
+# expert bytes / per-bank window and the existing device headroom and steady free band.
+ninfer_add_test(ninfer_expert_budget_default_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_expert_budget_default.cpp")
+
 # task-34: pure SSD third-tier policy (directory priority, volume quota/headroom, GC, sparse).
 ninfer_add_test(ninfer_ssd_tier_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_ssd_tier_policy.cpp")

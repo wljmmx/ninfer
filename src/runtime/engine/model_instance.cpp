@@ -18,6 +18,7 @@
 #include "core/startup.h"
 #include "core/transfer_rate.h"
 #include "runtime/engine/context_capacity.h"
+#include "runtime/engine/expert_budget_default.h"
 #include "runtime/engine/host_arena_budget.h"
 #include "runtime/engine/tier_budget.h"
 #include "runtime/engine/ssd_tier_runtime.h"
@@ -98,6 +99,9 @@ struct DeviceFreeReading {
     std::size_t total_bytes = 0;
 };
 DeviceFreeReading read_device_free_sample(std::size_t low_threshold_bytes);
+// Unconditional env write used by the model-derived expert-budget default at attach time; the
+// definition sits above normalize_engine_options(), after the attach path that calls it.
+void set_environment_value(const char* name, const std::string& value);
 
 // Same-thread hand-off from normalize_engine_options() to construct_model_once(): true when
 // ContextCacheOptions::host_capacity_bytes was derived by the normalizer rather than named by the
@@ -425,7 +429,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                                     DeviceContext& device, std::size_t kv_reserve_bytes,
                                     std::size_t kv_floor_bytes, const KvLegFacts& kv_leg,
                                     bool rebind_allowed,
-                                    std::size_t* requested_out = nullptr) {
+                                    std::size_t* requested_out = nullptr,
+                                    ninfer::runtime::ExpertBudgetDefault* family_budget = nullptr) {
     ExpertPlacement placement;
     std::vector<ExpertStream*> streams;
     std::uint32_t routed_top_k = 0;
@@ -525,6 +530,48 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // Graph capture and the staging buffers still need room after the pool takes its share; that
     // allowance is the configurable startup planning headroom (not the KV sizing headroom, which
     // resolve_kv_capacity already left free when the arena was planned).
+    // Model-derived family default: the routed set does not fit the device, so the ask is the
+    // device-fit pool (free after weights - settled KV reservation - startup headroom) minus the
+    // model's runtime margin in full expert windows. Resolve it here, where all three device
+    // facts are measured, and publish it through the same NINFER_BUDGET_EXPERT_MB path a named
+    // operator budget uses. An explicit operator value never reaches this branch: the family
+    // default only records `derive` when the env was absent, and set_env_default never overwrites
+    // it.
+    if (family_budget != nullptr && family_budget->runtime_capped &&
+        requested == kExpertCacheAuto) {
+        const ninfer::runtime::RoutedExpertBudgetFacts facts{
+            .expert_bytes      = family_budget->expert_bytes,
+            .slot_bytes        = family_budget->slot_bytes,
+            .experts_per_bank  = family_budget->experts_per_bank,
+            .banks             = family_budget->banks,
+        };
+        const auto derived = ninfer::runtime::runtime_capped_expert_budget_bytes(
+            facts, free_bytes, kv_reserve_bytes, options.startup_planning_headroom_bytes);
+        if (derived != 0) {
+            const auto derived_mib = derived >> 20;
+            set_environment_value("NINFER_BUDGET_EXPERT_MB", std::to_string(derived_mib));
+            family_budget->budget_bytes = derived;
+            const auto window = ninfer::runtime::expert_budget_window_bytes(facts);
+            const auto window_mib = window >> 20;
+            const auto margin_bytes = window > std::numeric_limits<std::uint64_t>::max() /
+                                                   ninfer::runtime::kExpertBudgetRuntimeMarginWindows
+                                          ? 0
+                                          : window *
+                                                ninfer::runtime::kExpertBudgetRuntimeMarginWindows;
+            std::fprintf(stderr,
+                         "[defaults] expert budget: %llu MiB (model-derived: device-fit pool "
+                         "%llu MiB - %llu x %llu MiB expert windows; routed experts %llu MiB "
+                         "exceed %llu MiB device)\n",
+                         static_cast<unsigned long long>(derived_mib),
+                         static_cast<unsigned long long>((derived + margin_bytes) >> 20),
+                         static_cast<unsigned long long>(
+                             ninfer::runtime::kExpertBudgetRuntimeMarginWindows),
+                         static_cast<unsigned long long>(window_mib),
+                         static_cast<unsigned long long>(facts.expert_bytes >> 20),
+                         static_cast<unsigned long long>(family_budget->device_total_bytes >> 20));
+            std::fflush(stderr);
+        }
+    }
     const auto split = core::plan_device_split(free_bytes, kv_reserve_bytes,
                                                options.startup_planning_headroom_bytes);
     // Whether the SPLIT sized this pool, captured before `requested` is overwritten below: the bet
@@ -6462,6 +6509,52 @@ bool artifact_has_ggml_expert_banks(const artifact::Reader& reader,
     return false;
 }
 
+// Model facts for the family expert-budget default: the routed expert banks the text component
+// binds, measured in the artifact's actual per-format bytes. The names mirror bind_moe(): a fused
+// bank is `text/layers/<L>/moe/experts/{gate,up,down}` bound to one whole object; a per-expert
+// object layout uses nested `.../experts/<e>/<role>` bindings and returns before the budget
+// default is chosen. Optional MTP banks (mtp/... /moe/experts/...) are not part of the text
+// routed set; the engine already prices them separately when a draft backend loads them.
+// Returns false on anything unexpected so the caller leaves the existing framework default alone
+// rather than guessing a budget from a partial walk.
+[[nodiscard]] bool routed_expert_budget_facts(
+    const artifact::Reader& reader, const models::text_arch::TextConfig& text,
+    ninfer::runtime::RoutedExpertBudgetFacts& out) noexcept {
+    try {
+        const auto* moe = std::get_if<models::text_arch::MoeConfig>(&text.ffn);
+        if (moe == nullptr || moe->num_experts == 0) { return false; }
+        const auto& directory = reader.directory();
+        std::set<std::size_t> seen;
+        ninfer::runtime::RoutedExpertBudgetFacts facts{};
+        facts.experts_per_bank = moe->num_experts;
+        for (const auto& [name, binding] : directory.bindings) {
+            if (name.rfind("text/", 0) != 0) { continue; }
+            const auto marker = name.find("/experts/");
+            if (marker == std::string::npos) { continue; }
+            const auto role = name.substr(marker + 9);
+            if (role != "gate" && role != "up" && role != "down") { continue; }
+            if (!binding.whole_object || binding.parts.size() != 1) { continue; }
+            const auto handle = binding.parts.front().object;
+            if (!seen.insert(handle.index).second) { continue; }
+            const auto& object = directory.object(handle);
+            const auto* tensor  = std::get_if<artifact::TensorObject>(&object);
+            if (tensor == nullptr || tensor->bytes == 0) { continue; }
+            facts.expert_bytes += tensor->bytes;
+            facts.banks += 1;
+            const auto experts = static_cast<std::uint64_t>(facts.experts_per_bank);
+            const auto slot    = (tensor->bytes + experts - 1) / experts;
+            facts.slot_bytes   = std::max(facts.slot_bytes, slot);
+        }
+        if (facts.expert_bytes == 0 || facts.slot_bytes == 0 || facts.banks == 0) {
+            return false;
+        }
+        out = facts;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 // Streamed-QSA automatic profile for both the default 262k ceiling and the opt-in 1m ceiling
 // (NINFER_QSA_VISIBLE_TOKENS). The controller decides whether the scene uses streamed storage
 // (auto: from 128k, stable: from 262k, performance: from 64k; NINFER_QSA_STREAMED overrides),
@@ -6682,7 +6775,10 @@ void apply_qsa_streamed_profile_defaults(EngineOptions& options) {
 void apply_family_decode_defaults(EngineOptions& options,
                                   const models::text_arch::TextConfig& text,
                                   const std::filesystem::path& artifact,
-                                  bool ggml_expert_banks, bool per_expert_objects = false) {
+                                  const artifact::Reader& reader,
+                                  bool ggml_expert_banks, bool per_expert_objects = false,
+                                  ninfer::runtime::ExpertBudgetDefault* budget_out = nullptr) {
+    if (budget_out != nullptr) { *budget_out = {}; }
     if (const char* off = std::getenv("NINFER_FAMILY_DEFAULTS"); off != nullptr && off[0] == '0') {
         return;
     }
@@ -7026,7 +7122,74 @@ void apply_family_decode_defaults(EngineOptions& options,
     }
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");
-    if (expert_budget_unnamed(options)) { set_env_default("NINFER_BUDGET_EXPERT_MB", "19000"); }
+    // Model-derived expert budget. The old family default named 19000 MiB for both Qwen4Exp and
+    // Qwen4_35B; that is the Qwen4-35B q4native routed-set size (17600 MiB of q4/q5 banks), not a
+    // property of Qwen3.8-Flash-Next's 48 x 512 routed experts (40925 MiB of IQ3_XXS/IQ2 banks).
+    // The ask is now chosen from the artifact's actual routed-expert bytes and the device size:
+    //   * routed set fits (bytes + startup headroom + steady band + one window <= device): ask =
+    //     routed bytes rounded up to GiB, capped by what the device leaves after the same
+    //     reservations. q4native: 17600 MiB -> 18432 MiB ask; the existing planner clamp still
+    //     gives the same achieved pool as the old 19000 MiB ask on this device.
+    //   * routed set does not fit: ask is resolved at attach_expert_cache() from the measured
+    //     device-fit pool minus two full expert windows (the model-scaled runtime margin), so the
+    //     pool never fills the device to its absolute clamp and leaves the standard band intact.
+    // Explicit NINFER_BUDGET_EXPERT_MB (and any named NINFER_EXPERT_CACHE_MB) still wins.
+    {
+        const char* named_budget = std::getenv("NINFER_BUDGET_EXPERT_MB");
+        const bool budget_env_absent = named_budget == nullptr || *named_budget == '\0';
+        ninfer::runtime::ExpertBudgetDefault local_budget{};
+        auto& budget = budget_out != nullptr ? *budget_out : local_budget;
+        if (expert_budget_unnamed(options) && budget_env_absent) {
+            ninfer::runtime::RoutedExpertBudgetFacts facts{};
+            std::size_t probe_free = 0, probe_total = 0;
+            if (routed_expert_budget_facts(reader, text, facts) &&
+                cudaMemGetInfo(&probe_free, &probe_total) == cudaSuccess && probe_total != 0) {
+                (void)probe_free;
+                const auto window = ninfer::runtime::expert_budget_window_bytes(facts);
+                budget.derive             = true;
+                budget.expert_bytes       = facts.expert_bytes;
+                budget.window_bytes       = window;
+                budget.slot_bytes         = facts.slot_bytes;
+                budget.experts_per_bank   = facts.experts_per_bank;
+                budget.banks              = facts.banks;
+                budget.device_total_bytes = probe_total;
+                // The next block raises a sub-768 MiB request to the framework default; classify
+                // against the headroom this run will actually plan with.
+                const bool small_headroom_raised =
+                    options.startup_planning_headroom_bytes < (768ULL << 20) &&
+                    std::getenv("NINFER_ALLOW_SMALL_HEADROOM") == nullptr;
+                const auto budget_headroom =
+                    small_headroom_raised ? kDefaultStartupPlanningHeadroomBytes
+                                          : options.startup_planning_headroom_bytes;
+                if (ninfer::runtime::routed_experts_fit_device(
+                        facts, probe_total, budget_headroom,
+                        kTierVramBandHighBytes)) {
+                    const auto bytes = ninfer::runtime::all_experts_budget_bytes(
+                        facts, probe_total, budget_headroom,
+                        kTierVramBandHighBytes);
+                    if (bytes != 0) {
+                        const auto mib      = bytes >> 20;
+                        const auto mib_text = std::to_string(mib);
+                        if (set_env_default("NINFER_BUDGET_EXPERT_MB", mib_text.c_str())) {
+                            budget.budget_bytes = bytes;
+                        } else {
+                            // The operator named NINFER_BUDGET_EXPERT_MB between the check above
+                            // and here; treat it as explicit and do not publish a derived value.
+                            budget.derive = false;
+                        }
+                    } else {
+                        budget.derive = false;
+                    }
+                } else if (window == 0) {
+                    budget.derive = false;
+                } else {
+                    // Resolved in attach_expert_cache() with the measured free-after-weights count,
+                    // the settled KV reservation and the startup headroom.
+                    budget.runtime_capped = true;
+                }
+            }
+        }
+    }
     // The startup allowance is NOT lowered for these families: 256 MiB measured +1.5 tok/s on
     // decode but collapses the same binary's 4K prefill from 2.02k to 123-174 tok/s (pool
     // 17267 / 45300 host seats against 16499 / 46752 at the 1024 MiB default; the [ffn] route
@@ -7114,7 +7277,14 @@ void apply_family_decode_defaults(EngineOptions& options,
             selection.phase = "fixed";
             selection.reason = "NINFER_EXPERT_PROFILE_POLICY=off";
         } else if ((policy_env == nullptr || *policy_env == '\0') &&
-                   selection.variant != "precision") {
+                   selection.variant != "precision" &&
+                   // Qwen4Exp-iq3 ships a static-seat profile beside the artifact. Its host
+                   // complement does not fit the dynamic bootstrap's unfilled 128 KiB
+                   // alignment on a 64 GB host (ask 29419 MiB > guard allowance), so start
+                   // from the shipped profile; the controller heat policy still adapts it at
+                   // idle. q4native/precision keep their dynamic bootstrap seeds.
+                   !(selection.variant == "qwen4exp-iq3" &&
+                     !discover_expert_profile(artifact).empty())) {
             // Default controller state machine: bootstrap in dynamic placement (no static-seat
             // profile file), learn from actual decode route counts, then enable static seats at an
             // idle boundary. This keeps canonical clean-env decode at dynamic ~177 tok/s and does
@@ -7274,11 +7444,41 @@ void apply_family_decode_defaults(EngineOptions& options,
         set_env_default("NINFER_EXPERT_PROFILE", profile.c_str());
         set_env_default("NINFER_HOST_STATIC_SEATS", "1");
     }
+    char budget_note[512];
+    if (budget_out != nullptr && budget_out->derive) {
+        if (budget_out->runtime_capped) {
+            std::snprintf(
+                budget_note, sizeof(budget_note),
+                "expert budget model-derived at expert-pool attach = device-fit pool - %llu x "
+                "%llu MiB expert windows (routed experts %llu MiB exceed the %llu MiB device)",
+                static_cast<unsigned long long>(
+                    ninfer::runtime::kExpertBudgetRuntimeMarginWindows),
+                static_cast<unsigned long long>(budget_out->window_bytes >> 20),
+                static_cast<unsigned long long>(budget_out->expert_bytes >> 20),
+                static_cast<unsigned long long>(budget_out->device_total_bytes >> 20));
+        } else {
+            std::snprintf(
+                budget_note, sizeof(budget_note),
+                "expert budget %llu MiB (derived: routed experts %llu MiB fit the %llu MiB device; "
+                "ceil GiB, capped by device - startup headroom - %llu MiB steady band)",
+                static_cast<unsigned long long>(budget_out->budget_bytes >> 20),
+                static_cast<unsigned long long>(budget_out->expert_bytes >> 20),
+                static_cast<unsigned long long>(budget_out->device_total_bytes >> 20),
+                static_cast<unsigned long long>(ninfer::runtime::kTierVramBandHighBytes >> 20));
+        }
+    } else if (const char* named_budget = std::getenv("NINFER_BUDGET_EXPERT_MB");
+               named_budget != nullptr && *named_budget != '\0') {
+        std::snprintf(budget_note, sizeof(budget_note),
+                      "expert budget %s MiB (explicit NINFER_BUDGET_EXPERT_MB wins)", named_budget);
+    } else {
+        std::snprintf(budget_note, sizeof(budget_note),
+                      "expert budget left at the framework default (no model-derived default was "
+                      "published by the family defaults)");
+    }
     std::fprintf(stderr,
-                 "[defaults] family=%s: static placement + mapped host tier + window graph + "
-                 "19000 MiB expert budget + default startup headroom; profile %s "
-                 "(NINFER_FAMILY_DEFAULTS=0 disables)\n",
-                 std::string(models::architecture_name(family)).c_str(),
+                 "[defaults] family=%s: static placement + mapped host tier + window graph + %s "
+                 "+ default startup headroom; profile %s (NINFER_FAMILY_DEFAULTS=0 disables)\n",
+                 std::string(models::architecture_name(family)).c_str(), budget_note,
                  profile.empty() ? "not found - dynamic placement" : profile.c_str());
     std::fflush(stderr);
 }
@@ -7381,8 +7581,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // state: cudaMalloc slots failed"). The per-expert block now applies the same streamed-QSA
     // profile as the fused artifacts, so the default follows the ordinary controller-mode /
     // max_context policy; an explicit NINFER_QSA_STREAMED=0/1 still wins.
-    apply_family_decode_defaults(options, plan.config().text, options.artifact_path,
-                                 ggml_expert_banks, per_expert_objects);
+    ninfer::runtime::ExpertBudgetDefault family_expert_budget{};
+    apply_family_decode_defaults(options, plan.config().text, options.artifact_path, reader,
+                                 ggml_expert_banks, per_expert_objects, &family_expert_budget);
     // Strata 177e1136f F21 (Windows >100K long-context auto prefill chunk): opt-in here because
     // ninfer's concurrency profile already clamps to 2048 and its single-request 262K arm measured
     // the 4096 chunk stable. NINFER_WIN_LONG_CHUNK names the cap in tokens ("auto" = 2048, or a
@@ -9040,7 +9241,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                     placement = attach_expert_cache(*instance, options, device,
                                                     resolution.runtime_reservation_bytes, kv_floor(),
                                                     kv_leg, /*rebind_allowed=*/true,
-                                                    &attempted_request);
+                                                    &attempted_request, &family_expert_budget);
                 } catch (const CapacityRebindRequest& rebind) {
                     const auto released = rebind.kv_release_bytes;
                     const auto budget   = conservative > released ? conservative - released : 0;
@@ -9092,7 +9293,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                     placement = attach_expert_cache(*instance, options, device,
                                                     resolution.runtime_reservation_bytes, kv_floor(),
                                                     kv_leg, /*rebind_allowed=*/false,
-                                                    &attempted_request);
+                                                    &attempted_request, &family_expert_budget);
                 }
                 break;
             } catch (const std::bad_alloc&) {

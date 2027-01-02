@@ -426,3 +426,11 @@ Wave 1：R1 canonical restore target（C8 near vision→16384/32768）＋ R2 S1 
 - **MTP k7（需 bf16 KV）**：`rk4v4` 不兼容（`INT8 grouped attention: invalid schedule/partials`），fp8 亦不支持 spec。budget=14800 时 host slots 不足（class 0 15176 < 15850 complement）→ static seats disabled，decode **20.8–21.6 tok/s**，accept 94/111=84.7%；默认 budget 19000 仍 static seats disabled（class 0 15037 < 15400；host pin ask 29696MiB），并出现 WDDM pressure enter（free 645–757MiB < 850），decode **19.7–21.9 tok/s**，accept 94/111=84.7%。即 MTP spec 在当前 64GB 机器的 host 槽容量下无法启用静态 seat，回退 window cache，~20–22 tok/s。
 - **DFlash2 draft15（bf16）**：warmup 失败 `FATAL warmup failed | 2.5s | pack-native DFlash2 artifact has no DF2P pack resource`（draft 配置 `pack_native=true` 而工件无 `resource/dflash2/pack`；与 draft 数无关的配置级失败，draft 8 未再试）。当前 release 下 v7_full 的 DFlash2 不可用；12-29 旧文档的 DFlash2 30.0 tok/s 属当时引擎/工件的另一状态。
 - **结论**：当前 Flash-Next v7 full 在最新 release 上（本机 64GB）受 **host 固定内存/GitHub 静态 seat 容量与 WDDM pressure** 限制明显：无投机稳态 ~65 tok/s（host_exposed ~9.6ms/token 主导，GPU device_wait 仅 5.5–5.8ms）；MTP k7 ~20–22 tok/s（static seats disabled）；DFlash2 因缺 DF2P pack resource 无法启动。Round 16/17 的 host placement refresh fast path 主要作用于 q4native 的 split groupwise-int 路径，Flash-Next 的 GGML 专家路径未显示对应收益（decode 仍 host-bound）；本次测量为 C1/ctx8192/短上下文口径，非完整 gate。live qwen4 已恢复（pid 69832，free 1962.9MiB、pool 12782.25MiB、QSA 32768/131072、WDDM off；manifest task231 livePid 更新）。
+
+## 30. 后续（Round 19）：完整工件、按模型预算、调度优化复核与正式测试
+
+Round 19 已重建 v7 full（DF2P pack + mmproj 展开视觉 + proposal head；`--vision` 与 DFlash2 均可用），
+新增按模型推导 expert budget、qwen4exp-iq3 shipped profile 自动 seed、q8 vision shape；复核 Qwen4 调度
+优化并实测 host-leg graph 对 Flash-Next 反而更慢（62 vs 65 tok/s，不采用）。完整数据、测试矩阵与残余
+限制见 [round19-flashnext-complete-2027-01-02.md](round19-flashnext-complete-2027-01-02.md) 与
+[round19-flashnext-scheduling-audit-2027-01-02.md](round19-flashnext-scheduling-audit-2027-01-02.md)。

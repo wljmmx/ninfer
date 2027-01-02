@@ -1379,21 +1379,38 @@ def filter_uses(uses: list, components: dict, bound=()) -> list:
     permissions for a parameter it does not carry. Both ends of an entry are checked: the loader
     resolves `input` as a parameter too, so keeping a text parameter fed by `dflash2/final_hidden`
     from a text-only artifact only defers the failure to load time ("missing parameter ...").
+
+    A pack-native dflash2 (a DF2P `pack` resource, no `dflash2/...` bindings) carries no draft
+    parameters, so the reference's parameter-draft uses for it must not be carried over; the
+    regenerated proposal uses (`proposal/head <- dflash2/final_hidden`) are the pack's permissions.
+    Duplicate `(parameter, input)` entries are skipped as well: a rebuilt component (expanded
+    vision tower, regenerated proposal head) re-declares uses the reference may already carry, and
+    the artifact schema rejects a duplicate Use.
     """
     comps = set(components)
     known = set(bound)
+    pack_native = "dflash2" in comps and not any(k.startswith("dflash2/") for k in known)
     out = []
+    seen = set()
     for u in uses:
+        pcomp = u["parameter"].split("/")[0]
+        # Proposal uses are added by build_proposal_head for whichever drafts this artifact carries.
+        if (pack_native and pcomp != "proposal"
+                and (pcomp == "dflash2" or u["input"].split("/")[0] == "dflash2")):
+            continue
         # The proposal head lives inside the text component (`text.proposal`) but its binding is
         # named `proposal/...` (upstream spelling), so its first path segment is not a component
         # name: resolve it against the text component that declares the proposal domain.
-        pcomp = u["parameter"].split("/")[0]
         if pcomp == "proposal" and "proposal" in components.get("text", {}):
             pcomp = "text"
         if pcomp not in comps or u["input"].split("/")[0] not in comps:
             continue
         if known and u["parameter"] not in known:
             continue
+        key = (u["parameter"], u["input"])
+        if key in seen:
+            continue
+        seen.add(key)
         out.append(u)
     return out
 
@@ -3399,11 +3416,20 @@ def main() -> int:
     if synthesised:
         print(f"synthesised resources: {', '.join(sorted(synthesised))}")
     if args.resources_from:
+        # Only add missing resource names: resources already installed from this run's own sources
+        # (vision mmproj, dflash2 pack) must survive the reference copy. A copied component's
+        # resources map is a placeholder whose objects were not copied, so an existing mapping is
+        # kept only when the object it names is actually part of this artifact.
+        installed = {o.id for o in objs if o.kind == "resource"}
         for comp, mapping in load_resources(args.resources_from).items():
             if comp not in components:
                 continue
-            components[comp]["resources"] = {name: o.id for name, o in mapping.items()}
-            objs += list(mapping.values())
+            resources = components[comp].setdefault("resources", {})
+            for name, o in mapping.items():
+                if name in resources and resources[name] in installed:
+                    continue
+                resources[name] = o.id
+                objs.append(o)
 
     if not objs:
         print("no tensors collected", file=sys.stderr)
