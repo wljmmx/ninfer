@@ -244,6 +244,24 @@ __device__ __forceinline__ void convert_subblock(const std::uint32_t (&w)[kRawWo
 // dotf(d) = as_float(d) - 1.5*2^23 is the int32 dot as a float exactly (|dot| < 2^22).
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - kMagicF; }
 
+// Turing (sm_75) has no INT8 tensor core: both int8 mma forms require sm_80 or higher.
+// These IQ fused routes are sm_80+ performance paths; on the rtx2080ti target the dispatch
+// must keep them off. The sm_75 form produces deterministic zeros rather than trapping: a
+// volatile trap inside the unrolled inner loop blocks dead-code elimination and makes ptxas
+// spend very long on these large MoE kernels, while zeroing the accumulator lets the compiler
+// collapse the dead route. A route that is never dispatched is unaffected either way.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__device__ __forceinline__ void mma32(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                      std::uint32_t b1) {
+    (void)a; (void)b0; (void)b1;
+    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
+}
+__device__ __forceinline__ void mma16(int (&d)[4], std::uint32_t a0, std::uint32_t a1,
+                                      std::uint32_t b0) {
+    (void)a0; (void)a1; (void)b0;
+    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
+}
+#else
 __device__ __forceinline__ void mma32(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
                                       std::uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
@@ -256,6 +274,7 @@ __device__ __forceinline__ void mma16(int (&d)[4], std::uint32_t a0, std::uint32
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(b0), "r"(kMagic));
 }
+#endif
 
 // One warp quantises 64 floats into one AB=80 block - Strata's native IQ quantizer
 // (quant_act_nat_kernel, used by quantize_act_native), NOT the Q2_0 path's permuted one:

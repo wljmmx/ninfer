@@ -330,6 +330,20 @@ void launch(const Arguments& args, const Chunk* workspace, cudaStream_t stream) 
     CUDA_CHECK(cudaGetLastError());
 }
 
+int device_optin_shared_bytes() {
+    static const int ceiling = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 101376;
+        int optin = 0;
+        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
+                cudaSuccess ||
+            optin <= 0)
+            return 101376;
+        return optin;
+    }();
+    return ceiling;
+}
+
 } // namespace
 
 int chunk_value_tile(int value_heads, int multiprocessor_count) {
@@ -358,7 +372,14 @@ int chunk_value_tile(int value_heads, int multiprocessor_count) {
 
 void launch_chunk_recurrence(const Arguments& args, const Chunk* workspace,
                              DeviceExecutionView execution) {
-    switch (chunk_value_tile(args.value_heads, execution.multiprocessor_count)) {
+    int tile = chunk_value_tile(args.value_heads, execution.multiprocessor_count);
+    // Turing (sm_75) exposes 64 KB of opt-in dynamic shared memory per block (sm_89: 101376).
+    // The DV=64 arm's RecurrenceShared is ~70.6 KB and does not fit; DV=32 (~50 KB) does.
+    if (tile == 64 &&
+        device_optin_shared_bytes() < static_cast<int>(sizeof(RecurrenceShared<64>))) {
+        tile = 32;
+    }
+    switch (tile) {
     case 64:
         return launch<64>(args, workspace, execution.stream);
     case 32:

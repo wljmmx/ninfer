@@ -130,19 +130,42 @@ __host__ __device__ constexpr int square_index(int row, int col) {
     return row * CH + (col ^ (((row >> 1) & (CH / 4 - 1)) * 4));
 }
 
+// Opt-in dynamic shared memory per block on the current device. sm_89 exposes 101376 B and
+// sm_80+ at least that; Turing (sm_75, the rtx2080ti target) exposes 64 KB (65536). The CH=32
+// recurrence arm needs ~97 KB at DV=64, so it only fits on sm_80+; the CH=16 arm fits a DV=64
+// stripe (64000 B).
+inline int device_optin_shared_bytes() {
+    static const int ceiling = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 101376;
+        int optin = 0;
+        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
+                cudaSuccess ||
+            optin <= 0)
+            return 101376;
+        return optin;
+    }();
+    return ceiling;
+}
+
 // Which width this launch uses. 16 is the shipped default; the environment override exists so the
 // arms can be compared on one binary.
 // Ledger 220: 16 / 32 / 64 are all implemented. 128 is not: its qk stage alone is 64 KB and its mqk
 // matrix another 64 KB, so no arrangement fits sm_89's 101376 B.
 inline int choose_chunk(int tokens) {
+    // The CH=32/64 arms assume sm_89's 101376 B opt-in shared memory. On a device that exposes
+    // less (Turing sm_75: 64 KB) only the CH=16 arm fits, so it becomes the pick there.
+    const bool wide_ok = device_optin_shared_bytes() >= 101376;
     if (const char* v = std::getenv("NINFER_GDN_CHUNK")) {
         const int c = std::atoi(v);
-        if (c == 16 || c == 32 || c == 64) { return c; }
+        if (c == 16 || c == 32 || c == 64) {
+            if (c == 16 || wide_ok) { return c; }
+        }
     }
     (void)tokens;
     // Ledger 221: 32 is the default. It is bit-exact on the 24-id gate, nan-free at 4K, and its
     // recurrence is 20% faster per layer than 16 (477 vs 595 us); 16 stays selectable for bisecting.
-    return 32;
+    return wide_ok ? 32 : 16;
 }
 
 struct WorkspaceLayout {

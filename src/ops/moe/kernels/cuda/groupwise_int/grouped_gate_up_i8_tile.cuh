@@ -28,6 +28,19 @@
 
 namespace ninfer::ops::detail::moe_cuda::groupwise_int {
 
+// Turing (sm_75) has no INT8 tensor core: the int8 m16n8k32 mma requires sm_80 or higher.
+// The int8 grouped route is an sm_80+ performance path; on the rtx2080ti target the dispatch
+// must keep it off. The sm_75 form produces deterministic zeros rather than trapping: a
+// volatile trap inside the unrolled inner loop blocks dead-code elimination and makes ptxas
+// spend very long on the large MoE kernels, while zeroing the accumulator lets the compiler
+// collapse the dead route. A route that is never dispatched is unaffected either way.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1,
+                                       unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    c0 = 0; c1 = 0; c2 = 0; c3 = 0;
+}
+#else
 __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1,
                                        unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
@@ -35,6 +48,7 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
                  : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#endif
 
 // One nibble in [0,15] -> the signed value the quantiser meant: (n ^ 8) - 8, range [-8, 7].
 __device__ __forceinline__ int i8_nib(const std::uint8_t* row_codes, int k) {

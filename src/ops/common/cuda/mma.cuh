@@ -110,6 +110,20 @@ __device__ __forceinline__ void mma_f16(float& c0, float& c1, float& c2, float& 
 }
 #endif
 
+// Turing (sm_75) has no INT8 tensor core: the m16n8k32.s8.s8.s32 form requires sm_80 or higher.
+// The int8 (W4A8 / GGML Q4-Q6 / int8 attention) routes are sm_80+ performance paths; on the
+// rtx2080ti target the dispatch must keep them off. The sm_75 form produces deterministic zeros
+// rather than trapping: a volatile trap inside the unrolled inner loops blocks dead-code
+// elimination and makes ptxas spend very long on the large kernels, while zeroing the
+// accumulator lets the compiler collapse the dead route. A route that is never dispatched is
+// unaffected either way.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1,
+                                       unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    c0 = 0; c1 = 0; c2 = 0; c3 = 0;
+}
+#else
 __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1,
                                        unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
@@ -117,6 +131,7 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
                  : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#endif
 
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
@@ -161,6 +176,32 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
 #endif
 }
 
+// Turing (sm_75) has no TF32 tensor cores (m16n8k8.tf32 requires sm_80+). TF32 and FP16 share a
+// 10-bit mantissa, so for operands inside FP16's exponent range the FP16 m16n8k8 tensor core
+// gives the same result. TF32 fragments carry one 32-bit value per register; FP16 fragments pack
+// two halves per register, so the fragments are repacked by position:
+//   FP16 A0 = {A[r][2t],   A[r][2t+1]}   from TF32 a0, a2
+//   FP16 A1 = {A[r+8][2t], A[r+8][2t+1]} from TF32 a1, a3
+//   FP16 B0 = {B[t][g],    B[t+4][g]}    from TF32 b0, b1
+// (r = lane/4, t = lane%4, g = lane/4; the same indexing the callers' loaders use.)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__device__ __forceinline__ unsigned f32x2_to_f16x2_bits(unsigned lo_bits, unsigned hi_bits) {
+    const __half2 packed = __floats2half2_rn(__uint_as_float(lo_bits), __uint_as_float(hi_bits));
+    return *reinterpret_cast<const unsigned*>(&packed);
+}
+
+__device__ __forceinline__ void mma_tf32_bits(float& c0, float& c1, float& c2, float& c3,
+                                              unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                              unsigned b0, unsigned b1) {
+    const unsigned fa0 = f32x2_to_f16x2_bits(a0, a2);
+    const unsigned fa1 = f32x2_to_f16x2_bits(a1, a3);
+    const unsigned fb0 = f32x2_to_f16x2_bits(b0, b1);
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                 : "r"(fa0), "r"(fa1), "r"(fb0));
+}
+#else
 __device__ __forceinline__ void mma_tf32_bits(float& c0, float& c1, float& c2, float& c3,
                                               unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                               unsigned b0, unsigned b1) {
@@ -169,6 +210,7 @@ __device__ __forceinline__ void mma_tf32_bits(float& c0, float& c1, float& c2, f
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#endif
 
 __device__ __forceinline__ void mma_tf32(float& c0, float& c1, float& c2, float& c3, float a0,
                                          float a1, float a2, float a3, float b0, float b1) {

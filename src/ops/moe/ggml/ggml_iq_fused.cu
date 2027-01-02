@@ -30,6 +30,7 @@
 #include "core/ggml_dequant.h"
 
 #include <cuda_runtime.h>
+#include <cuda_pipeline.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -64,12 +65,29 @@ constexpr int kQ8SliceFb = kQ8Slice / kQ8Wr;         // 4
 constexpr int kQ8Slices = kQ8Hidden / kQ8Slice;      // 5
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // cp.async is sm_80+; Turing runs the same copy through the __pipeline_ intrinsics.
+    __pipeline_memcpy_async(dst, src, 16);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    __pipeline_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 template <int N>
-__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    __pipeline_wait_prior(N);
+#else
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 // Four 8 x 16-byte matrices: lane (g, t) gets bytes 4t..4t+3 of row g of each - an mma fragment.
 __device__ __forceinline__ void ldsm4(std::uint32_t (&r)[4], const void* p) {
