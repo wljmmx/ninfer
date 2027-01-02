@@ -2,8 +2,9 @@
 
 The official reference implementation lives in Strata's
 ``terminal/tools/strata_tokenizer.py`` and ``gguf_reader.py``; both are copied
-byte-for-byte under ``_upstream/`` at upstream commit 715c2c3b1.  The tokenizer
-is loaded from the model's own shard-1 GGUF metadata (``tokenizer.ggml.*``),
+byte-for-byte under ``_upstream/`` at upstream commit 3a78c82f1 (Strata
+v0.2.49).  The tokenizer is loaded from the model's own shard-1 GGUF metadata
+(``tokenizer.ggml.*``),
 never from a separately trained or converted vocabulary.
 """
 

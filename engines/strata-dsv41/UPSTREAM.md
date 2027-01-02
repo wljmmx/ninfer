@@ -7,9 +7,9 @@ NInfer's Qwen model/runtime stack and does not use `.ninfer` artifacts.
 ## Upstream pin
 
 - Repository: `https://github.com/Niko1221/Strata`
-- Release: **v0.2.40**
-- Commit: `715c2c3b1d19d4b87b1a930e20a3286d25765d11` (also in `UPSTREAM_COMMIT`)
-- Export date: 2026-12-23 (Asia/Hong_Kong)
+- Release: **v0.2.49**
+- Commit: `3a78c82f1db91b6caccec3d5a8b0a4a284372aa0` (also in `UPSTREAM_COMMIT`)
+- Export date: 2027-01-02 (Asia/Hong_Kong)
 - Upstream build target: `strata-dsv41`
 - Primary imported backend: NVIDIA CUDA; the complete `engine/src/dsv41` tree, including its HIP,
   Metal, SYCL, and vendor subdirectories, is present unchanged.
@@ -18,19 +18,28 @@ NInfer's Qwen model/runtime stack and does not use `.ninfer` artifacts.
 
 | Upstream path | Files | Bytes | Purpose |
 |---|---:|---:|---|
-| `engine/src/dsv41/` | 77 | 2,844,538 | Standalone engine, CLI, GGUF/safetensors loaders, CUDA kernels, backends |
-| `engine/include/strata/` | 567 | 4,598,559 | Strata header tree used by DSV41 and its quant/platform dependencies |
-| `engine/src/quant/` | 36 | 714,593 | CPU quant library used by the standalone target |
-| `engine/src/platform/io_priority.cpp` | 1 | 2,067 | Windows/Linux I/O priority helper linked by the executable |
-| `engine/tests/dsv41/` | 7 | 206,978 | Upstream DSV41 tests, retained for diff tracking and later validation |
+| `engine/src/dsv41/` | 129 | 3,879,117 | Standalone engine, CLI, GGUF/safetensors loaders, CUDA kernels, backends |
+| `engine/include/strata/` | 800 | 27,105,397 | Strata header tree used by DSV41 and its quant/platform dependencies |
+| `engine/src/quant/` | 36 | 772,537 | CPU quant library used by the standalone target |
+| `engine/src/platform/io_priority.cpp` | 1 | 2,017 | Windows/Linux I/O priority helper linked by the executable |
+| `engine/tests/dsv41/` | 12 | 297,710 | Upstream DSV41 tests, retained for diff tracking and later validation |
 | `engine/third_party/strata-ggml/LICENSE` | 1 | 1,078 | MIT notice for the ggml-cpu-derived quant sources |
 | `LICENSE` | 1 | 1,093 | Upstream Strata MIT license |
-| `tools/packaging/dsv41/NOTICE-dsv41.txt` | 1 | 1,067 | Upstream engine package notice |
+| `tools/packaging/dsv41/NOTICE-dsv41.txt` | 1 | 1,058 | Upstream engine package notice |
 
-Those 691 files (8,369,973 bytes) match the pinned commit's Git blobs byte-for-byte. The import is
+Those 981 files (32,060,007 bytes) match the pinned commit's Git blobs byte-for-byte. Byte counts are
+the Git blob sizes as checked out on disk (LF line endings). `UPSTREAM.sha256` has 985 entries: the
+981 imported files plus `UPSTREAM.md`, `UPSTREAM_COMMIT`, and the two restored Project Maya notices
+below. The import is
 deliberately wider than the CUDA linker input: `engine/include/strata/` and the non-CUDA backend
 directories preserve the upstream layout and make later upstream structural changes easier to read
 and compare. Only the CUDA standalone target is in scope for the first build.
+
+Since v0.2.49 the tree also carries the `strata_dsv41_sm120` static library sources
+(`ds4_sm120_ops.cu`, `ds4_sm120_bridge.cuh`, and the `cuda/sm120/` headers). Upstream only builds
+them when `CMAKE_CUDA_ARCHITECTURES` contains `120` (targeting `120a`); NInfer's default `89`
+configuration does not compile them. HIP, Metal, and SYCL sources remain imported unchanged but
+are not built by the CUDA-only standalone target.
 
 ## Restored third-party notice
 

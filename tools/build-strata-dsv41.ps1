@@ -35,7 +35,7 @@ $configure = @(
     '-DSTRATA_ENABLE_CUDA=ON',
     '-DSTRATA_ENABLE_HIP=OFF',
     "-DSTRATA_BUILD_TESTS=$tests",
-    '-DSTRATA_BUILD_ID=715c2c3b1',
+    '-DSTRATA_BUILD_ID=3a78c82f1',
     "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures"
 )
 

@@ -1,7 +1,7 @@
-# Upstream tokenizer helpers (Strata v0.2.40)
+# Upstream tokenizer helpers (Strata v0.2.49)
 
 These files are byte-for-byte copies from the official Strata repository at
-commit `715c2c3b1d19d4b87b1a930e20a3286d25765d11` (the same commit recorded in
+commit `3a78c82f1db91b6caccec3d5a8b0a4a284372aa0` (the same commit recorded in
 `engines/strata-dsv41/UPSTREAM_COMMIT`). They are **outside** the vendored
 engine subtree and are not modified.
 
@@ -10,13 +10,15 @@ upstream `.py` copies remain byte-identical.
 
 | File here | Official path | SHA-256 |
 |---|---|---|
-| `strata_tokenizer.py` | `terminal/tools/strata_tokenizer.py` | `d12a0a81b6a12115362b5516371d67bd54bbcffd28ea9a1a7174a0686a563685` |
-| `gguf_reader.py` | `terminal/tools/gguf_reader.py` | `57af877834016f2d84492c616965b7965b7d312dc51490402df8f1c449e95b2f` |
+| `strata_tokenizer.py` | `terminal/tools/strata_tokenizer.py` | `d2800741e576efd309f5af518621f8e0b65054c6bb98d12badff3a8292c98075` |
+| `gguf_reader.py` | `terminal/tools/gguf_reader.py` | `917c1c39227c9b0e97e179a47af98a097cf0d00886891559bde741be3f470332` |
 | `LICENSE-strata-MIT.txt` | `LICENSE` | MIT (Copyright 2026 Niko1221 and the Strata contributors) |
 
-The upstream `.py` files carry CRLF line endings.  The local `.gitattributes`
+The upstream `.py` files carry CRLF line endings (upstream is checked out with
+`core.autocrlf=true`; the raw Git blobs are LF).  The local `.gitattributes`
 (`* -text -whitespace`) keeps the committed blobs and every checkout
-byte-identical; the SHA-256 values above are of the files as stored in Git.
+byte-identical; the SHA-256 values above are of those committed CRLF bytes,
+which equal the upstream working-tree files (792 and 205 lines, respectively).
 The MIT license file's Git blob SHA-256 is
 `949b9b0aada7476006469e58ee4ffb0e0f68c2d9137e90a356757b61a09d37f0`.
 
