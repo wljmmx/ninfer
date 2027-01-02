@@ -66,3 +66,8 @@ prompt：`Count from 1 to 20, one number per line, nothing else.`（69 prompt to
 - 未重测：q4native clean-env（改动仅在 `!residency && mapped_alias` 分支，q4native 全常驻不经过）、
   视觉、32K/262K、C8×长上下文。
 - 测试日志与 runs：`H:\repo-current\.temp\perf\runs_round20_*.log` 与 `runs_flashnext\fn20_*`。
+
+## 5. 提交与 release
+
+- 代码提交：`89d09507e`（`feat(flashnext): model-derived host pin budget; IQ3 v2 decode token templates; verify host-leg default on (round20)`），已推 `origin/master`；`H:\repo-current` 的 `master` ref 已同步到该提交。
+- 本地 release `R:\infer-a3b-release-20261224-final7`：4 个 exe 已替换（`ninfer-serve.exe` sha256 `b037ed560607c0a3...`），`SHA256SUMS.txt` 已更新，`manifest.json` 备份为 `manifest.task232.bak.json` 后新增 `task233`（release `v1.4.12-rtx4090`）。未打 tag、未建 GitHub release；live 未重启。
