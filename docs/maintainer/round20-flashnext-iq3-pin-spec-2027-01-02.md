@@ -63,8 +63,10 @@ prompt：`Count from 1 to 20, one number per line, nothing else.`（69 prompt to
 - MTP k7 稳态 72.3 tok/s 仅略高于无投机 67.1；DFlash2 d5 83.6 明显更高。MTP 接受率 92.3% 已接近上限，
   剩余受 host 补集读取（~68 ms/轮）限制，本轮未再改 kernel 布局。
 - IQ3 v2 模板对单 token 解码为中性（host 11.50 vs 11.49 ms），v2 求值并非 no-spec 瓶颈。
-- 未重测：q4native clean-env（改动仅在 `!residency && mapped_alias` 分支，q4native 全常驻不经过）、
-  视觉、32K/262K、C8×长上下文。
+- q4native clean-env 回归（13:03 补测，`--vision --kv-dtype fp8`）：预算 18432 MiB（derived）、
+  pool 17491.5 MiB、req#2–3 **109.4 / 109.0 tok/s**（Round 19 为 106.9 / 110.3），输出 1..20 一致，
+  无 `FATAL`/`wddm-governor enter`；本次 pin/verify 改动只在 `!residency && mapped_alias` 分支，未影响全常驻模型。
+- 未重测：视觉、32K/262K、C8×长上下文（这些路径本轮未改代码；32K 启动在 Round 19 已验收）。
 - 测试日志与 runs：`H:\repo-current\.temp\perf\runs_round20_*.log` 与 `runs_flashnext\fn20_*`。
 
 ## 5. 提交与 release
