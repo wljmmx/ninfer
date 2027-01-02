@@ -346,7 +346,11 @@ int main(int argc, char** argv) {
 
         // v8 section 12, first phase: the controller mode is an INITIAL value; it must be set
         // before the engine exists so no worker thread has read the mode yet.
-        if (cli.launch.controller_mode != "auto") {
+        // Empty means no --controller-mode was given: leave the initial value to the family
+        // defaults / NINFER_CONTROLLER_MODE, exactly as serve's generation service does. An
+        // explicit "auto" must still be applied, otherwise NINFER_CONTROLLER_MODE would override
+        // the operator's flag on the CLI while serve honours it.
+        if (!cli.launch.controller_mode.empty()) {
             (void)ninfer::set_controller_mode_initial(cli.launch.controller_mode);
         }
         ninfer::Engine engine(std::move(engine_options));
