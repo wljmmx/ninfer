@@ -26,9 +26,11 @@ class HostExpertResidency;
 // the mapped pinned host alias by the GPU kernel) instead of the device-only admit/seat/upload
 // path that re-seats and uploads changed experts every layer. The static partition tables are
 // published by the host pre-stage before the graph launch and read as UVA pointers inside the
-// captured body, so no ensure()/D2H/host doorbell runs inside capture. Default off preserves the
-// task-57 P0 refusal for wide verification, and hybrid Finish capture remains opt-in.
-//   NINFER_VERIFY_HOST_LEG: unset/empty/0/false/off/no -> off; any other value -> on.
+// captured body, so no ensure()/D2H/host doorbell runs inside capture.
+// Round 20: on by default (opt-out). The old task-57 P0 refusal of wide verification cost the
+// speculative paths 94-104 ms host/round on Flash-Next IQ3; the mapped host-alias form measured
+// faster and admits the Finish capture. Only an explicit off value restores the refusal.
+//   NINFER_VERIFY_HOST_LEG: unset/empty -> on; 0/false/off/no -> off; any other value -> on.
 [[nodiscard]] bool verify_host_leg_enabled() noexcept;
 
 // task-108: adaptive route-note weight for ensure_split's single host-side count loop. The split

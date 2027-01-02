@@ -1362,22 +1362,60 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     host_facts.commit_headroom_bytes = current_commit_headroom_bytes();
     const bool          host_guard_measurable = host_pin_measurable(host_facts);
     const std::uint64_t host_pin_limit        = host_pin_allowance(host_facts);
-    std::uint64_t lock_budget = std::uint64_t{29} << 30;
+    // Round 20: model-derived mapped-alias lock budget. The pin budget is the model's own host
+    // complement ask clipped by the measured startup guard allowance, instead of the fixed 29 GiB
+    // Strata Windows default (see host_pin_budget_derived). The old constant cut MTP bf16
+    // (31017 MiB) and C8 fp8 (30895 MiB) below the full complement, which disabled the static
+    // seat plan; a smaller model never needed 29 GiB. The guard admission below is unchanged:
+    // the derived budget can only ask what the snapshot can back. `NINFER_HOST_ARENA_GIB` still
+    // names another budget, and an explicit `NINFER_EXPERT_HOST_ARENA_MB` still wins over it.
+    std::uint64_t lock_budget =
+        host_pin_budget_derived(routed_ask, host_guard_measurable, host_pin_limit);
+    bool lock_budget_explicit = false;
     {
         if (const char* budget_gib = std::getenv("NINFER_HOST_ARENA_GIB");
             budget_gib != nullptr && *budget_gib != '\0') {
             lock_budget = std::strtoull(budget_gib, nullptr, 10) << 30;
+            lock_budget_explicit = true;
         }
         if (!residency && mapped_alias && routed_ask > lock_budget &&
             std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
-            std::fprintf(stderr,
-                         "[ctl] host arena capped: %llu MiB -> %llu MiB (registered-mapped alias; "
-                         "lock budget %llu MiB, Strata STRATA_ARENA_PIN_GIB=29 Windows default)\n",
-                         static_cast<unsigned long long>(routed_ask >> 20),
-                         static_cast<unsigned long long>(lock_budget >> 20),
-                         static_cast<unsigned long long>(lock_budget >> 20));
+            if (lock_budget_explicit) {
+                std::fprintf(stderr,
+                             "[ctl] host arena capped: %llu MiB -> %llu MiB (registered-mapped "
+                             "alias; lock budget %llu MiB from NINFER_HOST_ARENA_GIB)\n",
+                             static_cast<unsigned long long>(routed_ask >> 20),
+                             static_cast<unsigned long long>(lock_budget >> 20),
+                             static_cast<unsigned long long>(lock_budget >> 20));
+            } else {
+                std::fprintf(stderr,
+                             "[ctl] host arena capped: %llu MiB -> %llu MiB (registered-mapped "
+                             "alias; model-derived pin budget: host complement %llu MiB, guard "
+                             "allowance %llu MiB)\n",
+                             static_cast<unsigned long long>(routed_ask >> 20),
+                             static_cast<unsigned long long>(lock_budget >> 20),
+                             static_cast<unsigned long long>(routed_ask >> 20),
+                             static_cast<unsigned long long>(host_pin_limit >> 20));
+            }
             std::fflush(stderr);
             routed_ask = lock_budget;
+        } else if (!residency && mapped_alias && !lock_budget_explicit &&
+                   std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
+            if (host_guard_measurable) {
+                std::fprintf(stderr,
+                             "[ctl] host pin budget: model-derived %llu MiB (host complement "
+                             "%llu MiB, guard allowance %llu MiB)\n",
+                             static_cast<unsigned long long>(lock_budget >> 20),
+                             static_cast<unsigned long long>(routed_ask >> 20),
+                             static_cast<unsigned long long>(host_pin_limit >> 20));
+            } else {
+                std::fprintf(stderr,
+                             "[ctl] host pin budget: model-derived %llu MiB (host complement "
+                             "%llu MiB, guard unmeasured)\n",
+                             static_cast<unsigned long long>(lock_budget >> 20),
+                             static_cast<unsigned long long>(routed_ask >> 20));
+            }
+            std::fflush(stderr);
         }
     }
     std::uint64_t prefetch_bytes = readahead_bytes(requirements.banks);

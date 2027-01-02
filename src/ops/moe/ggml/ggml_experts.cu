@@ -1021,6 +1021,16 @@ __device__ __forceinline__ float ggml_group_dot32_vals(const std::uint8_t* row, 
 template <int T>
 __device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int group,
                                                   const __nv_bfloat16* x) noexcept {
+    if constexpr (T == 9 || T == 10) {
+        // Round 20: the IQ3 host-leg/token kernel. Inline the same dot32<T> the generic token
+        // path selects at run time, so the v2 decode templates read an IQ3_XXS/IQ3_S bank with
+        // the SAME arithmetic (bit-identical products) while keeping the decode layout: the
+        // activation row staged once in shared memory and one warp per row.
+        constexpr int kSuperBytes = T == 9 ? 98 : 110;
+        const int block = group >> 3;
+        const int gb    = group & 7;
+        return dot32<T>(row + std::size_t(block) * std::size_t(kSuperBytes), gb, load_x32(x));
+    }
     float xv[32];
 #pragma unroll
     for (int j = 0; j < 32; ++j) { xv[j] = __bfloat162float(x[j]); }
@@ -4590,7 +4600,12 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const char* value = std::getenv("NINFER_GGML_UP_V2");
             return value == nullptr || (*value != '\0' && std::strtol(value, nullptr, 10) != 0);
         }();
-        const bool v2_up = decode_up_v2 && banks.gate.type >= 0 && banks.gate.type <= 2 &&
+        // Round 20: IQ3_XXS (9) / IQ3_S (10) join the v2 decode token kernel for decode-width
+        // steps (tokens <= 8: single-token decode and the speculative verify rectangle). Wide
+        // prefill keeps its existing grouped/mma path.
+        const bool iq3_decode = tokens <= 8 && (banks.gate.type == 9 || banks.gate.type == 10);
+        const bool v2_up = decode_up_v2 &&
+                           ((banks.gate.type >= 0 && banks.gate.type <= 2) || iq3_decode) &&
                            banks.gate.type == banks.up.type && hidden % 32 == 0 &&
                            intermediate % 32 == 0;
         const auto& native_tuning = native_q8_tuning();
@@ -4687,6 +4702,16 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 break;
             case 1:
                 ggml_decode_gate_up_kernel<1><<<v2_grid, up_threads, v2_smem, stream>>>(
+                    v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                    mask_ptr, products, v2_debug, up_tile, decode_wide);
+                break;
+            case 9:
+                ggml_decode_gate_up_kernel<9><<<v2_grid, up_threads, v2_smem, stream>>>(
+                    v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                    mask_ptr, products, v2_debug, up_tile, decode_wide);
+                break;
+            case 10:
+                ggml_decode_gate_up_kernel<10><<<v2_grid, up_threads, v2_smem, stream>>>(
                     v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
                     mask_ptr, products, v2_debug, up_tile, decode_wide);
                 break;
@@ -4854,7 +4879,12 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const char* value = std::getenv("NINFER_GGML_DOWN_V2");
             return value == nullptr || (*value != '\0' && std::strtol(value, nullptr, 10) != 0);
         }();
-        const bool v2_down = decode_down_v2 && banks.down.type >= 0 && banks.down.type <= 2 &&
+        // Round 20: the IQ3 down token kernel uses the same v2 decode layout for decode-width
+        // steps (tokens <= 8); wider prefill keeps the grouped/mma path.
+        const bool iq3_down_decode =
+            tokens <= 8 && (banks.down.type == 9 || banks.down.type == 10);
+        const bool v2_down = decode_down_v2 &&
+                             ((banks.down.type >= 0 && banks.down.type <= 2) || iq3_down_decode) &&
                              intermediate % 32 == 0;
         static const bool down_token = [] {
             const char* value = std::getenv("NINFER_GGML_DOWN_TOKEN");
@@ -4929,6 +4959,18 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 break;
             case 1:
                 ggml_decode_down_kernel<1><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile, decode_wide);
+                break;
+            case 9:
+                ggml_decode_down_kernel<9><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile, decode_wide);
+                break;
+            case 10:
+                ggml_decode_down_kernel<10><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
                     products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
                     subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
                     mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile, decode_wide);
@@ -5128,4 +5170,3 @@ void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
 }
 
 } // namespace ninfer::ops::detail::ggml
-

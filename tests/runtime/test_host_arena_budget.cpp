@@ -91,6 +91,7 @@ void test_the_answer_never_exceeds_the_candidate() {
 using ninfer::runtime::HostMemoryFacts;
 using ninfer::runtime::host_pin_admitted;
 using ninfer::runtime::host_pin_allowance;
+using ninfer::runtime::host_pin_budget_derived;
 using ninfer::runtime::host_pin_guarded;
 using ninfer::runtime::host_pin_measurable;
 using ninfer::runtime::kHostGuardCommitReserve;
@@ -160,6 +161,45 @@ void test_the_guard_never_grows_the_ask() {
         check(host_pin_guarded(ask, facts) <= ask, "the guard never exceeds the ask");
         check(host_pin_guarded(ask, facts) == std::min(ask, host_pin_allowance(facts)),
               "the guarded value is the minimum of ask and allowance");
+    }
+}
+
+// Round 20: the mapped-alias lock budget is model-derived (the model's host complement ask)
+// and clipped only by the measured guard allowance. A model whose complement is 31017 MiB must
+// get its full ask on a box that can back it (the old 29 GiB cap cut it to 29696 MiB and
+// disabled the static seat plan); a tight box clips to the allowance; an unreadable box keeps
+// the model ask. The budget never exceeds the model ask and never exceeds the allowance.
+void test_model_derived_pin_budget() {
+    const std::uint64_t mtp_ask = 31017 * kMib; // Flash-Next MTP k7 bf16 host complement
+    const std::uint64_t c8_ask  = 30895 * kMib; // Flash-Next C8 fp8 host complement
+    HostMemoryFacts healthy;
+    healthy.phys_avail_bytes      = 50 * kGib;
+    healthy.commit_headroom_bytes = std::uint64_t{199} * kGib; // allowance 38 GiB
+    check(host_pin_budget_derived(mtp_ask, true, host_pin_allowance(healthy)) == mtp_ask,
+          "round 20: a 31017 MiB model gets its full ask when the guard allows it");
+    check(host_pin_budget_derived(c8_ask, true, host_pin_allowance(healthy)) == c8_ask,
+          "round 20: the model ask, not the old 29 GiB cap, is the budget");
+    check(host_pin_budget_derived(mtp_ask, true, host_pin_allowance(healthy)) > (29ull << 30),
+          "round 20: the old fixed 29 GiB cap is gone");
+    HostMemoryFacts tight;
+    tight.phys_avail_bytes      = 42816 * kMib;
+    tight.commit_headroom_bytes = 58949 * kMib; // allowance 30528 MiB
+    const std::uint64_t allowance = host_pin_allowance(tight);
+    check(host_pin_budget_derived(mtp_ask, true, allowance) == allowance,
+          "round 20: a tight box clips the budget to the guard allowance");
+    check(host_pin_budget_derived(mtp_ask, true, allowance) <= allowance,
+          "round 20: the derived budget never exceeds the guard allowance");
+    check(host_pin_budget_derived(8 * kGib, true, allowance) == 8 * kGib,
+          "round 20: a small model keeps its smaller ask, not the allowance");
+    HostMemoryFacts unreadable;
+    check(host_pin_budget_derived(mtp_ask, host_pin_measurable(unreadable),
+                                  host_pin_allowance(unreadable)) == mtp_ask,
+          "round 20: an unreadable snapshot keeps the model ask");
+    for (std::uint64_t ask = 0; ask <= 40 * kGib; ask += kGib) {
+        const std::uint64_t derived = host_pin_budget_derived(ask, true, allowance);
+        check(derived <= ask, "round 20: the derived budget never exceeds the model ask");
+        check(derived == std::min(ask, allowance),
+              "round 20: the derived budget is min(model ask, allowance)");
     }
 }
 
@@ -633,6 +673,7 @@ int main() {
     test_an_unreadable_snapshot_keeps_the_ask();
     test_an_unreadable_commit_still_uses_physical_ram();
     test_the_guard_never_grows_the_ask();
+    test_model_derived_pin_budget();
     test_wddm_auto_pin_cap_measured();
     test_wddm_auto_pin_cap_unmeasured();
     test_host_pin_prefix_target();

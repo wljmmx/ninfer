@@ -248,6 +248,19 @@ inline bool host_pin_admitted(std::uint64_t bytes, const HostMemoryFacts& facts)
     return !host_pin_measurable(facts) || bytes <= host_pin_allowance(facts);
 }
 
+// Round 20: the mapped-alias lock budget is derived from the model, not a fixed 29 GiB Windows
+// default. The registered-mapped host tier asks for the model's own host complement
+// (`routed_ask`); a fixed 29 GiB cut complements larger than that (MTP bf16 31017 MiB, C8 fp8
+// 30895 MiB) below the full complement, which disabled the static seat plan and left them on
+// the window cache, while a smaller model never needed 29 GiB. The startup guard stays the hard
+// ceiling: a measured allowance smaller than the model ask clips the budget to the allowance
+// (the whole-block admission still checks the pin against the guard), and an unmeasurable
+// snapshot keeps the model ask, matching host_pin_guarded.
+inline std::uint64_t host_pin_budget_derived(std::uint64_t model_ask_bytes, bool measurable,
+                                             std::uint64_t guard_allowance_bytes) {
+    return measurable ? std::min(model_ask_bytes, guard_allowance_bytes) : model_ask_bytes;
+}
+
 // ---------------------------------------------------------------------------------------------------
 // WDDM shared-segment pin cap (port of Strata 67c2a95ce "cap only CUDA-pinned complement prefix
 // under WDDM", with the Windows auto pin ceiling and 2 GiB refusal backoff from e24c03943).

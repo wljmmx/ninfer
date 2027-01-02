@@ -4427,8 +4427,12 @@ std::int32_t host_leg_decode_batch_limit() noexcept {
 } // namespace
 
 bool verify_host_leg_enabled() noexcept {
+    // Round 20: default on. Measured on Flash-Next IQ3: the wide-verify upload path re-seats and
+    // uploads the host complement every layer (host_exposed 94-104 ms/round) while the mapped
+    // host-alias verify form reads the pinned partition directly (60-80 ms/round) and lets the
+    // T=1 Finish graph capture. NINFER_VERIFY_HOST_LEG=0/false/off/no opts back out.
     const char* const text = std::getenv("NINFER_VERIFY_HOST_LEG");
-    if (text == nullptr || *text == '\0') { return false; }
+    if (text == nullptr || *text == '\0') { return true; }
     std::string lowered(text);
     for (char& ch : lowered) {
         if (ch >= 'A' && ch <= 'Z') { ch = static_cast<char>(ch - 'A' + 'a'); }
