@@ -2,9 +2,12 @@
 // pure VMM block geometry. No device, CUDA allocation, Program integration or runtime default.
 #include "models/common/text_arch/state/state_image_slot_layout.h"
 #include "models/common/text_arch/program/storage/state_store.h"
+#include "models/common/text_arch/state/state_image_finite.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -579,6 +582,67 @@ int main() {
             threw = true;
         }
         require(threw, "a non-power-of-two slot alignment is rejected");
+    }
+
+    // 163: layout-aware finiteness of a StateImage payload (the gate used by export_state and
+    // import_state). BF16 slices and the alignment gaps between regions are not float32 and
+    // must never be scanned, or a valid checkpoint would be refused.
+    {
+        StateImageSpec spec = simple_gdn(2, 32);
+        StateImageHostLayout layout = plan_state_image_host_layout(spec);
+        require(layout.linear_recurrent.bytes != 0 && layout.linear_conv.bytes != 0,
+                "163: host layout has conv and recurrent slices");
+        require(layout.spec.linear.conv_dtype == DType::BF16, "163: simple_gdn conv is BF16");
+
+        // Fill the whole image with a NaN bit pattern, then put finite floats in the scanned
+        // slices. Gaps and the BF16 conv slice still hold NaN bytes and must be ignored.
+        const std::uint32_t nan_bits = 0x7FC00000U;
+        std::vector<std::byte> image(layout.image_bytes, std::byte{0});
+        for (std::size_t i = 0; i + sizeof(nan_bits) <= image.size(); i += sizeof(nan_bits)) {
+            std::memcpy(image.data() + i, &nan_bits, sizeof(nan_bits));
+        }
+        const auto put_float = [](std::vector<std::byte>& bytes, std::size_t offset, float value) {
+            std::memcpy(bytes.data() + offset, &value, sizeof(value));
+        };
+        for (std::size_t i = 0; i < layout.linear_recurrent.bytes / sizeof(float); ++i) {
+            put_float(image, layout.linear_recurrent.offset + i * sizeof(float), 1.5F);
+        }
+        require(state_image_nonfinite_slice(image.data(), image.size(), layout) == nullptr,
+                "163: NaN bytes in padding and the BF16 conv slice are not scanned");
+
+        put_float(image, layout.linear_recurrent.offset + 2 * sizeof(float),
+                  std::numeric_limits<float>::quiet_NaN());
+        require(state_image_nonfinite_slice(image.data(), image.size(), layout) != nullptr,
+                "163: NaN in the recurrent slice is refused");
+        put_float(image, layout.linear_recurrent.offset + 2 * sizeof(float), 2.0F);
+
+        put_float(image, layout.linear_recurrent.offset + 3 * sizeof(float),
+                  std::numeric_limits<float>::infinity());
+        require(state_image_nonfinite_slice(image.data(), image.size(), layout) != nullptr,
+                "163: Inf in the recurrent slice is refused");
+        put_float(image, layout.linear_recurrent.offset + 3 * sizeof(float), 3.0F);
+        require(state_image_nonfinite_slice(
+                    image.data(),
+                    layout.linear_recurrent.offset + layout.linear_recurrent.bytes - 1, layout) !=
+                    nullptr,
+                "163: a payload shorter than the scanned slice is refused");
+
+        // With an FP32 conv slice it is scanned too: finite values pass, NaN is refused.
+        spec.linear.conv_dtype = DType::FP32;
+        StateImageHostLayout fp32_layout = plan_state_image_host_layout(spec);
+        std::vector<std::byte> fp32_image(fp32_layout.image_bytes, std::byte{0});
+        for (std::size_t i = 0; i < fp32_layout.linear_conv.bytes / sizeof(float); ++i) {
+            put_float(fp32_image, fp32_layout.linear_conv.offset + i * sizeof(float), 0.25F);
+        }
+        for (std::size_t i = 0; i < fp32_layout.linear_recurrent.bytes / sizeof(float); ++i) {
+            put_float(fp32_image, fp32_layout.linear_recurrent.offset + i * sizeof(float), 0.5F);
+        }
+        require(state_image_nonfinite_slice(fp32_image.data(), fp32_image.size(), fp32_layout) == nullptr,
+                "163: finite FP32 conv and recurrent slices pass");
+        put_float(fp32_image, fp32_layout.linear_conv.offset + 1 * sizeof(float),
+                  std::numeric_limits<float>::infinity());
+        require(state_image_nonfinite_slice(fp32_image.data(), fp32_image.size(), fp32_layout) != nullptr,
+                "163: Inf in the FP32 conv slice is refused");
     }
 
     if (failures != 0) {

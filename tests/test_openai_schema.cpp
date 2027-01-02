@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -279,6 +280,60 @@ int test_prompt_cache_boundaries() {
                   tool_prompt.context_cache.markers[0].location == Location::MessagePartBoundary &&
                   tool_prompt.context_cache.markers[0].after_message_count == 3,
               "tool results retain their content boundary when a result group grows");
+    return failures;
+}
+
+void set_process_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    (void)_putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        (void)unsetenv(name);
+    } else {
+        (void)setenv(name, value, 1);
+    }
+#endif
+}
+
+int test_system_turn_checkpoint_opt_in() {
+    struct RestoreEnv {
+        ~RestoreEnv() { set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", nullptr); }
+    } restore;
+    set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", nullptr);
+
+    Json body        = base_request();
+    body["messages"] = Json::array({Json{{"role", "system"}, {"content", "policy"}},
+                                    Json{{"role", "developer"}, {"content", "tools"}},
+                                    Json{{"role", "user"}, {"content", "hello"}}});
+    int failures     = 0;
+
+    const auto default_off = prompt(parse(body).generation);
+    failures += check(!default_off.context_cache.allow_engine_automatic_shared_prefixes &&
+                          default_off.context_cache.markers.size() == 1 &&
+                          default_off.context_cache.markers[0].evidence ==
+                              ninfer::SharedCandidateEvidence::DefaultAutomatic,
+                      "system-turn checkpoint is opt-in and the automatic tail marker is intact");
+
+    set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", "1");
+    const auto opt_in = prompt(parse(body).generation);
+    failures += check(opt_in.context_cache.allow_engine_automatic_shared_prefixes &&
+                          opt_in.context_cache.markers.size() == 1 &&
+                          opt_in.context_cache.markers[0].evidence ==
+                              ninfer::SharedCandidateEvidence::DefaultAutomatic,
+                      "NINFER_SYSTEM_TURN_CHECKPOINT enables engine structural candidates without "
+                      "changing protocol write markers");
+
+    Json explicit_only = body;
+    explicit_only["prompt_cache_options"] = Json{{"mode", "explicit"}};
+    const auto explicit_prompt            = prompt(parse(explicit_only).generation);
+    failures += check(explicit_prompt.context_cache.markers.empty() &&
+                          !explicit_prompt.context_cache.allow_engine_automatic_shared_prefixes,
+                      "mode=explicit still disables automatic shared writes under the opt-in");
+
+    set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", "0");
+    const auto zero = prompt(parse(body).generation);
+    failures += check(!zero.context_cache.allow_engine_automatic_shared_prefixes,
+                      "NINFER_SYSTEM_TURN_CHECKPOINT=0 keeps the engine structural candidates off");
     return failures;
 }
 
@@ -1037,6 +1092,7 @@ int main() {
     failures += test_request_envelope_and_sampling();
     failures += test_standard_field_policy();
     failures += test_prompt_cache_boundaries();
+    failures += test_system_turn_checkpoint_opt_in();
     failures += test_constrained_decoding_extensions();
     failures += test_tools();
     failures += test_messages_and_media();

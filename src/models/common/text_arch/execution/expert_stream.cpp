@@ -11,6 +11,7 @@
 #include "core/device.h"
 #include "core/expert_route_adaptive.h"
 #include "core/memory_budget.h"
+#include "core/tier_reset.h"
 #include "core/runtime_policy_observation.h"
 #include "core/dynamic_state_lanes.h"
 #include "core/prediction_policy.h"
@@ -3541,6 +3542,53 @@ void ExpertStream::note_request_begin() {
     // planned-tier ensure rebuilds it from the installed seat plan.
     if (split_banks_ && static_host_seats_ && host_ != nullptr && host_->seat_plan_installed()) {
         for (auto& set : static_set_) { set.clear(); }
+    }
+    // NINFER_TIER_RESET (Strata v0.2.49 b08e6074c): put the first request's pool residency back
+    // before this request runs, while the adaptive tier stays free to keep running between
+    // requests. Opt-in: resolve_tier_reset_policy() is false (and nothing below is touched) on
+    // the default path.
+    if (cache_ != nullptr && ninfer::resolve_tier_reset_policy().active) {
+        tier_reset_at_request_begin();
+    }
+}
+
+void ExpertStream::tier_reset_at_request_begin() {
+    if (cache_ == nullptr || count_ == 0) { return; }
+    const std::size_t runs = split_banks_ ? 3U : 1U;
+    for (std::size_t index = 0; index < runs; ++index) {
+        const std::uint32_t bank = split_banks_ ? split_[index].bank : bank_;
+        auto& snap = tier_reset_seats_[index];
+        // First request after attach, or the pool geometry changed underneath the snapshot (an
+        // elastic resize re-lays out the slot ids): capture a fresh baseline from the state the
+        // request actually starts from instead of restoring stale slot ids into a new mapping.
+        const std::uint32_t capacity = cache_->resident_capacity(bank);
+        if (!snap.captured || snap.capacity != capacity) {
+            snap.slots.assign(count_, -1);
+            snap.free_list.clear();
+            cache_->snapshot_seat_state(bank, snap.slots, snap.free_list);
+            snap.capacity = capacity;
+            snap.captured = true;
+            continue;
+        }
+        const auto outcome = cache_->reset_seat_state(bank, snap.slots, snap.free_list);
+        if (outcome == ExpertCache::SeatResetOutcome::refused) {
+            // The snapshot no longer fits this geometry (a slot fell outside the bank's live
+            // window, became reserved, or the free list disagrees): rebase to a fresh snapshot,
+            // exactly upstream's "rebase the first-request snapshot" guard.
+            snap.slots.assign(count_, -1);
+            snap.free_list.clear();
+            cache_->snapshot_seat_state(bank, snap.slots, snap.free_list);
+            snap.capacity = capacity;
+            static bool announced = false;
+            if (!announced) {
+                announced = true;
+                std::fprintf(stderr,
+                             "[tier-reset] bank %u: first-request seat snapshot rebased (slot no "
+                             "longer mapped or reserved)\n",
+                             bank);
+                std::fflush(stderr);
+            }
+        }
     }
 }
 

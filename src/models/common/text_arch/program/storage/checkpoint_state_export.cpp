@@ -14,6 +14,7 @@
 // so an export never costs the model its Device copy.
 
 #include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/state/state_image_finite.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,12 @@ std::optional<CheckpointStateExport> ProgramImpl::export_state(CheckpointHandle 
     if (view.data == nullptr || view.layout == nullptr) { return std::nullopt; }
     const text_arch::StateImageHostLayout& layout = *view.layout;
     if (layout.image_bytes == 0) { return std::nullopt; }
+
+    // 163: refuse to hand a corrupted state to the writer. Only the FP32 slices are inspected;
+    // BF16 slices and the alignment gaps between regions are not float32 and are never read.
+    if (state_image_nonfinite_slice(view.data, layout.image_bytes, layout) != nullptr) {
+        return std::nullopt;
+    }
 
     out.image_bytes = layout.image_bytes;
     // L6-b: the length this state belongs to. record.frontier is the token count the capture

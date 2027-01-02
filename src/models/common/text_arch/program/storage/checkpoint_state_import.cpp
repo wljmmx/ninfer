@@ -11,6 +11,7 @@
 #include "core/checkpoint_fingerprint.h"
 #include "core/state_image_shards.h"
 #include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/state/state_image_finite.h"
 
 #include <cstring>
 #include <string>
@@ -45,6 +46,15 @@ std::optional<StateImageHandle> ProgramImpl::import_state(
     if (image.size() != want.state_image_bytes) {
         error = "state image is " + std::to_string(image.size()) + " B, fingerprint says " +
                 std::to_string(want.state_image_bytes) + " B";
+        return std::nullopt;
+    }
+
+    // 163: a payload with NaN/Inf in its FP32 state slices is corrupt; drop it before it can
+    // occupy a Host slot. Layout-aware: BF16 slices and the alignment gaps are not scanned.
+    if (const char* slice = state_image_nonfinite_slice(
+            reinterpret_cast<const std::byte*>(image.data()), image.size(),
+            host_state_images->layout())) {
+        error = std::string("state image contains a non-finite ") + slice + " value";
         return std::nullopt;
     }
 

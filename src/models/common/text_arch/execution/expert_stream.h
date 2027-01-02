@@ -1018,6 +1018,20 @@ private:
     ExpertCache* cache_ = nullptr;
     HostExpertResidency* host_ = nullptr;
 
+    // NINFER_TIER_RESET (Strata v0.2.49 b08e6074c): the pool residency the first request saw,
+    // per run (split: gate/up/down; fused: index 0). Captured at the first request boundary and
+    // put back by ExpertCache::reset_seat_state before every later request starts, so a request
+    // repeats the first one's expert set even while the adaptive tier keeps running. Armed only
+    // when NINFER_TIER_RESET is truthy; untouched (and zero cost) on the default path.
+    struct TierResetSeat {
+        std::vector<std::int32_t> slots;
+        std::vector<std::uint32_t> free_list;
+        std::uint32_t capacity = 0;
+        bool captured          = false;
+    };
+    std::array<TierResetSeat, 3> tier_reset_seats_{};
+    void tier_reset_at_request_begin();
+
     // port (sm_89): the experts this bank routed on its previous small-batch step (D1's selection).
     //
     // The decayed score ranks what this bank has been using, and what it has been using is what the

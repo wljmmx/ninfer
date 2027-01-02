@@ -136,11 +136,31 @@ void test_issue_20_unaligned_jpeg() {
     }
 }
 
+// A picture with transparency is composited onto white before RGB24 conversion; dropping the
+// alpha channel would turn fully transparent pixels black.
+void test_transparent_png_composites_onto_white() {
+    // 2x1 RGBA PNG: {0,0,0,0} (transparent, black underneath) and {200,100,0,128}.
+    constexpr std::array<std::uint8_t, 72> png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f,
+        0x8a, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x82, 0x13,
+        0x29, 0x0c, 0x0d, 0x00, 0x04, 0xd5, 0x01, 0xad, 0x45, 0xf9, 0x2e, 0x38, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    const std::vector<std::uint8_t> bytes(png.begin(), png.end());
+    const ninfer::media::decode::Image image = ninfer::media::decode::decode_image(bytes, {});
+    const std::vector<std::uint8_t> expected = {255, 255, 255, 227, 177, 127};
+    if (image.width != 2 || image.height != 1 || image.rgb != expected) {
+        throw std::runtime_error("transparent PNG was not composited onto white");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_issue_20_unaligned_jpeg();
+        test_transparent_png_composites_onto_white();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

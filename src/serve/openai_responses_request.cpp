@@ -529,8 +529,8 @@ enum class AssistantInputPhase {
 
 [[noreturn]] void invalid_assistant_history(std::size_t index, std::string message) {
     bad_request("input Item " + std::to_string(index) + " " + std::move(message) +
-                    "; supported assistant Item order is reasoning, message content, then "
-                    "function calls",
+                    "; supported assistant Item order is reasoning, message content, function "
+                    "calls, then optional message content in the same turn",
                 "input", "invalid_assistant_history");
 }
 
@@ -557,10 +557,10 @@ struct AssistantInputRun {
         if (message.role != ChatRole::Assistant) {
             throw std::logic_error("assistant input run received a non-assistant message");
         }
-        if (phase == AssistantInputPhase::Calls) {
-            invalid_assistant_history(
-                index, "assistant message content cannot follow function_call Items");
-        }
+        (void)index;
+        // Assistant text between a turn's function calls and their outputs joins that turn
+        // (e.g. a LiteLLM Anthropic-to-Responses adapter emits function_call before text), so the
+        // tool outputs stay adjacent to their calls. Strata a27265a6d (#11839).
         turn.content.insert(turn.content.end(), std::make_move_iterator(message.content.begin()),
                             std::make_move_iterator(message.content.end()));
         phase = AssistantInputPhase::Content;

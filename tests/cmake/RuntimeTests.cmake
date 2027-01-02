@@ -109,6 +109,12 @@ ninfer_add_test(ninfer_checkpoint_mapping_bounds_test
 ninfer_add_test(ninfer_repeatable_mode_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_repeatable_mode.cpp")
 
+# Strata v0.2.49 tier reset (b08e6074c + f4fdadaa3): pure core/tier_reset.h - the first-request
+# residency plan, the guarded per-slot refill stepper (source fetched per fill, never held across
+# the 32-slot staging ring) and the rebase decision. Header only, no Device.
+ninfer_add_test(ninfer_tier_reset_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_tier_reset.cpp")
+
 # task-29: pure prefill last-layer prune predicate (opt-in default OFF) and the DFlash2 tap-layer
 # membership shared with the hc_tap_publish guard. Header only, no Device.
 ninfer_add_test(ninfer_prefill_last_layer_prune_test

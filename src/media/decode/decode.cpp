@@ -629,7 +629,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
         if (index == 0) {
-            result = decoder.rgb(frame, orientation);
+            result = decoder.rgb(frame, orientation, true);
             return false;
         }
         return true;

@@ -296,7 +296,11 @@ __device__ __forceinline__ void store_q8_1(const float* x, BlockQ81* out, int gr
     float amax = 0.0f;
 #pragma unroll
     for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(x[i]));
-    const float d = amax / 127.0f;
+    // ds stores d in FP16. A positive amax below 127 * 2^-24 rounds d to zero and erases the
+    // whole block (or inflates its peak when dividing by an unstorable scale), so clamp to the
+    // smallest positive FP16 subnormal; integer multiples of 2^-24 then still fit in int8.
+    // Non-finite amax degrades to d = 0 (all q = 0), never to an infinite scale.
+    const float d = (isfinite(amax) && amax > 0.0f) ? fmaxf(amax / 127.0f, 0x1p-24f) : 0.0f;
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     float sum = 0.0f;
     int8_t* q = out[group].qs;

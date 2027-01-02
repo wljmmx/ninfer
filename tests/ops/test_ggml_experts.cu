@@ -14,12 +14,14 @@
 #include "core/ggml_dequant.h"
 #include "core/ggml_dequant_fixture.h"
 #include "ops/moe/ggml/ggml_experts.h"
+#include "ops/moe/ggml/ggml_native_q8.cuh"
 
 #include <cuda_bf16.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -31,6 +33,84 @@ void check(bool condition, const char* what, const char* detail) {
     if (condition) { return; }
     std::fprintf(stderr, "FAIL [%s] %s\n", what, detail);
     ++failures;
+}
+
+namespace native_q8 = ninfer::ops::detail::ggml::native_q8;
+
+__global__ void store_q8_1_probe(const float* x, native_q8::BlockQ81* out) {
+    native_q8::store_q8_1(x, out, 0);
+}
+
+void run_store_q8_1(const float (&x)[32], ninfer::DeviceBuffer& x_device,
+                    ninfer::DeviceBuffer& out_device, native_q8::BlockQ81& got) {
+    x_device.copy_from_host(x, sizeof(x));
+    store_q8_1_probe<<<1, 1>>>(static_cast<const float*>(x_device.p),
+                               static_cast<native_q8::BlockQ81*>(out_device.p));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    out_device.copy_to_host(&got, sizeof(got));
+}
+
+// 423 (Strata 0938cf32e): the FP16 q8_1 scale d = amax/127 rounded a positive tiny amax down to
+// zero and erased the whole block. d is now floored at the smallest positive FP16 subnormal
+// (2^-24), where integer multiples of 2^-24 still fit in int8, while zero / non-finite input keeps
+// d = 0 instead of producing a non-finite scale.
+void test_store_q8_1_scale_floor() {
+    ninfer::DeviceBuffer x_device(32 * sizeof(float));
+    ninfer::DeviceBuffer out_device(sizeof(native_q8::BlockQ81));
+    native_q8::BlockQ81 got{};
+
+    // amax = 126 * 2^-24 is below 127 * 2^-24, so amax/127 < 2^-24: the old code stored d = 0
+    // (every code 0, sum 0); the clamped scale gives d = 2^-24 and code 126.
+    float tiny[32] = {};
+    tiny[0]       = 126.0f * 0x1p-24f;
+    tiny[1]       = -126.0f * 0x1p-24f;
+    run_store_q8_1(tiny, x_device, out_device, got);
+    const float d_tiny = __half2float(got.ds.x);
+    check(d_tiny == 0x1p-24f, "q8_1 tiny-activation scale floor",
+          "d was not clamped to the smallest positive FP16 subnormal 2^-24");
+    check(got.qs[0] == 126 && got.qs[1] == -126, "q8_1 tiny-activation scale floor",
+          "codes did not round against the clamped scale");
+    check(__half2float(got.ds.y) == 0.0f, "q8_1 tiny-activation scale floor",
+          "symmetric tiny lanes did not cancel in the q8_1 sum");
+    for (int i = 2; i < 32; ++i) {
+        if (got.qs[i] != 0) {
+            check(false, "q8_1 tiny-activation scale floor", "a zero lane did not quantize to 0");
+            break;
+        }
+    }
+
+    // Normal magnitude keeps the historical scale (no clamp in play): amax 127 -> d = 1, q = 127.
+    float normal[32] = {};
+    normal[0]        = 127.0f;
+    run_store_q8_1(normal, x_device, out_device, got);
+    check(__half2float(got.ds.x) == 1.0f && got.qs[0] == 127, "q8_1 normal scale",
+          "normal-magnitude input changed its scale or code");
+
+    // All-zero input: d stays 0 (the clamp only applies to a positive amax).
+    float zeros[32] = {};
+    run_store_q8_1(zeros, x_device, out_device, got);
+    check(__half2float(got.ds.x) == 0.0f && got.qs[0] == 0 && __half2float(got.ds.y) == 0.0f,
+          "q8_1 zero input", "zero input must keep d = 0 and codes = 0");
+    for (int i = 1; i < 32; ++i) {
+        if (got.qs[i] != 0) {
+            check(false, "q8_1 zero input", "zero input produced a non-zero code");
+            break;
+        }
+    }
+
+    // Non-finite input: d = 0, never an infinite or NaN scale stored as FP16.
+    float infinite[32] = {};
+    infinite[0]        = std::numeric_limits<float>::infinity();
+    run_store_q8_1(infinite, x_device, out_device, got);
+    check(__half2float(got.ds.x) == 0.0f, "q8_1 non-finite input",
+          "an infinite amax must degrade to d = 0, not an infinite scale");
+
+    float nan_input[32] = {};
+    nan_input[0]        = std::numeric_limits<float>::quiet_NaN();
+    run_store_q8_1(nan_input, x_device, out_device, got);
+    check(__half2float(got.ds.x) == 0.0f, "q8_1 non-finite input",
+          "a NaN lane must not produce a non-zero or non-finite scale");
+    std::printf("q8_1 store_q8_1: tiny-amax scale floor, normal, zero and non-finite inputs checked\n");
 }
 
 using HostDecode = void (*)(const std::uint8_t*, std::span<float>);
@@ -339,10 +419,12 @@ int main() {
                     kTokens, kHidden, kInter);
     }
 
+    test_store_q8_1_scale_floor();
+
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
     }
-    std::printf("ggml routed swiglu: both encoding combinations match the host reference\n");
+    std::printf("ggml routed swiglu: all encoding combinations match the host reference\n");
     return 0;
 }

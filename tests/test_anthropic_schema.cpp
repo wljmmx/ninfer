@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -589,6 +590,49 @@ int test_content_and_cache_hints() {
     return failures;
 }
 
+void set_process_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    (void)_putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        (void)unsetenv(name);
+    } else {
+        (void)setenv(name, value, 1);
+    }
+#endif
+}
+
+int test_system_turn_checkpoint_opt_in() {
+    struct RestoreEnv {
+        ~RestoreEnv() { set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", nullptr); }
+    } restore;
+    set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", nullptr);
+
+    Json body             = base_request();
+    body["system"]        = "policy";
+    body["cache_control"] = Json{{"type", "ephemeral"}, {"ttl", "5m"}};
+    int failures          = 0;
+
+    const auto default_off = prompt(parse(body).generation);
+    failures += check(!default_off.context_cache.allow_engine_automatic_shared_prefixes &&
+                          default_off.context_cache.markers.size() == 1,
+                      "request-level cache_control disables engine structural candidates by default");
+
+    set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", "1");
+    const auto opt_in = prompt(parse(body).generation);
+    failures += check(opt_in.context_cache.allow_engine_automatic_shared_prefixes &&
+                          opt_in.context_cache.markers.size() == 1,
+                      "NINFER_SYSTEM_TURN_CHECKPOINT keeps engine structural candidates for "
+                      "Anthropic requests with request-level cache_control");
+
+    set_process_env("NINFER_SYSTEM_TURN_CHECKPOINT", nullptr);
+    const auto plain = prompt(parse(base_request()).generation);
+    failures += check(plain.context_cache.allow_engine_automatic_shared_prefixes,
+                      "Anthropic requests without request-level cache_control keep engine "
+                      "structural candidates");
+    return failures;
+}
+
 GenerationOutcome sample_outcome() {
     GenerationOutcome outcome;
     outcome.text                            = "answer";
@@ -887,6 +931,7 @@ int main() {
     failures += test_thinking_and_count_tokens();
     failures += test_thinking_history_transport_metadata();
     failures += test_content_and_cache_hints();
+    failures += test_system_turn_checkpoint_opt_in();
     failures += test_aggregate_and_errors();
     failures += test_tool_call_presentation();
     failures += test_stream();

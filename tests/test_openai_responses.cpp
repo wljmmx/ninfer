@@ -577,12 +577,47 @@ int test_assistant_item_boundaries_and_errors() {
                   reasoning_after_content.message.find(
                       "reasoning cannot follow assistant message content") != std::string::npos,
               "reasoning after assistant content did not fail precisely");
-    const ApiError content_after_call = rejected(Json::array({call, first}));
-    failures += check(content_after_call.code == "invalid_assistant_history" &&
-                          content_after_call.message.find(
-                              "assistant message content cannot follow function_call Items") !=
-                              std::string::npos,
-                      "assistant content after calls was silently reordered");
+    // Strata a27265a6d (#11839): assistant text between a turn's calls and their outputs belongs to
+    // that turn, so the tool output still immediately follows the call group.
+    const OpenAIResponsesCreateRequest content_after_call = parse_openai_responses_create_request(
+        Json{{"model", "m"},
+             {"input",
+              Json::array({first, call, second,
+                           Json{{"type", "function_call_output"},
+                                {"call_id", "call_1"},
+                                {"output", "ok"}}})}},
+        limits());
+    failures += check(content_after_call.prompt.input_turns.size() == 2 &&
+                          content_after_call.prompt.input_turns[0].tool_calls.size() == 1 &&
+                          content_after_call.prompt.input_turns[0].tool_calls[0].id == "call_1" &&
+                          content_after_call.prompt.input_turns[0].content.size() == 2 &&
+                          content_after_call.prompt.input_turns[0].content[0].text == "first " &&
+                          content_after_call.prompt.input_turns[0].content[1].text == "second" &&
+                          content_after_call.prompt.input_turns[1].role == ninfer::ChatRole::Tool &&
+                          content_after_call.prompt.input_turns[1].tool_call_id == "call_1",
+                      "assistant content after calls did not join the call's turn");
+// The relaxed order also survives the state layer: the output stays bound to its call_id and
+// adjacent to the assistant turn that owns the call.
+    const OpenAIResponsesCreateRequest resolved_order = parse_openai_responses_create_request(
+        Json{{"model", "m"},
+             {"input", Json::array({Json{{"type", "message"}, {"role", "user"}, {"content", "go"}},
+                                    call, second,
+                                    Json{{"type", "function_call_output"},
+                                         {"call_id", "call_1"},
+                                         {"output", "ok"}}})}},
+        limits());
+    OpenAIResponsesStore store(8, 1ULL << 20);
+    const OpenAIResponsesResolvedPrompt resolved_order_prompt = resolve_openai_responses_prompt(
+        resolved_order.prompt, store, "resp_text_between_call_and_output", true);
+    failures += check(resolved_order_prompt.generation.messages.size() == 3 &&
+                          resolved_order_prompt.generation.messages[1].role == ninfer::ChatRole::Assistant &&
+                          resolved_order_prompt.generation.messages[1].content.size() == 1 &&
+                          resolved_order_prompt.generation.messages[1].content[0].text == "second" &&
+                          resolved_order_prompt.generation.messages[1].tool_calls.size() == 1 &&
+                          resolved_order_prompt.generation.messages[1].tool_calls[0].id == "call_1" &&
+                          resolved_order_prompt.generation.messages[2].role == ninfer::ChatRole::Tool &&
+                          resolved_order_prompt.generation.messages[2].tool_call_id == "call_1",
+                      "assistant content between call and output did not resolve to adjacent turns");
     const ApiError duplicate_reasoning = rejected(Json::array({reasoning, reasoning}));
     failures +=
         check(duplicate_reasoning.code == "invalid_assistant_history" &&

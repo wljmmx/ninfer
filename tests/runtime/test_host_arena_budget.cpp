@@ -423,12 +423,33 @@ void test_host_kv_budget_ceiling_later_host_fit_and_spill() {
     f.is_windows           = true;
     f.commit_avail_bytes   = 100 * kGib;
     f.wddm_shared_budget_bytes = 32 * kGib;
-    f.wddm_shared_usage_bytes  = 4 * kGib; // WDDM cap 25 GiB; fit cap 18 GiB -> 18.
-    check(host_kv_budget_ceiling(f) == 18 * kGib,
-          "commit/WDDM ceilings apply after the fit rule");
+    f.wddm_shared_usage_bytes  = 4 * kGib;
+    // Strata 56cfb772b: the WDDM shared budget reserves the expert arena first:
+    // 32 - 4 - 3 - 20 = 5 GiB, tighter than the 18 GiB later_host fit rule.
+    check(host_kv_budget_ceiling(f) == 5 * kGib,
+          "WDDM ceiling deducts later_host_bytes: 32 - 4 - 3 - 20 = 5 GiB");
     f.commit_avail_bytes = 10 * kGib; // commit cap 10 - 6 = 4 GiB
     check(host_kv_budget_ceiling(f) == 4 * kGib,
-          "commit guard still caps the later_host fit result");
+          "commit guard still caps the WDDM/later_host result");
+    // DXGI unknown: WDDM fallback half RAM - 3 GiB - later_host = 32 - 3 - 20 = 9 GiB.
+    f.commit_avail_bytes       = 100 * kGib;
+    f.wddm_shared_budget_bytes = 0;
+    f.wddm_shared_usage_bytes  = 0;
+    check(host_kv_budget_ceiling(f) == 9 * kGib,
+          "WDDM fallback also deducts later_host_bytes: 32 - 3 - 20 = 9 GiB");
+    // An arena that leaves nothing inside the shared segment clamps to zero, never wraps.
+    f.wddm_shared_budget_bytes = 32 * kGib;
+    f.wddm_shared_usage_bytes  = 4 * kGib;
+    f.later_host_bytes         = 40 * kGib;
+    check(host_kv_budget_ceiling(f) == 0,
+          "later_host_bytes above the WDDM budget leaves zero for pinned host KV");
+    // Saturating add: a huge later_host_bytes never wraps the WDDM subtraction.
+    f.later_host_bytes = std::numeric_limits<std::uint64_t>::max();
+    check(host_kv_budget_ceiling(f) == 0, "WDDM later_host reservation saturates to zero");
+    // Without the arena reservation the legacy WDDM formula is unchanged.
+    f.later_host_bytes = 0;
+    check(host_kv_budget_ceiling(f) == 25 * kGib,
+          "later_host_bytes = 0 keeps WDDM 32 - 4 - 3 = 25 GiB");
 }
 
 void test_host_kv_budget_ceiling_saturates() {

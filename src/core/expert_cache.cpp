@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -6639,6 +6640,100 @@ void ExpertCache::restore_seat_state(std::uint32_t bank, std::span<const std::in
     } else {
         impl_->free_slots.assign(free_list.begin(), free_list.end());
     }
+}
+
+// NINFER_TIER_RESET: request-boundary reset of one bank's seat state to a first-request
+// snapshot. See expert_cache.h for the contract. The prototype restore above trusts its input;
+// this guarded form is what the request boundary calls: it refuses a snapshot whose slot ids are
+// no longer mapped (the pool shrank / was re-laid out), that touches a prediction-region or
+// fixed-ring slot, whose free list disagrees with the live mapping, or that covers only part of
+// the bank's expert row - in every such case the table is left untouched and the caller rebases
+// its snapshot to the state the new request actually starts from.
+ExpertCache::SeatResetOutcome ExpertCache::reset_seat_state(
+    std::uint32_t bank, std::span<const std::int32_t> slots,
+    std::span<const std::uint32_t> free_list) {
+    if (impl_ == nullptr || bank >= impl_->slot_of.size()) {
+        return SeatResetOutcome::refused;
+    }
+    auto& row = impl_->slot_of[bank];
+    // The snapshot must cover the whole expert row: restoring only a prefix would leave the
+    // remaining experts and the restored free list describing the same slots twice.
+    if (slots.size() != row.size() || row.empty()) { return SeatResetOutcome::refused; }
+    if (impl_->per_bank_layout && (bank >= impl_->bank_slot_base.size() ||
+                                   bank >= impl_->bank_slot_live.size())) {
+        return SeatResetOutcome::refused;
+    }
+    const bool per_bank = impl_->per_bank_layout;
+    // This bank's live window [lo, hi) of global slot ids: the equivalent of upstream's
+    // [kvg.lo, kvg.top) guard. Ids outside it are unmapped or belong to another bank's run.
+    std::uint64_t lo = 0;
+    std::uint64_t hi = impl_->slots_live;
+    if (per_bank) {
+        if (bank < impl_->win_start.size() && bank < impl_->win_count.size() &&
+            impl_->win_count[bank] != 0) {
+            lo = impl_->win_start[bank];
+            hi = lo + impl_->win_count[bank];
+        } else {
+            lo = impl_->bank_slot_base[bank];
+            hi = lo + impl_->bank_slot_live[bank];
+        }
+        hi = std::min<std::uint64_t>(hi, impl_->slots_live);
+    }
+    // A slot is a legal refill target only while it is mapped (has an address) and is not
+    // reserved for the prediction region or the fixed ring.
+    const auto usable = [&](std::uint32_t slot) {
+        if (slot < lo || slot >= hi) { return false; }
+        if (slot >= impl_->slot_offset.size() && per_bank) { return false; }
+        if (impl_->slot_address(slot) == kAbsent) { return false; }
+        if (impl_->prefetch_slot(slot) || impl_->ring_slot(slot)) { return false; }
+        return true;
+    };
+    std::vector<std::uint32_t> seats;
+    seats.reserve(slots.size());
+    bool changed = false;
+    for (std::size_t expert = 0; expert < slots.size(); ++expert) {
+        const std::int32_t target = slots[expert];
+        const std::uint32_t want =
+            target < 0 ? kAbsentSlot : static_cast<std::uint32_t>(target);
+        if (want != kAbsentSlot) {
+            if (!usable(want)) { return SeatResetOutcome::refused; }
+            seats.push_back(want);
+        }
+        if (row[expert] != want) { changed = true; }
+    }
+    // One slot cannot be the seat of two experts, in the snapshot or in its free list.
+    std::sort(seats.begin(), seats.end());
+    if (std::adjacent_find(seats.begin(), seats.end()) != seats.end()) {
+        return SeatResetOutcome::refused;
+    }
+    std::vector<std::uint32_t> free;
+    free.reserve(free_list.size());
+    for (const std::uint32_t slot : free_list) {
+        if (!usable(slot)) { return SeatResetOutcome::refused; }
+        free.push_back(slot);
+    }
+    std::sort(free.begin(), free.end());
+    if (std::adjacent_find(free.begin(), free.end()) != free.end()) {
+        return SeatResetOutcome::refused;
+    }
+    std::vector<std::uint32_t> overlap;
+    overlap.reserve(std::min(seats.size(), free.size()));
+    std::set_intersection(seats.begin(), seats.end(), free.begin(), free.end(),
+                          std::back_inserter(overlap));
+    if (!overlap.empty()) { return SeatResetOutcome::refused; }
+    if (!changed) { return SeatResetOutcome::unchanged; }
+    // Apply through the prototype restore: same seat keeps its ready bit, a moved seat rewrites
+    // the entry offset and clears ready so the ordinary prepare() uploads the bytes again.
+    restore_seat_state(bank, slots, free_list);
+    // Publish: every consumer compares these generations before trusting its Device mirror.
+    ++impl_->layout_generation;
+    if (impl_->bank_generation.size() <= bank) { impl_->bank_generation.resize(bank + 1, 0); }
+    ++impl_->bank_generation[bank];
+    if (impl_->step_gen.size() <= bank) { impl_->step_gen.resize(bank + 1, 0); }
+    ++impl_->step_gen[bank];
+    if (impl_->hot_gen.size() <= bank) { impl_->hot_gen.resize(bank + 1, 0); }
+    ++impl_->hot_gen[bank];
+    return SeatResetOutcome::restored;
 }
 
 ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {

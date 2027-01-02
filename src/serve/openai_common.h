@@ -27,6 +27,11 @@ struct OpenAIPromptCachePolicy {
                                                         std::string_view param);
 [[nodiscard]] OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body);
 void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCachePolicy policy);
+// Opt-in (default OFF, NINFER_SYSTEM_TURN_CHECKPOINT): let OpenAI / Anthropic requests keep the
+// Engine's structural shared-prefix candidates, so a root checkpoint is taken at the end of the
+// leading consecutive System/Developer turns (Strata 0bcab671d S2). Explicit-only requests still
+// disable automatic shared writes.
+[[nodiscard]] bool system_turn_checkpoint_enabled();
 
 std::string make_models_list(const std::string& model_id, std::int64_t created,
                              std::uint32_t max_model_len);

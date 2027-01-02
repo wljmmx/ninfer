@@ -489,20 +489,30 @@ inline std::uint64_t host_kv_budget_ceiling(const HostKvBudgetFacts& facts) {
         cap = std::min(cap, commit_cap);
     }
     if (facts.is_windows) {
-        std::uint64_t wddm_cap = std::numeric_limits<std::uint64_t>::max();
+        // WDDM shared-segment accounting (Strata 56cfb772b): CUDA-pinned host pages are charged
+        // to the same DXGI non-local segment as the host expert arena and the later mapped
+        // buffers. Reserve `later_host_bytes` inside the WDDM budget before letting auto host-KV
+        // sizing spend it, or KV pinning consumes what the arena needs and the driver refuses
+        // the arena's pinned slices (the refused tail drops to pageable).
+        std::uint64_t wddm_total          = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t wddm_used_plus_head = 0;
         if (facts.wddm_shared_budget_bytes > 0) {
-            const std::uint64_t head = host_kv_saturating_add(facts.wddm_shared_usage_bytes,
-                                                              kHostKvWddmHeadroomBytes);
-            wddm_cap = facts.wddm_shared_budget_bytes > head
-                           ? facts.wddm_shared_budget_bytes - head
-                           : 0;
+            wddm_total          = facts.wddm_shared_budget_bytes;
+            wddm_used_plus_head = host_kv_saturating_add(facts.wddm_shared_usage_bytes,
+                                                         kHostKvWddmHeadroomBytes);
         } else if (facts.total_phys_ram_bytes > 0) {
             // Strata's fallback when DXGI is unavailable: WDDM's shared-memory ceiling is about
             // half the box's RAM; keep the same 3 GiB headroom inside it.
-            const std::uint64_t half = facts.total_phys_ram_bytes / 2;
-            wddm_cap = half > kHostKvWddmHeadroomBytes ? half - kHostKvWddmHeadroomBytes : 0;
+            wddm_total          = facts.total_phys_ram_bytes / 2;
+            wddm_used_plus_head = kHostKvWddmHeadroomBytes;
         }
-        cap = std::min(cap, wddm_cap);
+        if (wddm_total != std::numeric_limits<std::uint64_t>::max()) {
+            const std::uint64_t reserved = host_kv_saturating_add(wddm_used_plus_head,
+                                                                  facts.later_host_bytes);
+            const std::uint64_t wddm_cap =
+                wddm_total > reserved ? wddm_total - reserved : 0;
+            cap = std::min(cap, wddm_cap);
+        }
     }
     return cap;
 }

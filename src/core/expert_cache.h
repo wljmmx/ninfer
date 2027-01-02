@@ -459,6 +459,24 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
                              std::vector<std::uint32_t>& free_list) const;
     void restore_seat_state(std::uint32_t bank, std::span<const std::int32_t> slots,
                             std::span<const std::uint32_t> free_list);
+    // NINFER_TIER_RESET (Strata v0.2.49 b08e6074c + f4fdadaa3): request-boundary reset of one
+    // bank's seat state back to a snapshot taken by snapshot_seat_state(). Unlike the prototype
+    // restore above this one is guarded and published:
+    //   * the snapshot must cover the bank's whole expert row (a partial restore would desync
+    //     the free list) and every slot id it names must still be mapped: inside the bank's live
+    //     run [bank_slot_base, bank_slot_base + bank_slot_live) (the shared pool: < slots_live),
+    //     with a valid slot address, and not reserved by the prediction region or the fixed ring;
+    //   * the free list must name only mapped slots of this bank and stay disjoint from the seats;
+    //   * a refused snapshot (stale after an elastic resize, or touching a region/ring slot)
+    //     leaves the table untouched and returns SeatResetOutcome::refused, so the caller rebases
+    //     to a fresh snapshot of the state it actually starts from;
+    //   * a changed table moves layout_generation and this bank's bank/step/hot generations, so
+    //     every publisher republishes its Device mirrors, and experts whose seat moved are marked
+    //     not-ready so the ordinary prepare() uploads their bytes again (no staging-ring bypass).
+    enum class SeatResetOutcome : std::uint8_t { unchanged = 0, restored = 1, refused = 2 };
+    [[nodiscard]] SeatResetOutcome reset_seat_state(std::uint32_t bank,
+                                                   std::span<const std::int32_t> slots,
+                                                   std::span<const std::uint32_t> free_list);
     // Prototype helper for the graph-native pool upload: clear the host ready bit of one seat so
     // the next prepare() re-uploads that expert's bytes.
     void invalidate_ready(std::uint32_t bank, std::uint32_t expert) noexcept;

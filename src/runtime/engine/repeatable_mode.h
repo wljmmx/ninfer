@@ -98,6 +98,8 @@
 #include <string_view>
 #include <vector>
 
+#include "core/tier_reset.h"
+
 namespace ninfer::runtime {
 
 inline constexpr std::uint32_t kRepeatableMaxVerifyRows = 8U;
@@ -143,6 +145,12 @@ struct RepeatablePolicy {
     bool expert_spill_pct_present = false;
     // Fixed three-tier policy flags (all "allow_*" false when active; fixed=true).
     RepeatableTierPlan tier_plan;
+    // Strata v0.2.49 b08e6074c (tier reset): "repeatable requests with the adaptive tier on".
+    // When NINFER_TIER_RESET is truthy in repeatable mode the request boundary snapshots the
+    // first request's pool residency and puts it back before every later request (see
+    // core/tier_reset.h). Reported here for the banner/telemetry; the switch itself is read by
+    // ExpertStream::note_request_begin() through resolve_tier_reset_policy(), default OFF.
+    bool tier_reset = false;
     std::vector<RepeatableEnvOverride> overrides;
 };
 
@@ -208,6 +216,7 @@ inline const char* read_process_env(void* /*context*/, const char* name) noexcep
     policy.draft_tokens_clamped = policy.draft_tokens != requested_draft_tokens;
     policy.expert_spill_pct_present = read(context, kRepeatableSpillPctEnvName) != nullptr;
     policy.tier_plan.fixed = true;
+    policy.tier_reset = resolve_tier_reset_policy(lookup, context).active;
     policy.overrides = {
         {"NINFER_PREFILL_CPU_SHARE", "0"},
         {"NINFER_PREFILL_SEGMENTED", "0"},

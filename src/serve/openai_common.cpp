@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 #include <string_view>
@@ -14,6 +15,10 @@
 namespace ninfer::serve {
 
 namespace {
+
+bool env_enabled(const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
 
 std::string chat_identifier(std::string_view prefix) {
     static thread_local std::mt19937_64 random{std::random_device{}()};
@@ -176,7 +181,16 @@ void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCa
     }
     // OpenAI already defines the automatic/explicit write policy for every request. Existing
     // exact shared residents are still considered by the Engine independently of this switch.
-    request.allow_engine_automatic_shared_prefixes = false;
+    // NINFER_SYSTEM_TURN_CHECKPOINT=1 additionally keeps the Engine's structural candidates
+    // (end of the leading consecutive System/Developer turns, tool boundary); mode=explicit
+    // still turns automatic shared writes off.
+    request.allow_engine_automatic_shared_prefixes =
+        system_turn_checkpoint_enabled() &&
+        policy.automatic != OpenAIPromptCacheAutomatic::Disabled;
+}
+
+bool system_turn_checkpoint_enabled() {
+    return env_enabled(std::getenv("NINFER_SYSTEM_TURN_CHECKPOINT"));
 }
 
 std::string make_models_list(const std::string& model_id, std::int64_t created,

@@ -1,4 +1,5 @@
 #include "serve/anthropic_messages.h"
+#include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
 #include <algorithm>
@@ -966,7 +967,12 @@ void apply_anthropic_prompt_cache_policy(const Json& body, GenerationRequest& re
 
     const std::optional<CacheBoundary::Ttl> automatic_ttl = cache_boundary(body, "cache_control");
     if (!automatic_ttl) { return; }
-    request.allow_engine_automatic_shared_prefixes = false;
+    // NINFER_SYSTEM_TURN_CHECKPOINT=1 keeps the Engine's structural candidates (end of the
+    // leading consecutive System/Developer turns, tool boundary) alongside the request-level
+    // automatic boundary; default OFF preserves the protocol-owned write policy.
+    if (!system_turn_checkpoint_enabled()) {
+        request.allow_engine_automatic_shared_prefixes = false;
+    }
 
     std::optional<CacheBoundary>* automatic_target = nullptr;
     for (auto turn = request.messages.rbegin(); turn != request.messages.rend(); ++turn) {
